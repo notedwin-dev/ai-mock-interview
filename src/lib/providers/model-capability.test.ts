@@ -41,13 +41,10 @@ describe("scopeModelsToCapability", () => {
       "preset",
     );
 
-    expect(result.source).toBe("catalogue");
-    expect(result.models).toEqual([
-      "gpt-transcribe",
-      "gpt-live-transcribe",
-      "whisper-1",
-    ]);
-    expect(result.note).toContain("does not include a model registered for asr");
+    expect(result).toEqual({
+      models: ["gpt-transcribe", "gpt-live-transcribe", "whisper-1"],
+      source: "catalogue",
+    });
   });
 
   it("fails closed for a preset with no catalogue entry for the capability", () => {

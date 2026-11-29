@@ -47,9 +47,8 @@ export function scopeModelsToCapability(
   const scoped = [...new Set(discovered.filter((id) => registered.has(id)))];
   if (scoped.length > 0) return { models: scoped, source: "discovery" };
 
-  return {
-    models: catalogueIds,
-    source: "catalogue",
-    note: `This provider's model list does not include a model registered for ${capability}. Showing the approved capability catalogue instead; verify the exact ID in your provider console.`,
-  };
+  // The curated catalogue is the normal answer for providers whose list
+  // endpoint does not expose capability-specific models (e.g. ElevenLabs ASR).
+  // No warning is needed — this is expected, not a failure.
+  return { models: catalogueIds, source: "catalogue" };
 }
