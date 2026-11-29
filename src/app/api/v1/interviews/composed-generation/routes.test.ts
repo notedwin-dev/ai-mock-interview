@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { LlmError } from "@/lib/ai/llm";
 import { TtsError } from "@/lib/ai/tts";
+import { AgentError } from "@/lib/interview/agent";
 import { GenerationError } from "@/lib/interview/generation";
 
 const mocks = vi.hoisted(() => ({
@@ -191,5 +192,39 @@ describe("composed generation routes", () => {
     mocks.completeComposedGeneration.mockRejectedValueOnce(new z.ZodError([]));
     const invalid = await complete(completeRequest({ config: {}, missingFields: [] }), ctx);
     expect(invalid.status).toBe(400);
+  });
+
+  it("maps an unavailable category on completion to 409 and malformed JSON to 400", async () => {
+    mocks.completeComposedGeneration.mockRejectedValueOnce(
+      new AgentError("category_unavailable", "Category is no longer available."),
+    );
+    const conflict = await complete(completeRequest({ config: CONFIG, missingFields: [] }), ctx);
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toMatchObject({
+      error: { code: "category_unavailable" },
+    });
+
+    const malformed = new Request("http://localhost/api/v1/interviews/composed-generation/g1/complete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{not json",
+    });
+    expect((await complete(malformed, ctx)).status).toBe(400);
+
+    mocks.completeComposedGeneration.mockRejectedValueOnce(new Error("unexpected failure"));
+    const failed = await complete(completeRequest({ config: CONFIG, missingFields: [] }), ctx);
+    expect(failed.status).toBe(500);
+  });
+
+  it("maps malformed JSON on TTS to 400", async () => {
+    const malformed = new Request("http://localhost/api/v1/interviews/composed-generation/g1/tts", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{not json",
+    });
+    const response = await tts(malformed, ctx);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: "invalid_input" } });
+    expect(mocks.synthesizeSpeech).not.toHaveBeenCalled();
   });
 });

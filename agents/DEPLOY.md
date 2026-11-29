@@ -70,8 +70,14 @@ Do **not** report a deploy as successful until all of these pass. Steps 2–4
 apply to both deployment paths; only the build check differs.
 
 1. **Build verification — use the check for the path you deployed.** Both
-   paths must show `FROM docker.io/library/node:24-slim` and **no** `next build`
-   and no `node:22-alpine`. A repeat build can legitimately reuse the cached
+   paths must show the Node 24 agent base image and **no** `next build` and no
+   `node:22-alpine`. Accepted base-image lines are either the resolved
+   `FROM docker.io/library/node:24-slim` or the legacy builder output
+   `FROM node:${NODE_VERSION}-slim AS base` **only when** the build also shows
+   `ARG NODE_VERSION=24` — the value pinned in `agents/Dockerfile`. An
+   unresolved `${NODE_VERSION}` with any other value, a `node:22-alpine` base,
+   or a `next build` step is still a failure; do not wave those through as
+   "legacy output". A repeat build can legitimately reuse the cached
    `pnpm install` layer (`CACHED` / `Using cache` instead of fresh package
    downloads); that is **not** a failure — do not require the install log to
    re-print `@livekit/agents`. Verify the dependency in the resulting image

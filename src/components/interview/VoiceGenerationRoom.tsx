@@ -153,12 +153,23 @@ export function VoiceGenerationRoom() {
         // cached planner text — never an unrelated draft or spoken line.
         const captionsByItem: Record<string, TrackedCaption> = {};
         let captionSequence = 0;
+        // Ownership is tracked across BOTH caption sources. The native LiveKit
+        // text stream and legacy (item-less) frames write `liveCaption` without
+        // entering `captionsByItem`, so a retraction must never recompute the
+        // panel from items alone and wipe an unrelated line.
+        let nativeCaption: { owner: string; speaker: CaptionSpeaker; text: string } | null = null;
+        let legacyCaption: { speaker: CaptionSpeaker; text: string } | null = null;
+        let liveOwner: string | null = null;
         const refreshCaptions = () => {
           let latest: TrackedCaption | null = null;
+          let latestId: string | null = null;
           let latestPlanner: TrackedCaption | null = null;
-          for (const frame of Object.values(captionsByItem)) {
+          for (const [itemId, frame] of Object.entries(captionsByItem)) {
             if (frame.text.length === 0) continue;
-            if (!latest || frame.sequence > latest.sequence) latest = frame;
+            if (!latest || frame.sequence > latest.sequence) {
+              latest = frame;
+              latestId = itemId;
+            }
             if (
               frame.speaker === "agent" &&
               (!latestPlanner || frame.sequence > latestPlanner.sequence)
@@ -166,8 +177,39 @@ export function VoiceGenerationRoom() {
               latestPlanner = frame;
             }
           }
-          setLiveCaption(latest ? { speaker: latest.speaker, text: latest.text } : null);
           setLastPlannerCaption(latestPlanner ? latestPlanner.text : null);
+
+          // A caption owned by the native stream is unaffected by item traffic:
+          // only that stream's next delta (or its cancellation) replaces it.
+          if (liveOwner && nativeCaption && liveOwner === nativeCaption.owner) {
+            setLiveCaption({ speaker: nativeCaption.speaker, text: nativeCaption.text });
+            return;
+          }
+          if (liveOwner === "legacy" && legacyCaption) {
+            setLiveCaption(legacyCaption);
+            return;
+          }
+          if (liveOwner?.startsWith("item:")) {
+            const owned = captionsByItem[liveOwner.slice("item:".length)];
+            if (owned && owned.text.length > 0) {
+              setLiveCaption({ speaker: owned.speaker, text: owned.text });
+              return;
+            }
+          }
+          // The owner was retracted (or never keyed): fall back to the newest
+          // remaining item, then the native stream, then nothing.
+          if (latest && latestId) {
+            liveOwner = `item:${latestId}`;
+            setLiveCaption({ speaker: latest.speaker, text: latest.text });
+            return;
+          }
+          if (nativeCaption && nativeCaption.text.length > 0) {
+            liveOwner = nativeCaption.owner;
+            setLiveCaption({ speaker: nativeCaption.speaker, text: nativeCaption.text });
+            return;
+          }
+          liveOwner = null;
+          setLiveCaption(null);
         };
 
         // LiveKit Agents publishes transcriptions on the `lk.transcription`
@@ -175,14 +217,18 @@ export function VoiceGenerationRoom() {
         // the candidate sees words as they are spoken, not only final lines.
         room.registerTextStreamHandler(LK_TRANSCRIPTION_TOPIC, async (reader, info) => {
           const speaker = (info.identity || "").startsWith("candidate") ? "candidate" : "agent";
+          const owner = `native:${info.identity || "unknown"}:${++captionSequence}`;
           // Keep this stream's text local: the data-channel handler may write a
           // complete caption between deltas, and appending to that caption
-          // would duplicate the words already shown.
+          // would duplicate the words already shown. Each delta claims ownership
+          // of the live caption so an unrelated item retraction cannot clear it.
           let buffer = "";
           try {
             for await (const delta of reader) {
               if (!active) break;
               buffer = (buffer + delta).slice(-2000);
+              nativeCaption = { owner, speaker, text: buffer };
+              liveOwner = owner;
               setLiveCaption({ speaker, text: buffer });
             }
           } catch {
@@ -229,6 +275,8 @@ export function VoiceGenerationRoom() {
             // Older workers omit itemId: keep their original display behaviour.
             if (!itemId) {
               if (text.length > 0) {
+                legacyCaption = { speaker, text };
+                liveOwner = "legacy";
                 setLiveCaption({ speaker, text });
                 if (speaker === "agent") setLastPlannerCaption(text);
               }
@@ -262,9 +310,11 @@ export function VoiceGenerationRoom() {
               revision,
               sequence: ++captionSequence,
             };
+            if (text.length > 0) liveOwner = `item:${itemId}`;
             // An empty final is the worker's retraction of an abandoned draft:
             // recompute from the remaining items so only that draft and its
-            // cached planner text disappear.
+            // cached planner text disappear. A caption currently owned by
+            // another item or by the native stream is preserved.
             refreshCaptions();
           } catch {
             // Ignore malformed data messages; they never affect the call.

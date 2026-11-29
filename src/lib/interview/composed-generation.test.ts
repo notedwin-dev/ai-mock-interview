@@ -35,7 +35,7 @@ vi.mock("./agent", async (importOriginal) => {
   return { ...actual, createInterviewFromAgentConfig: mocks.createInterview };
 });
 
-import { GenerationError } from "./generation";
+import { COMPLETION_CLAIM_EXPIRY_MS, GenerationError } from "./generation";
 import {
   assertComposedOwner,
   completeComposedGeneration,
@@ -177,5 +177,94 @@ describe("composed generation helpers", () => {
       completeComposedGeneration(USER, "g1", { config: CONFIG, missingFields: [] }),
     ).rejects.toBeInstanceOf(GenerationError);
     expect(mocks.createInterview).not.toHaveBeenCalled();
+  });
+
+  it("takes over a stale completion claim and replays the existing session", async () => {
+    // A process stopped after claiming and after the interview was created but
+    // before the row was marked completed, leaving a stale `completing` row.
+    mocks.findFirst.mockResolvedValueOnce({
+      ...collecting(),
+      status: "completing",
+      sessionId: SESSION.sessionId,
+      invitationPath: SESSION.invitation.path,
+      updatedAt: new Date(Date.now() - COMPLETION_CLAIM_EXPIRY_MS - 5_000),
+    });
+    const result = await completeComposedGeneration(USER, "g1", {
+      config: CONFIG,
+      missingFields: [],
+    });
+    expect(result.invitationPath).toBe(SESSION.invitation.path);
+    // The stable generation id is still the creation idempotency key, so the
+    // pre-crash session is replayed rather than duplicated.
+    expect(mocks.createInterview).toHaveBeenCalledWith(USER, {
+      config: CONFIG,
+      missingFields: [],
+      idempotencyKey: "g1",
+    });
+    const where = mocks.updateMany.mock.calls[0]?.[0]?.where as {
+      OR?: Array<{ status?: string; updatedAt?: { lt: Date } }>;
+    };
+    expect(where.OR).toEqual([
+      { status: "collecting" },
+      { status: "completing", updatedAt: { lt: expect.any(Date) } },
+    ]);
+    const cutoff = where.OR![1]!.updatedAt!.lt.getTime();
+    expect(Date.now() - cutoff).toBeGreaterThanOrEqual(COMPLETION_CLAIM_EXPIRY_MS - 1_000);
+    expect(Date.now() - cutoff).toBeLessThan(COMPLETION_CLAIM_EXPIRY_MS + 1_000);
+  });
+
+  it("refuses to steal a fresh completion claim", async () => {
+    const fresh = {
+      ...collecting(),
+      status: "completing",
+      sessionId: null,
+      invitationPath: null,
+      updatedAt: new Date(),
+    };
+    mocks.findFirst.mockResolvedValueOnce(fresh);
+    // The failed conditional update re-reads the row: another caller holds a
+    // fresh claim and has not created a session yet.
+    mocks.findUniqueOrThrow.mockResolvedValueOnce(fresh);
+    mocks.updateMany.mockResolvedValueOnce({ count: 0 });
+    await expect(
+      completeComposedGeneration(USER, "g1", { config: CONFIG, missingFields: [] }),
+    ).rejects.toMatchObject({ code: "invalid_state" });
+    expect(mocks.createInterview).not.toHaveBeenCalled();
+  });
+
+  it("lets only one of two concurrent claims create the interview", async () => {
+    mocks.updateMany.mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 });
+    // The loser re-reads the winner's already-completed row.
+    mocks.findUniqueOrThrow.mockResolvedValue({
+      ...collecting(),
+      status: "completed",
+      sessionId: SESSION.sessionId,
+      invitationPath: SESSION.invitation.path,
+    });
+    const [first, second] = await Promise.all([
+      completeComposedGeneration(USER, "g1", { config: CONFIG, missingFields: [] }),
+      completeComposedGeneration(USER, "g1", { config: CONFIG, missingFields: [] }),
+    ]);
+    expect(first.invitationPath).toBe(SESSION.invitation.path);
+    expect(second.invitationPath).toBe(SESSION.invitation.path);
+    expect(mocks.createInterview).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases a taken-over claim when creation fails", async () => {
+    mocks.findFirst.mockResolvedValueOnce({
+      ...collecting(),
+      status: "completing",
+      sessionId: null,
+      invitationPath: null,
+      updatedAt: new Date(Date.now() - COMPLETION_CLAIM_EXPIRY_MS - 5_000),
+    });
+    mocks.createInterview.mockRejectedValueOnce(new Error("simulated takeover failure"));
+    await expect(
+      completeComposedGeneration(USER, "g1", { config: CONFIG, missingFields: [] }),
+    ).rejects.toThrow("simulated takeover failure");
+    expect(mocks.updateMany).toHaveBeenLastCalledWith({
+      where: { id: "g1", status: "completing" },
+      data: { status: "collecting" },
+    });
   });
 });

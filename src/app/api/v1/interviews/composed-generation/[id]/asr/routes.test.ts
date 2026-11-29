@@ -108,6 +108,21 @@ describe("composed ASR config and batch routes", () => {
     expect(mocks.transcribeAudio).not.toHaveBeenCalled();
   });
 
+  it("maps malformed JSON to 400 instead of a 500", async () => {
+    const malformed = new Request(
+      "http://localhost/api/v1/interviews/composed-generation/g1/asr/batch",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{not json",
+      },
+    );
+    const response = await batch(malformed, ctx);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: "invalid_input" } });
+    expect(mocks.transcribeAudio).not.toHaveBeenCalled();
+  });
+
   it("maps ASR failures to stable envelopes without leaking provider text", async () => {
     mocks.transcribeAudio.mockRejectedValueOnce(
       new AsrError("unsupported", "sk-secret has no wire"),

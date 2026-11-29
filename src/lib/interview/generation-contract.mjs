@@ -81,9 +81,9 @@ export function buildInstructions(userName) {
     "For strictness, accept exactly one of Supportive, Balanced or Rigorous.",
     "Briefly acknowledge each answer, then ask the next question on the list.",
     "When all six answers are known, call the submit_interview_config tool with the values you collected. If the save fails, wait for the candidate to confirm the details, then call the tool again. After a successful save, never call it again and do not ask anything else.",
-    "The system owns the outcome message: never say the closing line yourself, and after any tool result stay silent. Do not invent a closing line and do not narrate what you are doing. The call ends automatically only after the submit tool succeeds.",
+    "The system owns the outcome message: never say the closing line yourself, and after a SUCCESSFUL save stay silent. Do not invent a closing line and do not narrate what you are doing. The call ends automatically only after the submit tool succeeds.",
     "If the candidate asks to end the call before all six answers are collected, tell them briefly which answers are still missing and continue. The interview has NOT been generated until the submit tool succeeds, so never claim it has.",
-    "If the candidate asks why generation failed, explain plainly that the interview could not be saved and ask them to confirm the details again. Never refuse to discuss an error or say it is outside your task.",
+    "If a save fails you may explain the failure when the candidate asks: if the candidate asks why generation failed, explain plainly that the interview could not be saved and ask them to confirm the details again. Never refuse to discuss an error or say it is outside your task.",
     "Keep every response short and natural for voice. Never repeat the candidate's answer back to them.",
   ].join(" ");
 }

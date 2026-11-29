@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { errorResponse, jsonError, parseJsonBody } from "@/lib/api/respond";
 import { requireApiAccount } from "@/lib/auth/guard";
+import { AgentError } from "@/lib/interview/agent";
 import { completeComposedGeneration, GenerationError } from "@/lib/interview/generation";
 
 /**
@@ -32,6 +33,13 @@ export async function POST(
     }
     if (error instanceof z.ZodError) {
       return jsonError(400, "invalid_input", "Invalid generated configuration.");
+    }
+    // Match the turn route: an unavailable category is a conflict, not a 500.
+    // The claim release is owned by completeComposedGeneration and still runs.
+    if (error instanceof AgentError) {
+      const status =
+        error.code === "invalid_input" ? 400 : error.code === "category_unavailable" ? 409 : 502;
+      return jsonError(status, error.code, error.message);
     }
     return errorResponse(error);
   }

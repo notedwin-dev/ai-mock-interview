@@ -76,7 +76,9 @@ import { DELETE, GET, POST } from "./route";
 
 const USER = "33333333-3333-4333-8333-333333333333";
 const STREAM_URL = "http://localhost/api/v1/interviews/composed-generation/g1/asr/stream";
+const STREAM_URL_G2 = "http://localhost/api/v1/interviews/composed-generation/g2/asr/stream";
 const ctx = { params: Promise.resolve({ id: "g1" }) } as never;
+const ctxG2 = { params: Promise.resolve({ id: "g2" }) } as never;
 const ctxOther = { params: Promise.resolve({ id: "other" }) } as never;
 const GOOGLE_LIVE = {
   providerName: "google",
@@ -102,12 +104,12 @@ function postRequest(streamId: string, audioBase64: string) {
     body: JSON.stringify({ streamId, audioBase64 }),
   });
 }
-function deleteRequest(streamId: string) {
-  return new Request(`${STREAM_URL}?streamId=${encodeURIComponent(streamId)}`, { method: "DELETE" });
+function deleteRequest(streamId: string, url = STREAM_URL) {
+  return new Request(`${url}?streamId=${encodeURIComponent(streamId)}`, { method: "DELETE" });
 }
 
-async function startBridge() {
-  const response = await GET(new Request(STREAM_URL), ctx);
+async function startBridge(url = STREAM_URL, routeCtx = ctx) {
+  const response = await GET(new Request(url), routeCtx);
   expect(response.status).toBe(200);
   const reader = response.body!.getReader();
   const decoder = new TextDecoder();
@@ -181,5 +183,65 @@ describe("composed ASR live-stream route", () => {
     const response = await DELETE(deleteRequest(streamId), ctx);
     expect(response.status).toBe(200);
     expect(session.endAudioStream).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the bridge alive through the close grace period when the client aborts", async () => {
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      const response = await GET(new Request(STREAM_URL, { signal: controller.signal }), ctx);
+      expect(response.status).toBe(200);
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      const { value } = await reader.read();
+      const ready = JSON.parse(decoder.decode(value).replace(/^data: /, "").trim()) as {
+        type: string;
+      };
+      expect(ready.type).toBe("ready");
+      const session = mocks.sessions.at(-1)!;
+
+      controller.abort();
+      // Mic-off closes EventSource first; tearing down now would lose the last
+      // utterance before DELETE can finalise it.
+      expect(session.close).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(session.close).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("releases the arrival rank when the auth lookup rejects", async () => {
+    const { streamId, session } = await startBridge();
+    mocks.requireApiAccount.mockRejectedValueOnce(new Error("auth database unavailable"));
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(500);
+    // A fresh request must not wait on the rank that the rejected lookup left
+    // behind: the rank is abandoned from `finally`, not stranded at entry.
+    expect((await POST(postRequest(streamId, B), ctx)).status).toBe(200);
+    expect(session.events).toEqual([`audio:${B}`]);
+  });
+
+  it("does not let a stalled body-only upload block DELETE for another generation", async () => {
+    mocks.assertComposedOwner.mockImplementation(async (_userId: string, id: string) => ({
+      id,
+      userId: USER,
+    }));
+    await startBridge(); // generation g1
+    const g2 = await startBridge(STREAM_URL_G2, ctxG2); // generation g2
+
+    // A body-only POST has no URL key: its key is unknown until the body parses,
+    // which never happens here. It must not hold up g2's finalization.
+    void POST(
+      {
+        url: STREAM_URL,
+        json: () => new Promise(() => undefined),
+        signal: new AbortController().signal,
+      } as unknown as Request,
+      ctx,
+    );
+
+    const response = await DELETE(deleteRequest(g2.streamId, STREAM_URL_G2), ctxG2);
+    expect(response.status).toBe(200);
+    expect(g2.session.endAudioStream).toHaveBeenCalledTimes(1);
   });
 });

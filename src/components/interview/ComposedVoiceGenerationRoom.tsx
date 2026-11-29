@@ -106,6 +106,9 @@ export function ComposedVoiceGenerationRoom() {
   const [isAgentSpeaking, setIsAgentSpeaking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [finalConfig, setFinalConfig] = useState<ConfirmableConfig | null>(null);
+  // A failed completion keeps its ready result here so the candidate can retry
+  // the same idempotent save directly, even at the message cap.
+  const [completionRetry, setCompletionRetry] = useState<AgentResult | null>(null);
 
   const mountedRef = useRef(false);
   const idRef = useRef<string | null>(null);
@@ -121,9 +124,19 @@ export function ComposedVoiceGenerationRoom() {
   const teardownRef = useRef<(() => void) | null>(null);
   const playbackTokenRef = useRef(0);
   const audioUrlRef = useRef<string | null>(null);
+  const audioElementRef = useRef<HTMLAudioElement | null>(null);
   const runTurnRef = useRef<(text: string) => Promise<void>>(async () => undefined);
+  // Synchronous startup gate: a second click cannot open another capture while
+  // bridge readiness or microphone permission is still pending. The epoch is
+  // bumped on stop/unmount to invalidate an in-flight startup.
+  const micStartingRef = useRef(false);
+  const micStartupEpochRef = useRef(0);
 
   const stopMic = useCallback(() => {
+    // Invalidate any startup between the first click and getUserMedia: when the
+    // permission promise resolves its tracks must be stopped, not captured.
+    micStartupEpochRef.current += 1;
+    micStartingRef.current = false;
     teardownRef.current?.();
     teardownRef.current = null;
     setMicOn(false);
@@ -143,11 +156,24 @@ export function ComposedVoiceGenerationRoom() {
       if (!response.ok) return;
       const blob = await response.blob();
       if (!mountedRef.current || token !== playbackTokenRef.current) return;
+      // Stop the previous turn before replacing it: an old `onended` must not
+      // later mark a newer utterance as finished.
+      const previous = audioElementRef.current;
+      if (previous) {
+        previous.onended = null;
+        previous.pause();
+        audioElementRef.current = null;
+      }
       if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
       const url = URL.createObjectURL(blob);
       audioUrlRef.current = url;
       const audio = new Audio(url);
-      audio.onended = () => setIsAgentSpeaking(false);
+      audioElementRef.current = audio;
+      audio.onended = () => {
+        if (audioElementRef.current !== audio) return;
+        setIsAgentSpeaking(false);
+        audioElementRef.current = null;
+      };
       setIsAgentSpeaking(true);
       void audio.play().catch(() => setIsAgentSpeaking(false));
     } catch {
@@ -168,13 +194,14 @@ export function ComposedVoiceGenerationRoom() {
     setBusy(false);
     if (!mountedRef.current) return;
     if (!response.ok) {
-      // Allow an explicit retry of the same idempotent completion.
+      // Keep the ready result so the candidate can retry the exact same save.
+      // No extra planner turn is issued (there may be no message budget left).
       completedRef.current = false;
+      setCompletionRetry(result);
       setError(response.message);
-      const queued = pendingTurnsRef.current.shift();
-      if (queued) queueMicrotask(() => void runTurnRef.current(queued));
       return;
     }
+    setCompletionRetry(null);
     stopMic();
     setFinalConfig(result.config);
   }, [stopMic]);
@@ -288,8 +315,16 @@ export function ComposedVoiceGenerationRoom() {
     return () => {
       active = false;
       mountedRef.current = false;
+      micStartupEpochRef.current += 1;
+      micStartingRef.current = false;
       teardownRef.current?.();
       teardownRef.current = null;
+      const audio = audioElementRef.current;
+      if (audio) {
+        audio.onended = null;
+        audio.pause();
+        audioElementRef.current = null;
+      }
       if (audioUrlRef.current) {
         URL.revokeObjectURL(audioUrlRef.current);
         audioUrlRef.current = null;
@@ -300,7 +335,12 @@ export function ComposedVoiceGenerationRoom() {
   async function startMic() {
     const id = idRef.current;
     const currentMode = modeRef.current;
-    if (!id || !currentMode || micOn || busyRef.current) return;
+    if (!id || !currentMode || micOn || busyRef.current || micStartingRef.current) return;
+    // Lock before the first await: a second click while readiness/permission is
+    // pending must never open a second capture.
+    micStartingRef.current = true;
+    const epoch = micStartupEpochRef.current;
+    const isStale = () => epoch !== micStartupEpochRef.current || !mountedRef.current;
     setError(null);
     try {
       if (currentMode === "stream") {
@@ -367,8 +407,14 @@ export function ComposedVoiceGenerationRoom() {
           };
           es.onerror = () => fail("Live transcription connection failed. Check your connection.");
         });
-        if (!ready) return;
+        if (!ready || isStale()) return;
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (isStale()) {
+          // Startup was cancelled while permission was pending: release every
+          // returned track before doing any capture or upload work.
+          stream.getTracks().forEach((track) => track.stop());
+          return;
+        }
         relayStop = startPcmRelay(stream, (base64) => {
           const activeId = streamId;
           if (!activeId) return;
@@ -405,14 +451,34 @@ export function ComposedVoiceGenerationRoom() {
 
       // Batch ASR: every finished window becomes one final candidate turn.
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (isStale()) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       const recorder = new MediaRecorder(stream);
       let pending: Blob[] = [];
       let stopped = false;
       let timer: ReturnType<typeof setTimeout> | null = null;
+      // Transcription is not awaited in `onstop`, so two windows can finish
+      // out of recording order. Buffer by sequence and deliver in capture
+      // order without ever blocking the recorder.
+      let lastWindowSequence = 0;
+      let nextWindowToDeliver = 1;
+      const windowResults = new Map<number, string>();
+      const deliverReadyWindows = () => {
+        while (windowResults.has(nextWindowToDeliver)) {
+          const text = windowResults.get(nextWindowToDeliver)!;
+          windowResults.delete(nextWindowToDeliver);
+          nextWindowToDeliver += 1;
+          if (text) void runTurnRef.current(text);
+        }
+      };
       const submitWindow = async () => {
         if (pending.length === 0) return;
+        const sequence = ++lastWindowSequence;
         const blob = new Blob(pending, { type: recorder.mimeType || "audio/webm" });
         pending = [];
+        let text = "";
         try {
           const mimeType = (blob.type || "audio/webm").split(";")[0]!;
           const response = await postJson<{ text: string }>(
@@ -423,9 +489,13 @@ export function ComposedVoiceGenerationRoom() {
             setError(response.message);
             return;
           }
-          if (response.data.text) void runTurnRef.current(response.data.text);
+          text = response.data.text ?? "";
         } catch {
           setError("The speech provider could not transcribe that recording.");
+        } finally {
+          // A failed window is an empty slot: later windows still flow.
+          windowResults.set(sequence, text);
+          deliverReadyWindows();
         }
       };
       const schedule = () => {
@@ -477,9 +547,12 @@ export function ComposedVoiceGenerationRoom() {
       schedule();
       setMicOn(true);
     } catch {
+      if (isStale()) return;
       teardownRef.current?.();
       teardownRef.current = null;
       setError("Microphone access was denied. Use the typed planner instead.");
+    } finally {
+      if (epoch === micStartupEpochRef.current) micStartingRef.current = false;
     }
   }
 
@@ -582,6 +655,21 @@ export function ComposedVoiceGenerationRoom() {
         <p className="text-sm text-red-400" role="alert">
           {error}
         </p>
+      ) : null}
+      {completionRetry && !finalConfig ? (
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => {
+            const id = idRef.current;
+            if (!id || !completionRetry) return;
+            // Retry the same idempotent save with the same generation and
+            // config, without spending another planner turn.
+            void complete(id, completionRetry);
+          }}
+          className="inline-flex h-10 items-center justify-center rounded-full border border-line px-5 text-sm text-ink-soft hover:bg-surface disabled:cursor-not-allowed disabled:opacity-60">
+          Retry finishing setup
+        </button>
       ) : null}
     </div>
   );

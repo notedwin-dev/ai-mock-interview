@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { jsonError, parseJsonBody } from "@/lib/api/respond";
+import { InvalidJsonBodyError, jsonError, parseJsonBody } from "@/lib/api/respond";
 import { AsrError, transcribeAudio } from "@/lib/ai/asr";
 import { requireApiAccount } from "@/lib/auth/guard";
 import { assertComposedOwner, GenerationError } from "@/lib/interview/generation";
@@ -57,6 +57,9 @@ export async function POST(
   } catch (error) {
     if (error instanceof GenerationError && error.code === "not_found") {
       return jsonError(404, error.code, error.message);
+    }
+    if (error instanceof InvalidJsonBodyError) {
+      return jsonError(400, "invalid_input", error.message);
     }
     if (error instanceof z.ZodError) {
       return jsonError(400, "invalid_input", "A valid audio recording is required.");

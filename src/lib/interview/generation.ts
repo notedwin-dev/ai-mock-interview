@@ -32,6 +32,14 @@ export class GenerationError extends Error {
   }
 }
 
+/**
+ * A row left at `completing` by a process that stopped mid-completion is
+ * stranded forever unless a later attempt can take it over. `updatedAt` gives
+ * a takeover boundary without a schema change: only a claim older than this
+ * window may be reclaimed, so a fresh in-flight claim is never stolen.
+ */
+export const COMPLETION_CLAIM_EXPIRY_MS = 60_000;
+
 const captionSchema = z
   .object({
     speaker: z.enum(["agent", "candidate"]),
@@ -92,8 +100,10 @@ type CompletionRecord = Pick<
 /**
  * The single owner of the one-interview-per-generation guarantee. Both the
  * worker completion (realtime planner) and the composed, owner-authenticated
- * completion claim the same "collecting" row with one conditional write, so
- * neither path can create a second interview on a retry or concurrent call.
+ * completion claim the same row with one conditional write, so neither path can
+ * create a second interview on a retry or concurrent call. A claim stranded at
+ * `completing` by a stopped process is taken over after a bounded window using
+ * `updatedAt`; the creation idempotency key stays the stable generation id.
  */
 async function claimAndComplete(
   record: CompletionRecord,
@@ -106,15 +116,30 @@ async function claimAndComplete(
     return { invitationPath: record.invitationPath! };
   }
 
+  // The conditional write is the only gate. A fresh `completing` row is left
+  // alone; a stale one (process stopped after claiming) may be taken over.
+  // PostgreSQL re-evaluates the predicate after a concurrent UPDATE, so two
+  // takeovers cannot both win: the loser sees a freshly bumped `updatedAt` and
+  // matches zero rows. Both worker and composed paths share this helper, and
+  // `create()` below keeps passing the stable generation id as the creation
+  // idempotency key, so a session made before the crash is replayed, never
+  // duplicated.
+  const staleBefore = new Date(Date.now() - COMPLETION_CLAIM_EXPIRY_MS);
   const claim = await db.interviewGeneration.updateMany({
-    where: { id: record.id, status: "collecting" },
+    where: {
+      id: record.id,
+      OR: [
+        { status: "collecting" },
+        { status: "completing", updatedAt: { lt: staleBefore } },
+      ],
+    },
     data: { status: "completing" },
   });
   if (claim.count === 0) {
     const existing = await db.interviewGeneration.findUniqueOrThrow({ where: { id: record.id } });
     if (!existing.sessionId) {
-      // Another caller holds the claim; fail closed so it retries rather than
-      // racing a second session.
+      // Another caller holds a fresh claim; fail closed so it retries rather
+      // than racing a second session.
       throw new GenerationError("invalid_state", "This generation is already completing; try again.");
     }
     return { invitationPath: existing.invitationPath! };

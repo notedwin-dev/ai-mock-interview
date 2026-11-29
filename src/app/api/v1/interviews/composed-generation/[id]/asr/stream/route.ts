@@ -67,6 +67,29 @@ function sse(value: unknown): string {
   return `data: ${JSON.stringify(value)}\n\n`;
 }
 
+/**
+ * The generation id is available synchronously in the request path, before any
+ * auth lookup or body read. Ordering ranks carry it as their scope so a
+ * body-only POST that is still parsing cannot block a DELETE for a different
+ * generation. Keys are generation-scoped as well, so stream ids never collide
+ * across generations in the process-wide order tracker.
+ */
+function generationScope(url: URL): string | null {
+  const parts = url.pathname.split("/");
+  const index = parts.indexOf("composed-generation");
+  const raw = index >= 0 ? parts[index + 1] : undefined;
+  if (!raw) return null;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function orderKey(scope: string | null, streamId: string): string {
+  return scope ? `${scope}:${streamId}` : streamId;
+}
+
 function clearCloseTimer(entry: StreamEntry) {
   if (entry.closeTimer) {
     clearTimeout(entry.closeTimer);
@@ -223,7 +246,16 @@ export async function GET(
             onClose: () => cleanup(streamId),
           },
         );
-        const onAbort = () => cleanup(streamId);
+        // The browser closes EventSource before it can send DELETE on mic-off.
+        // Abort therefore starts the same grace window as `cancel()` so the
+        // final utterance can still be finalised instead of being torn down
+        // immediately.
+        const onAbort = () => {
+          const entry = streams.get(streamId);
+          if (!entry) return;
+          clearCloseTimer(entry);
+          entry.closeTimer = setTimeout(() => cleanup(streamId), CLIENT_CLOSE_GRACE_MS);
+        };
         streams.set(streamId, {
           id: streamId,
           generationId: id,
@@ -270,34 +302,38 @@ export async function POST(
   ctx: RouteContext<"/api/v1/interviews/composed-generation/[id]/asr/stream">,
 ): Promise<Response> {
   // Fix the arrival rank at entry, before the body read, so a slow parse cannot
-  // let a later window overtake this one on the same stream.
+  // let a later window overtake this one on the same stream. The generation
+  // scope and any URL stream id are both known synchronously from the path.
   const sequence = ++arrivalCounter;
-  const urlStreamId = new URL(request.url).searchParams.get("streamId");
-  const streamKey = urlStreamId && z.uuid().safeParse(urlStreamId).success ? urlStreamId : null;
-  arrivalOrder.open(sequence, streamKey);
+  const url = new URL(request.url);
+  const candidateStreamId = url.searchParams.get("streamId");
+  const urlStreamId =
+    candidateStreamId && z.uuid().safeParse(candidateStreamId).success ? candidateStreamId : null;
+  const scope = generationScope(url);
+  const streamKey = urlStreamId ? orderKey(scope, urlStreamId) : null;
+  arrivalOrder.open(sequence, streamKey, scope);
   let streamSlot: ReturnType<typeof arrivalOrder.reserve> | null = null;
-  let streamId = streamKey ?? "";
-  const auth = await owner(request, ctx);
-  if (!auth.ok) {
-    arrivalOrder.abandon(sequence);
-    return auth.error;
-  }
+  let streamId = urlStreamId ?? "";
   try {
+    // Auth is awaited inside the protected region: a rejected DB lookup must
+    // still abandon this rank in `finally` rather than stranding every later
+    // slot on this generation (and any DELETE waiting on it).
+    const auth = await owner(request, ctx);
+    if (!auth.ok) return auth.error;
     if (streamKey) streamSlot = arrivalOrder.reserve(streamKey, sequence);
     const parsed = audioPostSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) {
-      arrivalOrder.abandon(sequence);
       return jsonError(400, "invalid_input", "Invalid stream or audio payload.");
     }
     if (streamKey) {
-      if (parsed.data.streamId && parsed.data.streamId !== streamKey) {
+      if (parsed.data.streamId && parsed.data.streamId !== urlStreamId) {
         return jsonError(400, "invalid_input", "Stream id does not match the relay URL.");
       }
     } else if (!parsed.data.streamId) {
       return jsonError(400, "invalid_input", "Invalid stream or audio payload.");
     } else {
       streamId = parsed.data.streamId;
-      streamSlot = arrivalOrder.reserve(streamId, sequence);
+      streamSlot = arrivalOrder.reserve(orderKey(scope, streamId), sequence, false, scope);
     }
     if (streamSlot) await streamSlot.previous;
 
@@ -327,20 +363,22 @@ export async function DELETE(
   ctx: RouteContext<"/api/v1/interviews/composed-generation/[id]/asr/stream">,
 ): Promise<Response> {
   const rank = ++arrivalCounter;
-  const streamId = new URL(request.url).searchParams.get("streamId") ?? "";
-  arrivalOrder.open(rank, streamId || null);
+  const url = new URL(request.url);
+  const streamId = url.searchParams.get("streamId") ?? "";
+  const scope = generationScope(url);
+  const streamKey = orderKey(scope, streamId);
+  arrivalOrder.open(rank, streamId ? streamKey : null, scope);
   let slot: ReturnType<typeof arrivalOrder.reserve> | null = null;
-  const auth = await owner(request, ctx);
-  if (!auth.ok) {
-    arrivalOrder.abandon(rank);
-    return auth.error;
-  }
   try {
+    // Keep the auth lookup inside the protected region so a rejection (or a
+    // failed DB lookup) always abandons this rank in `finally`.
+    const auth = await owner(request, ctx);
+    if (!auth.ok) return auth.error;
     const entry = streams.get(streamId);
     if (!entry || entry.generationId !== auth.id || entry.userId !== auth.userId) {
       return jsonError(404, "generation_not_found", "This voice session no longer exists.");
     }
-    slot = arrivalOrder.reserve(streamId, rank, true);
+    slot = arrivalOrder.reserve(streamKey, rank, true, scope);
     await slot.previous;
     if (streams.get(streamId) !== entry || entry.session.closed) {
       return jsonError(409, "stream_unavailable", "The live transcription is no longer available.");

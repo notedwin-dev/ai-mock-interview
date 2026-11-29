@@ -61,7 +61,10 @@ describe("voice generation contract", () => {
     const instructions = buildInstructions("Adrian");
     expect(instructions).toContain("If the save fails, wait for the candidate to confirm the details");
     expect(instructions).toContain("After a successful save, never call it again");
-    expect(instructions).toContain("after any tool result stay silent");
+    expect(instructions).toContain("after a SUCCESSFUL save stay silent");
+    expect(instructions).not.toContain("after any tool result stay silent");
+    // Silence applies only to a successful save; a failure may be explained.
+    expect(instructions).toContain("you may explain the failure when the candidate asks");
     expect(instructions).toContain("asks to end the call before all six answers are collected");
     expect(instructions).toContain("never claim it has");
     expect(instructions).toContain("Never refuse to discuss an error");

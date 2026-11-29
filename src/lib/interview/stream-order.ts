@@ -12,11 +12,16 @@
  * `includeUnknown` additionally treats an earlier rank whose key is still
  * unknown as a blocker. That is used by DELETE so a legacy POST that entered
  * before it but is still parsing cannot lose its audio when the end frame is
- * sent. New clients key their POSTs at entry, so an unknown rank no longer
- * holds up finalization of an unrelated stream.
+ * sent. A rank also carries its owning generation (known at `open` from the
+ * request path), so an unknown rank only blocks waiters in that generation:
+ * one stalled body upload cannot strand DELETEs for unrelated generations.
+ * New clients key their POSTs at entry, so an unknown rank no longer holds up
+ * finalization of an unrelated stream.
  */
 interface RankEntry {
   key: string | null;
+  /** Owning generation, known at `open` even when the key is only in the body. */
+  scope: string | null;
   released: boolean;
 }
 
@@ -42,10 +47,13 @@ export function createStreamOrder() {
      * already known from transport metadata so same-stream ordering does not
      * depend on when (or whether) a body read completes.
      */
-    open(rank: number, key: string | null = null) {
+    open(rank: number, key: string | null = null, scope: string | null = null) {
       const existing = ranks.get(rank);
-      if (!existing) ranks.set(rank, { key, released: false });
-      else if (key !== null && existing.key === null) existing.key = key;
+      if (!existing) ranks.set(rank, { key, scope, released: false });
+      else {
+        if (key !== null && existing.key === null) existing.key = key;
+        if (scope !== null && existing.scope === null) existing.scope = scope;
+      }
       if (key !== null) notify();
     },
     /** Settle a rank that never reached a key (e.g. an invalid body). */
@@ -62,9 +70,15 @@ export function createStreamOrder() {
      * the same key have been released. With `includeUnknown`, an earlier rank
      * that has not been keyed yet also blocks the slot.
      */
-    reserve(key: string, rank = fallbackRank++, includeUnknown = false): OrderSlot {
-      const entry = ranks.get(rank) ?? { key: null, released: false };
+    reserve(
+      key: string,
+      rank = fallbackRank++,
+      includeUnknown = false,
+      scope: string | null = null,
+    ): OrderSlot {
+      const entry = ranks.get(rank) ?? { key: null, scope: null, released: false };
       entry.key = key;
+      if (scope !== null) entry.scope = scope;
       ranks.set(rank, entry);
       // Keying this rank can unblock or newly block existing waiters.
       notify();
@@ -73,7 +87,14 @@ export function createStreamOrder() {
         const check = () => {
           for (const [otherRank, other] of ranks) {
             if (!other.released && otherRank < rank &&
-                (other.key === key || (includeUnknown && other.key === null))) {
+                (other.key === key || (
+                  includeUnknown &&
+                  other.key === null &&
+                  // An unkeyed (body-only) upload may only hold up a waiter in
+                  // the SAME generation. With no scope supplied, keep the
+                  // legacy process-wide behaviour.
+                  (scope === null || other.scope === scope)
+                ))) {
               return;
             }
           }
