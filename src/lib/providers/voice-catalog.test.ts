@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   listProviderVoices,
   openAiVoicesForModel,
@@ -130,7 +130,12 @@ describe("listProviderVoices — Google", () => {
       },
     ]);
 
-    const result = await listProviderVoices(preset({ providerName: "google" }), { fetchImpl });
+    // A Google voice list is only handed out for an approved Gemini TTS model
+    // (shared wire selector); other models fall back to the OpenAI catalogue.
+    const result = await listProviderVoices(
+      preset({ providerName: "google", modelId: "gemini-3.8-flash-tts" }),
+      { fetchImpl },
+    );
 
     expect(result.voices).toEqual([
       { id: "Kore", label: "Kore" },
@@ -144,6 +149,50 @@ describe("listProviderVoices — Google", () => {
     expect(calls[1]!.url).toBe(
       "https://generativelanguage.googleapis.com/v1beta/voices?page_size=100&page_token=p2",
     );
+  });
+});
+
+describe("listProviderVoices — Google wire selector (PR #14)", () => {
+  it("gives a custom canonical-host row Google voices only for an approved Gemini TTS model", async () => {
+    const approved = preset({
+      providerType: "custom",
+      providerName: "my-google-relay",
+      baseUrl: "https://generativelanguage.googleapis.com",
+      modelId: "gemini-3.8-flash-tts",
+    });
+    const { fetchImpl: approvedFetch, calls: approvedCalls } = recorder([
+      { body: { voices: [{ id: "Kore", display_name: "Kore" }] } },
+    ]);
+    const googleVoices = await listProviderVoices(approved, { fetchImpl: approvedFetch });
+    expect(googleVoices.source).toBe("provider");
+    expect(googleVoices.voices).toEqual([{ id: "Kore", label: "Kore" }]);
+    expect(approvedCalls[0]!.url).toBe(
+      "https://generativelanguage.googleapis.com/v1beta/voices?page_size=100",
+    );
+    expect(approvedCalls[0]!.headers["x-goog-api-key"]).toBe("super-secret-key");
+
+    // The same row with an unapproved model synthesises on the OpenAI-shaped
+    // wire, so it must not be handed IDs that wire cannot use.
+    const unapproved = { ...approved, modelId: "gemini-tts-2.5-flash-preview" };
+    const { fetchImpl: fallbackFetch, calls: fallbackCalls } = recorder([]);
+    const fallback = await listProviderVoices(unapproved, { fetchImpl: fallbackFetch });
+    expect(fallback.source).toBe("catalogue");
+    expect(fallbackCalls).toHaveLength(0);
+  });
+
+  it("does not give a custom non-Google host Google voices even when named google", async () => {
+    const { fetchImpl, calls } = recorder([]);
+    const result = await listProviderVoices(
+      preset({
+        providerType: "custom",
+        providerName: "google",
+        baseUrl: "https://gw.example.com/v1",
+        modelId: "gemini-3.8-flash-tts",
+      }),
+      { fetchImpl },
+    );
+    expect(result.source).toBe("catalogue");
+    expect(calls).toHaveLength(0);
   });
 });
 
@@ -184,6 +233,37 @@ describe("listProviderVoices — failures", () => {
       const message = (error as Error).message;
       expect(message).not.toContain("super-secret-key");
       expect(message).not.toContain("secret.host");
+    }
+  });
+
+  it("bounds a stalled voice-list body so the picker leaves loading", async () => {
+    vi.useFakeTimers();
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException("Timeout", "TimeoutError")), ms);
+      return controller.signal;
+    });
+    const fetchImpl = (async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({ start() { /* never enqueue or close */ } }),
+        { status: 200 },
+      )) as typeof fetch;
+
+    try {
+      const settled = listProviderVoices(preset({ providerName: "elevenlabs" }), { fetchImpl }).then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
+      await vi.advanceTimersByTimeAsync(10_000);
+      const outcome = await settled;
+      expect(timeoutSpy).toHaveBeenCalledWith(10_000);
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.error).toBeInstanceOf(VoiceListError);
+      expect((outcome.error as Error).message).not.toContain("super-secret-key");
+    } finally {
+      vi.useRealTimers();
+      timeoutSpy.mockRestore();
     }
   });
 });

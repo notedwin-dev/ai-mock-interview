@@ -1307,6 +1307,61 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
     expect(result.credentialStatus).toBe("valid");
   });
 
+  it("validates a custom canonical-host Google row on the same native TTS wire the runtime uses", async () => {
+    // PR #14: the probe accepted this row as Google-native but the runtime
+    // synthesis fell through to /audio/speech. Assert the probe side of the
+    // shared selector; tts.test.ts asserts the matching runtime wire.
+    const seen: Array<{ url: string; headers: Headers; body: string | null }> = [];
+    const captureFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      seen.push({
+        url,
+        headers: new Headers(init?.headers ?? undefined),
+        body: typeof init?.body === "string" ? init.body : null,
+      });
+      if (/\/v1beta\/interactions$/.test(url)) {
+        return new Response(
+          JSON.stringify({
+            steps: [{ content: [{ type: "audio", data: Buffer.from([1, 2, 3]).toString("base64") }] }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (/\/v1beta\/models$/.test(url)) {
+        return new Response(JSON.stringify({ models: [{ name: "models/gemini-3.8-flash-tts" }] }), { status: 200 });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    const result = await runProbe(
+      configRow({
+        providerType: "custom",
+        providerName: "my-google-relay",
+        baseUrl: "https://generativelanguage.googleapis.com",
+        capabilitiesJson: { tts: { modelId: "gemini-3.8-flash-tts" } },
+      }),
+      captureFetch,
+    );
+
+    expect(seen.map((call) => call.url)).toEqual([
+      "https://generativelanguage.googleapis.com/v1beta/models",
+      "https://generativelanguage.googleapis.com/v1beta/interactions",
+    ]);
+    const synthesis = seen[1]!;
+    expect(synthesis.headers.get("x-goog-api-key")).toBe("sk-plaintext-secret");
+    expect(synthesis.headers.get("authorization")).toBeNull();
+    expect(JSON.parse(synthesis.body!)).toMatchObject({
+      model: "gemini-3.8-flash-tts",
+      response_format: { type: "audio" },
+      generation_config: { speech_config: [{ voice: "Kore" }] },
+    });
+    expect(result.capabilities[0]).toMatchObject({
+      capability: "tts",
+      status: "validated",
+      selectedModelAccepted: true,
+    });
+  });
+
   it("fails closed for an unsupported Google TTS model without contacting the provider", async () => {
     const seen: string[] = [];
     const captureFetch = (async (input: string | URL | Request) => {
@@ -1354,6 +1409,56 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
       status: "failed",
       errorCode: "provider_error",
     });
+  });
+
+  it("bounds a stalled Google TTS audio body with fixed, privacy-safe timeout copy", async () => {
+    vi.useFakeTimers();
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException("Timeout", "TimeoutError")), ms);
+      return controller.signal;
+    });
+    const captureFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (/\/v1beta\/models$/.test(url)) {
+        return new Response(JSON.stringify({ models: [{ name: "models/gemini-3.8-flash-tts" }] }), { status: 200 });
+      }
+      if (/\/v1beta\/interactions$/.test(url)) {
+        // Headers arrive promptly; the JSON body never settles.
+        return new Response(
+          new ReadableStream<Uint8Array>({ start() { /* never enqueue or close */ } }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    try {
+      const settled = runProbe(
+        configRow({
+          providerType: "preset",
+          providerName: "google",
+          baseUrl: null,
+          capabilitiesJson: { tts: { modelId: "gemini-3.8-flash-tts" } },
+        }),
+        captureFetch,
+      ).then((value) => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error }));
+      await vi.advanceTimersByTimeAsync(30_000);
+      const outcome = await settled;
+      expect(timeoutSpy).toHaveBeenCalledWith(30_000);
+      if (!outcome.ok) throw outcome.error;
+      expect(outcome.value.capabilities[0]).toMatchObject({
+        capability: "tts",
+        status: "failed",
+        errorCode: "network_unreachable",
+      });
+      const detail = outcome.value.capabilities[0]!.detail ?? "";
+      expect(detail).toBe("The provider did not respond in time.");
+      expect(detail).not.toContain("sk-plaintext-secret");
+    } finally {
+      vi.useRealTimers();
+      timeoutSpy.mockRestore();
+    }
   });
 
   it("probes the anthropic preset on the native Messages wire (x-api-key + anthropic-version)", async () => {

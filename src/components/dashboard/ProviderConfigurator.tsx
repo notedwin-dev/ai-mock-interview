@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   AudioLines,
   Brain,
@@ -288,6 +288,9 @@ export function ProviderConfigurator({
   initialActiveMode,
 }: ProviderConfiguratorProps) {
   const [rows, setRows] = useState<ProviderConfigSummary[]>(initialConfigurations);
+  // One identity counter per row so a slow voice list from an earlier model
+  // cannot overwrite the options of the model currently selected (PR #14).
+  const voiceRequestRef = useRef<Record<string, number>>({});
   // The saved choice wins; legacy accounts with no explicit choice infer it
   // from the rows on first visit. Modes stay switchable — no deletion needed.
   const [mode, setMode] = useState<"realtime" | "custom" | null>(() => {
@@ -379,6 +382,8 @@ export function ProviderConfigurator({
   }
 
   function clearRowState(rowId: string) {
+    // Invalidate in-flight voice requests for a deleted/replaced row.
+    voiceRequestRef.current[rowId] = (voiceRequestRef.current[rowId] ?? 0) + 1;
     setProbeByRow((current) => {
       const next = { ...current };
       delete next[rowId];
@@ -427,6 +432,10 @@ export function ProviderConfigurator({
   /** TTS-only voice listing with the stored key; the key never reaches the UI. */
   async function loadVoices(row: ProviderConfigSummary, modelId?: string): Promise<VoiceListState> {
     const rowId = row.userProviderConfigurationId;
+    // Every new request for this row supersedes the previous one; only the
+    // latest may write picker state (PR #14).
+    const requestId = (voiceRequestRef.current[rowId] ?? 0) + 1;
+    voiceRequestRef.current[rowId] = requestId;
     const suffix = modelId ? `&modelId=${encodeURIComponent(modelId)}` : "";
     setVoicesByRow((current) => ({ ...current, [rowId]: { state: "loading", voices: [], source: null } }));
     const response = await callApi<VoiceListResult>(
@@ -441,6 +450,7 @@ export function ProviderConfigurator({
           ...(response.data.note ? { note: response.data.note } : {}),
         }
       : { state: "failed", voices: [], source: null, note: response.error.message };
+    if (voiceRequestRef.current[rowId] !== requestId) return resolved;
     setVoicesByRow((current) => ({ ...current, [rowId]: resolved }));
     return resolved;
   }
@@ -1737,6 +1747,9 @@ function AddProviderArea({
   const [list, setList] = useState<ModelListState>(IDLE_MODEL_LIST);
   const [voiceId, setVoiceId] = useState("");
   const [voices, setVoices] = useState<VoiceListState>(IDLE_VOICE_LIST);
+  // Add-form voice requests are keyed to this form's target; a response from
+  // a previous target/model must never overwrite the current options (PR #14).
+  const voiceRequestRef = useRef(0);
   const [pendingCreate, setPendingCreate] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
 
@@ -1760,6 +1773,7 @@ function AddProviderArea({
   const noteById = new Map(catalogue.map((s) => [s.modelId, s.note] as const));
 
   function reset() {
+    voiceRequestRef.current += 1;
     setMode("idle");
     setPresetName(null);
     setName("");
@@ -1774,6 +1788,7 @@ function AddProviderArea({
 
   /** Any target change invalidates the loaded list — it belongs to the key. */
   function invalidateList() {
+    voiceRequestRef.current += 1;
     setList(IDLE_MODEL_LIST);
     setVoiceId("");
     setVoices(IDLE_VOICE_LIST);
@@ -1823,6 +1838,7 @@ function AddProviderArea({
     const trimmedKey = apiKey.trim();
     const isPreset = mode === "preset" && chosenPreset !== null;
     if (!trimmedKey || (!isPreset && (!name.trim() || !baseUrl.trim()))) return;
+    const requestId = ++voiceRequestRef.current;
     setVoices({ state: "loading", voices: [], source: null });
     const response = await callApi<VoiceListResult>("/api/v1/providers/discover-voices", {
       method: "POST",
@@ -1843,6 +1859,7 @@ function AddProviderArea({
           ...(response.data.note ? { note: response.data.note } : {}),
         }
       : { state: "failed", voices: [], source: null, note: response.error.message };
+    if (requestId !== voiceRequestRef.current) return;
     setVoices(resolved);
     // A voice from the previous model cannot be reused for a different model.
     if (resolved.state === "ready" && voiceId && !resolved.voices.some((voice) => voice.id === voiceId)) {

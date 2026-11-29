@@ -32,8 +32,13 @@ an agent image. `lk agent versions` showed the broken version recorded
 ### Preferred — local Docker available **and** Enterprise entitlement
 
 ```powershell
+$env:BUILDKIT_PROGRESS = "plain"
 pnpm agent:deploy
 ```
+
+`BUILDKIT_PROGRESS=plain` is required so the accepted base-image line below is
+actually printed: the command can succeed under quiet progress without showing
+it, which makes the mandatory build check unverifiable.
 
 This runs `docker build -f agents/Dockerfile -t aimis-agent .` followed by
 `lk agent deploy --image aimis-agent`. The `--image` flag is what guarantees the

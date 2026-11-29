@@ -14,10 +14,11 @@ import { capabilitiesJsonSchema, ProviderConfigError, validateProviderTarget } f
 import { ProviderCryptoError, decryptApiKey } from "./encryption";
 import {
   getPresetAdapter,
-  GOOGLE_TTS_MODEL_IDS,
   PRESET_MODEL_LIST_WIRES,
   type Capability,
 } from "./registry";
+import { isGoogleWireTarget, usesGoogleTtsWire } from "./google-tts";
+import { withDeadline } from "@/lib/utils/deadline";
 import {
   GOOGLE_TTS_DEFAULT_VOICE,
   GOOGLE_TTS_SPEECH_STYLE,
@@ -241,6 +242,16 @@ async function classifyProbeFailure(
   }
   if (error instanceof ProbeHttpError) {
     return classifyHttpFailure(error.status, error.stage, error.bodyText);
+  }
+  if (error instanceof ProbeTimeoutError) {
+    // Fixed, privacy-safe copy: aborted fetches can carry provider text on
+    // some runtimes, and none of it is safe to echo into a probe result.
+    return {
+      errorCode: "network_unreachable",
+      detail: "The provider did not respond in time.",
+      endpointReachable: false,
+      credentialValid: false,
+    };
   }
   if (error instanceof Error) {
     return { errorCode: "network_unreachable", detail: `The endpoint could not be reached. (${error.message})`, endpointReachable: false, credentialValid: false };
@@ -492,6 +503,21 @@ export class ProbeHttpError extends Error {
 }
 
 /**
+ * A capability ping that exhausted its HTTP deadline (headers or body). The
+ * deadline covers both phases, so a provider that sends headers promptly and
+ * then stalls cannot leave the capability test pending forever.
+ */
+class ProbeTimeoutError extends Error {
+  constructor() {
+    super("Provider probe request timed out");
+    this.name = "ProbeTimeoutError";
+  }
+}
+
+/** Covers the whole capability ping: connect, headers AND body consumption. */
+const HTTP_PROBE_TIMEOUT_MS = 30_000;
+
+/**
  * Presets the probe can verify natively: every approved preset has a
  * documented wire the probe speaks (see the capability ping below) — the
  * OpenAI-compatible shape for `openai`/`deepseek`/`zai-glm`/`qwen`, the
@@ -540,7 +566,6 @@ const FISH_AUDIO_URL_RE = /^https?:\/\/(?:[^/]*\.)?fish\.audio(?:[/:]|$)/i;
  */
 const ELEVENLABS_API_HOST = "api.elevenlabs.io";
 const ANTHROPIC_API_HOST = "api.anthropic.com";
-const GOOGLE_API_HOST = "generativelanguage.googleapis.com";
 
 function hostOf(url: string | null): string {
   if (!url) return "";
@@ -617,17 +642,23 @@ export async function probeProviderConfiguration(
     (row.providerType === "custom" && hostOf(customBaseUrl) === ANTHROPIC_API_HOST);
   // Custom rows that point at Google's canonical host must speak Google's
   // native wires, exactly like the runtime ASR adapter does; otherwise the
-  // OpenAI-shaped ping would be rejected as an unsupported model.
-  const isGoogleWire =
-    (row.providerType === "preset" && row.providerName === "google") ||
-    (row.providerType === "custom" && hostOf(customBaseUrl) === GOOGLE_API_HOST);
+  // OpenAI-shaped ping would be rejected as an unsupported model. The shared
+  // selector (also used by the runtime TTS adapter and voice discovery) keeps
+  // the probe and the synthesis wire identical for a saved row.
+  const isGoogleWire = isGoogleWireTarget(row);
 
   for (const capability of Object.keys(capabilities) as Capability[]) {
     const settings = capabilities[capability]!;
+    const usesGoogleTts = usesGoogleTtsWire({
+      providerType: row.providerType,
+      providerName: row.providerName,
+      baseUrl: row.baseUrl,
+      modelId: settings.modelId,
+    });
     // Google TTS now has a verified native wire, but only for the two approved
     // Gemini TTS models. Fail closed BEFORE any network call for every other
     // model so an unsupported configuration can never be marked valid.
-    if (capability === "tts" && isGoogleWire && !GOOGLE_TTS_MODEL_IDS.has(settings.modelId)) {
+    if (capability === "tts" && isGoogleWire && !usesGoogleTts) {
       results.push({
         capability,
         status: "failed",
@@ -917,11 +948,12 @@ export async function probeProviderConfiguration(
             headers: { ...headers, "content-type": "application/json", model: settings.modelId },
             body: JSON.stringify({ text: "ping", format: "mp3" }),
           };
-        } else if (isGoogleWire) {
+        } else if (usesGoogleTts) {
           // Native Gemini TTS on the exact configured model. The fixed
           // prebuilt voice and style are catalogue constants (never the
           // candidate's saved voice), so the probe never sends interview
-          // content or user-chosen styling.
+          // content or user-chosen styling. This is the same wire selector
+          // the runtime synthesis adapter uses.
           pingUrl = `${root}${GOOGLE_INTERACTIONS_PATH}`;
           pingRequest = {
             method: "POST",
@@ -1183,17 +1215,37 @@ export async function probeProviderConfiguration(
           }),
         };
       }
-      const pingResponse = await fetchImpl(pingUrl, pingRequest);
+      // One deadline spans the request AND the body read: a provider can
+      // return headers promptly and then stall mid-body (PR #14 review).
+      const deadline = AbortSignal.timeout(HTTP_PROBE_TIMEOUT_MS);
+      let pingResponse: Response;
+      try {
+        pingResponse = await withDeadline(
+          fetchImpl(pingUrl, { ...pingRequest, signal: deadline }),
+          deadline,
+        );
+      } catch (error) {
+        if (deadline.aborted) throw new ProbeTimeoutError();
+        throw error;
+      }
       if (!pingResponse.ok) {
-        throw new ProbeHttpError(pingResponse.status, "capability", (await pingResponse.text().catch(() => undefined))?.slice(0, 500));
+        let bodyText: string | undefined;
+        try {
+          bodyText = (await withDeadline(pingResponse.text(), deadline)).slice(0, 500);
+        } catch {
+          // A stalled error body must not stall the probe either; the fixed
+          // status classification below is enough.
+        }
+        throw new ProbeHttpError(pingResponse.status, "capability", bodyText);
       }
       // A 2xx with no audio step proves nothing about TTS. Require real audio
       // bytes on the native Gemini wire before reporting the model as valid.
-      if (capability === "tts" && isGoogleWire) {
+      if (capability === "tts" && usesGoogleTts) {
         let payload: unknown;
         try {
-          payload = await pingResponse.json();
+          payload = await withDeadline(pingResponse.json(), deadline);
         } catch {
+          if (deadline.aborted) throw new ProbeTimeoutError();
           throw new ProbeHttpError(502, "capability", "The provider returned no audio for the selected voice.");
         }
         if (!googleAudioBytesFrom(payload)) {

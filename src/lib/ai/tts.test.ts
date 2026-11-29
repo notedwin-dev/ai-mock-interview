@@ -123,6 +123,56 @@ describe("synthesizeSpeech", () => {
     expect(body.generation_config).toEqual({ speech_config: [{ voice: "Zephyr" }] });
   });
 
+  it("custom Google canonical-host row with an approved model uses the native Interactions wire", async () => {
+    // Same selector as the capability probe (PR #14): a custom row on Google's
+    // canonical host, whatever it is named, must synthesise where the probe
+    // validated it — never fall through to /audio/speech.
+    const audio = new Uint8Array([8, 9, 10]);
+    const payload = {
+      steps: [{ content: [{ type: "audio", data: Buffer.from(audio).toString("base64") }] }],
+    };
+    const { fetchImpl, calls } = mockFetch({
+      ok: true,
+      status: 200,
+      bytes: new TextEncoder().encode(JSON.stringify(payload)),
+    });
+    const route: TtsRoute = {
+      providerName: "my-google-relay",
+      providerType: "custom",
+      baseUrl: "https://generativelanguage.googleapis.com",
+      modelId: "gemini-3.8-flash-tts",
+      apiKey: "goog-tts-secret",
+      voiceId: "Zephyr",
+    };
+
+    expect(Array.from(await synthesizeSpeech(route, "Hi", { fetchImpl }))).toEqual([8, 9, 10]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe("https://generativelanguage.googleapis.com/v1beta/interactions");
+    expect(calls[0]!.headers["x-goog-api-key"]).toBe("goog-tts-secret");
+    expect(calls[0]!.headers["authorization"]).toBeUndefined();
+    expect(JSON.parse(calls[0]!.body)).toMatchObject({
+      model: "gemini-3.8-flash-tts",
+      response_format: { type: "audio" },
+      generation_config: { speech_config: [{ voice: "Zephyr" }] },
+    });
+  });
+
+  it("custom Google canonical-host row fails closed for an unapproved TTS model", async () => {
+    const { fetchImpl, calls } = mockFetch({ ok: true, status: 200 });
+    const route: TtsRoute = {
+      providerName: "my-google-relay",
+      providerType: "custom",
+      baseUrl: "https://generativelanguage.googleapis.com",
+      modelId: "gemini-tts-2.5-flash-preview",
+      apiKey: "goog-tts-secret",
+    };
+
+    await expect(synthesizeSpeech(route, "Hi", { fetchImpl })).rejects.toMatchObject({
+      code: "unsupported_provider",
+    });
+    expect(calls).toHaveLength(0);
+  });
+
   it("google preset: uses the default voice when none is stored", async () => {
     const payload = {
       steps: [{ content: [{ type: "audio", data: Buffer.from([7]).toString("base64") }] }],
@@ -188,13 +238,20 @@ describe("synthesizeSpeech", () => {
     expect(JSON.parse(calls[0]!.body).voice).toBeUndefined();
   });
 
-  it("uses the chosen voice in the Fish Audio model header without changing the validated model", async () => {
+  it("sends the chosen Fish Audio voice as reference_id while the model header keeps the exact validated model", async () => {
     const { fetchImpl, calls } = mockFetch({ ok: true, status: 200 });
 
     await synthesizeSpeech({ ...fishRoute, voiceId: "official-voice-id" }, "Hi", { fetchImpl });
 
-    expect(calls[0]!.headers["model"]).toBe("official-voice-id");
-    expect(JSON.parse(calls[0]!.body)).toEqual({ text: "Hi", format: "mp3" });
+    // The header selects the BILLED synthesis model — a voice id there would
+    // be unrecognised and silently fall back to the paid s2.1-pro. The voice
+    // belongs in the JSON body's reference_id instead.
+    expect(calls[0]!.headers["model"]).toBe("s2.1-pro-free");
+    expect(JSON.parse(calls[0]!.body)).toEqual({
+      text: "Hi",
+      format: "mp3",
+      reference_id: "official-voice-id",
+    });
   });
 
   it("uses the chosen voice for OpenAI-compatible TTS and rejects a model-invalid voice", async () => {

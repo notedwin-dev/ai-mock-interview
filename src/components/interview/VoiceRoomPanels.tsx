@@ -38,6 +38,9 @@ export function VoiceRoomPanels({
   userState?: string;
 }) {
   const perSpeaker = agentCaption !== undefined || candidateCaption !== undefined;
+  // Enforce the documented contract here, not only at the call sites: even if
+  // a caller supplies a longer history, only the two latest lines render.
+  const visibleLines = transcriptLines?.slice(-2);
   const speakingRing = "absolute inset-0 animate-ping rounded-full border-2 border-emerald-400/70";
   const baseAvatar =
     "relative flex h-20 w-20 items-center justify-center rounded-full border text-2xl font-bold transition-colors";
@@ -82,13 +85,13 @@ export function VoiceRoomPanels({
       </div>
 
       <div className="rounded-2xl border border-line bg-surface px-5 py-4 text-center text-sm text-ink-soft" aria-live="polite">
-        {transcriptLines ? (
+        {visibleLines ? (
           <div className="flex flex-col gap-1 text-left">
-            {transcriptLines.length === 0 ? (
+            {visibleLines.length === 0 ? (
               <p className="text-ink-muted">The planner is starting…</p>
             ) : (
-              transcriptLines.map((line, index) => {
-                const active = index === transcriptLines.length - 1;
+              visibleLines.map((line, index) => {
+                const active = index === visibleLines.length - 1;
                 return (
                   <p
                     key={`${line.speaker}-${index}`}

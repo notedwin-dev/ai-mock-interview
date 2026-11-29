@@ -1,5 +1,7 @@
-import { PRESET_MODEL_SUGGESTIONS, GOOGLE_TTS_MODEL_IDS } from "@/lib/providers/registry";
+import { PRESET_MODEL_SUGGESTIONS } from "@/lib/providers/registry";
+import { isGoogleWireTarget, usesGoogleTtsWire } from "@/lib/providers/google-tts";
 import { openAiVoicesForModel } from "@/lib/providers/voice-catalog";
+import { withDeadline } from "@/lib/utils/deadline";
 
 /**
  * Interviewer voice adapter (TT-9/TT-26; ADR-0005/006, ADR-030 + OWNER-020/021).
@@ -17,13 +19,16 @@ import { openAiVoicesForModel } from "@/lib/providers/voice-catalog";
  * - `openai` preset / api.openai.com base (or any other OpenAI-compatible
  *   target) → `POST {base}/audio/speech` with Bearer key; body `voice` is the
  *   chosen voice or `OPENAI_COMPAT_DEFAULT_VOICE`.
- * - `google` preset → native Gemini TTS on `POST /v1beta/interactions` with
- *   `x-goog-api-key`, audio response format and a `speech_config` voice. Only
- *   the two approved Gemini TTS models are served; any other model fails
- *   closed. Custom OpenAI-compatible endpoints keep their unrestricted wire;
+ * - `google` preset / custom row on Google's canonical host → native Gemini
+ *   TTS on `POST /v1beta/interactions` with `x-goog-api-key`, audio response
+ *   format and a `speech_config` voice. Only the two approved Gemini TTS
+ *   models are served; any other model fails closed. Other custom endpoints
+ *   keep their unrestricted OpenAI-compatible wire (shared selector in
+ *   `providers/google-tts.ts`, identical to the probe and voice discovery);
  *   the Gemini **realtime** voice path is unrelated.
- * - `fish-audio` preset / fish.audio base → native `POST {base}/v1/tts` with
- *   `model` request header = chosen voice id or the exact configured model.
+ * - `fish-audio` preset / fish.audio base → native `POST {base}/v1/tts`: the
+ *   `model` HEADER always carries the exact configured SYNTHESIS model, and a
+ *   chosen VOICE travels separately as `reference_id` in the JSON body.
  *
  * Credentials are used only for this outbound call; failures are sanitised so
  * no key or provider URL reaches the UI (NFR-SEC-008). The deadline covers the
@@ -95,14 +100,6 @@ function isElevenLabs(route: TtsRoute): boolean {
 export const GOOGLE_TTS_DEFAULT_VOICE = "Kore";
 export const GOOGLE_TTS_SPEECH_STYLE = "cheerful and friendly";
 
-function isGooglePresetTts(route: TtsRoute): boolean {
-  return (
-    route.providerType === "preset" &&
-    route.providerName.toLowerCase() === "google" &&
-    GOOGLE_TTS_MODEL_IDS.has(route.modelId)
-  );
-}
-
 /**
  * Decodes the unary Interactions audio response. Only `steps[].content[]`
  * entries of `type: "audio"` with a base64 `data` field are speech; a text
@@ -164,12 +161,13 @@ const SUPPORTED_TTS_PRESETS: ReadonlySet<string> = new Set([
  *     beats a silent 502;
  *   - custom OpenAI-compatible endpoints are supported with unrestricted ids;
  *   - Fish Audio must use a documented model id (no paid-model substitution);
- *   - Google is supported only for the approved Gemini TTS models;
+ *   - a Google preset OR a custom row on Google's canonical host is supported
+ *     only for the approved Gemini TTS models (same selector as the probe);
  *   - an OpenAI preset never offers a voice its selected model cannot use.
  */
 export function assertTtsWireSupported(route: TtsRoute): void {
-  if (route.providerType === "preset" && route.providerName.toLowerCase() === "google") {
-    if (isGooglePresetTts(route)) return;
+  if (isGoogleWireTarget(route)) {
+    if (usesGoogleTtsWire(route)) return;
     throw new TtsError(
       "unsupported_provider",
       "This Google TTS model is not supported. Choose an approved Gemini TTS model, or continue in text.",
@@ -207,28 +205,6 @@ export function assertTtsWireSupported(route: TtsRoute): void {
  */
 const SYNTHESIS_TIMEOUT_MS = 30_000;
 
-/** Settles with the promise unless the deadline aborts first. */
-function withDeadline<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
-    if (signal.aborted) {
-      onAbort();
-      return;
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (error: unknown) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(error);
-      },
-    );
-  });
-}
-
 export async function synthesizeSpeech(
   route: TtsRoute,
   text: string,
@@ -252,16 +228,21 @@ export async function synthesizeSpeech(
     body = JSON.stringify({ text, model_id: route.modelId });
   } else if (isFishAudio(route)) {
     url = `${base}/v1/tts`;
+    // The HEADER selects the SYNTHESIS MODEL. An unrecognised value silently
+    // falls back to the paid s2.1-pro, so the exact configured id is always
+    // sent here (the pre-flight gate rejects unknown ids first). The VOICE is
+    // a different field: `reference_id` in the body, only when selected.
     headers = {
       authorization: `Bearer ${route.apiKey}`,
       "content-type": "application/json",
+      model: route.modelId,
     };
-    // Fish Audio selects the voice via the `model` HEADER; a stored voice id
-    // wins over the model name, but an unrecognised MODEL is still rejected
-    // by the pre-flight gate (no paid-model substitution).
-    headers["model"] = route.voiceId ?? route.modelId;
-    body = JSON.stringify({ text, format: "mp3" });
-  } else if (isGooglePresetTts(route)) {
+    body = JSON.stringify({
+      text,
+      format: "mp3",
+      ...(route.voiceId ? { reference_id: route.voiceId } : {}),
+    });
+  } else if (usesGoogleTtsWire(route)) {
     // Native Gemini TTS on the Interactions API: unary JSON whose speech
     // metadata carries the chosen (or default) prebuilt voice.
     googleWire = true;

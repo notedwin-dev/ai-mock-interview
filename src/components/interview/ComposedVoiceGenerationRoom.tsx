@@ -175,7 +175,13 @@ export function ComposedVoiceGenerationRoom() {
         audioElementRef.current = null;
       };
       setIsAgentSpeaking(true);
-      void audio.play().catch(() => setIsAgentSpeaking(false));
+      void audio.play().catch(() => {
+        // A superseded turn's rejected play() must not clear the indicator
+        // that a newer utterance just set (same guard as `onended`).
+        if (audioElementRef.current !== audio) return;
+        setIsAgentSpeaking(false);
+        audioElementRef.current = null;
+      });
     } catch {
       // The planner text remains visible; only the voice is lost.
     }
@@ -241,6 +247,12 @@ export function ComposedVoiceGenerationRoom() {
       if (queued) queueMicrotask(() => void runTurnRef.current(queued));
       return;
     }
+    // The planner just answered the REVISED conversation: any ready result
+    // saved before this turn is now stale. Clear it before handling the reply
+    // (a failed turn above rolls the answer back and keeps the retry instead).
+    // When the message cap is reached without a new ready result, no retry
+    // remains — the candidate cannot save a config from an old conversation.
+    setCompletionRetry(null);
     const result = response.data.result;
     const withReply: ChatMessage[] = [...messagesRef.current, { role: "agent", content: result.reply }];
     messagesRef.current = withReply;

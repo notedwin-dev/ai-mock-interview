@@ -1,4 +1,6 @@
 import { X_GOOG_API_KEY_HEADER, XI_API_KEY_HEADER } from "@/lib/utils/constants";
+import { usesGoogleTtsWire } from "./google-tts";
+import { withDeadline } from "@/lib/utils/deadline";
 
 /**
  * TTS voice catalogue (FR-PROVIDER-004). Presets with a documented list wire
@@ -18,7 +20,9 @@ import { X_GOOG_API_KEY_HEADER, XI_API_KEY_HEADER } from "@/lib/utils/constants"
  *   free tier cannot use Voice Library voices through the API.
  * - Google: GET https://generativelanguage.googleapis.com/v1beta/voices?
  *   page_size=100, `x-goog-api-key`; response `{voices:[{id,display_name,
- *   type}], next_page_token}`; continuation uses `page_token`.
+ *   type}], next_page_token}`; continuation uses `page_token`. The shared
+ *   `usesGoogleTtsWire` selector (preset OR canonical custom host AND an
+ *   approved Gemini TTS model) keeps these IDs usable by the synthesis path.
  * - OpenAI: no list endpoint — the documented voice names are a fixed
  *   catalogue, filtered by the selected model so an invalid combination
  *   (`tts-1`/`tts-1-hd` with a newer voice) can never be offered.
@@ -141,27 +145,24 @@ function usesElevenLabsWire(target: VoiceListTarget): boolean {
   );
 }
 
-function usesGoogleWire(target: VoiceListTarget): boolean {
-  return (
-    target.providerName.toLowerCase() === "google" ||
-    hostOf(target.baseUrl) === "generativelanguage.googleapis.com"
-  );
-}
+/** Covers headers AND JSON body so a stalled list cannot leave the picker loading. */
+const VOICE_LIST_TIMEOUT_MS = 10_000;
 
 async function fetchJson(
   fetchImpl: typeof fetch,
   url: string,
   headers: Record<string, string>,
 ): Promise<unknown> {
+  const deadline = AbortSignal.timeout(VOICE_LIST_TIMEOUT_MS);
   let response: Response;
   try {
-    response = await fetchImpl(url, { headers });
+    response = await withDeadline(fetchImpl(url, { headers, signal: deadline }), deadline);
   } catch {
     throw new VoiceListError();
   }
   if (!response.ok) throw new VoiceListError();
   try {
-    return await response.json();
+    return await withDeadline(response.json(), deadline);
   } catch {
     throw new VoiceListError();
   }
@@ -275,7 +276,7 @@ export async function listProviderVoices(
   } else if (usesElevenLabsWire(target)) {
     voices = await listElevenLabsVoices(fetchImpl, target.apiKey, maxPages);
     source = "provider";
-  } else if (usesGoogleWire(target)) {
+  } else if (usesGoogleTtsWire(target)) {
     voices = await listGoogleVoices(fetchImpl, target.apiKey, maxPages);
     source = "provider";
   } else {
