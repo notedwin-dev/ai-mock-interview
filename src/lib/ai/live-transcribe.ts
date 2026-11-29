@@ -31,8 +31,11 @@ interface LiveCallbacks {
   onFinal?(): void;
 }
 
+// Must match the probe's endpoint exactly. The service and method are joined
+// by a DOT, not a slash — a slash 404s the handshake and leaves the candidate
+// with no live ASR. See https://ai.google.dev/gemini-api/docs/live-api/get-started-websocket
 const LIVE_ENDPOINT =
-  "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService/BidiGenerateContent";
+  "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 /** True when the configured ASR model is a Gemini Live transcription model. */
 export function isLiveTranscribeModel(modelId: string): boolean {

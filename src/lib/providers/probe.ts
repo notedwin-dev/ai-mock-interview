@@ -493,8 +493,12 @@ function hostOf(url: string | null): string {
 const ELEVENLABS_PROBE_VOICE_ID = "JBFqnCBsd6RMkjVDRZzb";
 const FISH_AUDIO_WS_TTS_PATH = "/v1/tts/live";
 const FISH_AUDIO_WS_ASR_PATH = "/v1/asr/realtime";
+// Google's documented Live API endpoint uses a DOT between the service and
+// method names: `...GenerativeService.BidiGenerateContent`. A slash there
+// returns HTTP 404 during the WebSocket handshake. Verified against
+// https://ai.google.dev/gemini-api/docs/live-api/get-started-websocket
 const GOOGLE_LIVE_WS_URL =
-  "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService/BidiGenerateContent";
+  "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 /**
  * Runs the probe for one configuration and returns per-capability results.

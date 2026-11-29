@@ -1085,7 +1085,13 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
 
     expect(sockets).toHaveLength(1);
     const socket = sockets[0]!;
-    expect(socket.url).toContain("BidiGenerateContent?key=sk-plaintext-secret");
+    // Exact documented wire: `GenerativeService.BidiGenerateContent` (dot).
+    // A slash here 404s the handshake in production even though a loose
+    // `BidiGenerateContent` assertion would still pass.
+    expect(socket.url).toContain(
+      "GenerativeService.BidiGenerateContent?key=sk-plaintext-secret",
+    );
+    expect(socket.url).not.toContain("GenerativeService/BidiGenerateContent");
     const frame = socket.sent[0] as string;
     expect(frame).toContain("models/gemini-3.5-transcribe-live");
     expect(socket.readyState).toBe(3);
