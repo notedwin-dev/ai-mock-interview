@@ -4,6 +4,8 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { Loader2, MessageSquare, Mic, MicOff, Send, X } from "lucide-react";
 import { EndInterviewButton } from "@/components/interview/EndInterviewButton";
 import { useOverlayFocusTrap } from "@/components/interview/use-overlay-focus-trap";
+import { readDevicePreferences } from "@/lib/interview/device-preferences";
+import { acquisitionTrackEnabled } from "@/lib/interview/mute-intent";
 import type { InvitationView } from "@/lib/interview/invitations";
 import { evaluationModeLabel } from "@/lib/interview/labels";
 import type { TranscriptEntry } from "@/lib/interview/room";
@@ -29,13 +31,30 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   const [draft, setDraft] = useState("");
   const [state, setState] = useState<"listening" | "thinking" | "speaking">("listening");
   const [overlayOpen, setOverlayOpen] = useState(false);
+  // PR #14 requires an explicit "Turn on microphone" action before any audio
+  // is captured (owner decision 2026-11-25), so capture starts muted. PR #13's
+  // ref remains the source of truth for the live mute intent, including clicks
+  // made while a getUserMedia permission request is still pending.
   const [muted, setMuted] = useState(true);
+  const mutedRef = useRef(muted);
   const [error, setError] = useState<string | null>(null);
+
+  // Apply the waiting-room microphone choice after mount (sessionStorage is
+  // browser-only, so reading it during render would break SSR hydration). The
+  // stored mute preference is NOT auto-applied: it must not start capture
+  // without the candidate's explicit click in this room.
+  useEffect(() => {
+    const preferences = readDevicePreferences();
+    micIdRef.current = preferences.micId;
+    mutedRef.current = true;
+  }, []);
   const [ended, setEnded] = useState(false);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
 
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  // Waiting-room microphone choice, consumed by the next acquisition.
+  const micIdRef = useRef<string | null>(null);
   const overlayRef = useRef<HTMLDivElement | null>(null);
   // True while a getUserMedia request is in flight (ignores duplicate activation).
   const acquisitionPendingRef = useRef(false);
@@ -146,7 +165,9 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     if (body.audioBase64) {
       try {
         const audio = new Audio(`data:audio/mp3;base64,${body.audioBase64}`);
-        audio.onended = () => setState("listening");
+        // A newer answer may have moved the room on while this audio played;
+        // only release the "speaking" state this turn owns (PR #13 fix).
+        audio.onended = () => setState((current) => (current === "speaking" ? "listening" : current));
         void audio.play().catch(() => undefined);
         audioPlaying = true;
       } catch {
@@ -190,6 +211,8 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
       }
       draftRevisionRef.current += 1;
       setDraft("");
+      // Both paths apply the same turn result; the shared helper also keeps
+      // the idempotency key and lifecycle handling consistent for live ASR.
       applyTurnResult(body);
     } catch {
       setError("The request could not reach the server.");
@@ -253,6 +276,18 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
       if (!isCurrent()) return;
       setVoiceNotice("Transcription failed. Check your connection and try turning the microphone on again.");
     }
+  }
+
+  /** Mirror a mute-intent change into both render state and the live tracks. */
+  function setMuteIntent(next: boolean) {
+    mutedRef.current = next;
+    setMuted(next);
+    streamRef.current?.getAudioTracks().forEach((track) => { track.enabled = !next; });
+  }
+
+  /** Flip the mute intent (PR #13), keeping the ref authoritative. */
+  function toggleMute() {
+    setMuteIntent(!mutedRef.current);
   }
 
   /** Feed a live-transcription result into the interview as a candidate turn. */
@@ -351,13 +386,21 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
         ? (await configResponse.json()) as { mode?: string }
         : { mode: "batch" };
 
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // Prefer the microphone chosen in the waiting room; "ideal" falls back
+      // to the browser default when that device is missing or unavailable.
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: micIdRef.current ? { deviceId: { ideal: micIdRef.current } } : true,
+      });
       if (generation !== recordingGenerationRef.current || ended) {
-        // The room ended/unmounted or a newer activation started while the
+        // The room ended / unmounted or a newer activation started while the
         // permission prompt was open: release every track.
         stream.getTracks().forEach((track) => stopCaptureTrack(track));
         return;
       }
+      // A mute click while the permission prompt was pending is newer than
+      // the render-time state: apply the latest captured intent (PR #13).
+      const trackEnabled = acquisitionTrackEnabled(() => mutedRef.current);
+      stream.getAudioTracks().forEach((track) => { track.enabled = trackEnabled; });
       streamRef.current = stream;
 
       if (config.mode === "stream" && (await openLiveBridge())) {
@@ -376,7 +419,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
         });
         (stream as MediaStream & { __stopRelay?: () => void }).__stopRelay = stopRelay;
         streamModeRef.current = true;
-        setMuted(false);
+        setMuteIntent(false);
         return;
       }
 
@@ -443,8 +486,12 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
         recorderRef.current?.stop();
       }
       streamRef.current?.getAudioTracks().forEach((track) => { track.enabled = false; });
+      setMuteIntent(true);
       return;
     }
+    // Record "unmuted" before the async acquisition so a Mute click during
+    // getUserMedia is observed by acquisitionTrackEnabled above.
+    toggleMute();
     void startMic();
   }
 

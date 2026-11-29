@@ -271,11 +271,12 @@ export interface ModelListWire {
   /** Path appended to the preset's documented Base URL. */
   path: string;
   /** How the credential travels on the list request. */
-  auth: "bearer" | "x-goog-api-key";
+  auth: "bearer" | "x-goog-api-key" | "xi-api-key";
   /** Response envelope shape. */
-  format: "openai" | "google-v1beta";
+  format: "openai" | "google-v1beta" | "elevenlabs";
 }
 
 export const PRESET_MODEL_LIST_WIRES: Readonly<Record<string, ModelListWire>> = {
   google: { path: "/v1beta/models", auth: "x-goog-api-key", format: "google-v1beta" },
+  elevenlabs: { path: "/v1/models", auth: "xi-api-key", format: "elevenlabs" },
 };

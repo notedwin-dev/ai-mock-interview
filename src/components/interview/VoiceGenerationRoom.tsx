@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Loader2, PhoneOff, RotateCcw } from "lucide-react";
 import { Room, RoomEvent, Track } from "livekit-client";
@@ -9,6 +9,7 @@ import { VoiceRoomPanels } from "@/components/interview/VoiceRoomPanels";
 import { setBrowserMicEnabled } from "@/lib/interview/livekit-mic";
 import { CAPTION_TOPIC } from "@/lib/interview/generation-contract.mjs";
 import { LK_TRANSCRIPTION_TOPIC } from "@/lib/utils/constants";
+import { applyLatestMuteIntent } from "@/lib/interview/mute-intent";
 
 /**
  * Voice-driven interview generation (FR-SETUP-006). The same two-panel shape
@@ -17,9 +18,9 @@ import { LK_TRANSCRIPTION_TOPIC } from "@/lib/utils/constants";
  */
 type Status = "starting" | "connecting" | "connected" | "reconnecting" | "completed" | "error";
 
-// One generation per page load, including Strict Mode's double effect. Reset
-// shortly after a real unmount so revisiting the page starts a fresh session.
-let generationStartedThisLoad = false;
+// The startup gate moved to the effect's `active` flag plus server-side
+// deduplication (PR #13), and setBrowserMicEnabled is now the shared helper in
+// `@/lib/interview/livekit-mic` (PR #14): both old definitions are superseded.
 
 interface GenerationConfig {
   jobRole: string;
@@ -43,6 +44,8 @@ export function VoiceGenerationRoom() {
   const router = useRouter();
   const roomRef = useRef<Room | null>(null);
   const audioRef = useRef<HTMLDivElement | null>(null);
+  // Retained from PR #13 for the "planner never joined" timeout below.
+  const startedAtRef = useRef(0);
   const agentPresentRef = useRef(false);
   const [status, setStatus] = useState<Status>("starting");
   const [generationId, setGenerationId] = useState<string | null>(null);
@@ -54,18 +57,32 @@ export function VoiceGenerationRoom() {
   const [isAgentSpeaking, setIsAgentSpeaking] = useState(false);
   const [isUserSpeaking, setIsUserSpeaking] = useState(false);
   const [liveCaption, setLiveCaption] = useState<{ speaker: "agent" | "candidate"; text: string } | null>(null);
+  // The planner's latest spoken line, kept separately from persisted
+  // candidate captions so Repeat works before any answer has been stored.
+  const [lastPlannerCaption, setLastPlannerCaption] = useState<string | null>(null);
   const [agentPresent, setAgentPresent] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Declared before the data-channel handler that calls it: the rule forbids
+  // reading a later function declaration from an effect closure.
+  const finishGeneration = useCallback(() => {
+    void roomRef.current?.disconnect();
+    setCallFinished(true);
+  }, []);
+
   useEffect(() => {
-    if (generationStartedThisLoad) return;
-    generationStartedThisLoad = true;
-    const active = true;
+    // Each effect setup owns its startup. Strict Mode's setup-cleanup-setup
+    // replays it, and cleanup invalidates this flag so work started by a dead
+    // setup can never attach a room to the live component. Request
+    // deduplication lives server-side, not in a module-level gate.
+    let active = true;
     roomRef.current = null;
+    startedAtRef.current = Date.now();
 
     async function start() {
       try {
         const response = await fetch("/api/v1/interviews/generation", { method: "POST" });
+        if (!active) return;
         const body = (await response.json().catch(() => null)) as
           | { id?: string; url?: string; token?: string; error?: { message?: string } }
           | null;
@@ -127,13 +144,19 @@ export function VoiceGenerationRoom() {
               text?: string;
               done?: boolean;
             };
+            // PR #14 closes the call only after the worker's done caption;
+            // PR #13's type guard keeps malformed packets out of the panel.
             if (parsed.done) {
-              // The agent has finished playing its closing line.
               finishGeneration();
               return;
             }
-            if (parsed.text && (parsed.speaker === "agent" || parsed.speaker === "candidate")) {
+            if (
+              typeof parsed.text === "string" &&
+              parsed.text.length > 0 &&
+              (parsed.speaker === "agent" || parsed.speaker === "candidate")
+            ) {
               setLiveCaption({ speaker: parsed.speaker, text: parsed.text });
+              if (parsed.speaker === "agent") setLastPlannerCaption(parsed.text);
             }
           } catch {
             // Ignore malformed data messages; they never affect the call.
@@ -149,38 +172,62 @@ export function VoiceGenerationRoom() {
           setStatus("connecting");
         }
         await room.connect(body.url, body.token);
-        try {
-          await room.localParticipant.setMicrophoneEnabled(true);
-        } catch {
-          if (active) {
-            mutedRef.current = true;
-            setMuted(true);
-            setError("Microphone unavailable — the planner cannot hear you.");
-          }
+        // Cleanup may have run while the connection was being negotiated; a
+        // cancelled startup must not leave this room connected or publishing.
+        if (!active) {
+          void room.disconnect();
+          return;
+        }
+        // Participants already in the room never emit ParticipantConnected.
+        const earlyParticipant = [...room.remoteParticipants.values()].some(
+          (participant) => participant.identity !== room.localParticipant.identity,
+        );
+        if (earlyParticipant) {
+          agentPresentRef.current = true;
+          if (active) setAgentPresent(true);
+        }
+        // Browser mute is applied before any publication exists; the helper
+        // then re-reads the intent after each async boundary, so a Mute click
+        // while publication is pending cannot leave audio flowing.
+        setBrowserMicEnabled(room, !mutedRef.current);
+        const published = await applyLatestMuteIntent(
+          room.localParticipant,
+          () => mutedRef.current,
+        );
+        if (!active) {
+          void room.disconnect();
+          return;
+        }
+        if (!published && active) {
+          mutedRef.current = true;
+          setMuted(true);
+          setError("Microphone unavailable — the planner cannot hear you.");
         }
         setBrowserMicEnabled(room, !mutedRef.current);
-        if (active) setStatus("connected");
+        // Polling may already have completed the generation while startup was
+        // awaiting the room; never regress that terminal status.
+        if (active) setStatus((current) => (current === "completed" ? current : "connected"));
       } catch {
         if (active) {
           setError("The voice generation room could not be reached.");
-          setStatus("error");
+          setStatus((current) => (current === "completed" ? current : "error"));
         }
       }
     }
     queueMicrotask(() => void start());
     return () => {
+      active = false;
       void roomRef.current?.disconnect();
       roomRef.current = null;
-      // Strict Mode's immediate remount happens well within 250ms; a genuine
-      // navigation then clears the guard for the next planning session.
-      setTimeout(() => { generationStartedThisLoad = false; }, 250);
     };
-  }, []);
+  }, [finishGeneration]);
 
   useEffect(() => {
     if (!generationId) return;
     let active = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     async function poll() {
+      let finished = false;
       try {
         const response = await fetch(
           `/api/v1/interviews/generation/${encodeURIComponent(generationId!)}`,
@@ -190,11 +237,19 @@ export function VoiceGenerationRoom() {
         const data = (await response.json()) as GenerationState;
         if (!active) return;
         setGeneration(data);
-        // No join timeout: a cloud agent can take 10-20 s to cold-start, and
-        // captions arrive over the data channel rather than through this poll.
-        // The generation completes when the worker posts its result; the
-        // candidate can leave manually at any time.
+        // PR #13's 60 s timeout only fires when the planner never joined — a
+        // cloud cold-start (10-20 s) or data-channel captions do not trigger it.
+        if (
+          data.status === "collecting" &&
+          !agentPresentRef.current &&
+          Date.now() - startedAtRef.current > 60000
+        ) {
+          setError("The planner did not join in time. Leave and start a new voice session.");
+        }
         if (data.status === "completed" && data.invitationPath && !finishedRef.current) {
+          // Stop this poll chain (PR #13) and guard the one-shot closing-line
+          // wait against repeated polls (PR #14).
+          finished = true;
           finishedRef.current = true;
           setStatus("completed");
           // Do NOT disconnect yet: the worker posts this status BEFORE it
@@ -204,15 +259,18 @@ export function VoiceGenerationRoom() {
         }
       } catch {
         // Transient poll failure: the next tick retries.
+      } finally {
+        // Chain the next poll only after this one settles: no overlapping
+        // requests, and no polling once the generation is completed.
+        if (active && !finished) timer = setTimeout(() => void poll(), 2000);
       }
     }
     void poll();
-    const timer = setInterval(() => void poll(), 2000);
     return () => {
       active = false;
-      clearInterval(timer);
+      if (timer !== null) clearTimeout(timer);
     };
-  }, [generationId, router]);
+  }, [generationId, router, finishGeneration]);
 
   async function toggleMute() {
     const participant = roomRef.current?.localParticipant;
@@ -246,14 +304,15 @@ export function VoiceGenerationRoom() {
     if (!response.ok || !body?.invitationPath || !body?.sessionId) {
       throw new Error(body?.error?.message ?? "Could not confirm the interview.");
     }
-    generationStartedThisLoad = false;
-    // Confirming only applies the details. The decision happens on its own
-    // page, not embedded in the voice room.
+    // PR #14 moves the decision to its own ready page; PR #13's old inline
+    // waiting-room push and the removed module-level gate are superseded.
     router.push(`/dashboard/interview/${body.sessionId}/ready`);
   }
 
   function repeatLast() {
-    const text = generation?.caption?.text;
+    // Prefer the planner's latest spoken line; persisted captions may only
+    // contain candidate answers or lag behind the live data channel.
+    const text = lastPlannerCaption ?? generation?.caption?.text;
     if (!text || typeof window === "undefined" || !("speechSynthesis" in window)) return;
     const utterance = new SpeechSynthesisUtterance(text);
     window.speechSynthesis.cancel();
@@ -263,12 +322,6 @@ export function VoiceGenerationRoom() {
   function leave() {
     void roomRef.current?.disconnect();
     router.push("/dashboard");
-  }
-
-  /** Close the voice call once the agent's closing TTS has finished. */
-  function finishGeneration() {
-    void roomRef.current?.disconnect();
-    setCallFinished(true);
   }
 
   const caption = liveCaption?.text ?? generation?.caption?.text ??

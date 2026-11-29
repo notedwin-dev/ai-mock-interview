@@ -52,9 +52,9 @@ import {
  *   `POST /v1/messages` with `x-api-key` + `anthropic-version`; it has no
  *   model-list endpoint (404/405 there is "when supported", not a failure).
  * - `elevenlabs` speaks its native wire: TTS is
- *   `POST /v1/text-to-speech/{model_id}` and ASR is `POST
- *   /v1/speech-to-text`, both with `xi-api-key`; it has no model-list
- *   endpoint.
+ *   `POST /v1/text-to-speech/{voice_id}` (exact model ID in the `model_id`
+ *   body) and ASR is `POST /v1/speech-to-text`, both with `xi-api-key`;
+ *   models are listed at `GET /v1/models` with the same header.
  *
  * Streaming-capable operations (owner directive 2026-11-26) are verified over
  * their native WebSocket wire and the socket is always closed when the probe
@@ -140,6 +140,8 @@ export interface ProbeDeps {
   socketFactory?: ProbeSocketFactory;
   /**
    * Persists the post-probe credential status (default: the database).
+   * `configurationVersion` is the version read when the probe started: the
+   * write is conditioned on it so a replacement configuration is untouched.
    * `disable` is true exactly when the probe failed — a failed test must
    * prevent the capability being (or remaining) enabled (FR-PROVIDER-006).
    */
@@ -147,6 +149,7 @@ export interface ProbeDeps {
     configurationId: string,
     credentialStatus: "valid" | "invalid",
     disable: boolean,
+    configurationVersion: number,
   ) => Promise<void>;
 }
 
@@ -163,10 +166,13 @@ function saveStoredStatus(
   configurationId: string,
   credentialStatus: "valid" | "invalid",
   disable: boolean,
+  configurationVersion: number,
 ): Promise<void> {
   return db.userProviderConfiguration
     .update({
-      where: { userProviderConfigurationId: configurationId },
+      // Version-conditioned: a row replaced or edited during this probe is
+      // never stamped with a result produced with its old credential/model.
+      where: { userProviderConfigurationId: configurationId, configurationVersion },
       data: { credentialStatus, ...(disable ? { isEnabled: false } : {}) },
     })
     .then(() => undefined);
@@ -335,6 +341,33 @@ const FISH_AUDIO_URL_RE = /^https?:\/\/(?:[^/]*\.)?fish\.audio(?:[/:]|$)/i;
  * Batch TTS/ASR operations that have no documented WebSocket wire keep their
  * HTTP probe — an invented endpoint would verify nothing (ADR-029).
  */
+
+/**
+ * Canonical provider hosts used by the runtime adapters (llm.ts, tts.ts,
+ * asr.ts): a custom row whose Base URL points at one of these hosts speaks the
+ * provider's native wire, whatever the row is named. Other custom hosts keep
+ * the generic OpenAI-compatible handling.
+ */
+const ELEVENLABS_API_HOST = "api.elevenlabs.io";
+const ANTHROPIC_API_HOST = "api.anthropic.com";
+const GOOGLE_API_HOST = "generativelanguage.googleapis.com";
+
+function hostOf(url: string | null): string {
+  if (!url) return "";
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * The ElevenLabs TTS URL path segment is a VOICE id, not a model id — the
+ * exact configured model id stays in the `model_id` body field. This is the
+ * premade voice from the documented text-to-speech example: a catalogue
+ * constant, not a user-selected voice or a model substitution.
+ */
+const ELEVENLABS_PROBE_VOICE_ID = "JBFqnCBsd6RMkjVDRZzb";
 const FISH_AUDIO_WS_TTS_PATH = "/v1/tts/live";
 const FISH_AUDIO_WS_ASR_PATH = "/v1/asr/realtime";
 const GOOGLE_LIVE_WS_URL =
@@ -360,6 +393,7 @@ export async function probeProviderConfiguration(
     throw new ProviderConfigError("not_found", "Provider configuration not found.");
   }
 
+  const configurationVersion = row.configurationVersion;
   const capabilities = capabilitiesJsonSchema.parse(row.capabilitiesJson);
   const results: CapabilityProbeResult[] = [];
 
@@ -375,7 +409,22 @@ export async function probeProviderConfiguration(
   const isFishAudioPreset =
     (row.providerType === "preset" && row.providerName === "fish-audio") ||
     (customBaseUrl !== null && FISH_AUDIO_URL_RE.test(customBaseUrl));
-  const isElevenLabsPreset = row.providerType === "preset" && row.providerName === "elevenlabs";
+  // Native-wire selection matches the runtime adapters: preset name OR the
+  // canonical host on a custom row (which may be named something else). The
+  // streaming probes below share these selectors so a custom canonical-host
+  // row gets the same native WS treatment as its preset counterpart.
+  const isElevenLabsWire =
+    (row.providerType === "preset" && row.providerName === "elevenlabs") ||
+    (row.providerType === "custom" && hostOf(customBaseUrl) === ELEVENLABS_API_HOST);
+  const isAnthropicWire =
+    (row.providerType === "preset" && row.providerName === "anthropic") ||
+    (row.providerType === "custom" && hostOf(customBaseUrl) === ANTHROPIC_API_HOST);
+  // Custom rows that point at Google's canonical host must speak Google's
+  // native wires, exactly like the runtime ASR adapter does; otherwise the
+  // OpenAI-shaped ping would be rejected as an unsupported model.
+  const isGoogleWire =
+    (row.providerType === "preset" && row.providerName === "google") ||
+    (row.providerType === "custom" && hostOf(customBaseUrl) === GOOGLE_API_HOST);
 
   for (const capability of Object.keys(capabilities) as Capability[]) {
     const settings = capabilities[capability]!;
@@ -396,6 +445,9 @@ export async function probeProviderConfiguration(
       const realtimeBase = presetBase ?? row.baseUrl ?? "";
       // Gemini Live and ElevenLabs Realtime both mint server-side short-lived
       // session secrets over their own native wire; both can be validated here.
+      // The canonical host — not the row name — selects the wire, so a custom
+      // row pointing at Google/ElevenLabs is verifiable too; injected tokens
+      // keep tests hermetic. Other targets stay status-neutral (skipped).
       const isElevenLabsRealtime =
         row.providerName === "elevenlabs" &&
         (row.providerType === "preset" || realtimeBase.includes("api.elevenlabs.io"));
@@ -568,14 +620,20 @@ export async function probeProviderConfiguration(
       // same wire as model discovery (FR-PROVIDER-009). Auth and rate-limit
       // rejections are real verification failures; a missing list endpoint
       // (404/405) returns null and is not a capability failure. Fish-shaped
-      // rows (`GET /model` lists community voices, not TTS models) and
-      // ElevenLabs have no such endpoint, so nothing is requested for them.
+      // rows (`GET /model` lists community voices, not TTS models) have no such
+      // endpoint, so nothing is requested; ElevenLabs uses GET /v1/models.
       let modelsDiscovered: string[] | null = null;
-      if (!isFishAudioPreset && !isElevenLabsPreset) {
+      if (!isFishAudioPreset) {
         modelsDiscovered = await fetchModelList(
           urlDecision.normalizedUrl,
           apiKey,
-          row.providerType === "preset" ? row.providerName : null,
+          isGoogleWire
+            ? "google"
+            : isElevenLabsWire
+              ? "elevenlabs"
+              : row.providerType === "preset"
+                ? row.providerName
+                : null,
           fetchImpl,
         );
       }
@@ -620,7 +678,6 @@ export async function probeProviderConfiguration(
         streamingFallback = stream.detail;
       }
 
-      const isGooglePreset = row.providerType === "preset" && row.providerName === "google";
       let pingUrl: string;
       let pingRequest: RequestInit;
       if (capability === "tts") {
@@ -634,7 +691,7 @@ export async function probeProviderConfiguration(
             headers: { ...headers, "content-type": "application/json", model: settings.modelId },
             body: JSON.stringify({ text: "ping", format: "mp3" }),
           };
-        } else if (isGooglePreset) {
+        } else if (isGoogleWire) {
           // Native Gemini TTS: the Interactions API with the audio output
           // format (POST /v1beta/interactions, x-goog-api-key). The exact
           // configured model id is preserved; the prebuilt voice is the
@@ -651,12 +708,11 @@ export async function probeProviderConfiguration(
               generation_config: { speech_config: [{ voice: "Kore" }] },
             }),
           };
-        } else if (isElevenLabsPreset) {
-          // Native ElevenLabs TTS: model id in the PATH, voice in the body —
-          // the TTS model_id is not a voice. The catalog's default voice is
-          // a catalogue constant, not a model substitution. Audio bytes in
-          // the 2xx response prove the model can synthesise.
-          pingUrl = `${root}/v1/text-to-speech/${encodeURIComponent(settings.modelId)}`;
+        } else if (isElevenLabsWire) {
+          // Native ElevenLabs TTS: the documented URL path segment is a VOICE
+          // id, while the exact configured model id travels in `model_id` in
+          // the body — never substituted. Audio bytes prove synthesis.
+          pingUrl = `${root}/v1/text-to-speech/${encodeURIComponent(ELEVENLABS_PROBE_VOICE_ID)}`;
           pingRequest = {
             method: "POST",
             headers: { [XI_API_KEY_HEADER]: apiKey, "content-type": "application/json" },
@@ -717,7 +773,7 @@ export async function probeProviderConfiguration(
         // verified): `xi-api-key` + exact `model_id` query, and the server
         // sends `session_started` once the session is accepted. Batch Scribe
         // models keep the HTTP /v1/speech-to-text wire below as fallback.
-        if (isElevenLabsPreset && /realtime|scribe_v3_live/i.test(settings.modelId)) {
+        if (isElevenLabsWire && /realtime|scribe_v3_live/i.test(settings.modelId)) {
           const stream = await probeWebSocketSession({
             url: `${wsRoot}/v1/speech-to-text/realtime?model_id=${encodeURIComponent(settings.modelId)}`,
             headers: { [XI_API_KEY_HEADER]: apiKey },
@@ -742,7 +798,7 @@ export async function probeProviderConfiguration(
         // Gemini Live transcription models speak WebSocket, not the batch
         // Interactions wire. Open one session with the exact model, then
         // close it — never leave a live socket running after the probe.
-        if (isGooglePreset && settings.modelId.includes("transcribe-live")) {
+        if (isGoogleWire && settings.modelId.includes("transcribe-live")) {
           const stream = await probeWebSocketSession({
             url: `${GOOGLE_LIVE_WS_URL}?key=${encodeURIComponent(apiKey)}`,
             openFrame: JSON.stringify({
@@ -800,7 +856,7 @@ export async function probeProviderConfiguration(
             headers: { ...headers, model: settings.modelId },
             body: form,
           };
-        } else if (isGooglePreset) {
+        } else if (isGoogleWire) {
           // Native Gemini ASR: the Interactions API with inline audio — the
           // exact wire (and `models/<id>` resource shape) the runtime ASR
           // adapter uses. The synthesised probe WAV never comes from a real
@@ -819,7 +875,7 @@ export async function probeProviderConfiguration(
               ],
             }),
           };
-        } else if (isElevenLabsPreset) {
+        } else if (isElevenLabsWire) {
           // Native ElevenLabs ASR (Scribe): multipart model_id + the
           // synthesised probe WAV.
           pingUrl = `${root}/v1/speech-to-text`;
@@ -838,8 +894,8 @@ export async function probeProviderConfiguration(
           form.append("file", new Blob([synthesisedProbeWav()], { type: "audio/wav" }), "probe.wav");
           pingRequest = { method: "POST", headers, body: form };
         }
-      } else if (row.providerType === "preset" && row.providerName === "anthropic") {
-        // Native Anthropic Messages wire: `x-api-key` + the fixed API
+      } else if (isAnthropicWire) {
+        // Native Anthropic Messages wire (preset or canonical custom host): `x-api-key` + the fixed API
         // version; model, max_tokens and messages match the documented
         // request shape. It has no model-list endpoint — step 1 ran against
         // `GET {base}/models` and a 404/405 there is "when supported".
@@ -861,7 +917,9 @@ export async function probeProviderConfiguration(
         // LLM/scorer ping. Google resolves to its OpenAI-compatible surface
         // (`/v1beta/openai/...`) — the documented base for OpenAI-shaped
         // calls, where Bearer auth is the documented credential form.
-        const openAiRoot = isGooglePreset ? `${root}${GOOGLE_OPENAI_COMPAT_PATH}` : root;
+        // Custom rows on Google's canonical host use the same compatibility
+        // surface as the Google preset (shared constant, wire-based selector).
+        const openAiRoot = isGoogleWire ? `${root}${GOOGLE_OPENAI_COMPAT_PATH}` : root;
         pingUrl = `${openAiRoot}/chat/completions`;
         pingRequest = {
           method: "POST",
@@ -879,7 +937,7 @@ export async function probeProviderConfiguration(
         throw new ProbeHttpError(pingResponse.status, "capability", (await pingResponse.text().catch(() => undefined))?.slice(0, 500));
       }
 
-      // For fish-shaped rows and ElevenLabs, modelsDiscovered stays null:
+      // For fish-shaped rows, modelsDiscovered stays null:
       // with no model list the ping cannot independently certify the exact
       // model beyond the wire itself, so selectedModelAccepted stays null
       // rather than overclaiming.
@@ -935,14 +993,29 @@ export async function probeProviderConfiguration(
 
   const allValidated = results.length > 0 && results.every((result) => result.status === "validated");
   const anyFailed = results.some((result) => result.status === "failed");
+  // Row-level validity requires every capability on the row to be validated:
+  // a realtime success alone must not mark an untested LLM route as valid.
   const nextStatus: "unvalidated" | "valid" | "invalid" = allValidated
     ? "valid"
     : anyFailed
       ? "invalid"
       : "unvalidated";
+  const disable = anyFailed;
   // A skipped-only probe verifies nothing: leave the stored status untouched.
-  if (nextStatus !== "unvalidated" || anyFailed) {
-    await save(row.userProviderConfigurationId, nextStatus === "valid" ? "valid" : "invalid", anyFailed);
+  if (nextStatus !== "unvalidated" || disable) {
+    try {
+      await save(
+        row.userProviderConfigurationId,
+        nextStatus === "valid" ? "valid" : "invalid",
+        disable,
+        configurationVersion,
+      );
+    } catch {
+      throw new ProviderConfigError(
+        "probe_failed",
+        "This configuration changed while it was being tested. Test the current configuration again.",
+      );
+    }
   }
   return {
     userProviderConfigurationId: row.userProviderConfigurationId,
@@ -1038,6 +1111,26 @@ async function fetchModelList(
 ): Promise<string[] | null> {
   const root = stripTrailingSlash(normalizedBaseUrl);
   const wire = presetName ? PRESET_MODEL_LIST_WIRES[presetName] : undefined;
+
+  if (wire && wire.format === "elevenlabs") {
+    // ElevenLabs lists models at GET /v1/models with xi-api-key; the response
+    // is a bare array of objects carrying `model_id` (documented API).
+    const response = await fetchImpl(`${root}${wire.path}`, {
+      headers: { "xi-api-key": apiKey },
+    });
+    if (!response.ok) {
+      if (response.status === 404 || response.status === 405) return null;
+      throw new ProbeHttpError(
+        response.status,
+        "models",
+        (await response.text().catch(() => undefined))?.slice(0, 500),
+      );
+    }
+    const body = (await response.json()) as Array<{ model_id?: string }>;
+    return Array.isArray(body)
+      ? body.map((entry) => String(entry.model_id ?? "")).filter((id) => id.length > 0)
+      : null;
+  }
 
   if (wire && wire.format === "google-v1beta") {
     // Google Generative Language API: resource names arrive as

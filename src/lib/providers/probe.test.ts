@@ -628,7 +628,10 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
         baseUrl: null,
         capabilitiesJson: { asr: { modelId: "scribe_v2_realtime" } },
       }),
-      jsonFetch([]), // elevenlabs has no model-list endpoint
+      // ElevenLabs now lists models at GET /v1/models before the WS ping.
+      jsonFetch([
+        { match: /\/v1\/models$/, status: 200, body: [{ model_id: "scribe_v2_realtime" }] },
+      ]),
       { socketFactory: factory },
     );
 
@@ -640,6 +643,49 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
     expect(socket.headers?.["xi-api-key"]).toBe("sk-plaintext-secret");
     expect(socket.readyState).toBe(3); // closed after the probe
     expect(result.capabilities[0]).toMatchObject({ status: "validated", endpointReachable: true });
+  });
+
+  it("probes a custom row on api.elevenlabs.io on the native TTS wire, matching runtime dispatch", async () => {
+    const seen: Array<{ url: string; headers: Headers; body: string | null }> = [];
+    const captureFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      seen.push({
+        url,
+        headers: new Headers(init?.headers ?? undefined),
+        body: typeof init?.body === "string" ? init.body : null,
+      });
+      if (/\/v1\/models$/.test(url)) {
+        return new Response(JSON.stringify([{ model_id: "eleven_v4" }]), { status: 200 });
+      }
+      if (/\/v1\/text-to-speech\/JBFqnCBsd6RMkjVDRZzb$/.test(url)) {
+        return new Response(new Uint8Array([0xff, 0xfb, 0x90, 0x00]), { status: 200 });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    const result = await runProbe(
+      configRow({
+        providerType: "custom",
+        providerName: "relay",
+        baseUrl: "https://api.elevenlabs.io",
+        capabilitiesJson: { tts: { modelId: "eleven_v4" } },
+      }),
+      captureFetch,
+    );
+
+    // The canonical host — not the row name — selects the native wires, just
+    // as in the runtime TTS adapter: native model list, then native TTS ping.
+    expect(seen).toHaveLength(2);
+    expect(seen[1]!.url).toBe("https://api.elevenlabs.io/v1/text-to-speech/JBFqnCBsd6RMkjVDRZzb");
+    expect(seen[1]!.headers.get("xi-api-key")).toBe("sk-plaintext-secret");
+    expect(seen[1]!.headers.get("authorization")).toBeNull();
+    expect(JSON.parse(seen[1]!.body!)).toMatchObject({ text: "ping", model_id: "eleven_v4" });
+    expect(result.capabilities[0]).toMatchObject({
+      capability: "tts",
+      status: "validated",
+      modelsDiscovered: ["eleven_v4"],
+      selectedModelAccepted: true,
+    });
   });
 
   it("probes a custom row pointing at fish.audio on the native streaming wire, matching the runtime", async () => {
@@ -1007,7 +1053,10 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
         headers: new Headers(init?.headers ?? undefined),
         body: typeof init?.body === "string" ? init.body : null,
       });
-      if (/\/v1\/text-to-speech\/eleven_v4$/.test(url)) {
+      if (/\/v1\/models$/.test(url)) {
+        return new Response(JSON.stringify([{ model_id: "eleven_v4" }]), { status: 200 });
+      }
+      if (/\/v1\/text-to-speech\/JBFqnCBsd6RMkjVDRZzb$/.test(url)) {
         return new Response(new Uint8Array([0xff, 0xfb, 0x90, 0x00]), { status: 200 }); // audio bytes
       }
       throw new Error(`unexpected fetch: ${url}`);
@@ -1023,19 +1072,20 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
       captureFetch,
     );
 
-    // Exactly one network call on the native TTS wire: model id in the path,
-    // xi-api-key credential, no model-list call, no OpenAI-shaped endpoint.
-    expect(seen).toHaveLength(1);
-    const ping = seen[0]!;
-    expect(ping.url).toBe("https://api.elevenlabs.io/v1/text-to-speech/eleven_v4");
+    // Native model list, then the native TTS wire: documented voice ID in the
+    // path, xi-api-key credential, no OpenAI-shaped endpoint. The exact model
+    // ID stays in the body and is checked against the discovered catalogue.
+    expect(seen).toHaveLength(2);
+    const ping = seen[1]!;
+    expect(ping.url).toBe("https://api.elevenlabs.io/v1/text-to-speech/JBFqnCBsd6RMkjVDRZzb");
     expect(ping.headers.get("xi-api-key")).toBe("sk-plaintext-secret");
     expect(ping.headers.get("authorization")).toBeNull();
     expect(JSON.parse(ping.body!)).toMatchObject({ text: "ping", model_id: "eleven_v4" });
     expect(result.capabilities[0]).toMatchObject({
       capability: "tts",
       status: "validated",
-      modelsDiscovered: null,
-      selectedModelAccepted: null,
+      modelsDiscovered: ["eleven_v4"],
+      selectedModelAccepted: true,
     });
     expect(result.credentialStatus).toBe("valid");
   });
@@ -1044,6 +1094,9 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
     let sttForm: FormData | null = null;
     const captureFetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
+      if (/\/v1\/models$/.test(url)) {
+        return new Response(JSON.stringify([{ model_id: "scribe_v2" }]), { status: 200 });
+      }
       if (/\/v1\/speech-to-text$/.test(url)) {
         sttForm = init?.body instanceof FormData ? init.body : null;
         return new Response(JSON.stringify({ text: "ping" }), { status: 200 });
@@ -1070,8 +1123,8 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
     expect(result.capabilities[0]).toMatchObject({
       capability: "asr",
       status: "validated",
-      modelsDiscovered: null,
-      selectedModelAccepted: null,
+      modelsDiscovered: ["scribe_v2"],
+      selectedModelAccepted: true,
     });
     expect(result.credentialStatus).toBe("valid");
   });

@@ -47,6 +47,7 @@ export function buildInstructions(meta) {
   return [
     "You are the AIMIS AI interviewer conducting a professional mock interview.",
     `Target role: ${role}. Experience level: ${level}. Topics: ${topics}. Planned question count: ${count}. Evaluation mode: ${meta.evaluationMode || "balanced"}. Job description context: ${jd}.`,
+    "Speak and transcribe in English throughout the interview.",
     "Ask one short question at a time, then listen. Use natural follow-ups to probe missing evidence.",
     "Never invent facts about the candidate, the role or the company. Do not discuss protected traits.",
     "Greet the candidate, explain the evaluation mode briefly, then ask the first question.",
@@ -64,6 +65,10 @@ function sessionFor(instructions) {
       model: REALTIME_MODEL,
       apiKey: process.env.GOOGLE_GENERATIVE_AI_API_KEY,
       instructions,
+      // Pin input transcription to English: auto-detection was mis-hearing
+      // English answers as another language (Context7-verified RealtimeModel
+      // `language` option, BCP-47).
+      language: "en",
       inputAudioTranscription: {},
       outputAudioTranscription: {},
       ...thinkingOptions,
@@ -125,6 +130,9 @@ export async function runGeneratorJob(ctx, meta) {
     description: "Submit all six gathered values once all questions have been answered. Call exactly once.",
     parameters: TOOL_PARAMETERS,
     execute: async (answers) => {
+      // Only a successful completion response ends the job. A failed save
+      // leaves the session running so the candidate can retry in this call.
+      let completed = false;
       try {
         const response = await fetch(
           `${API_BASE}/api/v1/interviews/generation/${encodeURIComponent(generationId)}/worker/complete`,
@@ -132,17 +140,19 @@ export async function runGeneratorJob(ctx, meta) {
         );
         const body = await response.json().catch(() => null);
         if (!response.ok) throw new Error(body?.error?.message ?? "generation failed");
+        completed = true;
         // say() waits for playout; only then tell the client the call is over.
         await say(closingLine());
         publish.done();
       } catch (error) {
         console.error("generation failed", error instanceof Error ? error.message : "unknown");
-        await say("I could not save your interview. Please try again.");
-        publish.done();
-      } finally {
-        await new Promise((resolve) => setTimeout(resolve, 2000));
-        ctx.shutdown("generation finished");
+        // A failed save keeps the session alive for a retry, so the client is
+        // NOT told the call is over in this branch (PR #13 retry semantics).
+        if (!completed) await say("I could not save your interview. Please try again.");
       }
+      if (!completed) return { ok: false };
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      ctx.shutdown("generation finished");
       return { ok: true };
     },
   });
