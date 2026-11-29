@@ -44,7 +44,14 @@ const FINALIZE_TIMEOUT_MS = 2000;
 const CLIENT_CLOSE_GRACE_MS = 5000;
 const MAX_AUDIO_BASE64_CHARS = 128 * 1024;
 let arrivalCounter = 0;
-/** Validation is serialized per stream, never across unrelated streams. */
+/**
+ * Reserve each POST's place synchronously, before any token lookup or body
+ * read: the streamId that could key a per-stream chain is only known after the
+ * (asynchronous) body parse, so the arrival order must be fixed first. The
+ * client sends each stream's windows serially, so one process-wide chain does
+ * not add cross-stream latency in practice.
+ */
+const POST_ARRIVAL_KEY = "asr-post-arrival";
 const arrivalOrder = createStreamOrder();
 
 const audioPostSchema = z.object({
@@ -202,10 +209,10 @@ export async function GET(
             // first PCM window is never sent into an unready socket.
             onReady: () => push(`data: ${JSON.stringify({ type: "ready", streamId: id })}\n\n`),
             onTranscript: (text) => push(`data: ${JSON.stringify({ type: "transcript", text })}\n\n`),
-            onFinal: () => {
-              const entry = streams.get(id);
-              if (entry?.endRequested) cleanup(id);
-            },
+            // `turnComplete` is not a teardown signal: the provider can emit it
+            // before the last transcript segment is delivered. Keep the bridge
+            // open for the final transcript; DELETE's bounded timeout is the
+            // fallback that closes the session and SSE.
             onError: (message) => {
               push(`data: ${JSON.stringify({ type: "error", message })}\n\n`);
               cleanup(id);
@@ -259,28 +266,41 @@ export async function POST(
   request: Request,
   ctx: RouteContext<"/api/v1/interviews/invitations/[token]/asr/stream">,
 ): Promise<Response> {
-  const { token } = await ctx.params;
-  const interview = await resolveToken(token);
-  if (!interview) return jsonError(404, "invitation_not_found", "This interview link is not available.");
-  const parsed = audioPostSchema.safeParse(await request.json().catch(() => null));
-  if (!parsed.success) return jsonError(400, "invalid_input", "Invalid stream or audio payload.");
-
-  // Reserve this request's slot in its stream's chain as soon as the streamId
-  // is known. The chain is per stream so unrelated bridges cannot block each
-  // other; `finally` awaits the predecessor before releasing, so a rejected
-  // window still cannot let a later one overtake an earlier valid window.
-  const sequence = ++arrivalCounter;
-  const streamId = parsed.data.streamId;
-  const slot = arrivalOrder.reserve(streamId);
+  // Two-phase ordering: admission is globally serialized (the streamId is
+  // only known after the body read), then delivery uses a per-stream slot so
+  // a slow drain cannot block an unrelated bridge.
+  const admission = arrivalOrder.reserve(POST_ARRIVAL_KEY);
+  let admissionReleased = false;
+  let streamSlot: ReturnType<typeof arrivalOrder.reserve> | null = null;
   try {
-    // Wait for every earlier window on this stream to be sent or discarded.
-    await slot.previous;
-    const entry = streams.get(streamId);
+    // Wait for earlier windows to be admitted before reading this one, so a
+    // slow lookup or body read cannot reorder PCM windows.
+    await admission.previous;
+    const { token } = await ctx.params;
+    const interview = await resolveToken(token);
+    if (!interview) return jsonError(404, "invitation_not_found", "This interview link is not available.");
+    const parsed = audioPostSchema.safeParse(await request.json().catch(() => null));
+    if (!parsed.success) return jsonError(400, "invalid_input", "Invalid stream or audio payload.");
+
+    // Reserve the stream's delivery slot while still holding the admission
+    // slot, then release admission so other streams can proceed.
+    streamSlot = arrivalOrder.reserve(parsed.data.streamId);
+    await admission.release();
+    admissionReleased = true;
+    await streamSlot.previous;
+
+    const sequence = ++arrivalCounter;
+    const entry = streams.get(parsed.data.streamId);
     if (!entry || entry.sessionId !== interview.sessionId) {
       return jsonError(404, "invitation_not_found", "This interview link is not available.");
     }
     if (!entry.session.ready || entry.session.closed) {
       return jsonError(409, "stream_not_ready", "Live transcription is not ready.");
+    }
+    // Once DELETE has begun finalizing, the end frame may already be queued;
+    // admitting more PCM after it would send audio out of order.
+    if (entry.endRequested) {
+      return jsonError(409, "stream_finalizing", "The live transcription is being finalized.");
     }
     entry.queued.set(sequence, parsed.data.audioBase64);
     await drain(entry);
@@ -288,9 +308,9 @@ export async function POST(
   } catch {
     return jsonError(500, "internal_error", "Something went wrong. Try again.");
   } finally {
-    // Do not release our successor until our predecessor has settled — even
-    // when validation rejected this request early.
-    await slot.release();
+    // Rejected or failed requests still advance both chains in order.
+    if (!admissionReleased) await admission.release();
+    if (streamSlot) await streamSlot.release();
   }
 }
 
@@ -307,11 +327,12 @@ export async function DELETE(
     if (!entry || entry.sessionId !== interview.sessionId) {
       return jsonError(404, "invitation_not_found", "This interview link is not available.");
     }
-    // Stop capture first, then let the provider flush its final transcript.
-    // onFinal closes immediately; the timer bounds a provider that never
-    // reports completion. End/unmount use the same path, so no work outlives
-    // the interview beyond this bounded window.
+    // Mark finalizing first so a concurrent POST cannot admit new PCM after
+    // the end frame, then flush every window already admitted. The provider
+    // flushes its final transcript while the SSE stays open; only the timer
+    // closes the bridge, bounding a provider that never reports completion.
     entry.endRequested = true;
+    await drain(entry);
     entry.session.endAudioStream();
     clearCloseTimer(entry);
     entry.closeTimer = setTimeout(() => cleanup(entry.id), FINALIZE_TIMEOUT_MS);

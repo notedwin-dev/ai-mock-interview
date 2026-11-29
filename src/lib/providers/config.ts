@@ -118,6 +118,12 @@ export interface ProviderConfigSummary {
   capabilities: CapabilitiesJson;
   credentialStatus: CredentialStatus;
   isEnabled: boolean;
+  /**
+   * Capabilities the server's outbound resolver would route to this row right
+   * now. Supplied by the service so the configurator never re-implements the
+   * resolver's dedicated-row / validity / mode rules in the browser.
+   */
+  resolvedFor: Capability[];
   configurationVersion: number;
   updatedAt: string;
 }
@@ -270,6 +276,8 @@ function toSummary(row: SelectedConfig): ProviderConfigSummary {
     capabilities: capabilitiesJsonSchema.parse(row.capabilitiesJson),
     credentialStatus: row.credentialStatus as CredentialStatus,
     isEnabled: row.isEnabled,
+    // Filled in by withResolvedFor() before a summary leaves the service.
+    resolvedFor: [],
     configurationVersion: row.configurationVersion,
     updatedAt: row.updatedAt.toISOString(),
   };
@@ -479,7 +487,7 @@ export async function createProviderConfiguration(
       },
     });
   });
-  return toSummary(created);
+  return resolvedSummary(parsedUser, toSummary(created));
 }
 
 /**
@@ -633,7 +641,112 @@ export async function updateProviderConfiguration(
       select: CONFIG_SELECT,
     });
   });
-  return toSummary(updated);
+  return resolvedSummary(parsedUser, toSummary(updated));
+}
+
+/**
+ * Shared selection rule for the outbound route and the credential-free UI
+ * indicator. `rows` must already be enabled and ordered newest first. A row
+ * dedicated to just this capability takes precedence, but only when it is
+ * usable: realtime is valid-only, so a dedicated row with a failed or never
+ * validated credential must not hide a working mixed row. Within the pool a
+ * validated row wins, then (for non-realtime capabilities) the newest row.
+ */
+export type SelectionCandidate = {
+  userProviderConfigurationId: string;
+  capabilitiesJson: unknown;
+  credentialStatus: string;
+};
+
+export function pickServingRow<T extends SelectionCandidate>(
+  rows: T[],
+  capability: Capability,
+  activeMode: RuntimeMode | null,
+): T | null {
+  const serving = rows.filter((candidate) => {
+    const caps = capabilitiesJsonSchema.parse(candidate.capabilitiesJson);
+    if (!(capability in caps)) return false;
+    // Scoring gates reports, not an interview runtime, so its configured row
+    // stays resolvable in either mode.
+    if (capability === "scorer") return true;
+    // A realtime route is only usable in realtime mode. A mixed row still
+    // serves its custom routes below; it is never a realtime route in custom.
+    if (capability === "realtime") return activeMode !== "custom" && Boolean(caps.realtime);
+    if (activeMode === "realtime") return Boolean(caps.realtime);
+    if (activeMode === "custom") {
+      // A mixed row still serves its non-realtime routes in custom mode.
+      return !caps.realtime || Object.keys(caps).some((key) => key !== "realtime");
+    }
+    return true;
+  });
+  // Owner decision: realtime never falls back to an unvalidated credential.
+  // Filter the invalid/unvalidated rows BEFORE the dedicated pool is built so
+  // a broken dedicated row cannot shadow a validated mixed row.
+  const usable =
+    capability === "realtime"
+      ? serving.filter((candidate) => candidate.credentialStatus === "valid")
+      : serving;
+  const dedicated = usable.filter((candidate) => {
+    const caps = capabilitiesJsonSchema.parse(candidate.capabilitiesJson);
+    // Scorer gates reports rather than a runtime call, so it does not make a
+    // row mixed for routing purposes.
+    const runtimeCaps = Object.keys(caps).filter((key) => key !== "scorer");
+    return (
+      capability in caps &&
+      runtimeCaps.length === (capability === "scorer" ? 0 : 1) &&
+      (capability === "scorer" || runtimeCaps[0] === capability)
+    );
+  });
+  const pool = dedicated.length > 0 ? dedicated : usable;
+  return (
+    pool.find((candidate) => candidate.credentialStatus === "valid") ??
+    (capability === "realtime" ? undefined : pool[0]) ??
+    null
+  );
+}
+
+/** Enabled rows + active mode, the shared input to routing and the indicator. */
+async function loadSelectionContext(userId: string): Promise<{
+  rows: SelectedConfig[];
+  mode: RuntimeMode | null;
+}> {
+  const [rows, mode] = await Promise.all([
+    db.userProviderConfiguration.findMany({
+      where: { userId, isEnabled: true },
+      select: CONFIG_SELECT,
+      orderBy: { updatedAt: "desc" },
+    }),
+    getActiveRuntimeMode(userId),
+  ]);
+  return { rows, mode };
+}
+
+/** Attach the server's per-capability pick to credential-free summaries. */
+export function withResolvedFor(
+  summaries: ProviderConfigSummary[],
+  enabledRows: SelectionCandidate[],
+  mode: RuntimeMode | null,
+): ProviderConfigSummary[] {
+  const activeIds = new Map<Capability, string>();
+  for (const capability of CAPABILITIES) {
+    const chosen = pickServingRow(enabledRows, capability, mode);
+    if (chosen) activeIds.set(capability, chosen.userProviderConfigurationId);
+  }
+  return summaries.map((summary) => ({
+    ...summary,
+    resolvedFor: CAPABILITIES.filter(
+      (capability) => activeIds.get(capability) === summary.userProviderConfigurationId,
+    ),
+  }));
+}
+
+/** Re-annotate a single-row response (create / PATCH / activate). */
+async function resolvedSummary(
+  userId: string,
+  summary: ProviderConfigSummary,
+): Promise<ProviderConfigSummary> {
+  const { rows, mode } = await loadSelectionContext(userId);
+  return withResolvedFor([summary], rows, mode)[0]!;
 }
 
 /** Credential-free listing of the caller's configurations. */
@@ -641,14 +754,21 @@ export async function listProviderConfigurations(
   userId: string,
 ): Promise<ProviderConfigSummary[]> {
   const parsedUser = parseUserId(userId);
-  const rows = await db.userProviderConfiguration.findMany({
-    where: { userId: parsedUser },
-    select: CONFIG_SELECT,
-    // Most recently changed first: after a mode switch the newest matching
-    // configuration is the one the runtime should prefer.
-    orderBy: { updatedAt: "desc" },
-  });
-  return rows.map(toSummary);
+  const [rows, mode] = await Promise.all([
+    db.userProviderConfiguration.findMany({
+      where: { userId: parsedUser },
+      select: CONFIG_SELECT,
+      // Most recently changed first: after a mode switch the newest matching
+      // configuration is the one the runtime should prefer.
+      orderBy: { updatedAt: "desc" },
+    }),
+    getActiveRuntimeMode(parsedUser),
+  ]);
+  return withResolvedFor(
+    rows.map(toSummary),
+    rows.filter((row) => row.isEnabled),
+    mode,
+  );
 }
 
 /**
@@ -666,55 +786,17 @@ export async function resolveForOutboundCall(
     throw new ProviderConfigError("invalid_input", "Unknown capability.");
   }
 
-  // Deterministic when several enabled configurations serve the same
-  // capability: a row dedicated to just this capability was explicitly
-  // activated for it and takes precedence over a mixed row that may have been
-  // retained only to keep another capability (e.g. TTS) available. Within that
-  // pool a validated connection wins over an unvalidated/dummy row, then the
-  // most recently updated wins within the same status. Our earlier "oldest
-  // wins" rule is superseded by the active-mode migration.
+  // Selection is shared verbatim with the credential-free UI indicator so
+  // the dropdown shows the row the runtime will actually use. Realtime rows
+  // with a failed/unvalidated credential are filtered before the dedicated
+  // pool is built; see pickServingRow().
   const activeMode = await getActiveRuntimeMode(parsedUser);
   const rows = await db.userProviderConfiguration.findMany({
     where: { userId: parsedUser, isEnabled: true },
     // Latest configuration first; a validated connection still wins below.
     orderBy: { updatedAt: "desc" },
   });
-  const serving = rows.filter((candidate) => {
-    const caps = capabilitiesJsonSchema.parse(candidate.capabilitiesJson);
-    if (!(capability in caps)) return false;
-    // Scoring gates reports, not an interview runtime, so its configured row
-    // stays resolvable in either mode.
-    if (capability === "scorer") return true;
-    // A realtime route is only usable in realtime mode. A mixed row still
-    // serves its custom routes below; it is never a realtime route in custom.
-    if (capability === "realtime") return activeMode !== "custom" && Boolean(caps.realtime);
-    if (activeMode === "realtime") return Boolean(caps.realtime);
-    if (activeMode === "custom") {
-      // A mixed row still serves its non-realtime routes in custom mode.
-      return !caps.realtime || Object.keys(caps).some((key) => key !== "realtime");
-    }
-    return true;
-  });
-  // A mixed row kept enabled for another capability must not outrank the row
-  // the candidate explicitly selected for this one. When no dedicated row
-  // serves the capability, fall back to the existing mixed-row pool.
-  const dedicated = serving.filter((candidate) => {
-    const caps = capabilitiesJsonSchema.parse(candidate.capabilitiesJson);
-    // Scorer gates reports rather than a runtime call, so it does not make a
-    // row mixed for routing purposes.
-    const runtimeCaps = Object.keys(caps).filter((key) => key !== "scorer");
-    return (
-      capability in caps &&
-      runtimeCaps.length === (capability === "scorer" ? 0 : 1) &&
-      (capability === "scorer" || runtimeCaps[0] === capability)
-    );
-  });
-  const pool = dedicated.length > 0 ? dedicated : serving;
-  // Owner decision: realtime never falls back to an unvalidated credential.
-  const row =
-    capability === "realtime"
-      ? (pool.find((candidate) => candidate.credentialStatus === "valid") ?? null)
-      : (pool.find((candidate) => candidate.credentialStatus === "valid") ?? pool[0]);
+  const row = pickServingRow(rows, capability, activeMode);
   if (!row) {
     throw new ProviderConfigError(
       "not_found",
@@ -850,7 +932,7 @@ export async function setActiveCapability(
   }
   const cap = parsed.data.capability;
 
-  return db.$transaction(async (tx) => {
+  const updated = await db.$transaction(async (tx) => {
     // Serialize activations for this user: overlapping calls (double submit,
     // two dashboard tabs) must see each other's committed writes, instead of
     // both reading "no active row" and enabling one row each.
@@ -941,12 +1023,14 @@ export async function setActiveCapability(
       data: { isEnabled: true, configurationVersion: { increment: 1 } },
     });
 
-    const updated = await tx.userProviderConfiguration.findFirstOrThrow({
+    return tx.userProviderConfiguration.findFirstOrThrow({
       where: { userProviderConfigurationId: row.userProviderConfigurationId },
       select: CONFIG_SELECT,
     });
-    return toSummary(updated);
   });
+  // Annotate after commit so the indicator reflects every row this activation
+  // just enabled/disabled, not a stale pre-transaction snapshot.
+  return resolvedSummary(parsedUser, toSummary(updated));
 }
 
 export async function deleteProviderConfiguration(

@@ -28,6 +28,7 @@ import {
   postCaption,
   startGeneration,
 } from "./generation";
+import { resolveInvitation } from "./invitations";
 
 const TEST_DATABASE_URL = process.env["TEST_DATABASE_URL"];
 const d = describe.skipIf(!TEST_DATABASE_URL);
@@ -88,13 +89,32 @@ d("voice interview generation (integration)", () => {
       amount: "5",
       strictness: "Balanced",
     };
-    const first = await completeGeneration(started.id, workerToken, config);
-    expect(first.invitationPath).toMatch(/^\/interview\//);
+    // Simulate the generation save failing once, after the session was created.
+    // The claim is released so a retry can replay that same session.
+    const saveSpy = vi.spyOn(db.interviewGeneration, "update")
+      .mockRejectedValueOnce(new Error("simulated generation save failure"));
+    await expect(completeGeneration(started.id, workerToken, config)).rejects.toThrow(
+      "simulated generation save failure",
+    );
+    saveSpy.mockRestore();
+
     // The generation id must reach session creation as the idempotency key.
     const created = await db.interviewSession.findFirst({
       where: { creationIdempotencyKey: started.id },
     });
     expect(created).not.toBeNull();
+
+    const first = await completeGeneration(started.id, workerToken, config);
+    expect(first.invitationPath).toMatch(/^\/interview\//);
+    // The retry returns the original session, not a newly created one.
+    const resolved = await resolveInvitation(first.invitationPath.split("/").pop()!);
+    expect(resolved?.sessionId).toBe(created!.sessionId);
+    const sessions = await db.interviewSession.findMany({
+      where: { creationIdempotencyKey: started.id },
+    });
+    expect(sessions).toHaveLength(1);
+    expect((await getGeneration(userId, started.id)).status).toBe("completed");
+
     const second = await completeGeneration(started.id, workerToken, config);
     expect(second.invitationPath).toBe(first.invitationPath);
 

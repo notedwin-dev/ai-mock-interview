@@ -306,6 +306,9 @@ export function ProviderConfigurator({
     setSwitching(false);
     if (result.ok) {
       setMode(next);
+      // The resolved-for indicator is mode-dependent; re-read it from the
+      // server so the active selector reflects the new runtime immediately.
+      await refresh();
     } else {
       // Only a failed current attempt keeps its error.
       setActionError((current) => ({ ...current, "mode:switch": result.error }));
@@ -1157,7 +1160,10 @@ function CapabilitySection(props: CapabilitySectionProps) {
               Active configuration
               <select
                 aria-label={`Active configuration for ${section.title}`}
-                value={serving.find((row) => row.isEnabled)?.userProviderConfigurationId ?? ""}
+                value={
+                  serving.find((row) => row.resolvedFor.includes(section.capability))
+                    ?.userProviderConfigurationId ?? ""
+                }
                 onChange={(event) => {
                   const row = serving.find((r) => r.userProviderConfigurationId === event.target.value);
                   if (row) props.onSetActive(row, section.capability);
