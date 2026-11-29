@@ -47,7 +47,7 @@ describe("scopeModelsToCapability", () => {
       "gpt-live-transcribe",
       "whisper-1",
     ]);
-    expect(result.note).toContain("no model registered for asr");
+    expect(result.note).toContain("does not include a model registered for asr");
   });
 
   it("fails closed for a preset with no catalogue entry for the capability", () => {

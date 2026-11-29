@@ -50,6 +50,6 @@ export function scopeModelsToCapability(
   return {
     models: catalogueIds,
     source: "catalogue",
-    note: `The provider's model list returned no model registered for ${capability}. Choices below come from the approved capability catalogue; verify the exact ID in your provider console.`,
+    note: `This provider's model list does not include a model registered for ${capability}. Showing the approved capability catalogue instead; verify the exact ID in your provider console.`,
   };
 }

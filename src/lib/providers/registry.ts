@@ -191,11 +191,30 @@ export const PRESET_MODEL_SUGGESTIONS: Readonly<
       { modelId: "gemini-3.5-transcribe" },
       { modelId: "gemini-3.5-transcribe-live" },
     ],
+    // Capability-scoped Google LLM catalogue (FR-PROVIDER-009, ADR-029).
+    // Every ID below was confirmed against the provider's authenticated
+    // `/v1beta/models` list on 2026-11-29 and approved by the project owner.
+    // The live list answers with every model the key can see (ASR/TTS/image/
+    // embedding/realtime too), so only these exact IDs may appear in the LLM
+    // picker. Do not add an ID unless it is both present on the live wire and
+    // approved for this capability.
     llm: [
+      { modelId: "gemini-4-hydrogen" },
+      { modelId: "gemini-4-neon" },
+      { modelId: "gemini-4-argon" },
+      { modelId: "gemini-4-carbon" },
+      { modelId: "gemini-3.8-flash" },
+      { modelId: "gemini-3.7-flash" },
       { modelId: "gemini-3.6-flash" },
       { modelId: "gemini-3.5-flash" },
       { modelId: "gemini-3.5-flash-lite" },
+      { modelId: "gemini-3-flash-preview", note: "Preview" },
+      { modelId: "gemma-4-26b-a4b-it" },
+      { modelId: "gemma-4-31b-it" },
       { modelId: "gemini-3.1-flash-lite" },
+      { modelId: "gemini-2.5-flash-lite" },
+      { modelId: "gemini-2.5-flash" },
+      { modelId: "gemini-2.5-pro" },
       { modelId: "gemini-3.1-pro-preview", note: "Preview" },
     ],
     // Gemini TTS on the native Interactions API wire (v1beta only, verified
