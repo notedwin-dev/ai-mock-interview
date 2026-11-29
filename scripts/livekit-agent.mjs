@@ -189,6 +189,11 @@ export async function runGeneratorJob(ctx, meta) {
   // A draft whose final (ConversationItemAdded) has not arrived yet. There is
   // at most one in flight because say() awaits playout.
   let pendingSay = null;
+  // Completion is owned by code, not by the model. The planner may call the
+  // submit tool several times; only the first successful save may speak the
+  // closing line, signal done and shut the session down.
+  let completion = null;
+  let inFlight = null;
 
   const say = async (text) => {
     if (!text) return;
@@ -234,31 +239,49 @@ export async function runGeneratorJob(ctx, meta) {
     description: "Submit all six gathered values once all questions have been answered. Call exactly once.",
     parameters: TOOL_PARAMETERS,
     execute: async (answers) => {
-      // Only a successful completion response ends the job. A failed save
-      // leaves the session running so the candidate can retry in this call.
-      let completed = false;
-      try {
-        const response = await fetch(
-          `${API_BASE}/api/v1/interviews/generation/${encodeURIComponent(generationId)}/worker/complete`,
-          { method: "POST", headers, body: JSON.stringify(answers) },
-        );
-        const body = await response.json().catch(() => null);
-        if (!response.ok) throw new Error(body?.error?.message ?? "generation failed");
-        completed = true;
-        // say() waits for playout; only then tell the client the call is over.
-        await say(closingLine());
+      // Idempotent: a second tool call (the model sometimes repeats it) gets
+      // the cached result and never re-announces the closing line or shuts
+      // down twice. Concurrent calls share the same in-flight save.
+      if (completion?.ok) return completion;
+      if (inFlight) return inFlight;
+
+      inFlight = (async () => {
+        try {
+          const response = await fetch(
+            `${API_BASE}/api/v1/interviews/generation/${encodeURIComponent(generationId)}/worker/complete`,
+            { method: "POST", headers, body: JSON.stringify(answers) },
+          );
+          const body = await response.json().catch(() => null);
+          if (!response.ok) throw new Error(body?.error?.message ?? "generation failed");
+        } catch (error) {
+          console.error("generation failed", error instanceof Error ? error.message : "unknown");
+          // A failed save keeps the session alive so the candidate can retry.
+          await say("I could not save your interview. Please try again.").catch(() => undefined);
+          completion = { ok: false };
+          return completion;
+        }
+
+        completion = { ok: true };
+        try {
+          // say() awaits playout, so the line is heard before we signal done.
+          await say(closingLine());
+        } catch (error) {
+          // A TTS/network failure after a successful save must not strand the
+          // call in silence — the interview already exists.
+          console.error("closing line failed", error instanceof Error ? error.message : "unknown");
+        }
         publish.done();
-      } catch (error) {
-        console.error("generation failed", error instanceof Error ? error.message : "unknown");
-        // A failed save keeps the session alive for a retry (PR #13 semantics):
-        // do not signal completion here or the room would disconnect before
-        // the candidate can retry. Only the success path publishes done.
-        if (!completed) await say("I could not save your interview. Please try again.");
+        // No extra wait: a delay here gives the model room to generate another
+        // line ("I am double checking...") after the tool result.
+        ctx.shutdown("generation finished");
+        return completion;
+      })();
+
+      try {
+        return await inFlight;
+      } finally {
+        inFlight = null;
       }
-      if (!completed) return { ok: false };
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-      ctx.shutdown("generation finished");
-      return { ok: true };
     },
   });
 

@@ -56,4 +56,14 @@ describe("voice generation contract", () => {
   it("closes with the approved line", () => {
     expect(closingLine()).toBe("Your interview has been generated. Thank you for the call.");
   });
+
+  it("lets code own the closing line and permits explaining failures", () => {
+    const instructions = buildInstructions("Adrian");
+    expect(instructions).toContain("call the submit_interview_config tool exactly once");
+    expect(instructions).toContain("after any tool result, stay silent");
+    expect(instructions).toContain("Never refuse to discuss an error");
+    // The model must NOT also speak the closing line — the tool does that,
+    // otherwise the candidate hears it twice and the call can stall.
+    expect(instructions).not.toContain(closingLine());
+  });
 });

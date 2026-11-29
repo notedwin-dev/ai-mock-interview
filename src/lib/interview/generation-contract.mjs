@@ -80,8 +80,9 @@ export function buildInstructions(userName) {
     "For the type, accept technical, behavioral or mixed. For the amount, accept a number.",
     "For strictness, accept exactly one of Supportive, Balanced or Rigorous.",
     "Briefly acknowledge each answer, then ask the next question on the list.",
-    "When all six answers are known, call the submit_interview_config tool with the values you collected. Do not ask anything else.",
-    `After the tool succeeds, say exactly: ${closingLine()}`,
+    "When all six answers are known, call the submit_interview_config tool exactly once with the values you collected. Never call it again, and do not ask anything else.",
+    "The system owns the outcome message: after any tool result, stay silent. Do not repeat the closing line, do not invent a new one, and do not narrate what you are doing. The call ends automatically on success.",
+    "If the candidate asks why generation failed, explain plainly that the interview could not be saved and ask them to confirm the details again. Never refuse to discuss an error or say it is outside your task.",
     "Keep every response short and natural for voice. Never repeat the candidate's answer back to them.",
   ].join(" ");
 }
