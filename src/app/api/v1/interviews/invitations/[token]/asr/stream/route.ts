@@ -45,13 +45,12 @@ const CLIENT_CLOSE_GRACE_MS = 5000;
 const MAX_AUDIO_BASE64_CHARS = 128 * 1024;
 let arrivalCounter = 0;
 /**
- * Reserve each POST's place synchronously, before any token lookup or body
- * read: the streamId that could key a per-stream chain is only known after the
- * (asynchronous) body parse, so the arrival order must be fixed first. The
- * client sends each stream's windows serially, so one process-wide chain does
- * not add cross-stream latency in practice.
+ * Ranks are assigned synchronously at request entry (no lock), so arrival
+ * order is fixed before any token lookup or body read. Ordering itself is
+ * keyed by stream id, so a slow lookup / body read on one bridge can never
+ * hold up an unrelated stream; DELETE additionally waits for every earlier
+ * rank on its stream, including one still parsing.
  */
-const POST_ARRIVAL_KEY = "asr-post-arrival";
 const arrivalOrder = createStreamOrder();
 
 const audioPostSchema = z.object({
@@ -266,30 +265,29 @@ export async function POST(
   request: Request,
   ctx: RouteContext<"/api/v1/interviews/invitations/[token]/asr/stream">,
 ): Promise<Response> {
-  // Two-phase ordering: admission is globally serialized (the streamId is
-  // only known after the body read), then delivery uses a per-stream slot so
-  // a slow drain cannot block an unrelated bridge.
-  const admission = arrivalOrder.reserve(POST_ARRIVAL_KEY);
-  let admissionReleased = false;
+  // Fix the arrival rank synchronously, before the token lookup and body
+  // read. No process-wide slot is held across those awaits, so a stalled
+  // request cannot delay an unrelated stream.
+  const sequence = ++arrivalCounter;
+  arrivalOrder.open(sequence);
   let streamSlot: ReturnType<typeof arrivalOrder.reserve> | null = null;
   try {
-    // Wait for earlier windows to be admitted before reading this one, so a
-    // slow lookup or body read cannot reorder PCM windows.
-    await admission.previous;
+    // Parse concurrently; the stream id (the ordering key) is in the body.
+    const parsed = audioPostSchema.safeParse(await request.json().catch(() => null));
+    if (!parsed.success) {
+      arrivalOrder.abandon(sequence);
+      return jsonError(400, "invalid_input", "Invalid stream or audio payload.");
+    }
+
+    // Reserve this stream's slot before the (possibly slow) lookup so the
+    // rank, not the lookup latency, decides PCM order. The slot waits only
+    // for earlier ranks on the SAME stream.
+    streamSlot = arrivalOrder.reserve(parsed.data.streamId, sequence);
+    await streamSlot.previous;
+
     const { token } = await ctx.params;
     const interview = await resolveToken(token);
     if (!interview) return jsonError(404, "invitation_not_found", "This interview link is not available.");
-    const parsed = audioPostSchema.safeParse(await request.json().catch(() => null));
-    if (!parsed.success) return jsonError(400, "invalid_input", "Invalid stream or audio payload.");
-
-    // Reserve the stream's delivery slot while still holding the admission
-    // slot, then release admission so other streams can proceed.
-    streamSlot = arrivalOrder.reserve(parsed.data.streamId);
-    await admission.release();
-    admissionReleased = true;
-    await streamSlot.previous;
-
-    const sequence = ++arrivalCounter;
     const entry = streams.get(parsed.data.streamId);
     if (!entry || entry.sessionId !== interview.sessionId) {
       return jsonError(404, "invitation_not_found", "This interview link is not available.");
@@ -308,9 +306,10 @@ export async function POST(
   } catch {
     return jsonError(500, "internal_error", "Something went wrong. Try again.");
   } finally {
-    // Rejected or failed requests still advance both chains in order.
-    if (!admissionReleased) await admission.release();
+    // Rejected or failed requests still advance their stream's chain in rank
+    // order, so a rejected window cannot let a later one overtake it.
     if (streamSlot) await streamSlot.release();
+    else arrivalOrder.abandon(sequence);
   }
 }
 
@@ -318,17 +317,28 @@ export async function DELETE(
   request: Request,
   ctx: RouteContext<"/api/v1/interviews/invitations/[token]/asr/stream">,
 ): Promise<Response> {
+  // Take a rank after every POST that has entered so far. The slot waits for
+  // those earlier ranks on this stream — including a POST still parsing its
+  // body (includeUnknown) — so its PCM is drained before the end frame rather
+  // than being rejected as stream_finalizing and lost.
+  const rank = ++arrivalCounter;
+  arrivalOrder.open(rank);
+  let slot: ReturnType<typeof arrivalOrder.reserve> | null = null;
   try {
     const { token } = await ctx.params;
     const interview = await resolveToken(token);
     if (!interview) return jsonError(404, "invitation_not_found", "This interview link is not available.");
     const url = new URL(request.url);
-    const entry = streams.get(url.searchParams.get("streamId") ?? "");
+    const streamId = url.searchParams.get("streamId") ?? "";
+    const entry = streams.get(streamId);
     if (!entry || entry.sessionId !== interview.sessionId) {
       return jsonError(404, "invitation_not_found", "This interview link is not available.");
     }
-    // Mark finalizing first so a concurrent POST cannot admit new PCM after
-    // the end frame, then flush every window already admitted. The provider
+    slot = arrivalOrder.reserve(streamId, rank, true);
+    await slot.previous;
+
+    // Mark finalizing only after earlier POSTs on this stream have drained, so
+    // a concurrent POST cannot admit new PCM after the end frame. The provider
     // flushes its final transcript while the SSE stays open; only the timer
     // closes the bridge, bounding a provider that never reports completion.
     entry.endRequested = true;
@@ -339,5 +349,8 @@ export async function DELETE(
     return Response.json({ ok: true });
   } catch {
     return jsonError(500, "internal_error", "Something went wrong. Try again.");
+  } finally {
+    if (slot) await slot.release();
+    else arrivalOrder.abandon(rank);
   }
 }

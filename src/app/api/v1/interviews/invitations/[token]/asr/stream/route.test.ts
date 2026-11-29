@@ -144,6 +144,40 @@ describe("ASR live-stream route", () => {
     expect(order).toEqual([A, B]);
   });
 
+  it("does not let a stalled stream block an unrelated stream", async () => {
+    const { streamId: aId, session: aSession } = await startBridge();
+    const { streamId: bId, session: bSession } = await startBridge();
+    const order: string[] = [];
+    aSession.sendAudio.mockImplementation((audio: string) => {
+      order.push(`A:${audio}`);
+    });
+    bSession.sendAudio.mockImplementation((audio: string) => {
+      order.push(`B:${audio}`);
+    });
+
+    // Hold stream A at its body read while stream B is dispatched. A must not
+    // hold a process-wide slot: B's audio is delivered before A resumes.
+    let releaseA!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseA = resolve;
+    });
+    const stalledA = postRequest(aId, A);
+    vi.spyOn(stalledA, "json").mockImplementation((async () => {
+      await gate;
+      return { streamId: aId, audioBase64: A };
+    }) as never);
+
+    const slow = POST(stalledA, ctx);
+    const fast = POST(postRequest(bId, B), ctx);
+
+    expect((await fast).status).toBe(200);
+    expect(order).toEqual(["B:AwQ="]);
+
+    releaseA();
+    expect((await slow).status).toBe(200);
+    expect(order).toEqual(["B:AwQ=", "A:AQI="]);
+  });
+
   it("guards a failed lookup and still admits the next window", async () => {
     const { streamId, session } = await startBridge();
     mocks.context.mockRejectedValueOnce(new Error("lookup failed"));
@@ -170,6 +204,41 @@ describe("ASR live-stream route", () => {
     expect(late.status).toBe(409);
     expect(await late.json()).toMatchObject({ error: { code: "stream_finalizing" } });
     expect(session.events).toEqual(["audio:AQI=", "end"]);
+  });
+
+  it("finalizes only after an overlapping POST has drained its audio", async () => {
+    const { streamId, session } = await startBridge();
+
+    // Gate the POST's body read so DELETE is dispatched while the POST is
+    // still pending. The POST entered first, so DELETE must be ordered after
+    // it rather than sending the end frame while its audio is in flight.
+    let releaseBody!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseBody = resolve;
+    });
+    const pending = postRequest(streamId, A);
+    vi.spyOn(pending, "json").mockImplementation((async () => {
+      await gate;
+      return { streamId, audioBase64: A };
+    }) as never);
+    const post = POST(pending, ctx);
+    const del = DELETE(deleteRequest(streamId), ctx);
+
+    // Let the handlers reach their ordering waits; the end frame must not be
+    // sent while the earlier POST is still pending.
+    await delay(undefined, 0);
+    expect(session.events).not.toContain("end");
+
+    releaseBody();
+    const [postResponse, deleteResponse] = await Promise.all([post, del]);
+    expect(postResponse.status).toBe(200);
+    expect(deleteResponse.status).toBe(200);
+    expect(session.events).toEqual(["audio:AQI=", "end"]);
+
+    // A window arriving after finalization is still rejected.
+    const late = await POST(postRequest(streamId, B), ctx);
+    expect(late.status).toBe(409);
+    expect(await late.json()).toMatchObject({ error: { code: "stream_finalizing" } });
   });
 
   it("keeps the bridge open for the final transcript after turnComplete", async () => {

@@ -37,6 +37,22 @@ type TurnBody = {
 /** A live answer whose delivery failed, kept with its own idempotency key. */
 type LiveRetry = { text: string; key: string; generation: number };
 
+/** A settled turn: a null generation means room-lifetime state, which survives
+ *  a mic restart; a number scopes the result to one recording generation. */
+export type TurnResult<T> = { generation: number | null; body: T | null };
+
+/** A capture rejected before its POST: only its own mic session may apply it. */
+export function capturedTurnResult<T>(generation: number, body: T | null): TurnResult<T> {
+  return { generation, body };
+}
+
+/** A response that was already submitted (or an explicit retry). Its generation
+ *  is cleared so a mic restart cannot discard a successful reply — including
+ *  an endCall — after the server has accepted it. */
+export function submittedTurnResult<T>(body: T | null): TurnResult<T> {
+  return { generation: null, body };
+}
+
 /** Bounds a teardown wait so mic-off cannot hang on a stalled request. */
 function withDeadline<T>(work: Promise<T> | undefined, ms: number): Promise<T | undefined> {
   if (!work) return Promise.resolve(undefined);
@@ -143,9 +159,10 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   // Results are applied in capture order, never in response order. The queue's
   // consumer starts at the first issued sequence (1), not at 0.
   const applyTurnResultRef = useRef<(body: TurnBody) => boolean>(() => true);
-  const turnOrderRef = useRef(createTurnOrderQueue<{ generation: number | null; body: TurnBody | null }>((next) => {
+  const turnOrderRef = useRef(createTurnOrderQueue<TurnResult<TurnBody>>((next) => {
     if (!next?.body || endedRef.current) return;
-    // A null generation marks a typed turn, which must survive mic changes.
+    // A null generation marks room-lifetime state (typed, retried or already
+    // submitted), which must survive mic changes; pre-POST captures do not.
     if (next.generation !== null && next.generation !== recordingGenerationRef.current) return;
     applyTurnResultRef.current(next.body);
     // A typed request keeps the form locked until its own response arrives.
@@ -303,13 +320,13 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   // apply logic rather than the closure it was first created with.
   applyTurnResultRef.current = applyTurnResult;
 
-  /** Applies voice results in capture order. A slow later reply cannot
-   *  overwrite the transcript of an earlier one, and results from a cancelled
-   *  mic session are discarded instead of blocking the queue. */
-  function applyOrderedTurn(sequence: number, generation: number | null, body: TurnBody | null) {
-    // Cancelled/failed slots settle as no-ops but still advance the queue; the
-    // queue's consumer skips stale generations and stops at room close.
-    turnOrderRef.current.settle(sequence, { generation, body });
+  /** Applies turn results in capture order. A slow later reply cannot
+   *  overwrite the transcript of an earlier one. Generation-scoped captures
+   *  rejected before their POST are skipped; already-submitted results carry a
+   *  null generation and survive a mic restart until the room closes. */
+  function applyOrderedTurn(sequence: number, result: TurnResult<TurnBody>) {
+    // Cancelled/failed slots settle as no-ops but still advance the queue.
+    turnOrderRef.current.settle(sequence, result);
   }
 
   /** Adds a live-answer delivery failure to the retryable state. */
@@ -344,7 +361,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
         // The draft and its key are preserved so the candidate can retry the
         // exact same answer (the server deduplicates it).
         setError(body.error?.message ?? "The interviewer could not respond.");
-        applyOrderedTurn(sequence, null, null);
+        applyOrderedTurn(sequence, submittedTurnResult<TurnBody>(null));
         setState("listening");
         return;
       }
@@ -352,11 +369,11 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
       // The typed operation succeeded: its retry key is no longer needed.
       pendingKeyRef.current = null;
       setDraft("");
-      applyOrderedTurn(sequence, null, body);
+      applyOrderedTurn(sequence, submittedTurnResult<TurnBody>(body));
       setState("listening");
     } catch {
       setError("The request could not reach the server.");
-      applyOrderedTurn(sequence, null, null);
+      applyOrderedTurn(sequence, submittedTurnResult<TurnBody>(null));
       setState("listening");
     } finally {
       gate.release();
@@ -380,8 +397,11 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     // Reserve a POST slot now (capture order) even though ASR runs concurrently.
     const gate = capturePostGate();
     const isCurrent = () => generation === recordingGenerationRef.current && !endedRef.current;
-    // A cancelled window still settles its ordered slot as a no-op.
-    const settle = () => applyOrderedTurn(sequence, generation, null);
+    // A cancelled window still settles its ordered slot as a no-op. Before its
+    // POST the slot is generation-scoped; after the POST only room close may
+    // discard it, so it settles as room-lifetime state.
+    const settleCaptured = () => applyOrderedTurn(sequence, capturedTurnResult<TurnBody>(generation, null));
+    const settleSubmitted = () => applyOrderedTurn(sequence, submittedTurnResult<TurnBody>(null));
     // Kept outside try so a transport failure can retain the recognized answer
     // and the exact key it was submitted with.
     let contentText: string | null = null;
@@ -403,24 +423,24 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
           }),
         },
       );
-      if (!isCurrent()) { settle(); return; }
+      if (!isCurrent()) { settleCaptured(); return; }
       const asrBody = (await asr.json().catch(() => null)) as { text?: string; error?: { message: string } } | null;
-      if (!isCurrent()) { settle(); return; }
+      if (!isCurrent()) { settleCaptured(); return; }
       // A provider failure is not silence: surface it instead of dropping it.
       if (!asr.ok) {
         setVoiceNotice(asrBody?.error?.message ?? "Transcription failed. Check your connection and try again.");
-        applyOrderedTurn(sequence, generation, null);
+        settleCaptured();
         return;
       }
       if (!asrBody?.text?.trim()) {
-        applyOrderedTurn(sequence, generation, null); // silence is normal between turns
+        settleCaptured(); // silence is normal between turns
         return;
       }
       contentText = asrBody.text.trim();
       // Earlier captures must reach the server first so each answer is stored
       // and evaluated under the question it actually answers.
       await gate.wait();
-      if (!isCurrent()) { settle(); return; }
+      if (!isCurrent()) { settleCaptured(); return; }
       idempotencyKey = newVoiceKey();
       const response = await fetch(
         `/api/v1/interviews/invitations/${encodeURIComponent(token)}/turns`,
@@ -432,9 +452,9 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
       );
       // This answer was already submitted: a mic restart must not discard its
       // response. Only the room closing may do that.
-      if (endedRef.current) { settle(); return; }
+      if (endedRef.current) { settleSubmitted(); return; }
       const body = (await response.json().catch(() => null)) as TurnBody | null;
-      if (endedRef.current) { settle(); return; }
+      if (endedRef.current) { settleSubmitted(); return; }
       if (!response.ok || !body) {
         keepLiveAnswerForRetry(
           contentText,
@@ -442,12 +462,12 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
           generation,
           body?.error?.message ?? "The interview could not process that answer.",
         );
-        applyOrderedTurn(sequence, generation, null);
+        settleSubmitted();
         return;
       }
-      applyOrderedTurn(sequence, generation, body);
+      applyOrderedTurn(sequence, submittedTurnResult<TurnBody>(body));
     } catch {
-      if (endedRef.current) { settle(); return; }
+      if (endedRef.current) { settleSubmitted(); return; }
       if (contentText && idempotencyKey) {
         // HTTP/transport failure after recognition: retain the answer and its
         // original key so an explicit retry replays a possibly-saved turn.
@@ -457,10 +477,11 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
           generation,
           "The answer could not be sent. Check your connection and retry.",
         );
+        settleSubmitted();
       } else {
         setVoiceNotice("Transcription failed. Check your connection and try turning the microphone on again.");
+        settleCaptured();
       }
-      applyOrderedTurn(sequence, generation, null);
     } finally {
       gate.release();
     }
@@ -478,16 +499,18 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     // A retry replays the exact key of the answer it is retrying.
     const idempotencyKey = retryKey ?? newVoiceKey();
     // A retry is a new submission: it takes a new capture-order slot. Its
-    // result, like a typed turn's, must not be dropped by a mic restart that
-    // happened after the answer was submitted.
-    const applyGeneration = isRetry ? null : generation;
+    // result, like a typed turn's, is room-lifetime state and must not be
+    // dropped by a mic restart that happened after the answer was submitted.
+    const settleSubmitted = () => applyOrderedTurn(sequence, submittedTurnResult<TurnBody>(null));
+    const settleCaptured = () => applyOrderedTurn(sequence, capturedTurnResult<TurnBody>(generation, null));
     const sequence = turnOrderRef.current.issue();
     const gate = capturePostGate();
-    const settle = () => applyOrderedTurn(sequence, applyGeneration, null);
     try {
       await gate.wait();
-      if (endedRef.current || (!isRetry && generation !== recordingGenerationRef.current)) {
-        settle();
+      if (endedRef.current) { settleSubmitted(); return; }
+      // Only a new transcript can be stale; an explicit retry is user-initiated.
+      if (!isRetry && generation !== recordingGenerationRef.current) {
+        settleCaptured();
         return;
       }
       const response = await fetch(
@@ -500,9 +523,9 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
       );
       // This answer was already submitted: a mic restart during the fetch must
       // not throw away its response. Only a closed room may discard it.
-      if (endedRef.current) { settle(); return; }
+      if (endedRef.current) { settleSubmitted(); return; }
       const body = (await response.json().catch(() => null)) as TurnBody | null;
-      if (endedRef.current) { settle(); return; }
+      if (endedRef.current) { settleSubmitted(); return; }
       if (!response.ok || !body) {
         // Keep the recognised answer and its key: the server may have rolled
         // the candidate back, so replaying the same key is safe.
@@ -512,20 +535,20 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
           generation,
           body?.error?.message ?? "The interviewer could not accept that answer.",
         );
-        applyOrderedTurn(sequence, generation, null);
+        settleSubmitted();
         return;
       }
       setLiveRetries((current) => current.filter((item) => item.key !== idempotencyKey));
-      applyOrderedTurn(sequence, applyGeneration, body);
+      applyOrderedTurn(sequence, submittedTurnResult<TurnBody>(body));
     } catch {
-      if (endedRef.current) { settle(); return; }
+      if (endedRef.current) { settleSubmitted(); return; }
       keepLiveAnswerForRetry(
         contentText,
         idempotencyKey,
         generation,
         "The answer could not be sent. Check your connection and retry.",
       );
-      applyOrderedTurn(sequence, generation, null);
+      settleSubmitted();
     } finally {
       gate.release();
     }
@@ -636,7 +659,10 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     // pending is ignored instead of acquiring a second stream (and leaking it).
     if (acquisitionPendingRef.current || recorderRef.current?.state === "recording" || ended) return;
     setVoiceNotice(null);
-    setLiveRetries([]);
+    // Unresolved retries belong to the candidate, not the mic session: a mic
+    // restart must not erase their text or idempotency keys. They are removed
+    // only when the candidate retries them or a submission with their key
+    // succeeds.
     batchLoopRef.current = null;
     acquisitionPendingRef.current = true;
     // Explicit mic-on intent; a Mute click during acquisition overwrites it.
