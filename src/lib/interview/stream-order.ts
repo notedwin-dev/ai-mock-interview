@@ -1,14 +1,19 @@
 /**
  * Ranked, per-key arrival ordering for asynchronous requests (the streaming
  * ASR bridge). A request is assigned a global rank synchronously at entry,
- * before any token lookup or body read. The key (a stream id) is only known
- * after parsing, so a rank is first `open`ed with an unknown key and then
- * `reserve`d on its key. A slot may proceed once every earlier rank on that
- * same key has been released, so unrelated streams never block each other.
+ * before any token lookup or body read. When the stream id is available from
+ * transport metadata (the `?streamId=` relay URL), the rank is keyed at
+ * `open` time, so even a stalled body read cannot let a later request on the
+ * same stream overtake it. Ranks whose key is only known after parsing start
+ * unknown and are keyed by `reserve`. A slot may proceed once every earlier
+ * rank on that same key has been released, so unrelated streams never block
+ * each other.
  *
  * `includeUnknown` additionally treats an earlier rank whose key is still
- * unknown as a blocker. That is used by DELETE so a POST that entered before
- * it but is still parsing cannot lose its audio when the end frame is sent.
+ * unknown as a blocker. That is used by DELETE so a legacy POST that entered
+ * before it but is still parsing cannot lose its audio when the end frame is
+ * sent. New clients key their POSTs at entry, so an unknown rank no longer
+ * holds up finalization of an unrelated stream.
  */
 interface RankEntry {
   key: string | null;
@@ -32,9 +37,16 @@ export function createStreamOrder() {
   };
 
   return {
-    /** Record a rank synchronously, before any await, with an unknown key. */
-    open(rank: number) {
-      if (!ranks.has(rank)) ranks.set(rank, { key: null, released: false });
+    /**
+     * Record a rank synchronously, before any await. Pass `key` when it is
+     * already known from transport metadata so same-stream ordering does not
+     * depend on when (or whether) a body read completes.
+     */
+    open(rank: number, key: string | null = null) {
+      const existing = ranks.get(rank);
+      if (!existing) ranks.set(rank, { key, released: false });
+      else if (key !== null && existing.key === null) existing.key = key;
+      if (key !== null) notify();
     },
     /** Settle a rank that never reached a key (e.g. an invalid body). */
     abandon(rank: number) {

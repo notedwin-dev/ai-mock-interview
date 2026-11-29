@@ -35,7 +35,24 @@ type TurnBody = {
 };
 
 /** A live answer whose delivery failed, kept with its own idempotency key. */
-type LiveRetry = { text: string; key: string; generation: number };
+type LiveRetry = {
+  text: string;
+  key: string;
+  generation: number;
+  /** Assessment unit open when the answer was submitted. A retry must not
+   *  attach the answer to a different unit if the original one has closed. */
+  unitId: string | null;
+  lastSequence: number;
+};
+
+/** The latest assessment unit present in a transcript, or null before the first
+ *  unit opens. Used to keep a retried answer in the unit it actually answered. */
+function latestUnitId(messages: TranscriptEntry[]): string | null {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i].assessmentUnitId) return messages[i].assessmentUnitId;
+  }
+  return null;
+}
 
 /** A settled turn: a null generation means room-lifetime state, which survives
  *  a mic restart; a number scopes the result to one recording generation. */
@@ -97,6 +114,9 @@ export function createTurnOrderQueue<T>(apply: (value: T | null) => void) {
 
 export function InterviewRoom({ token, interview }: { token: string; interview: InvitationView }) {
   const [messages, setMessages] = useState<TranscriptEntry[]>([]);
+  // Authoritative transcript for async retry bookkeeping; the render closure
+  // used by an in-flight request may be older than the last applied turn.
+  const messagesRef = useRef<TranscriptEntry[]>(messages);
   const [draft, setDraft] = useState("");
   const [state, setState] = useState<"listening" | "thinking" | "speaking">("listening");
   const [overlayOpen, setOverlayOpen] = useState(false);
@@ -119,6 +139,10 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   // A ref keeps the room-lifetime guard reliable inside in-flight async work,
   // whose closure would otherwise keep the pre-end value of `ended`.
   const endedRef = useRef(ended);
+  // Independent of `endedRef`: a mic restart or end click closes the room while
+  // the component stays mounted, but an unmounted room must never apply a late
+  // reply and start audio playback after the candidate has navigated away.
+  const roomMountedRef = useRef(false);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
 
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -160,7 +184,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   // consumer starts at the first issued sequence (1), not at 0.
   const applyTurnResultRef = useRef<(body: TurnBody) => boolean>(() => true);
   const turnOrderRef = useRef(createTurnOrderQueue<TurnResult<TurnBody>>((next) => {
-    if (!next?.body || endedRef.current) return;
+    if (!next?.body || endedRef.current || !roomMountedRef.current) return;
     // A null generation marks room-lifetime state (typed, retried or already
     // submitted), which must survive mic changes; pre-POST captures do not.
     if (next.generation !== null && next.generation !== recordingGenerationRef.current) return;
@@ -232,7 +256,13 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     releaseRecording(true);
   }, [ended, releaseRecording]);
 
-  useEffect(() => () => releaseRecording(true), [releaseRecording]);
+  useEffect(() => {
+    roomMountedRef.current = true;
+    return () => {
+      roomMountedRef.current = false;
+      releaseRecording(true);
+    };
+  }, [releaseRecording]);
 
   useEffect(() => {
     let active = true;
@@ -242,6 +272,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
         const response = await fetch(`/api/v1/interviews/invitations/${encodeURIComponent(token)}/turns`, { cache: "no-store" });
         if (response.ok && active && appliedTurnsRef.current === loadGeneration) {
           const data = (await response.json()) as { messages: TranscriptEntry[] };
+          messagesRef.current = data.messages;
           setMessages(data.messages);
         }
       } catch {
@@ -279,7 +310,12 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   function capturePostGate() {
     const prior = turnPostChainRef.current;
     let release!: () => void;
-    turnPostChainRef.current = new Promise<void>((resolve) => { release = resolve; });
+    const current = new Promise<void>((resolve) => { release = resolve; });
+    // The next gate waits for BOTH its predecessor's whole chain and its own
+    // release. A silent/cancelled window releases its own gate without a POST;
+    // linking the predecessor too stops a later answer from overtaking an
+    // earlier window that is still transcribing.
+    turnPostChainRef.current = Promise.all([prior, current]).then(() => {});
     return { wait: () => prior, release };
   }
 
@@ -287,6 +323,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
    *  State transitions belong to the caller that owns the request. */
   function applyTurnResult(body: TurnBody): boolean {
     appliedTurnsRef.current += 1;
+    messagesRef.current = body.messages ?? [];
     setMessages(body.messages ?? []);
     draftRevisionRef.current += 1;
     // A reply is applied once; the caller clears the key that owns it so a
@@ -332,9 +369,16 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   /** Adds a live-answer delivery failure to the retryable state. */
   function keepLiveAnswerForRetry(contentText: string, key: string, generation: number, message: string) {
     setVoiceNotice(message);
+    const history = messagesRef.current;
     setLiveRetries((current) => current.some((item) => item.key === key)
       ? current
-      : [...current, { text: contentText, key, generation }]);
+      : [...current, {
+          text: contentText,
+          key,
+          generation,
+          unitId: latestUnitId(history),
+          lastSequence: history[history.length - 1]?.sequenceNumber ?? 0,
+        }]);
   }
 
   async function send(event: FormEvent) {
@@ -351,6 +395,13 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     const gate = capturePostGate();
     try {
       await gate.wait();
+      if (endedRef.current || !roomMountedRef.current) {
+        // A preceding voice turn may have ended the room (or the component may
+        // have unmounted) while this answer waited for its POST slot. Settle the
+        // slot without sending; finally still releases the gate for successors.
+        applyOrderedTurn(sequence, submittedTurnResult<TurnBody>(null));
+        return;
+      }
       const response = await fetch(`/api/v1/interviews/invitations/${encodeURIComponent(token)}/turns`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -745,11 +796,18 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
           pcmChain = pcmChain.then(() => {
             // Queued windows must still drain after a mute click so the final
             // audio reaches the provider before DELETE finalizes the stream.
-            return fetch(`/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/stream`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ streamId: activeId, audioBase64: base64 }),
-            }).catch(() => undefined);
+            // The stream id travels in the URL so the server can key this
+            // window's arrival rank before reading the PCM body.
+            const streamId = activeId;
+            if (!streamId) return; // no bridge to receive this window
+            return fetch(
+              `/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/stream?streamId=${encodeURIComponent(streamId)}`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ streamId, audioBase64: base64 }),
+              },
+            ).catch(() => undefined);
           }).catch(() => undefined);
         });
         (stream as MediaStream & { __stopRelay?: () => Promise<void> }).__stopRelay = async () => {
@@ -1067,7 +1125,19 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
           type="button"
           className="btn-ghost self-center"
           onClick={() => {
+            // The retry must stay in the assessment unit its answer belonged
+            // to. A later unit in the transcript means the original unit was
+            // closed, so a POST would append this answer to a newer question.
+            const movedOn = messages.some(
+              (message) => message.sequenceNumber > retry.lastSequence
+                && Boolean(message.assessmentUnitId)
+                && message.assessmentUnitId !== retry.unitId,
+            );
             setLiveRetries((current) => current.filter((item) => item.key !== retry.key));
+            if (movedOn) {
+              setVoiceNotice("That answer can no longer be retried because the interview has moved to a new question.");
+              return;
+            }
             void submitLiveTranscript(retry.text, retry.generation, retry.key);
           }}
         >

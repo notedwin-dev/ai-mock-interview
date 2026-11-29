@@ -931,6 +931,10 @@ export async function setActiveCapability(
     );
   }
   const cap = parsed.data.capability;
+  // Coverage must follow the same active-mode eligibility as the outbound
+  // resolver; pickServingRow() needs it to decide whether a staying row is a
+  // real replacement for one of the candidate's other capabilities.
+  const activeMode = await getActiveRuntimeMode(parsedUser);
 
   const updated = await db.$transaction(async (tx) => {
     // Serialize activations for this user: overlapping calls (double submit,
@@ -982,14 +986,12 @@ export async function setActiveCapability(
     const servedBy = (candidate: { capabilitiesJson: unknown }): CapabilitiesJson =>
       capabilitiesJsonSchema.parse(candidate.capabilitiesJson);
     // Count coverage only when the outbound resolver would actually select the
-    // kept row for that capability: realtime is valid-only, while the other
-    // capabilities fall back to any enabled serving row. An invalid realtime
-    // row must not justify disabling the shared row that is the working route.
-    const covers = (
-      kept: { capabilitiesJson: unknown; credentialStatus: string },
-      other: Capability,
-    ): boolean =>
-      other in servedBy(kept) && (other !== "realtime" || kept.credentialStatus === "valid");
+    // kept row for that capability. Reuse pickServingRow() with the active mode
+    // so an LLM-only row is not treated as a replacement in realtime mode (the
+    // resolver only returns LLM rows that also serve realtime there). A staying
+    // row therefore counts only when the resolver could route `other` to it.
+    const covers = (kept: SelectionCandidate, other: Capability): boolean =>
+      pickServingRow([kept], other, activeMode) !== null;
     // The chosen row plus rows that do not serve this capability are never
     // disabled; only these can keep another capability available.
     const staying = [

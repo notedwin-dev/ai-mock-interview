@@ -45,33 +45,36 @@ const CLIENT_CLOSE_GRACE_MS = 5000;
 const MAX_AUDIO_BASE64_CHARS = 128 * 1024;
 let arrivalCounter = 0;
 /**
- * Ranks are assigned synchronously at request entry (no lock), so arrival
- * order is fixed before any token lookup or body read. Ordering itself is
- * keyed by stream id, so a slow lookup / body read on one bridge can never
- * hold up an unrelated stream; DELETE additionally waits for every earlier
- * rank on its stream, including one still parsing.
+ * Ranks are assigned synchronously at request entry (no lock), and the stream
+ * id is taken from the relay URL so the ordering key is known before any body
+ * read. A slow lookup / body read on one bridge therefore can never hold up
+ * an unrelated stream, while same-stream windows remain strictly ordered.
+ * DELETE additionally waits for earlier ranks on its stream, including any
+ * legacy rank that is still parsing.
  */
 const arrivalOrder = createStreamOrder();
 
-const audioPostSchema = z.object({
-  streamId: z.uuid(),
-  audioBase64: z
-    .string()
-    .min(4)
-    .max(MAX_AUDIO_BASE64_CHARS)
-    .refine(
-      (value) => value.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(value),
-      "Audio is not valid base64.",
-    )
-    .refine((value) => {
-      try {
-        // 16 kHz 16-bit mono PCM: decoded length must be an even byte count.
-        return atob(value).length % 2 === 0;
-      } catch {
-        return false;
-      }
-    }, "Audio does not contain complete PCM samples."),
-});
+const audioBase64Schema = z
+  .string()
+  .min(4)
+  .max(MAX_AUDIO_BASE64_CHARS)
+  .refine(
+    (value) => value.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(value),
+    "Audio is not valid base64.",
+  )
+  .refine((value) => {
+    try {
+      // 16 kHz 16-bit mono PCM: decoded length must be an even byte count.
+      return atob(value).length % 2 === 0;
+    } catch {
+      return false;
+    }
+  }, "Audio does not contain complete PCM samples.");
+
+// The relay URL supplies the ordering key before the body is read. Legacy
+// clients that omit it still send the id in the body; a body id is optional
+// only when the URL already provided one, and must then match it.
+const audioPostSchema = z.object({ streamId: z.uuid().optional(), audioBase64: audioBase64Schema });
 
 function clearCloseTimer(entry: StreamSession) {
   if (entry.closeTimer) {
@@ -266,29 +269,45 @@ export async function POST(
   ctx: RouteContext<"/api/v1/interviews/invitations/[token]/asr/stream">,
 ): Promise<Response> {
   // Fix the arrival rank synchronously, before the token lookup and body
-  // read. No process-wide slot is held across those awaits, so a stalled
-  // request cannot delay an unrelated stream.
+  // read. The relay URL carries the stream id, so the ordering key is known
+  // before the body read: a stalled body cannot let a later window on the
+  // same stream overtake this one, while unrelated streams stay independent.
   const sequence = ++arrivalCounter;
-  arrivalOrder.open(sequence);
+  const urlStreamId = new URL(request.url).searchParams.get("streamId");
+  const streamKey = urlStreamId && z.uuid().safeParse(urlStreamId).success ? urlStreamId : null;
+  arrivalOrder.open(sequence, streamKey);
   let streamSlot: ReturnType<typeof arrivalOrder.reserve> | null = null;
+  let streamId = streamKey ?? "";
   try {
-    // Parse concurrently; the stream id (the ordering key) is in the body.
+    // Reserve the per-stream slot before the body read (and before the
+    // possibly slow lookup), so rank — not parsing or lookup latency —
+    // decides PCM order. The slot waits only for earlier ranks on this stream.
+    if (streamKey) streamSlot = arrivalOrder.reserve(streamKey, sequence);
+
     const parsed = audioPostSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) {
       arrivalOrder.abandon(sequence);
       return jsonError(400, "invalid_input", "Invalid stream or audio payload.");
     }
-
-    // Reserve this stream's slot before the (possibly slow) lookup so the
-    // rank, not the lookup latency, decides PCM order. The slot waits only
-    // for earlier ranks on the SAME stream.
-    streamSlot = arrivalOrder.reserve(parsed.data.streamId, sequence);
-    await streamSlot.previous;
+    if (streamKey) {
+      // A body id is allowed only as a redundant, matching assertion.
+      if (parsed.data.streamId && parsed.data.streamId !== streamKey) {
+        return jsonError(400, "invalid_input", "Stream id does not match the relay URL.");
+      }
+    } else if (!parsed.data.streamId) {
+      // Legacy fallback: without a URL key the body is the only source of the
+      // stream id, so ordering can only be reserved after parsing.
+      return jsonError(400, "invalid_input", "Invalid stream or audio payload.");
+    } else {
+      streamId = parsed.data.streamId;
+      streamSlot = arrivalOrder.reserve(streamId, sequence);
+    }
+    if (streamSlot) await streamSlot.previous;
 
     const { token } = await ctx.params;
     const interview = await resolveToken(token);
     if (!interview) return jsonError(404, "invitation_not_found", "This interview link is not available.");
-    const entry = streams.get(parsed.data.streamId);
+    const entry = streams.get(streamId);
     if (!entry || entry.sessionId !== interview.sessionId) {
       return jsonError(404, "invitation_not_found", "This interview link is not available.");
     }
@@ -318,18 +337,22 @@ export async function DELETE(
   ctx: RouteContext<"/api/v1/interviews/invitations/[token]/asr/stream">,
 ): Promise<Response> {
   // Take a rank after every POST that has entered so far. The slot waits for
-  // those earlier ranks on this stream — including a POST still parsing its
+  // earlier ranks on this stream — including a legacy POST still parsing its
   // body (includeUnknown) — so its PCM is drained before the end frame rather
-  // than being rejected as stream_finalizing and lost.
+  // than being rejected as stream_finalizing and lost. Post-URL clients key
+  // at entry, so an unrelated stalled read never blocks this finalization.
   const rank = ++arrivalCounter;
-  arrivalOrder.open(rank);
+  const url = new URL(request.url);
+  const streamId = url.searchParams.get("streamId") ?? "";
+  // Key the rank at entry as well: while the token is looked up this DELETE
+  // must not appear as an unknown earlier rank to a later POST, and its
+  // inclusive wait must cover only earlier requests on this same stream.
+  arrivalOrder.open(rank, streamId || null);
   let slot: ReturnType<typeof arrivalOrder.reserve> | null = null;
   try {
     const { token } = await ctx.params;
     const interview = await resolveToken(token);
     if (!interview) return jsonError(404, "invitation_not_found", "This interview link is not available.");
-    const url = new URL(request.url);
-    const streamId = url.searchParams.get("streamId") ?? "";
     const entry = streams.get(streamId);
     if (!entry || entry.sessionId !== interview.sessionId) {
       return jsonError(404, "invitation_not_found", "This interview link is not available.");
@@ -337,12 +360,29 @@ export async function DELETE(
     slot = arrivalOrder.reserve(streamId, rank, true);
     await slot.previous;
 
+    // Teardown (abort, provider close or expiry) may have removed or closed
+    // the bridge while we waited. Do not send an end frame into a dead session.
+    if (streams.get(streamId) !== entry || entry.session.closed) {
+      return jsonError(
+        409,
+        "stream_unavailable",
+        "The live transcription stream is no longer available.",
+      );
+    }
+
     // Mark finalizing only after earlier POSTs on this stream have drained, so
     // a concurrent POST cannot admit new PCM after the end frame. The provider
     // flushes its final transcript while the SSE stays open; only the timer
     // closes the bridge, bounding a provider that never reports completion.
     entry.endRequested = true;
     await drain(entry);
+    if (streams.get(streamId) !== entry || entry.session.closed) {
+      return jsonError(
+        409,
+        "stream_unavailable",
+        "The live transcription stream is no longer available.",
+      );
+    }
     entry.session.endAudioStream();
     clearCloseTimer(entry);
     entry.closeTimer = setTimeout(() => cleanup(entry.id), FINALIZE_TIMEOUT_MS);

@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { createStreamOrder } from "./stream-order";
 
+/** Flush all pending microtasks, including deferred checks and their observers. */
+function flush() {
+  return new Promise<void>((resolve) => {
+    setTimeout(resolve, 0);
+  });
+}
+
 describe("createStreamOrder", () => {
   it("does not let a rejected request free a successor ahead of an earlier valid one", async () => {
     const order = createStreamOrder();
@@ -12,10 +19,15 @@ describe("createStreamOrder", () => {
     const observeThird = third.previous.then(() => {
       thirdStarted = true;
     });
+    let firstChecked = false;
+    first.previous.then(() => {
+      firstChecked = true;
+    });
 
     // The rejected slot's release cannot complete while `first` is pending.
     const releasingRejected = rejected.release();
-    await Promise.resolve();
+    await flush();
+    expect(firstChecked).toBe(true);
     expect(thirdStarted).toBe(false);
 
     await first.release();
@@ -52,7 +64,15 @@ describe("createStreamOrder", () => {
     const observeLater = later.previous.then(() => {
       laterStarted = true;
     });
-    await Promise.resolve();
+    let earlierChecked = false;
+    earlier.previous.then(() => {
+      earlierChecked = true;
+    });
+
+    // Wait for the earlier rank's check and its observer to have run while
+    // that rank is still unreleased; only then assert the later slot is held.
+    await flush();
+    expect(earlierChecked).toBe(true);
     expect(laterStarted).toBe(false);
 
     await earlier.release();
@@ -88,7 +108,7 @@ describe("createStreamOrder", () => {
     const observe = inclusive.previous.then(() => {
       started = true;
     });
-    await Promise.resolve();
+    await flush();
     expect(started).toBe(false);
 
     const pendingPost = order.reserve("stream-1", 1);
@@ -97,5 +117,26 @@ describe("createStreamOrder", () => {
     await observe;
     expect(started).toBe(true);
     await inclusive.release();
+  });
+
+  it("orders a rank keyed at open before a later same-stream rank", async () => {
+    const order = createStreamOrder();
+    // The transport already told us the stream id, so no body read (and no
+    // later `reserve`) is needed for this rank to be a same-stream blocker.
+    order.open(1, "stream-1");
+    const later = order.reserve("stream-1", 2);
+
+    let laterStarted = false;
+    const observeLater = later.previous.then(() => {
+      laterStarted = true;
+    });
+    await flush();
+    expect(laterStarted).toBe(false);
+
+    await order.reserve("stream-1", 1).release();
+    await later.previous;
+    await observeLater;
+    expect(laterStarted).toBe(true);
+    await later.release();
   });
 });

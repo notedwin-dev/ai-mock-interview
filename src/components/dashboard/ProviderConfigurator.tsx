@@ -412,15 +412,15 @@ export function ProviderConfigurator({
         { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch) },
       );
       if (!result.ok) return result.error;
-      setRows((current) =>
-        current.map((candidate) =>
-          candidate.userProviderConfigurationId === result.data.configuration.userProviderConfigurationId
-            ? result.data.configuration
-            : candidate,
-        ),
-      );
       return null;
     });
+    if (error === null) {
+      // A PATCH can change which row the server resolves for a capability
+      // (enable/disable, a new credential, or a changed capability set). Re-read
+      // the whole list so every row's resolvedFor matches the server's pick;
+      // a failed PATCH leaves the existing rows untouched.
+      await refresh();
+    }
     if (!error && typeof patch.apiKey === "string") {
       // The cached probe was produced with the old credential. Discard it
       // only after the key save succeeds; a failed PATCH keeps the old result.

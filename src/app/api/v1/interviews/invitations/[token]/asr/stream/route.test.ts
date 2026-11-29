@@ -8,20 +8,30 @@ interface FakeCallbacks {
   onClose?: () => void;
 }
 
+interface FakeSession {
+  events: string[];
+  sendAudio: ReturnType<typeof vi.fn>;
+  endAudioStream: ReturnType<typeof vi.fn>;
+  close: ReturnType<typeof vi.fn>;
+  ready: boolean;
+  closed: boolean;
+}
+
+interface OpenedBridge {
+  session: FakeSession;
+  callbacks: FakeCallbacks;
+}
+
 const mocks = vi.hoisted(() => {
-  const sessions: Array<{
-    events: string[];
-    sendAudio: ReturnType<typeof vi.fn>;
-    endAudioStream: ReturnType<typeof vi.fn>;
-    close: ReturnType<typeof vi.fn>;
-    ready: boolean;
-    closed: boolean;
-  }> = [];
+  const sessions: FakeSession[] = [];
+  // Every bridge keeps its own callbacks: opening bridge B must not overwrite
+  // bridge A's teardown hook, or A would stay registered under the shared id.
+  const opened: OpenedBridge[] = [];
   return {
     context: vi.fn(),
     resolveForOutboundCall: vi.fn(),
     sessions,
-    lastCallbacks: undefined as FakeCallbacks | undefined,
+    opened,
     makeSession() {
       const events: string[] = [];
       const session = {
@@ -54,8 +64,8 @@ vi.mock("@/lib/providers/config", async (importOriginal) => {
 vi.mock("@/lib/ai/live-transcribe", () => ({
   isLiveTranscribeRoute: () => true,
   openLiveTranscription: (_route: unknown, callbacks: FakeCallbacks) => {
-    mocks.lastCallbacks = callbacks;
     const session = mocks.makeSession();
+    mocks.opened.push({ session, callbacks });
     callbacks.onReady?.();
     return session;
   },
@@ -74,8 +84,14 @@ const B = "AwQ=";
 function getRequest() {
   return new Request(STREAM_URL);
 }
-function postRequest(streamId: string, audioBase64: string) {
-  return new Request(STREAM_URL, {
+function postRequest(streamId: string, audioBase64: string, options?: { urlStreamId?: boolean }) {
+  // The relay URL supplies the ordering key before the body is read. The
+  // opt-out keeps a legacy body-only client covered by the compatibility path.
+  const url =
+    options?.urlStreamId === false
+      ? STREAM_URL
+      : `${STREAM_URL}?streamId=${encodeURIComponent(streamId)}`;
+  return new Request(url, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ streamId, audioBase64 }),
@@ -104,7 +120,7 @@ describe("ASR live-stream route", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.sessions.length = 0;
-    mocks.lastCallbacks = undefined;
+    mocks.opened.length = 0;
     mocks.context.mockResolvedValue(interview);
     mocks.resolveForOutboundCall.mockResolvedValue({
       providerName: "google",
@@ -117,8 +133,9 @@ describe("ASR live-stream route", () => {
 
   afterEach(() => {
     // Provider close drives the shared teardown path, clearing timers and
-    // abort listeners left by GET/DELETE so tests stay hermetic.
-    mocks.lastCallbacks?.onClose?.();
+    // abort listeners for *every* bridge — with two bridges under one
+    // interview, a single overwritten reference would leave one registered.
+    for (const bridge of mocks.opened) bridge.callbacks.onClose?.();
   });
 
   it("keeps arrival order when an earlier POST has a slow lookup and body read", async () => {
@@ -247,14 +264,126 @@ describe("ASR live-stream route", () => {
     expect(session.close).not.toHaveBeenCalled();
 
     // turnComplete alone must not tear down the bridge.
-    mocks.lastCallbacks?.onFinal?.();
+    mocks.opened[0]?.callbacks.onFinal?.();
     expect(session.close).not.toHaveBeenCalled();
 
     // The final transcript can still reach the client on the open SSE; the
     // DELETE timeout remains the bounded fallback.
-    mocks.lastCallbacks?.onTranscript?.("final words");
+    mocks.opened[0]?.callbacks.onTranscript?.("final words");
     const { value } = await reader.read();
     expect(decoder.decode(value)).toContain("final words");
     expect(session.close).not.toHaveBeenCalled();
+  });
+
+  it("keeps same-stream order when the earlier body read is stalled", async () => {
+    const { streamId, session } = await startBridge();
+    const order: string[] = [];
+    session.sendAudio.mockImplementation((audio: string) => {
+      order.push(audio);
+    });
+
+    let releaseBody!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseBody = resolve;
+    });
+    const stalled = postRequest(streamId, A);
+    vi.spyOn(stalled, "json").mockImplementation((async () => {
+      await gate;
+      return { streamId, audioBase64: A };
+    }) as never);
+
+    // Both POSTs carry the stream id in the relay URL, so the first one
+    // reserves its rank before its body read stalls. The later window must
+    // not overtake it just because its own body is already available.
+    const slow = POST(stalled, ctx);
+    const fast = POST(postRequest(streamId, B), ctx);
+
+    await delay(undefined, 0);
+    expect(order).toEqual([]);
+
+    releaseBody();
+    const [slowResponse, fastResponse] = await Promise.all([slow, fast]);
+    expect(slowResponse.status).toBe(200);
+    expect(fastResponse.status).toBe(200);
+    expect(order).toEqual([A, B]);
+  });
+
+  it("finalizes an unrelated stream while another stream's body read is stalled", async () => {
+    const { streamId: aId, session: aSession } = await startBridge();
+    const { streamId: bId, session: bSession } = await startBridge();
+
+    let releaseBody!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseBody = resolve;
+    });
+    const stalledA = postRequest(aId, A);
+    vi.spyOn(stalledA, "json").mockImplementation((async () => {
+      await gate;
+      return { streamId: aId, audioBase64: A };
+    }) as never);
+
+    const slowA = POST(stalledA, ctx);
+    await delay(undefined, 0); // A's rank is reserved; its body is still gated.
+
+    const delB = DELETE(deleteRequest(bId), ctx);
+    expect((await delB).status).toBe(200);
+    // The end frame for B must not wait for A's stalled body read.
+    expect(bSession.events).toEqual(["end"]);
+    expect(aSession.events).toEqual([]);
+
+    releaseBody();
+    expect((await slowA).status).toBe(200);
+    expect(aSession.events).toEqual(["audio:AQI="]);
+  });
+
+  it("returns unavailable when the bridge tears down while DELETE waits", async () => {
+    const { streamId, session } = await startBridge();
+
+    let releaseBody!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseBody = resolve;
+    });
+    const pending = postRequest(streamId, A);
+    vi.spyOn(pending, "json").mockImplementation((async () => {
+      await gate;
+      return { streamId, audioBase64: A };
+    }) as never);
+
+    const post = POST(pending, ctx);
+    await delay(undefined, 0);
+    const del = DELETE(deleteRequest(streamId), ctx);
+    await delay(undefined, 0);
+
+    // An abort tears the bridge down while DELETE is still behind the POST.
+    mocks.opened[0]?.callbacks.onClose?.();
+    expect(session.closed).toBe(true);
+
+    releaseBody();
+    const [postResponse, deleteResponse] = await Promise.all([post, del]);
+    expect(postResponse.status).toBe(404);
+    expect(deleteResponse.status).toBe(409);
+    expect(await deleteResponse.json()).toMatchObject({ error: { code: "stream_unavailable" } });
+    expect(session.endAudioStream).not.toHaveBeenCalled();
+  });
+
+  it("rejects a body stream id that does not match the relay URL", async () => {
+    const { streamId, session } = await startBridge();
+    const request = new Request(`${STREAM_URL}?streamId=${encodeURIComponent(streamId)}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ streamId: crypto.randomUUID(), audioBase64: A }),
+    });
+
+    const response = await POST(request, ctx);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: "invalid_input" } });
+    expect(session.sendAudio).not.toHaveBeenCalled();
+  });
+
+  it("still accepts a body-only stream id from a legacy client", async () => {
+    const { streamId, session } = await startBridge();
+    const response = await POST(postRequest(streamId, A, { urlStreamId: false }), ctx);
+    expect(response.status).toBe(200);
+    expect(session.events).toEqual(["audio:AQI="]);
   });
 });
