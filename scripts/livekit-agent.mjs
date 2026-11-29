@@ -22,6 +22,25 @@ export const AGENT_NAME = "aimis-agent";
 // The agent's exact model ID is admin-fixed and shared with the app through the
 // constants module — never hardcoded here (owner decision 2026-11-23).
 export const REALTIME_MODEL = AIMIS_REALTIME_MODEL_ID;
+
+// Owner decision 2026-11-30: be slightly more patient before interpreting the
+// end of a turn, so candidates speaking Chinese/Malay/English are not cut off.
+// The realtime model's server-side activity detection uses LOW sensitivity and
+// a longer silence window; no language is pinned (auto-detection stays in play).
+export const REALTIME_INPUT_CONFIG = {
+  automaticActivityDetection: {
+    endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
+    silenceDurationMs: 800,
+  },
+};
+
+// The custom/non-realtime path has no server-side detection from the realtime
+// model, so AgentSession's own endpointing must carry the same patience.
+// Both settings are needed: LiveKit uses the model's detection when active.
+export const TURN_HANDLING = {
+  endpointing: { mode: "fixed", minDelay: 800, maxDelay: 4000 },
+};
+
 const API_BASE = process.env.APP_URL || "http://localhost:3000";
 
 /* ------------------------------ shared helpers ------------------------------ */
@@ -70,8 +89,10 @@ function sessionFor(instructions) {
       // provider auto-detects per turn (owner decision 2026-11-29).
       inputAudioTranscription: {},
       outputAudioTranscription: {},
+      realtimeInputConfig: REALTIME_INPUT_CONFIG,
       ...thinkingOptions,
     }),
+    turnHandling: TURN_HANDLING,
   });
 }
 

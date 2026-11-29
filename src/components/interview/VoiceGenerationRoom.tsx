@@ -44,6 +44,18 @@ interface GenerationState {
   invitationPath: string | null;
 }
 
+type CaptionSpeaker = "agent" | "candidate";
+
+/** One data-channel caption, keyed by the worker's stable `itemId`. */
+interface TrackedCaption {
+  speaker: CaptionSpeaker;
+  text: string;
+  isFinal: boolean;
+  /** Producer content order for this item (not transport arrival order). */
+  revision?: number;
+  sequence: number;
+}
+
 export function VoiceGenerationRoom() {
   const router = useRouter();
   const roomRef = useRef<Room | null>(null);
@@ -136,6 +148,28 @@ export function VoiceGenerationRoom() {
           setIsAgentSpeaking(speakers.some((speaker) => speaker.identity !== local));
           setIsUserSpeaking(speakers.some((speaker) => speaker.identity === local));
         });
+        // Data-channel captions are keyed by the worker's stable `itemId` so a
+        // retraction (empty final) clears only that abandoned draft and its
+        // cached planner text — never an unrelated draft or spoken line.
+        const captionsByItem: Record<string, TrackedCaption> = {};
+        let captionSequence = 0;
+        const refreshCaptions = () => {
+          let latest: TrackedCaption | null = null;
+          let latestPlanner: TrackedCaption | null = null;
+          for (const frame of Object.values(captionsByItem)) {
+            if (frame.text.length === 0) continue;
+            if (!latest || frame.sequence > latest.sequence) latest = frame;
+            if (
+              frame.speaker === "agent" &&
+              (!latestPlanner || frame.sequence > latestPlanner.sequence)
+            ) {
+              latestPlanner = frame;
+            }
+          }
+          setLiveCaption(latest ? { speaker: latest.speaker, text: latest.text } : null);
+          setLastPlannerCaption(latestPlanner ? latestPlanner.text : null);
+        };
+
         // LiveKit Agents publishes transcriptions on the `lk.transcription`
         // text stream, synchronised with audio playback. Consume the deltas so
         // the candidate sees words as they are spoken, not only final lines.
@@ -160,7 +194,10 @@ export function VoiceGenerationRoom() {
           try {
             const parsed = JSON.parse(new TextDecoder().decode(payload)) as {
               speaker?: string;
+              itemId?: string;
               text?: string;
+              isFinal?: boolean;
+              revision?: number;
               done?: boolean;
             };
             // PR #14 closes the call only after the worker's done caption;
@@ -170,13 +207,65 @@ export function VoiceGenerationRoom() {
               return;
             }
             if (
-              typeof parsed.text === "string" &&
-              parsed.text.length > 0 &&
-              (parsed.speaker === "agent" || parsed.speaker === "candidate")
-            ) {
-              setLiveCaption({ speaker: parsed.speaker, text: parsed.text });
-              if (parsed.speaker === "agent") setLastPlannerCaption(parsed.text);
+              (parsed.speaker !== "agent" && parsed.speaker !== "candidate") ||
+              typeof parsed.text !== "string"
+            ) return;
+            const speaker = parsed.speaker;
+            const text = parsed.text;
+            // A missing/invalid revision is "no ordering signal", never an
+            // invitation to trust transport arrival order for a correction.
+            const revision =
+              typeof parsed.revision === "number" &&
+              Number.isSafeInteger(parsed.revision) &&
+              parsed.revision >= 0
+                ? parsed.revision
+                : undefined;
+            const itemId =
+              typeof parsed.itemId === "string" && parsed.itemId.length > 0
+                ? parsed.itemId
+                : null;
+            const isFinal = parsed.isFinal === true;
+
+            // Older workers omit itemId: keep their original display behaviour.
+            if (!itemId) {
+              if (text.length > 0) {
+                setLiveCaption({ speaker, text });
+                if (speaker === "agent") setLastPlannerCaption(text);
+              }
+              return;
             }
+
+            const previous = captionsByItem[itemId];
+            if (previous) {
+              // A late draft must never overwrite a final or a retraction.
+              if (previous.isFinal && !isFinal) return;
+              if (
+                revision !== undefined &&
+                previous.revision !== undefined &&
+                revision < previous.revision
+              ) return; // stale content order
+              if (
+                !isFinal &&
+                text.length < previous.text.length &&
+                !(
+                  revision !== undefined &&
+                  previous.revision !== undefined &&
+                  revision > previous.revision
+                )
+              ) return; // shorter correction without a newer revision
+            }
+
+            captionsByItem[itemId] = {
+              speaker,
+              text,
+              isFinal,
+              revision,
+              sequence: ++captionSequence,
+            };
+            // An empty final is the worker's retraction of an abandoned draft:
+            // recompute from the remaining items so only that draft and its
+            // cached planner text disappear.
+            refreshCaptions();
           } catch {
             // Ignore malformed data messages; they never affect the call.
           }

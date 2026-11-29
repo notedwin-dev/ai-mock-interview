@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  decodeMsgpack,
   encodeMsgpack,
   probeWebSocketSession,
   type ProbeSocket,
@@ -204,6 +205,30 @@ describe("probeWebSocketSession", () => {
     expect(socket.readyState).toBe(3);
   });
 
+  it("passes undecoded binary bytes to a MessagePack classifier", async () => {
+    const socket = new FakeSocket();
+    const frame = encodeMsgpack({ event: "finish", reason: "error" });
+    queueMicrotask(() => {
+      socket.open();
+      socket.message(frame);
+    });
+    let decoded: Record<string, unknown> | null = null;
+
+    const result = await probeWebSocketSession({
+      url: "wss://provider.example/stream",
+      awaitServerFrame: true,
+      classifyFrame: (_text, raw) => {
+        decoded = decodeMsgpack(raw ?? new Uint8Array());
+        return { kind: "ignored" }; // let the bounded timeout settle the wait
+      },
+      timeoutMs: 10,
+      factory: () => socket,
+    });
+
+    expect(result).toMatchObject({ ok: false, errorCode: "network_unreachable" });
+    expect(decoded).toEqual({ event: "finish", reason: "error" });
+  });
+
   it("classifies an Unexpected server response 429 as rate_limited", async () => {
     const socket = new FakeSocket();
     queueMicrotask(() => socket.error({ error: { message: "Unexpected server response: 429" } }));
@@ -264,5 +289,25 @@ describe("encodeMsgpack", () => {
     expect(Buffer.from(frame).toString("hex")).toContain(
       Buffer.from("start", "utf8").toString("hex"),
     );
+  });
+});
+
+describe("decodeMsgpack", () => {
+  it("round-trips the nested string/int/bool frames Fish sends", () => {
+    const frame = {
+      type: "session_started",
+      seq: 7,
+      config: { sample_rate: 16000, drafts: true, model: "transcribe-stream-1" },
+    };
+    expect(decodeMsgpack(encodeMsgpack(frame))).toEqual(frame);
+    expect(decodeMsgpack(encodeMsgpack({ event: "finish", reason: "error" }))).toEqual({
+      event: "finish",
+      reason: "error",
+    });
+  });
+
+  it("rejects truncated or unknown frames instead of returning partial data", () => {
+    expect(() => decodeMsgpack(encodeMsgpack({ event: "start" }).subarray(0, 2))).toThrow();
+    expect(() => decodeMsgpack(new Uint8Array([0xc1]))).toThrow();
   });
 });

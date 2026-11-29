@@ -57,8 +57,13 @@ export interface StreamProbeInput {
   openFrame?: string | ArrayBuffer | Uint8Array;
   /** Wait for the first provider frame before declaring the probe successful. */
   awaitServerFrame?: boolean;
-  /** Provider-specific validation of a decoded incoming frame. Any frame counts when omitted. */
-  classifyFrame?: (frame: string | null) => ServerFrameVerdict;
+  /**
+   * Provider-specific validation of an incoming frame. Any frame counts when
+   * omitted. `frame` is the normalised text (JSON/text wires); `raw` is the
+   * original bytes for binary wires such as Fish Audio's MessagePack frames,
+   * which must be decoded before their fields can be read.
+   */
+  classifyFrame?: (frame: string | null, raw?: Uint8Array | null) => ServerFrameVerdict;
   /** Hard bound for open + first frame (ms). */
   timeoutMs?: number;
   /** How long to wait for the close ack before terminating (ms). */
@@ -100,8 +105,19 @@ function defaultFactory(url: string, options?: { headers?: Record<string, string
 function frameText(data: unknown): string | null {
   if (typeof data === "string") return data;
   if (data instanceof Uint8Array) return Buffer.from(data).toString("utf8");
+  if (data instanceof ArrayBuffer) return Buffer.from(data).toString("utf8");
   if (data && typeof data === "object" && "data" in data) {
     return frameText((data as { data: unknown }).data);
+  }
+  return null;
+}
+
+/** Raw bytes of a binary frame, passed to classifiers that must decode it. */
+function frameBytes(data: unknown): Uint8Array | null {
+  if (data instanceof Uint8Array) return data;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (data && typeof data === "object" && "data" in data) {
+    return frameBytes((data as { data: unknown }).data);
   }
   return null;
 }
@@ -189,9 +205,11 @@ export async function probeWebSocketSession(input: StreamProbeInput): Promise<St
       });
       socket.addEventListener("message", (event) => {
         // Provider-specific validation: a generic "any frame" success check
-        // would accept ElevenLabs auth/quota error frames as a valid session.
+        // would accept Fish `finish`/error and ElevenLabs auth/quota error
+        // frames as a valid session. Binary wires get the undecoded bytes too.
+        const data = (event as { data?: unknown })?.data;
         const verdict = input.classifyFrame
-          ? input.classifyFrame(frameText((event as { data?: unknown })?.data))
+          ? input.classifyFrame(frameText(data), frameBytes(data))
           : { kind: "accepted" as const };
         if (verdict.kind === "accepted") done();
         else if (verdict.kind === "rejected") done(new Error(verdict.message));
@@ -276,4 +294,124 @@ export function encodeMsgpack(value: string | Record<string, unknown>): Uint8Arr
   };
   encode(value);
   return new Uint8Array(bytes);
+}
+
+/**
+ * Minimal MessagePack decoder for the binary frames Fish Audio sends back.
+ * No MessagePack decoder is installed in this project (verified against
+ * package.json / the lockfile), so frames are decoded here rather than guessed
+ * from a UTF-8 rendering of the bytes. Supports the map/string/integer/bool/
+ * nil/bin/float forms the provider's WebSocket APIs document; an unsupported
+ * or truncated frame throws so a partial decode can never be read as success.
+ */
+export function decodeMsgpack(bytes: Uint8Array): Record<string, unknown> | null {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 0;
+
+  function need(count: number): void {
+    if (offset + count > bytes.byteLength) throw new Error("Truncated MessagePack frame.");
+  }
+
+  function readUnsigned(count: number): number {
+    need(count);
+    let value = 0;
+    for (let i = 0; i < count; i += 1) value = value * 256 + bytes[offset + i]!;
+    offset += count;
+    return value;
+  }
+
+  function readSigned(count: number): number {
+    const value = readUnsigned(count);
+    const bits = count * 8;
+    return value >= 2 ** (bits - 1) ? value - 2 ** bits : value;
+  }
+
+  function readString(length: number): string {
+    need(length);
+    const value = new TextDecoder().decode(bytes.subarray(offset, offset + length));
+    offset += length;
+    return value;
+  }
+
+  function readBin(length: number): Uint8Array {
+    need(length);
+    const value = bytes.subarray(offset, offset + length);
+    offset += length;
+    return value;
+  }
+
+  function decode(depth: number): unknown {
+    if (depth > 32) throw new Error("MessagePack frame nesting too deep.");
+    need(1);
+    const code = bytes[offset++]!;
+    if (code <= 0x7f) return code; // positive fixint
+    if (code >= 0xe0) return code - 0x100; // negative fixint
+    if (code >= 0x80 && code <= 0x8f) {
+      const map: Record<string, unknown> = {};
+      for (let i = 0; i < (code & 0x0f); i += 1) {
+        map[String(decode(depth + 1))] = decode(depth + 1);
+      }
+      return map;
+    }
+    if (code >= 0x90 && code <= 0x9f) {
+      const list: unknown[] = [];
+      for (let i = 0; i < (code & 0x0f); i += 1) list.push(decode(depth + 1));
+      return list;
+    }
+    if (code >= 0xa0 && code <= 0xbf) return readString(code & 0x1f); // fixstr
+    switch (code) {
+      case 0xc0: return null;
+      case 0xc2: return false;
+      case 0xc3: return true;
+      case 0xc4: return readBin(readUnsigned(1));
+      case 0xc5: return readBin(readUnsigned(2));
+      case 0xc6: return readBin(readUnsigned(4));
+      case 0xca: {
+        need(4);
+        const value = view.getFloat32(offset, false);
+        offset += 4;
+        return value;
+      }
+      case 0xcb: {
+        need(8);
+        const value = view.getFloat64(offset, false);
+        offset += 8;
+        return value;
+      }
+      case 0xcc: return readUnsigned(1);
+      case 0xcd: return readUnsigned(2);
+      case 0xce: return readUnsigned(4);
+      case 0xcf: return readUnsigned(8);
+      case 0xd0: return readSigned(1);
+      case 0xd1: return readSigned(2);
+      case 0xd2: return readSigned(4);
+      case 0xd3: return readSigned(8);
+      case 0xd9: return readString(readUnsigned(1));
+      case 0xda: return readString(readUnsigned(2));
+      case 0xdb: return readString(readUnsigned(4));
+      case 0xdc:
+      case 0xdd: {
+        const count = readUnsigned(code === 0xdc ? 2 : 4);
+        const list: unknown[] = [];
+        for (let i = 0; i < count; i += 1) list.push(decode(depth + 1));
+        return list;
+      }
+      case 0xde:
+      case 0xdf: {
+        const count = readUnsigned(code === 0xde ? 2 : 4);
+        const map: Record<string, unknown> = {};
+        for (let i = 0; i < count; i += 1) {
+          map[String(decode(depth + 1))] = decode(depth + 1);
+        }
+        return map;
+      }
+      default:
+        throw new Error("Unsupported MessagePack frame type.");
+    }
+  }
+
+  const decoded = decode(0);
+  return decoded && typeof decoded === "object" && !Array.isArray(decoded)
+    ? (decoded as Record<string, unknown>)
+    : null;
 }

@@ -5,6 +5,12 @@ type Helpers = {
   buildInstructions: (meta: { jobRole?: string; jobDescription?: string | null }) => string;
   itemText: (content: unknown) => string;
   roleForMetadata: (meta: unknown) => string;
+  REALTIME_INPUT_CONFIG: {
+    automaticActivityDetection: { endOfSpeechSensitivity: string; silenceDurationMs: number };
+  };
+  TURN_HANDLING: {
+    endpointing: { mode: string; minDelay: number; maxDelay: number };
+  };
 };
 let helpers: Helpers;
 beforeAll(async () => {
@@ -38,6 +44,20 @@ describe("LiveKit interviewer agent", () => {
     expect(helpers.itemText([{ type: "text", text: "Tell me more." }])).toBe("Tell me more.");
     expect(helpers.itemText("Hello")).toBe("Hello");
     expect(helpers.itemText([])).toBe("");
+  });
+});
+
+describe("turn ending patience (owner decision 2026-11-30)", () => {
+  it("makes both the Gemini Live and non-realtime paths slightly more patient", () => {
+    expect(helpers.REALTIME_INPUT_CONFIG).toEqual({
+      automaticActivityDetection: {
+        endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
+        silenceDurationMs: 800,
+      },
+    });
+    expect(helpers.TURN_HANDLING).toEqual({
+      endpointing: { mode: "fixed", minDelay: 800, maxDelay: 4000 },
+    });
   });
 });
 

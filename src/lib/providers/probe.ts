@@ -15,6 +15,7 @@ import { ProviderCryptoError, decryptApiKey } from "./encryption";
 import { getPresetAdapter, PRESET_MODEL_LIST_WIRES, type Capability } from "./registry";
 import { evaluateBaseUrl } from "./ssrf";
 import {
+  decodeMsgpack,
   encodeMsgpack,
   probeWebSocketSession,
   type ProbeSocketFactory,
@@ -324,6 +325,62 @@ export function elevenLabsRealtimeFrameVerdict(frame: string | null): ServerFram
   }
   if (type === "session.created" || type === "session.updated") return { kind: "accepted" };
   return { kind: "ignored" };
+}
+
+/**
+ * Fish Audio's WebSocket frames are MessagePack maps (Context7-verified), so
+ * the first server frame must be decoded before any field is read. A generic
+ * "any frame" success check would accept a `finish` with `reason: "error"`
+ * (documented: `stop` = success, `error` = failure) and skip the HTTP fallback.
+ * Rejection text is fixed/neutral so it maps to provider_error, never to an
+ * authentication verdict inferred from provider text.
+ */
+const FISH_STREAM_REJECTION = "The Fish Audio streaming session setup did not succeed.";
+
+function fishFrame(raw: Uint8Array | null | undefined): Record<string, unknown> | null {
+  if (!raw || raw.byteLength === 0) return null;
+  try {
+    return decodeMsgpack(raw);
+  } catch {
+    // An unreadable frame carries no proof; the probe timeout bounds the wait.
+    return null;
+  }
+}
+
+/** Live TTS: only synthesis output or a successful `finish` proves the model. */
+export function fishTtsFrameVerdict(
+  _frame: string | null,
+  raw?: Uint8Array | null,
+): ServerFrameVerdict {
+  const payload = fishFrame(raw);
+  if (!payload) return { kind: "ignored" };
+  const event = typeof payload.event === "string" ? payload.event.toLowerCase() : "";
+  if (event === "error") return { kind: "rejected", message: FISH_STREAM_REJECTION };
+  if (event === "finish") {
+    const reason = typeof payload.reason === "string" ? payload.reason.toLowerCase() : "";
+    if (reason === "error") return { kind: "rejected", message: FISH_STREAM_REJECTION };
+    // Documented successful completion is `stop`; anything else is not proof.
+    return reason === "stop" ? { kind: "accepted" } : { kind: "ignored" };
+  }
+  if (event === "audio") return { kind: "accepted" };
+  // `start`/unknown events are informational; keep waiting for a decisive one.
+  return { kind: "ignored" };
+}
+
+/** Realtime ASR: only `session_started` acknowledges the exact configured model. */
+export function fishAsrFrameVerdict(
+  _frame: string | null,
+  raw?: Uint8Array | null,
+): ServerFrameVerdict {
+  const payload = fishFrame(raw);
+  if (!payload) return { kind: "ignored" };
+  const type = typeof payload.type === "string" ? payload.type.toLowerCase() : "";
+  // Documented ASR errors carry `type: "error"` and an `error_type`; either
+  // signal is an explicit failure, never a session acknowledgement.
+  if (type === "error" || (typeof payload.error_type === "string" && payload.error_type.length > 0)) {
+    return { kind: "rejected", message: FISH_STREAM_REJECTION };
+  }
+  return type === "session_started" ? { kind: "accepted" } : { kind: "ignored" };
 }
 
 /**
@@ -814,6 +871,9 @@ export async function probeProviderConfiguration(
             event: "start",
             request: { text: "ping", format: "mp3", latency: "balanced" },
           }),
+          // Decode the MessagePack reply: a `finish` with reason "error" (or an
+          // error event) must fail this wire, not count as a successful ping.
+          classifyFrame: fishTtsFrameVerdict,
           awaitServerFrame: true,
           factory: socketFactory,
         });
@@ -906,6 +966,9 @@ export async function probeProviderConfiguration(
               turn_detection: { mode: "auto", eager: true },
               results: { drafts: true },
             }),
+            // Decode the MessagePack reply: only `session_started` proves the
+            // exact configured model was accepted; an error frame must fail.
+            classifyFrame: fishAsrFrameVerdict,
             awaitServerFrame: true,
             factory: socketFactory,
           });

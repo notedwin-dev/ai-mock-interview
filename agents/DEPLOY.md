@@ -69,19 +69,31 @@ worktree, copy it from an agent worktree before deploying.
 Do **not** report a deploy as successful until all of these pass. Steps 2–4
 apply to both deployment paths; only the build check differs.
 
-1. **Build verification — use the check for the path you deployed:**
+1. **Build verification — use the check for the path you deployed.** Both
+   paths must show `FROM docker.io/library/node:24-slim` and **no** `next build`
+   and no `node:22-alpine`. A repeat build can legitimately reuse the cached
+   `pnpm install` layer (`CACHED` / `Using cache` instead of fresh package
+   downloads); that is **not** a failure — do not require the install log to
+   re-print `@livekit/agents`. Verify the dependency in the resulting image
+   instead:
    - **Preferred local-build path (`pnpm agent:deploy` → `--image`):** LiveKit
      does not run a Cloud build for an uploaded prebuilt image, so there is no
      Cloud build log to inspect. Check the **local Docker build output** from
-     `docker build -f agents/Dockerfile -t aimis-agent .`: it must show
-     `FROM docker.io/library/node:24-slim`, `RUN pnpm install --frozen-lockfile`
-     and `@livekit/agents` being installed, and must **not** show `next build`
-     or `node:22-alpine`.
+     `docker build -f agents/Dockerfile -t aimis-agent .` for the base image and
+     the absence of `next build`, then inspect the built image:
+     ```powershell
+     docker run --rm --entrypoint sh aimis-agent -c "test -d /app/node_modules/@livekit/agents && echo agents-installed"
+     ```
+     For a full log with a fresh install (e.g. after changing a dependency),
+     run a one-off `docker build --no-cache -f agents/Dockerfile -t aimis-agent .`.
    - **Worktree path (`lk agent deploy --yes`):** check
-     `lk agent logs --log-type build`, which must show
-     `FROM docker.io/library/node:24-slim`, `RUN pnpm install --frozen-lockfile`
-     and `@livekit/agents` being installed, and **no** `next build` and no
-     `node:22-alpine`.
+     `lk agent logs --log-type build` for the base image and the absence of
+     `next build`; the `pnpm install --frozen-lockfile` step may be cached. The
+     deployed worker's `registered worker` line in step 3 proves
+     `@livekit/agents` is present in the image. Where local Docker is available,
+     an optional no-cache verification build (`docker build --no-cache
+     -f agents/Dockerfile -t aimis-agent .`, then the `docker run` check above)
+     gives a fresh install log.
 2. `lk agent status` — `Status: Running`, version matches the new deploy.
 3. `lk agent logs` — contains `node scripts/livekit-agent.mjs start`,
    `registered worker`, and `Server is listening on port 8081`. No

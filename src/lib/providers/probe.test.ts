@@ -7,10 +7,17 @@ import {
   discoverCandidateModels,
   elevenLabsFrameVerdict,
   elevenLabsRealtimeFrameVerdict,
+  fishAsrFrameVerdict,
+  fishTtsFrameVerdict,
   type ProbeDeps,
 } from "./probe";
 import { encryptApiKey } from "./encryption";
-import { probeWebSocketSession, type ProbeSocket, type ProbeSocketFactory } from "./stream-probe";
+import {
+  encodeMsgpack,
+  probeWebSocketSession,
+  type ProbeSocket,
+  type ProbeSocketFactory,
+} from "./stream-probe";
 import { RealtimeTokenError } from "@/lib/interview/realtime-token";
 
 /**
@@ -75,8 +82,16 @@ interface CapturedSocket extends ProbeSocket {
  * transition to CLOSED. `failWith` injects a provider error message so the
  * probe taxonomy can be asserted without a real network.
  */
-function makeSocketFactory(options: { failWith?: string; serverFrame?: unknown } = {}) {
+function makeSocketFactory(
+  options: { failWith?: string; serverFrame?: unknown; serverFrames?: unknown[] } = {},
+) {
   const sockets: CapturedSocket[] = [];
+  // Binary frames are passed through untouched so MessagePack classifiers can
+  // decode them; text/object frames keep the previous JSON normalisation.
+  const serialise = (frame: unknown): unknown =>
+    frame === undefined || typeof frame === "string" || frame instanceof Uint8Array
+      ? frame
+      : JSON.stringify(frame);
   const factory: ProbeSocketFactory = (url, init) => {
     const listeners = new Map<string, Array<(event: unknown) => void>>();
     const socket: CapturedSocket = {
@@ -116,10 +131,11 @@ function makeSocketFactory(options: { failWith?: string; serverFrame?: unknown }
         this.emit("open");
       },
       message() {
-        const frame = options.serverFrame;
-        const data =
-          frame === undefined || typeof frame === "string" ? frame : JSON.stringify(frame);
-        this.emit("message", { data });
+        if (options.serverFrames !== undefined) {
+          for (const frame of options.serverFrames) this.emit("message", { data: serialise(frame) });
+          return;
+        }
+        this.emit("message", { data: serialise(options.serverFrame) });
       },
       fail(message) {
         this.emit("error", message ? { error: { message } } : undefined);
@@ -664,7 +680,14 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
   });
 
   it("probes the fish-audio preset on its native streaming TTS WebSocket with the exact model header", async () => {
-    const { factory, sockets } = makeSocketFactory();
+    // Documented successful completion: a MessagePack `finish` with reason
+    // "stop" (an error reason must NOT validate the streaming wire).
+    const { factory, sockets } = makeSocketFactory({
+      serverFrames: [
+        encodeMsgpack({ event: "start" }), // informational: must not validate
+        encodeMsgpack({ event: "finish", reason: "stop" }),
+      ],
+    });
     const result = await runProbe(
       configRow({
         providerType: "preset",
@@ -701,7 +724,13 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
   });
 
   it("probes Fish Audio realtime transcription over WebSocket and closes the session", async () => {
-    const { factory, sockets } = makeSocketFactory();
+    const { factory, sockets } = makeSocketFactory({
+      // Only the documented `session_started` acknowledgement validates.
+      serverFrames: [
+        encodeMsgpack({ type: "draft", seq: 0 }), // informational: must not validate
+        encodeMsgpack({ type: "session_started", seq: 1, session_id: "s_test" }),
+      ],
+    });
     const result = await runProbe(
       configRow({
         providerType: "preset",
@@ -769,6 +798,64 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
     expect(seen).toHaveLength(1);
     expect(seen[0]!.url).toBe("https://api.fish.audio/v1/asr");
     expect(seen[0]!.headers.get("model")).toBe("transcribe-stream-1");
+    expect(result.capabilities[0]).toMatchObject({ status: "validated" });
+    expect(result.capabilities[0]!.detail).toMatch(/HTTP fallback/);
+  });
+
+  it("does not validate a Fish TTS finish frame whose reason is error", async () => {
+    const seen: string[] = [];
+    const fetchImpl = (async (input: string | URL | Request) => {
+      seen.push(String(input));
+      return new Response(new Uint8Array([0xff, 0xfb]), { status: 200 });
+    }) as typeof fetch;
+    const result = await runProbe(
+      configRow({
+        providerType: "preset",
+        providerName: "fish-audio",
+        baseUrl: null,
+        capabilitiesJson: { tts: { modelId: "s2.1-pro-free" } },
+      }),
+      fetchImpl,
+      {
+        socketFactory: makeSocketFactory({
+          serverFrame: encodeMsgpack({ event: "finish", reason: "error" }),
+        }).factory,
+      },
+    );
+
+    // The failed streaming wire must not count as validated; the documented
+    // HTTP wire is the fallback and says so in the detail.
+    expect(seen).toEqual(["https://api.fish.audio/v1/tts"]);
+    expect(result.capabilities[0]).toMatchObject({ status: "validated" });
+    expect(result.capabilities[0]!.detail).toMatch(/HTTP fallback/);
+  });
+
+  it("does not validate a Fish ASR error frame as session_started", async () => {
+    const seen: string[] = [];
+    const fetchImpl = (async (input: string | URL | Request) => {
+      seen.push(String(input));
+      return new Response(JSON.stringify({ text: "ping" }), { status: 200 });
+    }) as typeof fetch;
+
+    const result = await runProbe(
+      configRow({
+        providerType: "preset",
+        providerName: "fish-audio",
+        baseUrl: null,
+        capabilitiesJson: { asr: { modelId: "transcribe-stream-1" } },
+      }),
+      fetchImpl,
+      {
+        socketFactory: makeSocketFactory({
+          serverFrames: [
+            encodeMsgpack({ type: "draft", seq: 0 }),
+            encodeMsgpack({ type: "error", error_type: "invalid_config", seq: 1 }),
+          ],
+        }).factory,
+      },
+    );
+
+    expect(seen).toEqual(["https://api.fish.audio/v1/asr"]);
     expect(result.capabilities[0]).toMatchObject({ status: "validated" });
     expect(result.capabilities[0]!.detail).toMatch(/HTTP fallback/);
   });
@@ -845,7 +932,9 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
   });
 
   it("probes a custom row pointing at fish.audio on the native streaming wire, matching the runtime", async () => {
-    const { factory, sockets } = makeSocketFactory();
+    const { factory, sockets } = makeSocketFactory({
+      serverFrame: encodeMsgpack({ event: "finish", reason: "stop" }),
+    });
     const result = await runProbe(
       configRow({
         providerType: "custom",
@@ -1609,6 +1698,65 @@ describe("elevenLabsRealtimeFrameVerdict", () => {
     });
     expect(elevenLabsRealtimeFrameVerdict(null)).toEqual({ kind: "ignored" });
     expect(elevenLabsRealtimeFrameVerdict("not json")).toEqual({ kind: "ignored" });
+  });
+});
+
+describe("Fish Audio MessagePack frame classifiers", () => {
+  it("accepts only successful TTS synthesis frames and rejects error finishes", () => {
+    expect(fishTtsFrameVerdict(null, encodeMsgpack({ event: "finish", reason: "stop" }))).toEqual({
+      kind: "accepted",
+    });
+    expect(fishTtsFrameVerdict(null, encodeMsgpack({ event: "audio" }))).toEqual({
+      kind: "accepted",
+    });
+    expect(fishTtsFrameVerdict(null, encodeMsgpack({ event: "finish", reason: "error" }))).toEqual({
+      kind: "rejected",
+      message: "The Fish Audio streaming session setup did not succeed.",
+    });
+    expect(fishTtsFrameVerdict(null, encodeMsgpack({ event: "error", error: "bad request" }))).toEqual({
+      kind: "rejected",
+      message: "The Fish Audio streaming session setup did not succeed.",
+    });
+    expect(fishTtsFrameVerdict(null, encodeMsgpack({ event: "start" }))).toEqual({ kind: "ignored" });
+    expect(fishTtsFrameVerdict(null, null)).toEqual({ kind: "ignored" });
+    expect(fishTtsFrameVerdict(null, new Uint8Array([0xc1]))).toEqual({ kind: "ignored" });
+  });
+
+  it("accepts only ASR session_started and rejects explicit error frames", () => {
+    expect(
+      fishAsrFrameVerdict(null, encodeMsgpack({ type: "session_started", seq: 0 })),
+    ).toEqual({ kind: "accepted" });
+    expect(
+      fishAsrFrameVerdict(null, encodeMsgpack({ type: "error", error_type: "invalid_config" })),
+    ).toEqual({
+      kind: "rejected",
+      message: "The Fish Audio streaming session setup did not succeed.",
+    });
+    expect(fishAsrFrameVerdict(null, encodeMsgpack({ type: "error_type_only", error_type: "internal" }))).toEqual({
+      kind: "rejected",
+      message: "The Fish Audio streaming session setup did not succeed.",
+    });
+    expect(fishAsrFrameVerdict(null, encodeMsgpack({ type: "draft", seq: 1 }))).toEqual({
+      kind: "ignored",
+    });
+    expect(fishAsrFrameVerdict(null, undefined)).toEqual({ kind: "ignored" });
+  });
+
+  it("maps a rejected Fish frame to provider_error without a credential verdict", async () => {
+    const { factory } = makeSocketFactory({
+      serverFrame: encodeMsgpack({ event: "finish", reason: "error" }),
+    });
+    const result = await probeWebSocketSession({
+      url: "wss://api.fish.audio/v1/tts/live",
+      classifyFrame: fishTtsFrameVerdict,
+      awaitServerFrame: true,
+      factory,
+    });
+    expect(result).toMatchObject({
+      ok: false,
+      errorCode: "provider_error",
+      endpointReachable: true,
+    });
   });
 });
 

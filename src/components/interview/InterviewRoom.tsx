@@ -1059,21 +1059,26 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
       // drains and the tracks are released asynchronously.
       mutedRef.current = true;
       setMuted(true);
+      // An opening handshake is never allowed to linger on mic-off: cancel it
+      // and release the tracks startMic already acquired, regardless of an
+      // earlier bridge's stream mode or a stale recorder. Otherwise the 12s
+      // "ready" wait would keep acquisitionPendingRef stuck after a Mute click.
+      const pending = pendingBridgeRef.current;
+      if (pending) {
+        pending.cancel();
+        const acquired = streamRef.current;
+        acquired?.getTracks().forEach((track) => stopCaptureTrack(track));
+        if (streamRef.current === acquired) streamRef.current = null;
+      }
       if (streamModeRef.current) {
+        // An earlier, already-open bridge still drains so its final transcript
+        // can reach the UI before DELETE finalizes the stream.
         void finalizeLiveBridge();
       } else if (batchLoopRef.current) {
         // onstop flushes the final complete window before releasing the tracks.
         batchLoopRef.current.stop(true);
       } else if (recorderRef.current) {
         recorderRef.current.stop();
-      } else if (pendingBridgeRef.current) {
-        // streamModeRef flips only when the bridge acks "ready": a mic-off
-        // during the handshake must cancel that bridge and release the stream
-        // startMic already acquired, not wait for the ack/timeout.
-        pendingBridgeRef.current.cancel();
-        const acquired = streamRef.current;
-        acquired?.getTracks().forEach((track) => stopCaptureTrack(track));
-        if (streamRef.current === acquired) streamRef.current = null;
       }
       streamRef.current?.getAudioTracks().forEach((track) => { track.enabled = false; });
       setMuteIntent(true);
