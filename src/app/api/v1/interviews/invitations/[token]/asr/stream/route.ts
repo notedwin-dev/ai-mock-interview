@@ -5,6 +5,7 @@ import {
   type LiveTranscriptionSession,
 } from "@/lib/ai/live-transcribe";
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
+import { createStreamOrder } from "@/lib/interview/stream-order";
 import { resolveForOutboundCall } from "@/lib/providers/config";
 import { z } from "zod";
 
@@ -43,8 +44,8 @@ const FINALIZE_TIMEOUT_MS = 2000;
 const CLIENT_CLOSE_GRACE_MS = 5000;
 const MAX_AUDIO_BASE64_CHARS = 128 * 1024;
 let arrivalCounter = 0;
-/** Serializes POST continuations so validation cannot reorder PCM windows. */
-let arrivalTail: Promise<void> = Promise.resolve();
+/** Validation is serialized per stream, never across unrelated streams. */
+const arrivalOrder = createStreamOrder();
 
 const audioPostSchema = z.object({
   streamId: z.uuid(),
@@ -258,24 +259,23 @@ export async function POST(
   request: Request,
   ctx: RouteContext<"/api/v1/interviews/invitations/[token]/asr/stream">,
 ): Promise<Response> {
-  // Reserve this request's slot synchronously, before any await, then chain it
-  // behind earlier requests. A faster validation must not overtake a window
-  // that arrived first; rejected requests release their successor as well.
+  const { token } = await ctx.params;
+  const interview = await resolveToken(token);
+  if (!interview) return jsonError(404, "invitation_not_found", "This interview link is not available.");
+  const parsed = audioPostSchema.safeParse(await request.json().catch(() => null));
+  if (!parsed.success) return jsonError(400, "invalid_input", "Invalid stream or audio payload.");
+
+  // Reserve this request's slot in its stream's chain as soon as the streamId
+  // is known. The chain is per stream so unrelated bridges cannot block each
+  // other; `finally` awaits the predecessor before releasing, so a rejected
+  // window still cannot let a later one overtake an earlier valid window.
   const sequence = ++arrivalCounter;
-  const previous = arrivalTail;
-  let release!: () => void;
-  arrivalTail = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const streamId = parsed.data.streamId;
+  const slot = arrivalOrder.reserve(streamId);
   try {
-    const { token } = await ctx.params;
-    const interview = await resolveToken(token);
-    if (!interview) return jsonError(404, "invitation_not_found", "This interview link is not available.");
-    const parsed = audioPostSchema.safeParse(await request.json().catch(() => null));
-    if (!parsed.success) return jsonError(400, "invalid_input", "Invalid stream or audio payload.");
-    // Wait for every earlier window to be sent or discarded before forwarding.
-    await previous;
-    const entry = streams.get(parsed.data.streamId);
+    // Wait for every earlier window on this stream to be sent or discarded.
+    await slot.previous;
+    const entry = streams.get(streamId);
     if (!entry || entry.sessionId !== interview.sessionId) {
       return jsonError(404, "invitation_not_found", "This interview link is not available.");
     }
@@ -288,8 +288,9 @@ export async function POST(
   } catch {
     return jsonError(500, "internal_error", "Something went wrong. Try again.");
   } finally {
-    // Advance past rejected requests so they never block or reach the provider.
-    release();
+    // Do not release our successor until our predecessor has settled — even
+    // when validation rejected this request early.
+    await slot.release();
   }
 }
 
