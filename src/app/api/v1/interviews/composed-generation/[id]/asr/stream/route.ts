@@ -210,6 +210,7 @@ export async function GET(
             // Ready is announced only after the provider's setupComplete, so
             // no PCM window is sent into an unready socket.
             onReady: () => push(sse({ type: "ready", streamId })),
+            onPartial: (text) => push(sse({ type: "partial", text })),
             onTranscript: (text) => push(sse({ type: "transcript", text })),
             // turnComplete is a final-turn signal, not a teardown signal: the
             // provider may still deliver its last transcript segment. DELETE's

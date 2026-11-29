@@ -2,6 +2,12 @@
 
 import { Mic, MicOff } from "lucide-react";
 
+/** One spoken line in the rolling transcript. The last entry is active. */
+export interface TranscriptLine {
+  speaker: string;
+  text: string;
+}
+
 /** Shared two-panel voice layout for planning and live interview rooms. */
 export function VoiceRoomPanels({
   isAgentSpeaking,
@@ -10,6 +16,7 @@ export function VoiceRoomPanels({
   caption,
   agentCaption,
   candidateCaption,
+  transcriptLines,
   onToggleMute,
   agentTitle = "AI Interviewer",
   agentState,
@@ -23,6 +30,8 @@ export function VoiceRoomPanels({
   /** Per-speaker live captions (used by the live interview room). */
   agentCaption?: string;
   candidateCaption?: string;
+  /** Only the two latest lines are rendered; the last one is active. */
+  transcriptLines?: readonly TranscriptLine[];
   onToggleMute: () => void;
   agentTitle?: string;
   agentState?: string;
@@ -73,7 +82,26 @@ export function VoiceRoomPanels({
       </div>
 
       <div className="rounded-2xl border border-line bg-surface px-5 py-4 text-center text-sm text-ink-soft" aria-live="polite">
-        {perSpeaker ? (
+        {transcriptLines ? (
+          <div className="flex flex-col gap-1 text-left">
+            {transcriptLines.length === 0 ? (
+              <p className="text-ink-muted">The planner is starting…</p>
+            ) : (
+              transcriptLines.map((line, index) => {
+                const active = index === transcriptLines.length - 1;
+                return (
+                  <p
+                    key={`${line.speaker}-${index}`}
+                    className={active ? "text-ink" : "text-ink-muted opacity-60"}
+                    aria-current={active ? "true" : undefined}>
+                    <span className="mr-1 font-semibold">{line.speaker}:</span>
+                    {line.text}
+                  </p>
+                );
+              })
+            )}
+          </div>
+        ) : perSpeaker ? (
           <div className="flex flex-col gap-1 text-left">
             <p>
               <span className="mr-1 font-semibold text-ink">AI interviewer:</span>

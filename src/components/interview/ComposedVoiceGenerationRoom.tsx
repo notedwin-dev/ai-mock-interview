@@ -8,7 +8,7 @@ import {
   GenerationConfirmation,
   type ConfirmableConfig,
 } from "@/components/interview/GenerationConfirmation";
-import { VoiceRoomPanels } from "@/components/interview/VoiceRoomPanels";
+import { VoiceRoomPanels, type TranscriptLine } from "@/components/interview/VoiceRoomPanels";
 import type { AgentConfig } from "@/lib/interview/agent";
 
 /**
@@ -100,7 +100,6 @@ export function ComposedVoiceGenerationRoom() {
   const [generationId, setGenerationId] = useState<string | null>(null);
   const [mode, setMode] = useState<Mode | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [agentCaption, setAgentCaption] = useState("");
   const [candidateCaption, setCandidateCaption] = useState("");
   const [micOn, setMicOn] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -219,7 +218,6 @@ export function ComposedVoiceGenerationRoom() {
     const withReply: ChatMessage[] = [...messagesRef.current, { role: "agent", content: result.reply }];
     messagesRef.current = withReply;
     setMessages(withReply);
-    setAgentCaption(result.reply);
     void speak(id, result.reply);
     if (result.ready && result.config) {
       void complete(id, result);
@@ -347,9 +345,16 @@ export function ComposedVoiceGenerationRoom() {
                 clearTimeout(timer);
                 resolve(true);
               }
+            } else if (data.type === "partial" && data.text) {
+              // Google's interim transcript is cumulative for this turn:
+              // replace the draft so it updates live as the candidate speaks.
+              partialRef.current = data.text;
+              setCandidateCaption(data.text);
             } else if (data.type === "transcript" && data.text) {
-              partialRef.current += data.text;
-              setCandidateCaption(partialRef.current);
+              // The final segment is authoritative; it supersedes any interim
+              // hypothesis instead of appending to it.
+              partialRef.current = data.text;
+              setCandidateCaption(data.text);
             } else if (data.type === "final") {
               const spoken = partialRef.current.trim();
               partialRef.current = "";
@@ -499,6 +504,16 @@ export function ComposedVoiceGenerationRoom() {
     router.push(`/dashboard/interview/${response.data.sessionId}/ready`);
   }
 
+  // Rolling two-line transcript: the live interim draft is active while the
+  // candidate speaks; once the planner replies its line becomes the last one.
+  const conversationLines: TranscriptLine[] = messages.map((message) => ({
+    speaker: message.role === "agent" ? "Planner" : "You",
+    text: message.content,
+  }));
+  const liveDraft = candidateCaption.trim();
+  if (liveDraft && !busy) conversationLines.push({ speaker: "You", text: liveDraft });
+  const transcriptLines = conversationLines.slice(-2);
+
   return (
     <div className="flex min-h-[calc(100vh-2rem)] flex-col gap-4">
       <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-surface px-5 py-3">
@@ -530,8 +545,7 @@ export function ComposedVoiceGenerationRoom() {
             isAgentSpeaking={isAgentSpeaking}
             isUserSpeaking={Boolean(candidateCaption)}
             muted={!micOn}
-            agentCaption={agentCaption || "The planner will speak shortly."}
-            candidateCaption={candidateCaption}
+            transcriptLines={transcriptLines}
             onToggleMute={toggleMic}
             agentTitle="Composed planner"
             agentState={isAgentSpeaking ? "Speaking" : busy ? "Thinking" : "Listening"}
@@ -562,24 +576,6 @@ export function ComposedVoiceGenerationRoom() {
               Use typed mode instead
             </Link>
           </div>
-          <section
-            aria-label="Planning conversation"
-            className="flex max-h-64 flex-col gap-2 overflow-y-auto rounded-2xl border border-line bg-surface p-4 text-sm">
-            {messages.length === 0 ? (
-              <p className="text-ink-muted">Starting the planner…</p>
-            ) : (
-              messages.map((message, index) => (
-                <p
-                  key={`${message.role}-${index}`}
-                  className={message.role === "agent" ? "text-ink-soft" : "text-ink"}>
-                  <span className="mr-1 font-semibold text-ink-muted">
-                    {message.role === "agent" ? "Planner:" : "You:"}
-                  </span>
-                  {message.content}
-                </p>
-              ))
-            )}
-          </section>
         </>
       )}
       {error ? (

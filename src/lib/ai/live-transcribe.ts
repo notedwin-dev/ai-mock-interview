@@ -22,6 +22,8 @@ export interface LiveTranscriptionSession {
 }
 
 interface LiveCallbacks {
+  /** Cumulative interim hypothesis while the candidate is still speaking. */
+  onPartial?(text: string): void;
   onTranscript(text: string): void;
   onError(message: string): void;
   onClose(): void;
@@ -127,6 +129,7 @@ export function openLiveTranscription(
         setupComplete?: unknown;
         serverContent?: {
           inputTranscription?: { text?: string };
+          interimInputTranscription?: { text?: string };
           turnComplete?: boolean;
         };
       };
@@ -134,6 +137,10 @@ export function openLiveTranscription(
         ready = true;
         callbacks.onReady?.();
       }
+      // Interim hypotheses are cumulative for the current turn — publish them
+      // as a live draft that replaces the previous one, not as stacked lines.
+      const partial = message.serverContent?.interimInputTranscription?.text;
+      if (partial?.trim()) callbacks.onPartial?.(partial.trim());
       const text = message.serverContent?.inputTranscription?.text;
       if (text?.trim()) callbacks.onTranscript(text.trim());
       if (message.serverContent?.turnComplete) callbacks.onFinal?.();

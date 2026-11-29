@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 interface FakeCallbacks {
   onReady?: () => void;
+  onPartial?: (text: string) => void;
   onTranscript?: (text: string) => void;
   onFinal?: () => void;
   onError?: (message: string) => void;
@@ -160,6 +161,8 @@ describe("composed ASR live-stream route", () => {
     expect(postedB.status).toBe(200);
     expect(session.events).toEqual([`audio:${A}`, `audio:${B}`]);
 
+    mocks.opened.at(-1)!.callbacks.onPartial?.("Hello");
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: "Hello" });
     mocks.opened.at(-1)!.callbacks.onTranscript?.("Hello ");
     expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: "Hello " });
     mocks.opened.at(-1)!.callbacks.onFinal?.();

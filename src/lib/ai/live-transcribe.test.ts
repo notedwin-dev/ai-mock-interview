@@ -53,7 +53,9 @@ describe("openLiveTranscription", () => {
   });
 
   it("uses the documented WS endpoint and patient, language-neutral setup", () => {
+    const partials: string[] = [];
     const session = openLiveTranscription(route, {
+      onPartial: (text) => partials.push(text),
       onTranscript: () => undefined,
       onError: () => undefined,
       onClose: () => undefined,
@@ -77,6 +79,12 @@ describe("openLiveTranscription", () => {
     });
     expect(setup.setup.inputAudioTranscription).toEqual({});
     expect(JSON.stringify(setup)).not.toContain("language");
+
+    // Interim hypotheses stream live, separately from the final transcript.
+    socket.emit("message", {
+      data: JSON.stringify({ serverContent: { interimInputTranscription: { text: "Frontend" } } }),
+    });
+    expect(partials).toEqual(["Frontend"]);
     session.close();
   });
 });
