@@ -22,6 +22,17 @@ import type { TranscriptEntry } from "@/lib/interview/room";
  * conversation overlay backed by the token-scoped transcript (ADR-006).
  */
 type RoomStatus = "idle" | "connecting" | "connected" | "reconnecting";
+type CaptionSpeaker = "agent" | "candidate";
+
+/** One caption frame, keyed by its stable provider item id. */
+type CaptionFrame = {
+  speaker: CaptionSpeaker;
+  itemId: string;
+  text: string;
+  isFinal: boolean;
+  /** Monotonic arrival order, used to pick the newest line per speaker. */
+  sequence: number;
+};
 
 /** Bound the whole transcript request, including the body read. */
 const TRANSCRIPT_POLL_TIMEOUT_MS = 10_000;
@@ -66,7 +77,10 @@ export function WebRTCRoom({
   const [notice, setNotice] = useState<string | null>(null);
   const [messages, setMessages] = useState<TranscriptEntry[]>([]);
   const [overlayOpen, setOverlayOpen] = useState(false);
-  const [caption, setCaption] = useState("The interviewer will speak shortly.");
+  // Per-item draft state: a newer frame for the same id replaces the old text
+  // (auto-correction), so partials stream without stacking duplicate lines.
+  const [captions, setCaptions] = useState<Record<string, CaptionFrame>>({});
+  const captionSequenceRef = useRef(0);
   const [isAgentSpeaking, setIsAgentSpeaking] = useState(false);
   const [isUserSpeaking, setIsUserSpeaking] = useState(false);
 
@@ -128,6 +142,22 @@ export function WebRTCRoom({
     audioRef.current?.replaceChildren();
   }
 
+  /** Apply a caption frame: same id replaces old text; stale/shorter drafts lose. */
+  const applyCaptionFrame = useCallback(
+    (frame: { speaker: CaptionSpeaker; itemId: string; text: string; isFinal: boolean }) => {
+      const sequence = ++captionSequenceRef.current;
+      setCaptions((current) => {
+        const previous = current[frame.itemId];
+        // A late draft must never overwrite a final for the same item.
+        if (previous?.isFinal && !frame.isFinal) return current;
+        // A shorter non-final frame is stale; longer or final frames win.
+        if (previous && !frame.isFinal && frame.text.length < previous.text.length) return current;
+        return { ...current, [frame.itemId]: { ...frame, sequence } };
+      });
+    },
+    [],
+  );
+
   const join = useCallback(async () => {
     setError(null);
     setNotice(null);
@@ -184,8 +214,28 @@ export function WebRTCRoom({
       room.on(RoomEvent.DataReceived, (payload, _participant, _kind, topic) => {
         if (topic !== CAPTION_TOPIC) return;
         try {
-          const parsed = JSON.parse(new TextDecoder().decode(payload)) as { text?: unknown };
-          if (typeof parsed.text === "string") setCaption(parsed.text);
+          const parsed = JSON.parse(new TextDecoder().decode(payload)) as {
+            speaker?: unknown;
+            itemId?: unknown;
+            text?: unknown;
+            isFinal?: unknown;
+          };
+          // Ignore malformed or incomplete packets; never let them clear or
+          // corrupt a live caption line.
+          if (
+            (parsed.speaker === "agent" || parsed.speaker === "candidate") &&
+            typeof parsed.itemId === "string" &&
+            parsed.itemId.length > 0 &&
+            typeof parsed.text === "string" &&
+            typeof parsed.isFinal === "boolean"
+          ) {
+            applyCaptionFrame({
+              speaker: parsed.speaker,
+              itemId: parsed.itemId,
+              text: parsed.text,
+              isFinal: parsed.isFinal,
+            });
+          }
         } catch {
           // Ignore malformed caption packets.
         }
@@ -241,7 +291,7 @@ export function WebRTCRoom({
       setError("The live room could not be reached. Check the server configuration.");
       setStatus("idle");
     }
-  }, [token, loadTranscript, refreshParticipants]);
+  }, [token, loadTranscript, refreshParticipants, applyCaptionFrame]);
 
   // "Join now" in the waiting room is the single join action: connect
   // immediately on arrival, without asking the candidate to click again.
@@ -297,6 +347,19 @@ export function WebRTCRoom({
     const current = readDevicePreferences();
     saveDevicePreferences({ ...current, muted: nextMuted });
   }
+
+  /** Newest frame for a speaker across all turns (finals and drafts alike). */
+  function latestCaption(speaker: CaptionSpeaker): string {
+    let newest: CaptionFrame | null = null;
+    for (const frame of Object.values(captions)) {
+      if (frame.speaker !== speaker) continue;
+      if (!newest || frame.sequence > newest.sequence) newest = frame;
+    }
+    return newest?.text ?? "";
+  }
+
+  const agentCaption = latestCaption("agent");
+  const candidateCaption = latestCaption("candidate");
 
   const aiState =
     status === "connected" || status === "reconnecting"
@@ -371,7 +434,8 @@ export function WebRTCRoom({
         isAgentSpeaking={isAgentSpeaking}
         isUserSpeaking={isUserSpeaking}
         muted={muted}
-        caption={caption}
+        agentCaption={agentCaption}
+        candidateCaption={candidateCaption}
         onToggleMute={() => void toggleMute()}
         agentState={aiState}
       />

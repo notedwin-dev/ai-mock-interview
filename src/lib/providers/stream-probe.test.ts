@@ -15,7 +15,9 @@ class FakeSocket implements ProbeSocket {
   readyState = 0;
   sent: unknown[] = [];
   closedWith: "close" | "terminate" | null = null;
-  private readonly listeners = new Map<string, Array<() => void>>();
+  /** When set, close() stays in CLOSING until a delayed ack (or terminate). */
+  closeAckDelayMs: number | null = null;
+  private readonly listeners = new Map<string, Array<(event: unknown) => void>>();
 
   send(data: string | ArrayBuffer | Uint8Array) {
     this.sent.push(data);
@@ -23,9 +25,22 @@ class FakeSocket implements ProbeSocket {
 
   close() {
     if (this.readyState === 3) return;
-    this.readyState = 3;
+    if (this.closeAckDelayMs === null) {
+      this.readyState = 3;
+      this.closedWith = "close";
+      this.emit("close");
+      return;
+    }
+    // Real `ws` sockets remain CLOSING until the peer acknowledges.
+    this.readyState = 2;
     this.closedWith = "close";
-    this.emit("close");
+    const delay = this.closeAckDelayMs;
+    setTimeout(() => {
+      if (this.readyState === 2) {
+        this.readyState = 3;
+        this.emit("close");
+      }
+    }, delay).unref?.();
   }
 
   terminate() {
@@ -37,7 +52,7 @@ class FakeSocket implements ProbeSocket {
 
   addEventListener(type: string, listener: (event: unknown) => void) {
     const list = this.listeners.get(type) ?? [];
-    list.push(listener as () => void);
+    list.push(listener);
     this.listeners.set(type, list);
   }
 
@@ -48,8 +63,8 @@ class FakeSocket implements ProbeSocket {
     );
   }
 
-  emit(type: string) {
-    for (const listener of this.listeners.get(type) ?? []) listener();
+  emit(type: string, payload?: unknown) {
+    for (const listener of this.listeners.get(type) ?? []) listener(payload);
   }
 
   open() {
@@ -57,12 +72,12 @@ class FakeSocket implements ProbeSocket {
     this.emit("open");
   }
 
-  message() {
-    this.emit("message");
+  message(payload?: unknown) {
+    this.emit("message", payload === undefined ? undefined : { data: payload });
   }
 
-  error() {
-    this.emit("error");
+  error(payload?: unknown) {
+    this.emit("error", payload);
   }
 }
 
@@ -143,6 +158,100 @@ describe("probeWebSocketSession", () => {
 
     expect(result).toMatchObject({ ok: false, errorCode: "provider_error" });
     expect(socket.readyState).toBe(3);
+  });
+
+  it("waits for the provider's decisive frame and ignores informational ones", async () => {
+    const socket = new FakeSocket();
+    queueMicrotask(() => {
+      socket.open();
+      socket.message(JSON.stringify({ type: "session_update" }));
+      socket.message(JSON.stringify({ type: "session_started" }));
+    });
+
+    const result = await probeWebSocketSession({
+      url: "wss://provider.example/stream",
+      awaitServerFrame: true,
+      classifyFrame: (frame) => {
+        const type = frame ? (JSON.parse(frame) as { type?: string }).type ?? "" : "";
+        return type === "session_started" ? { kind: "accepted" } : { kind: "ignored" };
+      },
+      factory: () => socket,
+    });
+
+    expect(result).toMatchObject({ ok: true });
+  });
+
+  it("fails the probe when the provider's decisive frame is an error", async () => {
+    const socket = new FakeSocket();
+    queueMicrotask(() => {
+      socket.open();
+      socket.message(JSON.stringify({ type: "error", error: { type: "quota_exceeded" } }));
+    });
+
+    const result = await probeWebSocketSession({
+      url: "wss://provider.example/stream",
+      awaitServerFrame: true,
+      classifyFrame: (frame) => {
+        const type = frame ? (JSON.parse(frame) as { type?: string }).type ?? "" : "";
+        return type === "error"
+          ? { kind: "rejected", message: "The provider rate-limited the streaming session." }
+          : { kind: "ignored" };
+      },
+      factory: () => socket,
+    });
+
+    expect(result).toMatchObject({ ok: false, errorCode: "rate_limited" });
+    expect(socket.readyState).toBe(3);
+  });
+
+  it("classifies an Unexpected server response 429 as rate_limited", async () => {
+    const socket = new FakeSocket();
+    queueMicrotask(() => socket.error({ error: { message: "Unexpected server response: 429" } }));
+
+    const result = await probeWebSocketSession({
+      url: "wss://provider.example/stream",
+      factory: () => socket,
+    });
+
+    expect(result).toMatchObject({ ok: false, errorCode: "rate_limited" });
+  });
+
+  it("awaits a delayed close acknowledgement before returning", async () => {
+    const socket = new FakeSocket();
+    socket.closeAckDelayMs = 20;
+    queueMicrotask(() => {
+      socket.open();
+      socket.message();
+    });
+
+    const result = await probeWebSocketSession({
+      url: "wss://provider.example/stream",
+      closeGraceMs: 200,
+      factory: () => socket,
+    });
+
+    expect(result).toMatchObject({ ok: true });
+    expect(socket.readyState).toBe(3);
+    expect(socket.closedWith).toBe("close");
+  });
+
+  it("terminates a socket that never acknowledges close, within the grace period", async () => {
+    const socket = new FakeSocket();
+    socket.closeAckDelayMs = 60_000;
+    queueMicrotask(() => {
+      socket.open();
+      socket.message();
+    });
+
+    const result = await probeWebSocketSession({
+      url: "wss://provider.example/stream",
+      closeGraceMs: 10,
+      factory: () => socket,
+    });
+
+    expect(result).toMatchObject({ ok: true });
+    expect(socket.readyState).toBe(3);
+    expect(socket.closedWith).toBe("terminate");
   });
 });
 

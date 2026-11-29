@@ -750,13 +750,15 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
       if (!configResponse.ok) {
         const configBody = (await configResponse.json().catch(() => null)) as { error?: { message?: string } } | null;
         setVoiceNotice(configBody?.error?.message ?? "Speech-to-text is not configured. You can type your answer instead.");
-        mutedRef.current = true;
+        // Reset the rendered mute state too: startMic() set the mic-on intent
+        // before this failure, so the UI must not show an enabled microphone.
+        setMuteIntent(true);
         return;
       }
       const config = (await configResponse.json().catch(() => null)) as { mode?: string } | null;
       if (config?.mode !== "stream" && config?.mode !== "batch") {
         setVoiceNotice("Speech-to-text is not available. You can type your answer instead.");
-        mutedRef.current = true;
+        setMuteIntent(true);
         return;
       }
       if (generation !== recordingGenerationRef.current || ended) return;
@@ -787,7 +789,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
           setVoiceNotice(bridgeErrorRef.current ?? "Live transcription could not start. You can type your answer instead.");
           stream.getTracks().forEach((track) => stopCaptureTrack(track));
           if (streamRef.current === stream) streamRef.current = null;
-          mutedRef.current = true;
+          setMuteIntent(true);
           return;
         }
         if (generation !== recordingGenerationRef.current || ended) {

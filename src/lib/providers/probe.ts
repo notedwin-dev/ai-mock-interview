@@ -14,7 +14,12 @@ import { capabilitiesJsonSchema, ProviderConfigError, validateProviderTarget } f
 import { ProviderCryptoError, decryptApiKey } from "./encryption";
 import { getPresetAdapter, PRESET_MODEL_LIST_WIRES, type Capability } from "./registry";
 import { evaluateBaseUrl } from "./ssrf";
-import { encodeMsgpack, probeWebSocketSession, type ProbeSocketFactory } from "./stream-probe";
+import {
+  encodeMsgpack,
+  probeWebSocketSession,
+  type ProbeSocketFactory,
+  type ServerFrameVerdict,
+} from "./stream-probe";
 import {
   ANTHROPIC_API_VERSION,
   ANTHROPIC_VERSION_HEADER_NAME,
@@ -230,6 +235,47 @@ async function classifyProbeFailure(
     return { errorCode: "network_unreachable", detail: `The endpoint could not be reached. (${error.message})`, endpointReachable: false, credentialValid: false };
   }
   return { errorCode: "provider_error", detail: "The probe failed.", endpointReachable: false, credentialValid: false };
+}
+
+/**
+ * ElevenLabs Realtime/Scribe speaks JSON frames. Only `session_started` proves
+ * the session was accepted; error frames (`auth_error`, `quota_exceeded`,
+ * generic `error`) must fail the probe instead of being counted as success.
+ * Everything else is informational and keeps the probe waiting (the overall
+ * timeout bounds it). Rejection messages are fixed and taxonomy-safe — raw
+ * provider text is never echoed because it may carry a credential.
+ */
+export function elevenLabsFrameVerdict(frame: string | null): ServerFrameVerdict {
+  if (!frame) return { kind: "ignored" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(frame);
+  } catch {
+    return { kind: "ignored" };
+  }
+  if (!parsed || typeof parsed !== "object") return { kind: "ignored" };
+  const object = parsed as { type?: unknown; error?: unknown };
+  const type = typeof object.type === "string" ? object.type.toLowerCase() : "";
+  const error =
+    object.error && typeof object.error === "object"
+      ? (object.error as { type?: unknown; code?: unknown })
+      : null;
+  const errorType = String(error?.type ?? error?.code ?? "").toLowerCase();
+  const signal = `${type} ${errorType}`;
+  if (/quota_exceeded|quota|rate[ _-]?limit|resource_exhausted|\b429\b/.test(signal)) {
+    return { kind: "rejected", message: "The provider rate-limited the streaming session." };
+  }
+  if (/auth_error|unauthor|permission_denied|invalid.?api.?key/.test(signal)) {
+    return {
+      kind: "rejected",
+      message: "The provider rejected the streaming session credential.",
+    };
+  }
+  if (type === "error") {
+    return { kind: "rejected", message: "The provider rejected the streaming session setup." };
+  }
+  if (type === "session_started") return { kind: "accepted" };
+  return { kind: "ignored" };
 }
 
 /**
@@ -552,6 +598,12 @@ export async function probeProviderConfiguration(
         const isElevenLabsSession =
           row.providerName === "elevenlabs" ||
           session.url.startsWith(ELEVENLABS_REALTIME_WS_URL);
+        // Google's minter returns the bare WSS URL plus a short-lived token;
+        // the SDK itself authenticates by appending `access_token` to that URL.
+        // ElevenLabs keeps the token in an Authorization header instead.
+        const socketUrl = isGoogleSession
+          ? `${session.url}${session.url.includes("?") ? "&" : "?"}access_token=${encodeURIComponent(session.token)}`
+          : session.url;
         const openFrame = isGoogleSession
           ? JSON.stringify({
               setup: {
@@ -568,9 +620,12 @@ export async function probeProviderConfiguration(
               })
             : undefined;
         const stream = await probeWebSocketSession({
-          url: session.url,
+          url: socketUrl,
           ...(isElevenLabsSession
-            ? { headers: { authorization: `Bearer ${session.token}` } }
+            ? {
+                headers: { authorization: `Bearer ${session.token}` },
+                classifyFrame: elevenLabsFrameVerdict,
+              }
             : {}),
           ...(openFrame ? { openFrame } : {}),
           awaitServerFrame: true,
@@ -823,6 +878,8 @@ export async function probeProviderConfiguration(
           const stream = await probeWebSocketSession({
             url: `${wsRoot}/v1/speech-to-text/realtime?model_id=${encodeURIComponent(settings.modelId)}`,
             headers: { [XI_API_KEY_HEADER]: apiKey },
+            // Error frames must not be mistaken for `session_started`.
+            classifyFrame: elevenLabsFrameVerdict,
             awaitServerFrame: true,
             factory: socketFactory,
           });
@@ -967,7 +1024,12 @@ export async function probeProviderConfiguration(
         // calls, where Bearer auth is the documented credential form.
         // Custom rows on Google's canonical host use the same compatibility
         // surface as the Google preset (shared constant, wire-based selector).
-        const openAiRoot = isGoogleWire ? `${root}${GOOGLE_OPENAI_COMPAT_PATH}` : root;
+        // A custom Google row may already carry the compatibility path in its
+        // Base URL; append it only once (mirrors the runtime LLM adapter).
+        const openAiRoot =
+          isGoogleWire && !root.includes(GOOGLE_OPENAI_COMPAT_PATH)
+            ? `${root}${GOOGLE_OPENAI_COMPAT_PATH}`
+            : root;
         pingUrl = `${openAiRoot}/chat/completions`;
         pingRequest = {
           method: "POST",
@@ -1182,6 +1244,11 @@ async function fetchModelList(
   }
 
   if (wire && wire.format === "google-v1beta") {
+    // A custom row may already point at the OpenAI-compatible base; the native
+    // `/v1beta/models` wire must not be appended underneath that path.
+    const listRoot = root.endsWith(GOOGLE_OPENAI_COMPAT_PATH)
+      ? root.slice(0, -GOOGLE_OPENAI_COMPAT_PATH.length)
+      : root;
     // Google Generative Language API: resource names arrive as
     // "models/{model_id}" and are stripped to the bare model_id the
     // catalogue stores. nextPageToken is followed, bounded defensively.
@@ -1189,8 +1256,8 @@ async function fetchModelList(
     let pageToken: string | undefined;
     for (let page = 0; page < 5; page += 1) {
       const pageUrl = pageToken
-        ? `${root}${wire.path}?pageToken=${encodeURIComponent(pageToken)}`
-        : `${root}${wire.path}`;
+        ? `${listRoot}${wire.path}?pageToken=${encodeURIComponent(pageToken)}`
+        : `${listRoot}${wire.path}`;
       const response = await fetchImpl(pageUrl, { headers: { [X_GOOG_API_KEY_HEADER]: apiKey } });
       if (!response.ok) {
         if (response.status === 404 || response.status === 405) return null;

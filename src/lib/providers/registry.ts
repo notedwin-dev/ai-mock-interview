@@ -220,13 +220,13 @@ export const PRESET_MODEL_SUGGESTIONS: Readonly<
     ],
   },
   "fish-audio": {
-    // Native ASR catalogue (Context7-verified, 2026-11-26). `transcribe-1-pro`
-    // and `transcribe-1` use the batch POST /v1/asr wire the runtime speaks;
-    // `transcribe-stream-1` is the WSS-only realtime model (probe default).
+    // Native ASR catalogue (Context7-verified, 2026-11-26). Both entries use
+    // the batch POST /v1/asr wire the runtime speaks. The WSS-only realtime
+    // model is intentionally not suggested here: selecting it would leave the
+    // candidate with no usable runtime ASR adapter.
     asr: [
       { modelId: "transcribe-1-pro", note: "Batch; emotion and vocal-event cues" },
       { modelId: "transcribe-1" },
-      { modelId: "transcribe-stream-1", note: "Realtime WebSocket only" },
     ],
     tts: [
       { modelId: "s2.1-pro" },

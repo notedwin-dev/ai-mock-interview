@@ -39,6 +39,16 @@ export type ProbeSocketFactory = (
   options?: { headers?: Record<string, string> },
 ) => ProbeSocket;
 
+/**
+ * Verdict for one provider frame. Only `accepted` completes a probe; `rejected`
+ * fails it with a taxonomy-safe message; `ignored` keeps waiting for the
+ * decisive frame (e.g. an informational event before `session_started`).
+ */
+export type ServerFrameVerdict =
+  | { kind: "accepted" }
+  | { kind: "rejected"; message: string }
+  | { kind: "ignored" };
+
 export interface StreamProbeInput {
   url: string;
   /** Connection headers (e.g. Bearer key + exact model header). Never returned. */
@@ -47,8 +57,12 @@ export interface StreamProbeInput {
   openFrame?: string | ArrayBuffer | Uint8Array;
   /** Wait for the first provider frame before declaring the probe successful. */
   awaitServerFrame?: boolean;
+  /** Provider-specific validation of a decoded incoming frame. Any frame counts when omitted. */
+  classifyFrame?: (frame: string | null) => ServerFrameVerdict;
   /** Hard bound for open + first frame (ms). */
   timeoutMs?: number;
+  /** How long to wait for the close ack before terminating (ms). */
+  closeGraceMs?: number;
   /** Injectable socket factory so tests never open a real network socket. */
   factory?: ProbeSocketFactory;
 }
@@ -82,6 +96,16 @@ function defaultFactory(url: string, options?: { headers?: Record<string, string
   });
 }
 
+/** Normalise the `message` event payload for provider-specific JSON checks. */
+function frameText(data: unknown): string | null {
+  if (typeof data === "string") return data;
+  if (data instanceof Uint8Array) return Buffer.from(data).toString("utf8");
+  if (data && typeof data === "object" && "data" in data) {
+    return frameText((data as { data: unknown }).data);
+  }
+  return null;
+}
+
 /**
  * Opens one streaming session, optionally sends a single probe frame, waits
  * for the provider, and ALWAYS closes the socket before returning. A failure
@@ -90,6 +114,7 @@ function defaultFactory(url: string, options?: { headers?: Record<string, string
  */
 export async function probeWebSocketSession(input: StreamProbeInput): Promise<StreamProbeResult> {
   const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const closeGraceMs = input.closeGraceMs ?? DEFAULT_CLOSE_GRACE_MS;
   const factory = input.factory ?? defaultFactory;
 
   let socket: ProbeSocket;
@@ -104,26 +129,38 @@ export async function probeWebSocketSession(input: StreamProbeInput): Promise<St
     };
   }
 
-  let closeTimer: ReturnType<typeof setTimeout> | undefined;
   // Bounded teardown: initiate a normal close, then terminate if the provider
   // has not acknowledged it within the grace period. A pending handshake is
-  // aborted immediately with terminate(). The timer is unref'd so it cannot
-  // keep the process alive, and cleared as soon as the close event arrives.
-  const closeSocket = () => {
+  // aborted immediately with terminate(). Crucially this WAITS for the close
+  // event (or the deadline) before resolving, so a socket left in CLOSING can
+  // never keep the caller or the event loop alive after the probe returns.
+  const closeSocket = async (): Promise<void> => {
     if (socket.readyState === SOCKET_CLOSED) return;
-    const onClosed = () => {
-      if (closeTimer) clearTimeout(closeTimer);
-    };
-    socket.addEventListener("close", onClosed);
-    if (socket.readyState === SOCKET_CONNECTING) {
-      socket.terminate();
-      return;
-    }
-    socket.close(1000, "probe complete");
-    closeTimer = setTimeout(() => {
-      if (socket.readyState !== SOCKET_CLOSED) socket.terminate();
-    }, DEFAULT_CLOSE_GRACE_MS);
-    closeTimer.unref?.();
+    await new Promise<void>((resolve) => {
+      let finished = false;
+      // Holder avoids a TDZ reference if close() emits synchronously before
+      // the deadline timer is installed.
+      const state: { timer?: ReturnType<typeof setTimeout> } = {};
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        if (state.timer) clearTimeout(state.timer);
+        socket.removeEventListener?.("close", onClosed);
+        resolve();
+      };
+      const onClosed = () => finish();
+      socket.addEventListener("close", onClosed);
+      if (socket.readyState === SOCKET_CONNECTING) {
+        socket.terminate();
+      } else {
+        socket.close(1000, "probe complete");
+      }
+      state.timer = setTimeout(() => {
+        if (socket.readyState !== SOCKET_CLOSED) socket.terminate();
+        finish();
+      }, closeGraceMs);
+      state.timer.unref?.();
+    });
   };
 
   try {
@@ -150,7 +187,16 @@ export async function probeWebSocketSession(input: StreamProbeInput): Promise<St
         }
         if (!input.awaitServerFrame) done();
       });
-      socket.addEventListener("message", () => done());
+      socket.addEventListener("message", (event) => {
+        // Provider-specific validation: a generic "any frame" success check
+        // would accept ElevenLabs auth/quota error frames as a valid session.
+        const verdict = input.classifyFrame
+          ? input.classifyFrame(frameText((event as { data?: unknown })?.data))
+          : { kind: "accepted" as const };
+        if (verdict.kind === "accepted") done();
+        else if (verdict.kind === "rejected") done(new Error(verdict.message));
+        // "ignored" frames (e.g. informational events) keep waiting.
+      });
       socket.addEventListener("error", (event) => {
         // Undici attaches the underlying Error to the event; use its sanitized
         // message when present so quota/auth reasons keep their taxonomy.
@@ -174,7 +220,7 @@ export async function probeWebSocketSession(input: StreamProbeInput): Promise<St
       .replace(/sk[-_][0-9A-Za-z_-]{8,}/g, "[redacted]")
       .slice(0, 300);
     const timedOut = /timed out/i.test(message);
-    const quota = /quota|402|credit|rate[ _-]?limit|resource_exhausted/i.test(message);
+    const quota = /quota|402|429|credit|rate[ _-]?limit|resource_exhausted/i.test(message);
     const rejected = /rejected|401|403|unauthor|invalid api key|permission_denied/i.test(message);
     return {
       ok: false,
@@ -189,7 +235,7 @@ export async function probeWebSocketSession(input: StreamProbeInput): Promise<St
       endpointReachable: !timedOut,
     };
   } finally {
-    closeSocket();
+    await closeSocket();
   }
 }
 

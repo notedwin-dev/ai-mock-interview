@@ -1,7 +1,13 @@
 import { randomBytes } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import type { UserProviderConfiguration } from "@/generated/prisma/client";
-import { probeProviderConfiguration, discoverProviderModels, discoverCandidateModels, type ProbeDeps } from "./probe";
+import {
+  probeProviderConfiguration,
+  discoverProviderModels,
+  discoverCandidateModels,
+  elevenLabsFrameVerdict,
+  type ProbeDeps,
+} from "./probe";
 import { encryptApiKey } from "./encryption";
 import type { ProbeSocket, ProbeSocketFactory } from "./stream-probe";
 import { RealtimeTokenError } from "@/lib/interview/realtime-token";
@@ -68,7 +74,7 @@ interface CapturedSocket extends ProbeSocket {
  * transition to CLOSED. `failWith` injects a provider error message so the
  * probe taxonomy can be asserted without a real network.
  */
-function makeSocketFactory(options: { failWith?: string } = {}) {
+function makeSocketFactory(options: { failWith?: string; serverFrame?: unknown } = {}) {
   const sockets: CapturedSocket[] = [];
   const factory: ProbeSocketFactory = (url, init) => {
     const listeners = new Map<string, Array<(event: unknown) => void>>();
@@ -109,7 +115,10 @@ function makeSocketFactory(options: { failWith?: string } = {}) {
         this.emit("open");
       },
       message() {
-        this.emit("message");
+        const frame = options.serverFrame;
+        const data =
+          frame === undefined || typeof frame === "string" ? frame : JSON.stringify(frame);
+        this.emit("message", { data });
       },
       fail(message) {
         this.emit("error", message ? { error: { message } } : undefined);
@@ -284,6 +293,62 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
     expect(result.capabilities[0]).toMatchObject({ status: "validated" });
   });
 
+  it("attaches the minted Google realtime token to the socket URL", async () => {
+    const { factory, sockets } = makeSocketFactory();
+    const token = "auth_tokens/with spaces";
+    const result = await runProbe(
+      configRow({
+        providerType: "preset",
+        providerName: "google",
+        baseUrl: null,
+        capabilitiesJson: { realtime: { modelId: "gemini-3.1-flash-live-preview" } },
+      }),
+      jsonFetch([]),
+      {
+        realtimeToken: async () => ({
+          token,
+          url: "wss://generativelanguage.googleapis.com/ws/BidiGenerateContent",
+        }),
+        socketFactory: factory,
+      },
+    );
+    expect(sockets).toHaveLength(1);
+    // Google authenticates with `access_token` on the URL, not a header.
+    expect(sockets[0]!.url).toBe(
+      `wss://generativelanguage.googleapis.com/ws/BidiGenerateContent?access_token=${encodeURIComponent(token)}`,
+    );
+    expect(sockets[0]!.headers).toBeUndefined();
+    expect(result.capabilities[0]).toMatchObject({ status: "validated" });
+  });
+
+  it("fails ElevenLabs realtime when the socket reports an error instead of session_started", async () => {
+    for (const [errorType, expectedCode] of [
+      ["auth_error", "authentication_failed"],
+      ["quota_exceeded", "rate_limited"],
+    ] as const) {
+      const { factory } = makeSocketFactory({
+        serverFrame: { type: "error", error: { type: errorType } },
+      });
+      const result = await runProbe(
+        configRow({
+          providerType: "preset",
+          providerName: "elevenlabs",
+          baseUrl: null,
+          capabilitiesJson: { realtime: { modelId: "eleven_realtime_v1_mini" } },
+        }),
+        jsonFetch([
+          {
+            match: /client_secrets/,
+            status: 200,
+            body: { value: "sk_short_lived_secret", expires_at: 1_700_000_000 },
+          },
+        ]),
+        { socketFactory: factory },
+      );
+      expect(result.capabilities[0]).toMatchObject({ status: "failed", errorCode: expectedCode });
+    }
+  });
+
   it("validates ElevenLabs realtime via the native client-secret wire (no injected token)", async () => {
     const fetchImpl = jsonFetch([
       {
@@ -300,7 +365,8 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
         capabilitiesJson: { realtime: { modelId: "eleven_realtime_v1_mini" } },
       }),
       fetchImpl,
-      {}, // no realtimeToken injection — the real minter must run
+      // The ElevenLabs realtime wire only signals success with `session_started`.
+      { socketFactory: makeSocketFactory({ serverFrame: { type: "session_started" } }).factory },
     );
     expect(result.capabilities[0]).toMatchObject({
       capability: "realtime",
@@ -702,7 +768,7 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
   });
 
   it("probes ElevenLabs realtime Scribe over WebSocket and closes the session", async () => {
-    const { factory, sockets } = makeSocketFactory();
+    const { factory, sockets } = makeSocketFactory({ serverFrame: { type: "session_started" } });
     const result = await runProbe(
       configRow({
         providerType: "preset",
@@ -1055,6 +1121,34 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
     expect(result.capabilities.every((r) => r.status === "validated")).toBe(true);
     expect(result.capabilities.every((r) => r.selectedModelAccepted === true)).toBe(true);
     expect(result.credentialStatus).toBe("valid");
+  });
+
+  it("does not append /v1beta/openai twice for a custom Google row", async () => {
+    const seen: string[] = [];
+    const captureFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input.toString();
+      seen.push(url);
+      if (/\/v1beta\/openai\/chat\/completions$/.test(url)) {
+        return new Response(JSON.stringify({ id: "chatcmpl-ping" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ error: { message: "Not found" } }), { status: 404 });
+    }) as typeof fetch;
+
+    const result = await runProbe(
+      configRow({
+        providerType: "custom",
+        providerName: "my-google",
+        baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+        capabilitiesJson: { llm: { modelId: "gemini-3.6-flash" } },
+      }),
+      captureFetch,
+    );
+
+    expect(seen).toEqual([
+      "https://generativelanguage.googleapis.com/v1beta/models",
+      "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+    ]);
+    expect(result.capabilities[0]).toMatchObject({ status: "validated" });
   });
 
   it("rejects the google TTS preset because the interview runtime has no Google TTS wire", async () => {
@@ -1431,6 +1525,28 @@ describe("discoverProviderModels (FR-PROVIDER-009)", () => {
     });
     expect(seenUrls).toEqual(["https://generativelanguage.googleapis.com/v1beta/models"]);
     expect(result).toMatchObject({ ok: true, models: ["gemini-3.6-flash"], source: "provider" });
+  });
+});
+
+describe("elevenLabsFrameVerdict", () => {
+  it("accepts only the decisive session_started frame", () => {
+    expect(elevenLabsFrameVerdict(JSON.stringify({ type: "session_started" }))).toEqual({
+      kind: "accepted",
+    });
+  });
+
+  it("rejects auth and quota error frames and ignores informational frames", () => {
+    expect(
+      elevenLabsFrameVerdict(JSON.stringify({ type: "error", error: { type: "auth_error" } })),
+    ).toMatchObject({ kind: "rejected", message: expect.stringContaining("credential") });
+    expect(
+      elevenLabsFrameVerdict(JSON.stringify({ type: "error", error: { type: "quota_exceeded" } })),
+    ).toMatchObject({ kind: "rejected", message: expect.stringContaining("rate-limited") });
+    expect(elevenLabsFrameVerdict(JSON.stringify({ type: "session_update" }))).toEqual({
+      kind: "ignored",
+    });
+    expect(elevenLabsFrameVerdict(null)).toEqual({ kind: "ignored" });
+    expect(elevenLabsFrameVerdict("not json")).toEqual({ kind: "ignored" });
   });
 });
 

@@ -47,7 +47,8 @@ export function buildInstructions(meta) {
   return [
     "You are the AIMIS AI interviewer conducting a professional mock interview.",
     `Target role: ${role}. Experience level: ${level}. Topics: ${topics}. Planned question count: ${count}. Evaluation mode: ${meta.evaluationMode || "balanced"}. Job description context: ${jd}.`,
-    "Speak and transcribe in English throughout the interview.",
+    // No hard-coded language: candidates may answer in Chinese, Malay or any
+    // other language. Let the provider auto-detect (owner decision 2026-11-29).
     "Ask one short question at a time, then listen. Use natural follow-ups to probe missing evidence.",
     "Never invent facts about the candidate, the role or the company. Do not discuss protected traits.",
     "Greet the candidate, explain the evaluation mode briefly, then ask the first question.",
@@ -65,10 +66,8 @@ function sessionFor(instructions) {
       model: REALTIME_MODEL,
       apiKey: process.env.GOOGLE_GENERATIVE_AI_API_KEY,
       instructions,
-      // Pin input transcription to English: auto-detection was mis-hearing
-      // English answers as another language (Context7-verified RealtimeModel
-      // `language` option, BCP-47).
-      language: "en",
+      // Do not pin `language`: candidates may speak Chinese/Malay and the
+      // provider auto-detects per turn (owner decision 2026-11-29).
       inputAudioTranscription: {},
       outputAudioTranscription: {},
       ...thinkingOptions,
@@ -76,21 +75,46 @@ function sessionFor(instructions) {
   });
 }
 
+/**
+ * Publishes caption frames on the data channel. Every frame carries a stable
+ * `itemId` so the client can replace a draft with its correction/final without
+ * stacking duplicate lines. Partials are unreliable (a later frame supersedes
+ * them); finals are reliable and are the only frames persisted server-side.
+ */
 function captionPublisher(ctx) {
   const encoder = new TextEncoder();
-  let lastText = "";
-  let lastAt = 0;
-  function publish(speaker, text, isFinal) {
-    if (!text) return;
-    const now = Date.now();
-    if (!isFinal && (text === lastText || now - lastAt < 100)) return;
-    lastText = text;
-    lastAt = now;
+  const lastByItem = new Map();
+  let draftCounter = 0;
+
+  function publish(speaker, text, isFinal, itemId) {
+    if (!text) return itemId;
+    const id = itemId || `${speaker}-unknown`;
+    const previous = lastByItem.get(id);
+    // Throttle only redundant partials: identical text is never republished,
+    // and a same/shorter draft inside the grace window is superseded by the
+    // next partial. Longer corrections and every final always go through.
+    if (
+      !isFinal &&
+      previous &&
+      (previous.text === text ||
+        (Date.now() - previous.at < 80 && text.length <= previous.text.length))
+    ) {
+      return id;
+    }
+    lastByItem.set(id, { text, at: Date.now() });
     void ctx.room.localParticipant.publishData(
-      encoder.encode(JSON.stringify({ speaker, text: text.slice(0, 1000), isFinal })),
+      encoder.encode(JSON.stringify({ speaker, itemId: id, text: text.slice(0, 1000), isFinal })),
       { topic: CAPTION_TOPIC, reliable: isFinal },
     );
+    return id;
   }
+
+  /** Client-visible identity for a draft whose provider item is not known yet. */
+  publish.draftId = function draftId(speaker) {
+    draftCounter += 1;
+    return `${speaker}-draft-${draftCounter}`;
+  };
+
   publish.done = function done() {
     void ctx.room.localParticipant.publishData(
       encoder.encode(JSON.stringify({ done: true })),
@@ -98,6 +122,35 @@ function captionPublisher(ctx) {
     );
   };
   return publish;
+}
+
+/**
+ * Stable candidate caption id across partial -> final frames. The SDK exposes
+ * `event.itemId` (may be null); when it is absent we synthesise one per turn
+ * and roll it over only after a final, so every partial of a turn shares an id.
+ */
+function candidateIdResolver() {
+  let counter = 0;
+  let active = null;
+  let finalSeen = false;
+  return (event) => {
+    if (typeof event.itemId === "string" && event.itemId.length > 0) {
+      active = `candidate-${event.itemId}`;
+      finalSeen = Boolean(event.isFinal);
+      return active;
+    }
+    if (!active || finalSeen) {
+      active = `candidate-${++counter}`;
+      finalSeen = false;
+    }
+    if (event.isFinal) finalSeen = true;
+    return active;
+  };
+}
+
+/** Guards a `say()` draft against being paired with an unrelated assistant item. */
+function relatedText(a, b) {
+  return a === b || a.includes(b) || b.includes(a);
 }
 
 /* ----------------------------- generator role ------------------------------- */
@@ -110,18 +163,31 @@ export async function runGeneratorJob(ctx, meta) {
   }
   const headers = { "content-type": "application/json", [AIMIS_WORKER_TOKEN_HEADER]: workerToken };
   const publish = captionPublisher(ctx);
+  const resolveCandidateId = candidateIdResolver();
   let speaking = false;
+  // A draft whose final (ConversationItemAdded) has not arrived yet. There is
+  // at most one in flight because say() awaits playout.
+  let pendingSay = null;
 
   const say = async (text) => {
     if (!text) return;
     speaking = true;
-    publish("agent", text, true);
+    // We already know the exact words, so stream them immediately as a draft.
+    // The matching ConversationItemAdded below promotes the same itemId to
+    // final; the fallback in `finally` covers providers that do not emit one.
+    const id = publish.draftId("agent");
+    pendingSay = { id, text };
+    publish("agent", text, false, id);
     try {
       await session.generateReply({
         instructions: `Speak exactly these words to the candidate: "${text}". Do not answer, paraphrase, add anything, or repeat an earlier user message.`,
       }).waitForPlayout();
     } finally {
       speaking = false;
+      if (pendingSay?.id === id) {
+        publish("agent", pendingSay.text, true, id);
+        pendingSay = null;
+      }
     }
   };
 
@@ -162,7 +228,9 @@ export async function runGeneratorJob(ctx, meta) {
   session.on(voice.AgentSessionEventTypes.UserInputTranscribed, (event) => {
     const text = String(event.transcript ?? "").trim();
     if (!text) return;
-    publish("candidate", text, event.isFinal);
+    // Publish partials (isFinal:false) as well as finals — both share one id
+    // so the client replaces the draft text instead of stacking lines.
+    publish("candidate", text, Boolean(event.isFinal), resolveCandidateId(event));
     if (event.isFinal) {
       void fetch(
         `${API_BASE}/api/v1/interviews/generation/${encodeURIComponent(generationId)}/worker/caption`,
@@ -171,8 +239,21 @@ export async function runGeneratorJob(ctx, meta) {
     }
   });
   session.on(voice.AgentSessionEventTypes.ConversationItemAdded, (event) => {
-    if (event.item?.role === "assistant" && !speaking) {
-      publish("agent", itemText(event.item.content), true);
+    if (event.item?.role !== "assistant") return;
+    const text = itemText(event.item.content);
+    if (!text) return;
+    if (pendingSay && relatedText(text, pendingSay.text)) {
+      // The final for the say() draft — reuse its id so the client replaces
+      // the draft in place, and never publish a second final for this turn.
+      const { id } = pendingSay;
+      pendingSay = null;
+      publish("agent", text, true, id);
+      return;
+    }
+    // An assistant item not produced by say() (e.g. a tool reply): only
+    // publish when no scripted speech is in flight, to avoid duplicates.
+    if (!speaking) {
+      publish("agent", text, true, String(event.item?.id ?? publish.draftId("agent")));
     }
   });
 
@@ -187,6 +268,7 @@ export async function runGeneratorJob(ctx, meta) {
 
 export async function runInterviewerJob(ctx, meta) {
   const publish = captionPublisher(ctx);
+  const resolveCandidateId = candidateIdResolver();
   const session = sessionFor(buildInstructions(meta));
   let queue = Promise.resolve();
   let lineCounter = 0;
@@ -219,13 +301,18 @@ export async function runInterviewerJob(ctx, meta) {
   session.on(voice.AgentSessionEventTypes.UserInputTranscribed, (event) => {
     const text = String(event.transcript ?? "").trim();
     if (!text) return;
-    publish("candidate", text, event.isFinal);
+    // Stream partials now; only the final is persisted to the transcript.
+    publish("candidate", text, Boolean(event.isFinal), resolveCandidateId(event));
     if (event.isFinal) persist("candidate", text);
   });
   session.on(voice.AgentSessionEventTypes.ConversationItemAdded, (event) => {
     if (event.item?.role !== "assistant") return;
     const text = itemText(event.item.content);
-    publish("agent", text, true);
+    if (!text) return;
+    // The interviewer's words are model-generated, so the first public point
+    // at which we know them is the final item. The SDK's incremental output
+    // transcription is only exposed through internal APIs, which we do not use.
+    publish("agent", text, true, String(event.item?.id ?? publish.draftId("agent")));
     persist("interviewer", text, event.createdAt);
   });
 

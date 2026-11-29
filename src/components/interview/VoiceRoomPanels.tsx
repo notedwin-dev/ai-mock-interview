@@ -8,6 +8,8 @@ export function VoiceRoomPanels({
   isUserSpeaking,
   muted,
   caption,
+  agentCaption,
+  candidateCaption,
   onToggleMute,
   agentTitle = "AI Interviewer",
   agentState,
@@ -16,12 +18,17 @@ export function VoiceRoomPanels({
   isAgentSpeaking: boolean;
   isUserSpeaking: boolean;
   muted: boolean;
-  caption: string;
+  /** Legacy single-line caption (used by the planning room). */
+  caption?: string;
+  /** Per-speaker live captions (used by the live interview room). */
+  agentCaption?: string;
+  candidateCaption?: string;
   onToggleMute: () => void;
   agentTitle?: string;
   agentState?: string;
   userState?: string;
 }) {
+  const perSpeaker = agentCaption !== undefined || candidateCaption !== undefined;
   const speakingRing = "absolute inset-0 animate-ping rounded-full border-2 border-emerald-400/70";
   const baseAvatar =
     "relative flex h-20 w-20 items-center justify-center rounded-full border text-2xl font-bold transition-colors";
@@ -66,7 +73,19 @@ export function VoiceRoomPanels({
       </div>
 
       <div className="rounded-2xl border border-line bg-surface px-5 py-4 text-center text-sm text-ink-soft" aria-live="polite">
-        {caption}
+        {perSpeaker ? (
+          <div className="flex flex-col gap-1 text-left">
+            <p>
+              <span className="mr-1 font-semibold text-ink">AI interviewer:</span>
+              {agentCaption || "The interviewer will speak shortly."}
+            </p>
+            {candidateCaption ? (
+              <p><span className="mr-1 font-semibold text-ink">You:</span>{candidateCaption}</p>
+            ) : null}
+          </div>
+        ) : (
+          caption
+        )}
       </div>
     </>
   );
