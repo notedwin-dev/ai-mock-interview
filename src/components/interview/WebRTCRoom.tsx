@@ -23,8 +23,12 @@ import type { TranscriptEntry } from "@/lib/interview/room";
  */
 type RoomStatus = "idle" | "connecting" | "connected" | "reconnecting";
 
+/** Bound the whole transcript request, including the body read. */
+const TRANSCRIPT_POLL_TIMEOUT_MS = 10_000;
+
 // PR #13's local track helper and GHOST class are superseded: PR #14 moved the
-// helper to `@/lib/interview/livekit-mic` and the class to the shared `btn-ghost`.
+// helper to `@/lib/interview/livekit-mic` (setBrowserMicEnabled, imported above)
+// and the class to the shared `btn-ghost`. The transcript deadline above stays.
 
 
 export function WebRTCRoom({
@@ -78,20 +82,24 @@ export function WebRTCRoom({
     if (transcriptInFlightRef.current) return;
     transcriptInFlightRef.current = true;
     const request = ++transcriptRequestRef.current;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), TRANSCRIPT_POLL_TIMEOUT_MS);
     try {
       const response = await fetch(
         `/api/v1/interviews/invitations/${encodeURIComponent(token)}/turns`,
-        { cache: "no-store" },
+        { cache: "no-store", signal: controller.signal },
       );
       if (!response.ok) return;
       const body = (await response.json()) as { messages: TranscriptEntry[] };
       // Keep the stale-response guard after parsing so older data can never
-      // replace messages already applied by a newer request.
+      // replace messages already applied by a newer request. An aborted read
+      // throws above and releases the slot in finally for the next poll.
       if (request !== transcriptRequestRef.current) return;
       setMessages(body.messages ?? []);
     } catch {
-      // The next poll retries; the call itself is unaffected.
+      // Network error or deadline expiry: the next poll retries.
     } finally {
+      clearTimeout(timeout);
       transcriptInFlightRef.current = false;
     }
   }, [token]);
@@ -145,6 +153,9 @@ export function WebRTCRoom({
         return;
       }
       const body = (await response.json()) as { url: string; token: string };
+      // The user may have left while the token request was in flight. Do not
+      // create a room (or open the microphone) for an unmounted component.
+      if (leavingRef.current) return;
       // The token route has already activated the session; expose End even if
       // the LiveKit connection itself cannot be established.
       setJoined(true);
@@ -200,6 +211,13 @@ export function WebRTCRoom({
       });
 
       await room.connect(body.url, body.token);
+      // A leave during connect cannot be handled by the unmount cleanup (it
+      // only sees a still-null roomRef). Release this room before enabling the
+      // microphone so audio cannot stay live after the candidate left.
+      if (leavingRef.current) {
+        await room.disconnect();
+        return;
+      }
       // The helper re-reads the mute intent after each await, so a Mute click
       // during token fetching or publication cannot leave audio publishing.
       const published = await applyLatestMuteIntent(

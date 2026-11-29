@@ -18,9 +18,13 @@ import { applyLatestMuteIntent } from "@/lib/interview/mute-intent";
  */
 type Status = "starting" | "connecting" | "connected" | "reconnecting" | "completed" | "error";
 
+/** Advisory warning when a dispatched planner never joins the room. */
+const NO_AGENT_WARNING = "The planner did not join in time. Leave and start a new voice session.";
+
 // The startup gate moved to the effect's `active` flag plus server-side
 // deduplication (PR #13), and setBrowserMicEnabled is now the shared helper in
-// `@/lib/interview/livekit-mic` (PR #14): both old definitions are superseded.
+// `@/lib/interview/livekit-mic` (PR #14, imported above): both old definitions
+// are superseded.
 
 interface GenerationConfig {
   jobRole: string;
@@ -47,6 +51,7 @@ export function VoiceGenerationRoom() {
   // Retained from PR #13 for the "planner never joined" timeout below.
   const startedAtRef = useRef(0);
   const agentPresentRef = useRef(false);
+  const noAgentWarningRef = useRef(false);
   const [status, setStatus] = useState<Status>("starting");
   const [generationId, setGenerationId] = useState<string | null>(null);
   const [generation, setGeneration] = useState<GenerationState | null>(null);
@@ -63,8 +68,9 @@ export function VoiceGenerationRoom() {
   const [agentPresent, setAgentPresent] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Declared before the data-channel handler that calls it: the rule forbids
-  // reading a later function declaration from an effect closure.
+  /** Close the voice call once the agent's closing TTS has finished.
+   *  Declared before the data-channel handler that calls it: the rule forbids
+   *  reading a later function declaration from an effect closure. */
   const finishGeneration = useCallback(() => {
     void roomRef.current?.disconnect();
     setCallFinished(true);
@@ -73,19 +79,27 @@ export function VoiceGenerationRoom() {
   useEffect(() => {
     // Each effect setup owns its startup. Strict Mode's setup-cleanup-setup
     // replays it, and cleanup invalidates this flag so work started by a dead
-    // setup can never attach a room to the live component. Request
-    // deduplication lives server-side, not in a module-level gate.
+    // setup can never attach a room to the live component. A cancelled setup
+    // sends no request; preventing duplicates once a POST is in flight is a
+    // separate idempotency/server-reuse decision, not guaranteed here.
     let active = true;
     roomRef.current = null;
     startedAtRef.current = Date.now();
 
     async function start() {
       try {
+        // Cleanup may have run before this deferred setup started: do not
+        // create an orphaned generation for a component that is already gone.
+        if (!active) return;
         const response = await fetch("/api/v1/interviews/generation", { method: "POST" });
         if (!active) return;
         const body = (await response.json().catch(() => null)) as
           | { id?: string; url?: string; token?: string; error?: { message?: string } }
           | null;
+        // Cleanup may have finished during the body read; a stale setup must
+        // not create or take ownership of a room (Leave/unmount would then
+        // target the wrong room and leave the active one publishing).
+        if (!active) return;
         if (!response.ok || !body?.id || !body?.url || !body?.token) {
           if (!active) return;
           setError(body?.error?.message ?? "Voice generation is not available right now.");
@@ -105,7 +119,12 @@ export function VoiceGenerationRoom() {
         });
         room.on(RoomEvent.ParticipantConnected, () => {
           agentPresentRef.current = true;
-          if (active) setAgentPresent(true);
+          if (active) {
+            setAgentPresent(true);
+            // A late join clears only the timed-out warning; never erase an
+            // unrelated mic-unavailable or room-failure error.
+            setError((current) => (current === NO_AGENT_WARNING ? null : current));
+          }
         });
         room.on(RoomEvent.ParticipantDisconnected, () => {
           agentPresentRef.current = false;
@@ -122,15 +141,15 @@ export function VoiceGenerationRoom() {
         // the candidate sees words as they are spoken, not only final lines.
         room.registerTextStreamHandler(LK_TRANSCRIPTION_TOPIC, async (reader, info) => {
           const speaker = (info.identity || "").startsWith("candidate") ? "candidate" : "agent";
+          // Keep this stream's text local: the data-channel handler may write a
+          // complete caption between deltas, and appending to that caption
+          // would duplicate the words already shown.
+          let buffer = "";
           try {
             for await (const delta of reader) {
               if (!active) break;
-              setLiveCaption((current) => {
-                if (current?.speaker === speaker) {
-                  return { speaker, text: (current.text + delta).slice(-2000) };
-                }
-                return { speaker, text: delta.slice(-2000) };
-              });
+              buffer = (buffer + delta).slice(-2000);
+              setLiveCaption({ speaker, text: buffer });
             }
           } catch {
             // A cancelled stream is normal when the agent changes turns.
@@ -162,8 +181,12 @@ export function VoiceGenerationRoom() {
             // Ignore malformed data messages; they never affect the call.
           }
         });
-        room.on(RoomEvent.Reconnecting, () => { if (active) setStatus("reconnecting"); });
-        room.on(RoomEvent.Reconnected, () => { if (active) setStatus("connected"); });
+        room.on(RoomEvent.Reconnecting, () => {
+          if (active) setStatus((current) => (current === "completed" ? current : "reconnecting"));
+        });
+        room.on(RoomEvent.Reconnected, () => {
+          if (active) setStatus((current) => (current === "completed" ? current : "connected"));
+        });
         room.on(RoomEvent.Disconnected, () => {
           if (active) setStatus((current) => (current === "completed" ? current : "error"));
         });
@@ -237,14 +260,19 @@ export function VoiceGenerationRoom() {
         const data = (await response.json()) as GenerationState;
         if (!active) return;
         setGeneration(data);
-        // PR #13's 60 s timeout only fires when the planner never joined — a
-        // cloud cold-start (10-20 s) or data-channel captions do not trigger it.
+        // A failed dispatch leaves the generation "collecting" forever, so
+        // warn after a generous grace period for cloud-agent cold starts.
+        // It only fires when the planner never joined (a cold start or
+        // data-channel captions do not trigger it) and is advisory only: the
+        // status, room and Leave button are untouched, and it fires once.
         if (
           data.status === "collecting" &&
           !agentPresentRef.current &&
-          Date.now() - startedAtRef.current > 60000
+          !noAgentWarningRef.current &&
+          Date.now() - startedAtRef.current > 90_000
         ) {
-          setError("The planner did not join in time. Leave and start a new voice session.");
+          noAgentWarningRef.current = true;
+          setError(NO_AGENT_WARNING);
         }
         if (data.status === "completed" && data.invitationPath && !finishedRef.current) {
           // Stop this poll chain (PR #13) and guard the one-shot closing-line
@@ -304,15 +332,19 @@ export function VoiceGenerationRoom() {
     if (!response.ok || !body?.invitationPath || !body?.sessionId) {
       throw new Error(body?.error?.message ?? "Could not confirm the interview.");
     }
-    // PR #14 moves the decision to its own ready page; PR #13's old inline
-    // waiting-room push and the removed module-level gate are superseded.
+    // Confirming only applies the details; the decision lives on its own
+    // ready page (PR #14). PR #13's inline waiting-room push and the removed
+    // module-level gate are superseded.
     router.push(`/dashboard/interview/${body.sessionId}/ready`);
   }
 
   function repeatLast() {
-    // Prefer the planner's latest spoken line; persisted captions may only
-    // contain candidate answers or lag behind the live data channel.
-    const text = lastPlannerCaption ?? generation?.caption?.text;
+    // Repeat planner speech only. The persisted caption may be a candidate
+    // answer, and the live transcription stream can hold the only planner
+    // line before persistence catches up; never fall back to candidate text.
+    const streamText = liveCaption?.speaker === "agent" ? liveCaption.text : null;
+    const persisted = generation?.caption?.speaker === "agent" ? generation.caption.text : null;
+    const text = lastPlannerCaption ?? streamText ?? persisted;
     if (!text || typeof window === "undefined" || !("speechSynthesis" in window)) return;
     const utterance = new SpeechSynthesisUtterance(text);
     window.speechSynthesis.cancel();

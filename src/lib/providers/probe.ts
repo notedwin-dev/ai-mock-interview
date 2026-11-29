@@ -2,10 +2,12 @@ import type { UserProviderConfiguration } from "@/generated/prisma/client";
 import { db } from "@/lib/db";
 // Reintroduced from the runtime batch: the realtime capability probe uses a
 // short-lived native session token (never interview content) to prove the key.
-// The WS URL is the verified target used by the final streaming-slice probe.
+// The WS URL is the verified target used by the final streaming-slice probe;
+// typed token failures are classified by RealtimeTokenError below.
 import {
   createRealtimeToken,
   ELEVENLABS_REALTIME_WS_URL,
+  RealtimeTokenError,
   type LiveSessionConfig,
 } from "@/lib/interview/realtime-token";
 import { capabilitiesJsonSchema, ProviderConfigError, validateProviderTarget } from "./config";
@@ -231,10 +233,12 @@ async function classifyProbeFailure(
 }
 
 /**
- * Native realtime token failures arrive as provider SDK errors whose message
- * embeds the HTTP response. Surface a sanitized, actionable reason instead of
- * a generic "rejected setup" so a bad key is distinguishable from a quota or
- * a missing model. No credential material is ever echoed.
+ * Native realtime token failures are typed (RealtimeTokenError). Classify them
+ * by `errorCode`/`status` first so a "rate-limited" 429 or an auth rejection is
+ * not misread by the message-only fallback below. That fallback stays for
+ * provider SDK errors whose only signal is an embedded HTTP response. Every
+ * returned `detail` is a fixed, generic string: raw provider text is never
+ * echoed, because it may contain a credential of any shape (not just `sk_`).
  */
 function describeRealtimeError(error: unknown): {
   errorCode: ProbeErrorCode;
@@ -248,15 +252,40 @@ function describeRealtimeError(error: unknown): {
       endpointReachable: false,
     };
   }
+  if (error instanceof RealtimeTokenError) {
+    const endpointReachable = error.status !== undefined;
+    switch (error.errorCode) {
+      case "authentication_failed":
+        return {
+          errorCode: "authentication_failed",
+          detail: "The provider rejected the API key.",
+          endpointReachable,
+        };
+      case "rate_limited":
+        return {
+          errorCode: "rate_limited",
+          detail: "The provider rate-limited the realtime session request.",
+          endpointReachable,
+        };
+      case "unsupported_provider":
+        // No provider request was made — the wire is not implemented.
+        return { errorCode: "model_unsupported", detail: error.detail, endpointReachable: false };
+      case "provider_error":
+      default:
+        return {
+          errorCode: "provider_error",
+          detail: "The provider rejected the realtime session setup.",
+          endpointReachable,
+        };
+    }
+  }
   const raw = error instanceof Error ? error.message : String(error);
   const lower = raw.toLowerCase();
   const statusMatch = raw.match(/\b([45]\d{2})\b/);
   const status = statusMatch ? Number(statusMatch[1]) : null;
-  const providerMessage = raw.match(/"message"\s*:\s*"([^"]+)"/)?.[1];
-  const sanitized = (providerMessage ?? "")
-    .replace(/AIza[0-9A-Za-z_-]{10,}/g, "[redacted]")
-    .replace(/sk-[0-9A-Za-z_-]{8,}/g, "[redacted]")
-    .slice(0, 300);
+  // `raw` is inspected only for the HTTP-status taxonomy below; none of it is
+  // returned as a detail, so a key echoed by the provider cannot reach a
+  // probe result (whatever its prefix/shape).
 
   if (/api[ _]?key not valid|api_key_invalid|invalid api key|unauthorized|permission_denied|authentication/.test(lower)) {
     return {
@@ -281,7 +310,7 @@ function describeRealtimeError(error: unknown): {
   }
   return {
     errorCode: "provider_error",
-    detail: sanitized || "The provider rejected the realtime session setup.",
+    detail: "The provider rejected the realtime session setup.",
     endpointReachable: status !== null,
   };
 }
@@ -428,6 +457,22 @@ export async function probeProviderConfiguration(
 
   for (const capability of Object.keys(capabilities) as Capability[]) {
     const settings = capabilities[capability]!;
+    // A Google preset TTS row cannot be served by the interview runtime; fail
+    // closed here too instead of validating a configuration that would error
+    // on every answer. Existing saved rows are therefore reported as failed.
+    if (capability === "tts" && row.providerType === "preset" && row.providerName === "google") {
+      results.push({
+        capability,
+        status: "failed",
+        endpointReachable: false,
+        credentialValid: false,
+        modelsDiscovered: null,
+        selectedModelAccepted: null,
+        errorCode: "model_unsupported",
+        detail: "Google TTS is not supported by the interview runtime.",
+      });
+      continue;
+    }
 
     // Native realtime sessions (Gemini Live, OpenAI Realtime) negotiate the
     // provider's own realtime protocol — they must never be driven over the
@@ -709,9 +754,10 @@ export async function probeProviderConfiguration(
             }),
           };
         } else if (isElevenLabsWire) {
-          // Native ElevenLabs TTS: the documented URL path segment is a VOICE
-          // id, while the exact configured model id travels in `model_id` in
-          // the body — never substituted. Audio bytes prove synthesis.
+          // Native ElevenLabs TTS: the documented URL path segment is the
+          // VOICE id (a premade catalogue voice), while the exact configured
+          // model ID travels in `model_id` in the body — never substituted.
+          // Audio bytes in the 2xx response prove the model can synthesise.
           pingUrl = `${root}/v1/text-to-speech/${encodeURIComponent(ELEVENLABS_PROBE_VOICE_ID)}`;
           pingRequest = {
             method: "POST",
@@ -881,8 +927,10 @@ export async function probeProviderConfiguration(
           pingUrl = `${root}/v1/speech-to-text`;
           const form = new FormData();
           form.append("model_id", settings.modelId);
+          // ElevenLabs Scribe's documented multipart field is `file`
+          // (the runtime ASR adapter sends the same field).
           form.append(
-            "audio",
+            "file",
             new Blob([synthesisedProbeWav()], { type: "audio/wav" }),
             "probe.wav",
           );
@@ -959,8 +1007,7 @@ export async function probeProviderConfiguration(
     } catch (error) {
       let failure = await classifyProbeFailure(error);
       if (
-        row.providerType === "preset" &&
-        row.providerName === "anthropic" &&
+        isAnthropicWire &&
         error instanceof ProbeHttpError &&
         error.stage === "capability" &&
         error.status === 404
@@ -1030,12 +1077,14 @@ function stripTrailingSlash(url: string): string {
 }
 
 /**
- * A minimal valid PCM WAV (44-byte RIFF header + a few silent samples) used
- * purely as an ASR connectivity ping. Never derived from real interview or
- * microphone audio.
+ * A minimal valid PCM WAV (44-byte RIFF header + silent samples) used purely
+ * as an ASR connectivity ping. Never derived from real interview or
+ * microphone audio. ElevenLabs Scribe requires at least 100 ms of audio, so
+ * keep the synthetic clip comfortably above that floor.
  */
 function synthesisedProbeWav(): ArrayBuffer {
-  const sampleCount = 16; // mono, 8 kHz, 8-bit PCM
+  // 8 kHz × 8-bit mono: 800 samples = 100 ms; use 200 ms to clear the limit.
+  const sampleCount = 1600;
   const dataLength = sampleCount;
   const buffer = new ArrayBuffer(44 + dataLength);
   const view = new DataView(buffer);

@@ -18,8 +18,8 @@ import type { Experimental_RealtimeSessionConfig } from "ai";
  *   budget, FR-INTERVIEW-003) and bakes it into the client secret; a caller
  *   cannot configure the live interviewer from the browser.
  * - ElevenLabs uses its OpenAI-compatible Realtime API: the backend mints a
- *   short-lived `client_secret` from the stored key (which never reaches the
- *   browser) and the browser opens the documented WebSocket with that secret.
+ *   short-lived client secret (`value`) from the stored key (which never
+ *   reaches the browser) and the browser opens the documented WebSocket with it.
  * - OpenAI realtime remains a typed, fail-closed "unsupported" error: it is
  *   paid-only with no free tier to verify against, so it is never silently
  *   wired to a guessed endpoint (FR-PROVIDER-006).
@@ -114,8 +114,9 @@ export const ELEVENLABS_REALTIME_WS_URL = "wss://api.elevenlabs.io/v1/convai/rea
 export const ELEVENLABS_REALTIME_API_BASE = "https://api.elevenlabs.io";
 /**
  * Short-lived client secret endpoint (xi-api-key header). Verified live
- * 2026-11-25: POST /v1/convai/realtime/client_secrets with a `session`
- * (OpenAI-compatible) and `expires_after` body returns `{ value, expires_at, session }`.
+ * 2026-11-25: POST /v1/convai/realtime/client_secrets with a snake_case
+ * OpenAI-Realtime-compatible `session` and an `expires_after` body returns
+ * `{ value, expires_at, session }`.
  */
 const ELEVENLABS_CLIENT_SECRET_PATH = "/v1/convai/realtime/client_secrets";
 /** Assumed client-secret TTL; the value is documented, not silently substituted. */
@@ -132,10 +133,10 @@ export type RealtimeTokenErrorCode =
   | "provider_error";
 
 /**
- * Typed realtime setup failure. `detail` is a sanitized, user-safe reason: it
- * never carries credential material (no xi-api-key value, no full provider
- * response body). The message wording is chosen so a caller that classifies
- * by message (e.g. the capability probe) maps it to the right bucket.
+ * Typed realtime setup failure. `detail` is a fixed, generic, user-safe reason:
+ * it never echoes provider response text, which may contain a credential of
+ * any shape (not just `sk_`). The `errorCode`/`status` fields carry the
+ * classification, so callers never need to parse the message.
  */
 export class RealtimeTokenError extends Error {
   readonly providerName: string;
@@ -157,23 +158,6 @@ export class RealtimeTokenError extends Error {
     this.status = status;
     this.detail = detail;
   }
-}
-
-/**
- * Sanitizes a provider error body down to a short, safe reason: extracts a
- * provider `message`/`error` string, redacts anything that looks like an
- * ElevenLabs key, and truncates. The raw body is never returned.
- */
-function sanitizedProviderReason(body: string): string {
-  const providerMessage = (
-    body.match(/"message"\s*:\s*"((?:[^"\\]|\\.)*)"/)?.[1] ??
-    body.match(/"error"\s*:\s*"((?:[^"\\]|\\.)*)"/)?.[1] ??
-    ""
-  )
-    // ElevenLabs key shape: sk_ + long token.
-    .replace(/sk_[0-9A-Za-z_-]{8,}/g, "[redacted]")
-    .slice(0, 300);
-  return providerMessage;
 }
 
 /**
@@ -200,7 +184,7 @@ async function mintElevenLabsClientSecret(
         },
         body: JSON.stringify({
           // The provider uses the OpenAI Realtime wire (snake_case), while
-          // SESSION_CONFIG above is camelCase for the Google AI SDK.
+          // SESSION_CONFIG above stays camelCase for the Google AI SDK.
           session: {
             type: "realtime",
             model: route.modelId,
@@ -242,11 +226,13 @@ async function mintElevenLabsClientSecret(
         response.status,
       );
     }
+    // Generic message only: a provider error body can echo a credential of
+    // any shape (not just `sk_`), so no part of `text` is ever surfaced in a
+    // result, a typed error or the capability probe's output.
     throw new RealtimeTokenError(
       route.providerName,
       "provider_error",
-      sanitizedProviderReason(text) ||
-        "The provider rejected the realtime session setup.",
+      "The provider rejected the realtime session setup.",
       response.status,
     );
   }

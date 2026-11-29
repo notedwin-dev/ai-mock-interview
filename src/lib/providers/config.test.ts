@@ -2,11 +2,14 @@ import { describe, expect, it } from "vitest";
 import {
   assertEnablementAllowed,
   capabilitiesJsonSchema,
+  pickServingRow,
   providerConfigInputSchema,
   ProviderConfigError,
   validateProviderRules,
   validateProviderTarget,
+  withResolvedFor,
 } from "./config";
+import type { ProviderConfigSummary, SelectionCandidate } from "./config";
 import { ProviderCryptoError } from "./encryption";
 
 describe("capabilitiesJsonSchema", () => {
@@ -271,5 +274,69 @@ describe("enablement gate (FR-PROVIDER-006: a failed test prevents enabling)", (
     expect(() => assertEnablementAllowed("valid", true)).not.toThrow();
     expect(() => assertEnablementAllowed("unvalidated", true)).not.toThrow();
     expect(() => assertEnablementAllowed("invalid", false)).not.toThrow();
+  });
+});
+
+describe("shared capability selection (resolver + UI indicator)", () => {
+  const candidate = (
+    id: string,
+    capabilities: Record<string, { modelId: string }>,
+    credentialStatus: string,
+  ): SelectionCandidate => ({
+    userProviderConfigurationId: id,
+    capabilitiesJson: capabilities,
+    credentialStatus,
+  });
+  const summary = (c: SelectionCandidate): ProviderConfigSummary => ({
+    userProviderConfigurationId: c.userProviderConfigurationId,
+    providerType: "custom",
+    providerName: c.userProviderConfigurationId,
+    baseUrl: null,
+    capabilities: c.capabilitiesJson as ProviderConfigSummary["capabilities"],
+    credentialStatus: "unvalidated",
+    isEnabled: true,
+    resolvedFor: [],
+    configurationVersion: 1,
+    updatedAt: "2026-11-20T00:00:00.000Z",
+  });
+
+  it("filters an invalid dedicated realtime row before building the dedicated pool", () => {
+    const rows = [
+      candidate("broken-realtime", { realtime: { modelId: "gemini-live" } }, "invalid"),
+      candidate(
+        "working-mixed",
+        { realtime: { modelId: "gemini-live" }, llm: { modelId: "gpt-4o" } },
+        "valid",
+      ),
+    ];
+    expect(pickServingRow(rows, "realtime", "realtime")?.userProviderConfigurationId).toBe(
+      "working-mixed",
+    );
+  });
+
+  it("keeps dedicated-row precedence for a validated realtime row", () => {
+    const rows = [
+      candidate("valid-realtime", { realtime: { modelId: "gemini-live" } }, "valid"),
+      candidate(
+        "working-mixed",
+        { realtime: { modelId: "gemini-live" }, llm: { modelId: "gpt-4o" } },
+        "valid",
+      ),
+    ];
+    expect(pickServingRow(rows, "realtime", "realtime")?.userProviderConfigurationId).toBe(
+      "valid-realtime",
+    );
+  });
+
+  it("attaches the server's pick to the matching summary for the active selector", () => {
+    // Resolver input is always newest first (see pickServingRow's contract).
+    const rows = [
+      candidate("newer-llm", { llm: { modelId: "gpt-4o-mini" } }, "valid"),
+      candidate("older-llm", { llm: { modelId: "gpt-4o" } }, "valid"),
+    ];
+    const annotated = withResolvedFor(rows.map(summary), rows, "custom");
+    expect(annotated.find((row) => row.resolvedFor.includes("llm"))?.userProviderConfigurationId).toBe(
+      "newer-llm",
+    );
   });
 });

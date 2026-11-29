@@ -146,8 +146,9 @@ export async function runGeneratorJob(ctx, meta) {
         publish.done();
       } catch (error) {
         console.error("generation failed", error instanceof Error ? error.message : "unknown");
-        // A failed save keeps the session alive for a retry, so the client is
-        // NOT told the call is over in this branch (PR #13 retry semantics).
+        // A failed save keeps the session alive for a retry (PR #13 semantics):
+        // do not signal completion here or the room would disconnect before
+        // the candidate can retry. Only the success path publishes done.
         if (!completed) await say("I could not save your interview. Please try again.");
       }
       if (!completed) return { ok: false };

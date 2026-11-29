@@ -30,7 +30,8 @@ export function useOverlayFocusTrap(
     const previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     // Focus a real control, not just the panel: Shift+Tab from the panel would
-    // land on the backdrop button before the dialog, escaping the trap.
+    // otherwise land on the backdrop button before the dialog and escape the
+    // focus trap.
     const firstControl = panelRef.current?.querySelector<HTMLElement>(
       'button, a[href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
     );

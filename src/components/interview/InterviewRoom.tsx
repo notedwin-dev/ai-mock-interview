@@ -26,15 +26,104 @@ function messageKindLabel(message: TranscriptEntry): string {
   return "Interviewer";
 }
 
+/** Turn response body shared by the typed, batch and live answer paths. */
+type TurnBody = {
+  messages?: TranscriptEntry[];
+  error?: { message: string };
+  endCall?: boolean;
+  audioBase64?: string | null;
+};
+
+/** A live answer whose delivery failed, kept with its own idempotency key. */
+type LiveRetry = {
+  text: string;
+  key: string;
+  generation: number;
+  /** Assessment unit open when the answer was submitted. A retry must not
+   *  attach the answer to a different unit if the original one has closed. */
+  unitId: string | null;
+  lastSequence: number;
+};
+
+/** The latest assessment unit present in a transcript, or null before the first
+ *  unit opens. Used to keep a retried answer in the unit it actually answered. */
+function latestUnitId(messages: TranscriptEntry[]): string | null {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i].assessmentUnitId) return messages[i].assessmentUnitId;
+  }
+  return null;
+}
+
+/** A settled turn: a null generation means room-lifetime state, which survives
+ *  a mic restart; a number scopes the result to one recording generation. */
+export type TurnResult<T> = { generation: number | null; body: T | null };
+
+/** A capture rejected before its POST: only its own mic session may apply it. */
+export function capturedTurnResult<T>(generation: number, body: T | null): TurnResult<T> {
+  return { generation, body };
+}
+
+/** A response that was already submitted (or an explicit retry). Its generation
+ *  is cleared so a mic restart cannot discard a successful reply — including
+ *  an endCall — after the server has accepted it. */
+export function submittedTurnResult<T>(body: T | null): TurnResult<T> {
+  return { generation: null, body };
+}
+
+/** Bounds a teardown wait so mic-off cannot hang on a stalled request. */
+function withDeadline<T>(work: Promise<T> | undefined, ms: number): Promise<T | undefined> {
+  if (!work) return Promise.resolve(undefined);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(undefined), ms);
+    work.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      () => { clearTimeout(timer); resolve(undefined); },
+    );
+  });
+}
+
+/**
+ * Ordered turn-result queue shared by typed, batch and live answers. Capture
+ * sequences are 1-based, so the first issued sequence is also the first slot
+ * to consume — starting the consumer at 0 would strand every result. A result
+ * that settles before an earlier capture waits in the queue instead of
+ * overwriting it.
+ */
+export function createTurnOrderQueue<T>(apply: (value: T | null) => void) {
+  let lastIssued = 0;
+  let nextToConsume = 1;
+  const pending = new Map<number, T | null>();
+  return {
+    /** Reserves the next capture-order slot (1, 2, 3, …). */
+    issue(): number {
+      lastIssued += 1;
+      return lastIssued;
+    },
+    /** Stores a settled slot and consumes every consecutive settled slot. */
+    settle(sequence: number, value: T | null): void {
+      pending.set(sequence, value);
+      while (pending.has(nextToConsume)) {
+        const next = pending.get(nextToConsume) ?? null;
+        pending.delete(nextToConsume);
+        nextToConsume += 1;
+        apply(next);
+      }
+    },
+  };
+}
+
 export function InterviewRoom({ token, interview }: { token: string; interview: InvitationView }) {
   const [messages, setMessages] = useState<TranscriptEntry[]>([]);
+  // Authoritative transcript for async retry bookkeeping; the render closure
+  // used by an in-flight request may be older than the last applied turn.
+  const messagesRef = useRef<TranscriptEntry[]>(messages);
   const [draft, setDraft] = useState("");
   const [state, setState] = useState<"listening" | "thinking" | "speaking">("listening");
   const [overlayOpen, setOverlayOpen] = useState(false);
-  // PR #14 requires an explicit "Turn on microphone" action before any audio
-  // is captured (owner decision 2026-11-25), so capture starts muted. PR #13's
-  // ref remains the source of truth for the live mute intent, including clicks
-  // made while a getUserMedia permission request is still pending.
+  // Continuous ASR starts with the microphone off: PR #14 requires an explicit
+  // "Turn on microphone" action before any audio is captured (owner decision
+  // 2026-11-25). The saved device preference is applied after mount, and the
+  // ref stays authoritative for mute clicks made while getUserMedia is pending.
   const [muted, setMuted] = useState(true);
   const mutedRef = useRef(muted);
   const [error, setError] = useState<string | null>(null);
@@ -49,6 +138,13 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     mutedRef.current = true;
   }, []);
   const [ended, setEnded] = useState(false);
+  // A ref keeps the room-lifetime guard reliable inside in-flight async work,
+  // whose closure would otherwise keep the pre-end value of `ended`.
+  const endedRef = useRef(ended);
+  // Independent of `endedRef`: a mic restart or end click closes the room while
+  // the component stays mounted, but an unmounted room must never apply a late
+  // reply and start audio playback after the candidate has navigated away.
+  const roomMountedRef = useRef(false);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
 
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -63,20 +159,51 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   const recordingGenerationRef = useRef(0);
   // The recorder whose onstop must NOT flush a final window (end/unmount).
   const cancelledRecorderRef = useRef<MediaRecorder | null>(null);
-  // A transcription may only replace the draft it started from, and only the
-  // newest request may apply its result.
+  // A transcription may only replace the draft it started from.
   const draftRevisionRef = useRef(0);
-  const transcriptionRequestRef = useRef(0);
   // Monotonic applied-turn counter: a slow initial transcript load may not
   // overwrite messages once a turn has been applied.
   const appliedTurnsRef = useRef(0);
-  // Stable per-answer idempotency key: a retry of the SAME answer replays the
-  // original turn instead of creating a duplicate.
+  // Stable per-answer idempotency key for the TYPED draft. Spoken answers each
+  // get their own key (see newVoiceKey) so two identical transcripts are not
+  // mistaken for a retry of one another.
   const pendingKeyRef = useRef<{ text: string; key: string } | null>(null);
+  // Each live answer that failed to reach the server is kept with its own key
+  // so a second failure cannot hide or overwrite the first one's retry.
+  const [liveRetries, setLiveRetries] = useState<LiveRetry[]>([]);
+  // Playback callbacks are token-guarded so an older reply cannot change the
+  // state of a newer one.
+  const playbackTokenRef = useRef(0);
+  // The batch recorder is stopped/restarted at each window boundary so every
+  // submitted window is a complete, independently decodable recording.
+  const batchLoopRef = useRef<{ stop: (finalFlush: boolean) => void } | null>(null);
   // Streaming ASR bridge state (Gemini Live transcription relay).
   const streamModeRef = useRef(false);
   const eventSourceRef = useRef<EventSource | null>(null);
   const streamIdRef = useRef<string | null>(null);
+  // A typed answer owns the "thinking" lock until its own request settles;
+  // a voice reply must not unlock the form early.
+  const typedRequestPendingRef = useRef(false);
+  // Results are applied in capture order, never in response order. The queue's
+  // consumer starts at the first issued sequence (1), not at 0.
+  const applyTurnResultRef = useRef<(body: TurnBody) => boolean>(() => true);
+  const turnOrderRef = useRef(createTurnOrderQueue<TurnResult<TurnBody>>((next) => {
+    if (!next?.body || endedRef.current || !roomMountedRef.current) return;
+    // A null generation marks room-lifetime state (typed, retried or already
+    // submitted), which must survive mic changes; pre-POST captures do not.
+    if (next.generation !== null && next.generation !== recordingGenerationRef.current) return;
+    applyTurnResultRef.current(next.body);
+    // A typed request keeps the form locked until its own response arrives.
+    if (!typedRequestPendingRef.current) setState("listening");
+  }));
+  // Turn POSTs are issued in capture order: a later window may transcribe
+  // first, but its answer belongs to a later question and must not reach the
+  // server before the earlier answer.
+  const turnPostChainRef = useRef<Promise<void>>(Promise.resolve());
+  // Reconnects emit a new stream id; queued PCM posts must be retargeted to it.
+  const bridgeRetargetRef = useRef<((streamId: string) => void) | null>(null);
+  // Last live-bridge failure, reported when the configured bridge cannot start.
+  const bridgeErrorRef = useRef<string | null>(null);
 
   /** Releases a track; an already-ended track is a no-op. */
   const stopCaptureTrack = useCallback((track: MediaStreamTrack) => {
@@ -86,9 +213,15 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   /** Stops capture and invalidates every pending result. Used on end/unmount
    *  so no microphone audio can outlive the room or post a late turn. */
   const releaseRecording = useCallback((cancelled: boolean) => {
+    // End/unmount discards pending audio and prevents a batch-window restart.
+    batchLoopRef.current?.stop(false);
+    playbackTokenRef.current += 1;
     cancelledRecorderRef.current = cancelled ? recorderRef.current : null;
     // Bump BEFORE stopping, for a recorder that has no onstop installed yet.
     recordingGenerationRef.current += 1;
+    // Cancelled captures still settle their ordered slots as no-ops, so the
+    // queue keeps advancing without applying their transcript.
+    bridgeRetargetRef.current = null;
     const recorder = recorderRef.current;
     recorderRef.current = null;
     if (recorder && recorder.state === "recording") {
@@ -100,14 +233,17 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     }
     if (streamModeRef.current) {
       const id = streamIdRef.current;
-      (streamRef.current as (MediaStream & { __stopRelay?: () => void }) | null)?.__stopRelay?.();
+      void (streamRef.current as (MediaStream & { __stopRelay?: () => Promise<void> }) | null)?.__stopRelay?.();
+      // Ask the server to finalize before closing SSE; the provider's last
+      // transcript may still be in flight. End/unmount use immediate teardown
+      // rather than the mic-off grace wait.
+      if (id) {
+        void fetch(`/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/stream?streamId=${encodeURIComponent(id)}`, { method: "DELETE" }).catch(() => undefined);
+      }
       eventSourceRef.current?.close();
       eventSourceRef.current = null;
       streamModeRef.current = false;
       streamIdRef.current = null;
-      if (id) {
-        void fetch(`/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/stream?streamId=${encodeURIComponent(id)}`, { method: "DELETE" }).catch(() => undefined);
-      }
     }
     streamRef.current?.getTracks().forEach((track) => stopCaptureTrack(track));
     streamRef.current = null;
@@ -119,11 +255,18 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   // End and unmount both cancel capture: a recording must never post a turn
   // after the interview has ended or the component has gone away.
   useEffect(() => {
+    endedRef.current = ended;
     if (!ended) return;
     releaseRecording(true);
   }, [ended, releaseRecording]);
 
-  useEffect(() => () => releaseRecording(true), [releaseRecording]);
+  useEffect(() => {
+    roomMountedRef.current = true;
+    return () => {
+      roomMountedRef.current = false;
+      releaseRecording(true);
+    };
+  }, [releaseRecording]);
 
   useEffect(() => {
     let active = true;
@@ -133,6 +276,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
         const response = await fetch(`/api/v1/interviews/invitations/${encodeURIComponent(token)}/turns`, { cache: "no-store" });
         if (response.ok && active && appliedTurnsRef.current === loadGeneration) {
           const data = (await response.json()) as { messages: TranscriptEntry[] };
+          messagesRef.current = data.messages;
           setMessages(data.messages);
         }
       } catch {
@@ -143,7 +287,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     return () => { active = false; };
   }, [token]);
 
-  /** Retains one key per answer text so retries deduplicate server-side. */
+  /** Retains one key per typed answer so retries deduplicate server-side. */
   function idempotencyKeyFor(contentText: string): string {
     const pending = pendingKeyRef.current;
     const key = pending?.text === contentText ? pending.key : crypto.randomUUID();
@@ -151,36 +295,94 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     return key;
   }
 
-  /** Applies a turn result to the transcript, playback and lifecycle. */
-  function applyTurnResult(body: {
-    messages?: TranscriptEntry[];
-    error?: { message: string };
-    endCall?: boolean;
-    audioBase64?: string | null;
-  }): boolean {
+  /** Every spoken answer gets its own key. Only an explicit retry — which
+   *  passes its stored key back — reuses it, so two different answers with the
+   *  same transcript are still two distinct turns server-side. */
+  function newVoiceKey(): string {
+    return crypto.randomUUID();
+  }
+
+  /** Marks the room closed synchronously so in-flight requests stop applying. */
+  function markEnded() {
+    endedRef.current = true;
+    setEnded(true);
+  }
+
+  /** Reserves a place in capture-order POST sequencing. Call wait() before the
+   *  turn fetch and release() in finally so a failed or stale answer still lets
+   *  later captures through. */
+  function capturePostGate() {
+    const prior = turnPostChainRef.current;
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => { release = resolve; });
+    // The next gate waits for BOTH its predecessor's whole chain and its own
+    // release. A silent/cancelled window releases its own gate without a POST;
+    // linking the predecessor too stops a later answer from overtaking an
+    // earlier window that is still transcribing.
+    turnPostChainRef.current = Promise.all([prior, current]).then(() => {});
+    return { wait: () => prior, release };
+  }
+
+  /** Applies a turn result to the transcript, playback and lifecycle.
+   *  State transitions belong to the caller that owns the request. */
+  function applyTurnResult(body: TurnBody): boolean {
     appliedTurnsRef.current += 1;
+    messagesRef.current = body.messages ?? [];
     setMessages(body.messages ?? []);
-    pendingKeyRef.current = null;
-    let audioPlaying = false;
+    draftRevisionRef.current += 1;
+    // A reply is applied once; the caller clears the key that owns it so a
+    // failed typed/voice retry keeps its own independent key.
+    const playbackToken = ++playbackTokenRef.current;
     if (body.audioBase64) {
       try {
         const audio = new Audio(`data:audio/mp3;base64,${body.audioBase64}`);
-        // A newer answer may have moved the room on while this audio played;
-        // only release the "speaking" state this turn owns (PR #13 fix).
-        audio.onended = () => setState((current) => (current === "speaking" ? "listening" : current));
-        void audio.play().catch(() => undefined);
-        audioPlaying = true;
+        // Only this reply's callbacks may change the speaking state; a newer
+        // answer or a late-finishing older audio element is ignored (PR #13).
+        audio.onended = () => {
+          if (playbackTokenRef.current !== playbackToken || endedRef.current) return;
+          setState((current) => (current === "speaking" ? "listening" : current));
+        };
+        // Autoplay can be rejected asynchronously: stay "listening" until the
+        // browser confirms playback actually started (PR #14 voice path).
+        void audio.play().then(() => {
+          if (playbackTokenRef.current === playbackToken && !endedRef.current) setState("speaking");
+        }).catch(() => undefined);
       } catch {
         // Autoplay blocked — the transcript reply is still visible.
       }
     }
-    // Only claim "speaking" while audio is actually playing; end wins over both.
-    setState(body.endCall || !audioPlaying ? "listening" : "speaking");
     if (body.endCall) {
       releaseRecording(true);
-      setEnded(true);
+      markEnded();
     }
     return true;
+  }
+  // The ordered queue calls through a ref so it always uses the latest render's
+  // apply logic rather than the closure it was first created with.
+  applyTurnResultRef.current = applyTurnResult;
+
+  /** Applies turn results in capture order. A slow later reply cannot
+   *  overwrite the transcript of an earlier one. Generation-scoped captures
+   *  rejected before their POST are skipped; already-submitted results carry a
+   *  null generation and survive a mic restart until the room closes. */
+  function applyOrderedTurn(sequence: number, result: TurnResult<TurnBody>) {
+    // Cancelled/failed slots settle as no-ops but still advance the queue.
+    turnOrderRef.current.settle(sequence, result);
+  }
+
+  /** Adds a live-answer delivery failure to the retryable state. */
+  function keepLiveAnswerForRetry(contentText: string, key: string, generation: number, message: string) {
+    setVoiceNotice(message);
+    const history = messagesRef.current;
+    setLiveRetries((current) => current.some((item) => item.key === key)
+      ? current
+      : [...current, {
+          text: contentText,
+          key,
+          generation,
+          unitId: latestUnitId(history),
+          lastSequence: history[history.length - 1]?.sequenceNumber ?? 0,
+        }]);
   }
 
   async function send(event: FormEvent) {
@@ -188,35 +390,54 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     const contentText = draft.trim();
     if (!contentText || state === "thinking") return;
     setError(null);
+    typedRequestPendingRef.current = true;
     setState("thinking");
     const idempotencyKey = idempotencyKeyFor(contentText);
+    // Typed turns share the capture-order queue and POST ordering with voice
+    // turns so an earlier pending answer is never evaluated after this one.
+    const sequence = turnOrderRef.current.issue();
+    const gate = capturePostGate();
     try {
+      await gate.wait();
+      if (endedRef.current || !roomMountedRef.current) {
+        // A preceding voice turn may have ended the room (or the component may
+        // have unmounted) while this answer waited for its POST slot. Settle the
+        // slot without sending; finally still releases the gate for successors.
+        applyOrderedTurn(sequence, submittedTurnResult<TurnBody>(null));
+        return;
+      }
       const response = await fetch(`/api/v1/interviews/invitations/${encodeURIComponent(token)}/turns`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ contentText, idempotencyKey }),
       });
-      const body = (await response.json()) as {
-        messages?: TranscriptEntry[];
-        error?: { message: string };
-        endCall?: boolean;
-        audioBase64?: string | null;
-      };
+      const body = (await response.json()) as TurnBody;
       if (!response.ok) {
         // The draft and its key are preserved so the candidate can retry the
         // exact same answer (the server deduplicates it).
         setError(body.error?.message ?? "The interviewer could not respond.");
+        applyOrderedTurn(sequence, submittedTurnResult<TurnBody>(null));
         setState("listening");
         return;
       }
       draftRevisionRef.current += 1;
+      // The typed operation succeeded: its retry key is no longer needed.
+      // Route through the capture-order queue so a pending voice answer cannot
+      // be overwritten by this later reply (PR #13); applyTurnResult runs as
+      // the queue consumer, keeping idempotency and lifecycle handling shared.
+      pendingKeyRef.current = null;
       setDraft("");
-      // Both paths apply the same turn result; the shared helper also keeps
-      // the idempotency key and lifecycle handling consistent for live ASR.
-      applyTurnResult(body);
+      applyOrderedTurn(sequence, submittedTurnResult<TurnBody>(body));
+      setState("listening");
     } catch {
       setError("The request could not reach the server.");
+      applyOrderedTurn(sequence, submittedTurnResult<TurnBody>(null));
       setState("listening");
+    } finally {
+      gate.release();
+      // Only THIS request releases the typed-form lock; a concurrent voice
+      // turn cannot unlock the form while the typed answer is still pending.
+      typedRequestPendingRef.current = false;
     }
   }
 
@@ -228,8 +449,21 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
    */
   async function submitWindow(blob: Blob, recorderMime: string) {
     const generation = recordingGenerationRef.current;
-    const request = ++transcriptionRequestRef.current;
-    const isCurrent = () => generation === recordingGenerationRef.current && request === transcriptionRequestRef.current && !ended;
+    // Sequence at capture time: responses are applied in this order, not in
+    // the order the provider answers them.
+    const sequence = turnOrderRef.current.issue();
+    // Reserve a POST slot now (capture order) even though ASR runs concurrently.
+    const gate = capturePostGate();
+    const isCurrent = () => generation === recordingGenerationRef.current && !endedRef.current;
+    // A cancelled window still settles its ordered slot as a no-op. Before its
+    // POST the slot is generation-scoped; after the POST only room close may
+    // discard it, so it settles as room-lifetime state.
+    const settleCaptured = () => applyOrderedTurn(sequence, capturedTurnResult<TurnBody>(generation, null));
+    const settleSubmitted = () => applyOrderedTurn(sequence, submittedTurnResult<TurnBody>(null));
+    // Kept outside try so a transport failure can retain the recognized answer
+    // and the exact key it was submitted with.
+    let contentText: string | null = null;
+    let idempotencyKey: string | null = null;
     try {
       const bytes = new Uint8Array(await blob.arrayBuffer());
       let binary = "";
@@ -247,34 +481,67 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
           }),
         },
       );
-      if (!isCurrent()) return;
+      if (!isCurrent()) { settleCaptured(); return; }
       const asrBody = (await asr.json().catch(() => null)) as { text?: string; error?: { message: string } } | null;
-      if (!isCurrent()) return;
-      if (!asr.ok || !asrBody?.text?.trim()) return; // silence is normal between turns
-      const contentText = asrBody.text.trim();
+      if (!isCurrent()) { settleCaptured(); return; }
+      // A provider failure is not silence: surface it instead of dropping it.
+      if (!asr.ok) {
+        setVoiceNotice(asrBody?.error?.message ?? "Transcription failed. Check your connection and try again.");
+        settleCaptured();
+        return;
+      }
+      if (!asrBody?.text?.trim()) {
+        settleCaptured(); // silence is normal between turns
+        return;
+      }
+      contentText = asrBody.text.trim();
+      // Earlier captures must reach the server first so each answer is stored
+      // and evaluated under the question it actually answers.
+      await gate.wait();
+      if (!isCurrent()) { settleCaptured(); return; }
+      idempotencyKey = newVoiceKey();
       const response = await fetch(
         `/api/v1/interviews/invitations/${encodeURIComponent(token)}/turns`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ contentText, idempotencyKey: idempotencyKeyFor(contentText) }),
+          body: JSON.stringify({ contentText, idempotencyKey }),
         },
       );
-      if (!isCurrent()) return;
-      const body = (await response.json().catch(() => null)) as {
-        messages?: TranscriptEntry[];
-        error?: { message: string };
-        endCall?: boolean;
-        audioBase64?: string | null;
-      } | null;
+      // This answer was already submitted: a mic restart must not discard its
+      // response. Only the room closing may do that.
+      if (endedRef.current) { settleSubmitted(); return; }
+      const body = (await response.json().catch(() => null)) as TurnBody | null;
+      if (endedRef.current) { settleSubmitted(); return; }
       if (!response.ok || !body) {
-        setVoiceNotice(body?.error?.message ?? "The interview could not process that answer.");
+        keepLiveAnswerForRetry(
+          contentText,
+          idempotencyKey,
+          generation,
+          body?.error?.message ?? "The interview could not process that answer.",
+        );
+        settleSubmitted();
         return;
       }
-      applyTurnResult(body);
+      applyOrderedTurn(sequence, submittedTurnResult<TurnBody>(body));
     } catch {
-      if (!isCurrent()) return;
-      setVoiceNotice("Transcription failed. Check your connection and try turning the microphone on again.");
+      if (endedRef.current) { settleSubmitted(); return; }
+      if (contentText && idempotencyKey) {
+        // HTTP/transport failure after recognition: retain the answer and its
+        // original key so an explicit retry replays a possibly-saved turn.
+        keepLiveAnswerForRetry(
+          contentText,
+          idempotencyKey,
+          generation,
+          "The answer could not be sent. Check your connection and retry.",
+        );
+        settleSubmitted();
+      } else {
+        setVoiceNotice("Transcription failed. Check your connection and try turning the microphone on again.");
+        settleCaptured();
+      }
+    } finally {
+      gate.release();
     }
   }
 
@@ -290,27 +557,72 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     setMuteIntent(!mutedRef.current);
   }
 
+
   /** Feed a live-transcription result into the interview as a candidate turn. */
-  async function submitLiveTranscript(text: string, generation: number) {
+  async function submitLiveTranscript(text: string, generation: number, retryKey?: string) {
     const contentText = text.trim();
-    if (!contentText || generation !== recordingGenerationRef.current || ended) return;
-    const response = await fetch(
-      `/api/v1/interviews/invitations/${encodeURIComponent(token)}/turns`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ contentText, idempotencyKey: idempotencyKeyFor(contentText) }),
-      },
-    );
-    if (generation !== recordingGenerationRef.current || ended) return;
-    const body = (await response.json().catch(() => null)) as {
-      messages?: TranscriptEntry[];
-      error?: { message: string };
-      endCall?: boolean;
-      audioBase64?: string | null;
-    } | null;
-    if (!response.ok || !body) return;
-    applyTurnResult(body);
+    if (!contentText || endedRef.current) return;
+    // An explicit retry is a fresh, user-initiated submission, not a stale
+    // capture; only a room close blocks it. New transcripts still reject a
+    // mic session that has since been replaced before they POST.
+    const isRetry = retryKey !== undefined;
+    if (!isRetry && generation !== recordingGenerationRef.current) return;
+    // A retry replays the exact key of the answer it is retrying.
+    const idempotencyKey = retryKey ?? newVoiceKey();
+    // A retry is a new submission: it takes a new capture-order slot. Its
+    // result, like a typed turn's, is room-lifetime state and must not be
+    // dropped by a mic restart that happened after the answer was submitted.
+    const settleSubmitted = () => applyOrderedTurn(sequence, submittedTurnResult<TurnBody>(null));
+    const settleCaptured = () => applyOrderedTurn(sequence, capturedTurnResult<TurnBody>(generation, null));
+    const sequence = turnOrderRef.current.issue();
+    const gate = capturePostGate();
+    try {
+      await gate.wait();
+      if (endedRef.current) { settleSubmitted(); return; }
+      // Only a new transcript can be stale; an explicit retry is user-initiated.
+      if (!isRetry && generation !== recordingGenerationRef.current) {
+        settleCaptured();
+        return;
+      }
+      const response = await fetch(
+        `/api/v1/interviews/invitations/${encodeURIComponent(token)}/turns`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ contentText, idempotencyKey }),
+        },
+      );
+      // This answer was already submitted: a mic restart during the fetch must
+      // not throw away its response. Only a closed room may discard it.
+      if (endedRef.current) { settleSubmitted(); return; }
+      const body = (await response.json().catch(() => null)) as TurnBody | null;
+      if (endedRef.current) { settleSubmitted(); return; }
+      if (!response.ok || !body) {
+        // Keep the recognised answer and its key: the server may have rolled
+        // the candidate back, so replaying the same key is safe.
+        keepLiveAnswerForRetry(
+          contentText,
+          idempotencyKey,
+          generation,
+          body?.error?.message ?? "The interviewer could not accept that answer.",
+        );
+        settleSubmitted();
+        return;
+      }
+      setLiveRetries((current) => current.filter((item) => item.key !== idempotencyKey));
+      applyOrderedTurn(sequence, submittedTurnResult<TurnBody>(body));
+    } catch {
+      if (endedRef.current) { settleSubmitted(); return; }
+      keepLiveAnswerForRetry(
+        contentText,
+        idempotencyKey,
+        generation,
+        "The answer could not be sent. Check your connection and retry.",
+      );
+      settleSubmitted();
+    } finally {
+      gate.release();
+    }
   }
 
   /** Open the server-side Gemini Live transcription bridge for this mic session. */
@@ -320,25 +632,67 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
       `/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/stream`,
     );
     eventSourceRef.current = es;
+    bridgeErrorRef.current = null;
     return await new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => resolve(false), 12000);
+      let ready = false;
+      let settled = false;
+      // Before `ready` a failure closes the bridge so the caller can retry the
+      // SAME provider. After `ready` the EventSource stays open so it can
+      // reconnect — closing it would strand a live bridge with no transcript.
+      const detach = () => {
+        if (eventSourceRef.current === es) eventSourceRef.current = null;
+        es.onmessage = null;
+        es.onerror = null;
+        es.close();
+      };
+      const fail = (message: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        detach();
+        bridgeErrorRef.current = message;
+        resolve(false);
+      };
+      const timer = setTimeout(
+        () => fail("Live transcription did not start. Check your connection and try again."),
+        12000,
+      );
       es.onmessage = (event) => {
-        if (generation !== recordingGenerationRef.current) return;
+        if (generation !== recordingGenerationRef.current || ended) {
+          fail("Live transcription was cancelled.");
+          return;
+        }
         const data = JSON.parse(event.data) as { type: string; streamId?: string; text?: string; message?: string };
         if (data.type === "ready" && data.streamId) {
+          if (ready) {
+            // The bridge reconnected: retarget queued PCM posts and release the
+            // superseded server stream instead of posting into a closed one.
+            const previous = streamIdRef.current;
+            streamIdRef.current = data.streamId;
+            bridgeRetargetRef.current?.(data.streamId);
+            if (previous && previous !== data.streamId) {
+              void fetch(`/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/stream?streamId=${encodeURIComponent(previous)}`, { method: "DELETE" }).catch(() => undefined);
+            }
+            return;
+          }
+          ready = true;
+          settled = true;
           streamIdRef.current = data.streamId;
           streamModeRef.current = true;
           clearTimeout(timer);
+          // Keep the bridge open: it must keep delivering transcripts.
           resolve(true);
         } else if (data.type === "transcript" && data.text) {
           void submitLiveTranscript(data.text, generation);
         } else if (data.type === "error") {
-          setVoiceNotice(data.message ?? "Live transcription failed.");
+          const message = data.message ?? "Live transcription failed.";
+          if (!ready) fail(message);
+          else setVoiceNotice(message);
         }
       };
       es.onerror = () => {
-        clearTimeout(timer);
-        resolve(false);
+        if (!ready) fail("Live transcription connection failed. Check your connection and try again.");
+        else setVoiceNotice("Live transcription connection lost. Reconnecting…");
       };
     });
   }
@@ -376,121 +730,326 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     // pending is ignored instead of acquiring a second stream (and leaking it).
     if (acquisitionPendingRef.current || recorderRef.current?.state === "recording" || ended) return;
     setVoiceNotice(null);
+    // Unresolved retries belong to the candidate, not the mic session: a mic
+    // restart must not erase their text or idempotency keys. They are removed
+    // only when the candidate retries them or a submission with their key
+    // succeeds.
+    batchLoopRef.current = null;
     acquisitionPendingRef.current = true;
+    // Explicit mic-on intent; a Mute click during acquisition overwrites it.
+    mutedRef.current = false;
     const generation = ++recordingGenerationRef.current;
+    bridgeRetargetRef.current = null;
     try {
       const configResponse = await fetch(
         `/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/config`,
       );
-      const config = configResponse.ok
-        ? (await configResponse.json()) as { mode?: string }
-        : { mode: "batch" };
+      if (generation !== recordingGenerationRef.current || ended) return;
+      // Never acquire the microphone when no ASR provider is configured: the
+      // failure must be shown while typed answers remain available.
+      if (!configResponse.ok) {
+        const configBody = (await configResponse.json().catch(() => null)) as { error?: { message?: string } } | null;
+        setVoiceNotice(configBody?.error?.message ?? "Speech-to-text is not configured. You can type your answer instead.");
+        mutedRef.current = true;
+        return;
+      }
+      const config = (await configResponse.json().catch(() => null)) as { mode?: string } | null;
+      if (config?.mode !== "stream" && config?.mode !== "batch") {
+        setVoiceNotice("Speech-to-text is not available. You can type your answer instead.");
+        mutedRef.current = true;
+        return;
+      }
+      if (generation !== recordingGenerationRef.current || ended) return;
 
-      // Prefer the microphone chosen in the waiting room; "ideal" falls back
-      // to the browser default when that device is missing or unavailable.
+      // Prefer the microphone chosen in the waiting room (seeded into micIdRef
+      // after mount); "ideal" falls back to the browser default when that
+      // device is missing or no longer available.
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: micIdRef.current ? { deviceId: { ideal: micIdRef.current } } : true,
       });
       if (generation !== recordingGenerationRef.current || ended) {
-        // The room ended / unmounted or a newer activation started while the
+        // The room ended/unmounted or a newer activation started while the
         // permission prompt was open: release every track.
         stream.getTracks().forEach((track) => stopCaptureTrack(track));
         return;
       }
-      // A mute click while the permission prompt was pending is newer than
-      // the render-time state: apply the latest captured intent (PR #13).
+      // A Mute click while the permission prompt was pending is newer than
+      // this render's `muted`: read the ref so that intent is not lost.
       const trackEnabled = acquisitionTrackEnabled(() => mutedRef.current);
       stream.getAudioTracks().forEach((track) => { track.enabled = trackEnabled; });
       streamRef.current = stream;
 
-      if (config.mode === "stream" && (await openLiveBridge())) {
-        if (generation !== recordingGenerationRef.current || ended) {
+      if (config.mode === "stream") {
+        if (!(await openLiveBridge())) {
+          // A bridge failure must stay on the configured streaming provider:
+          // never silently switch to batch transcription. The mic is released
+          // and the failure is surfaced for an explicit retry.
+          setVoiceNotice(bridgeErrorRef.current ?? "Live transcription could not start. You can type your answer instead.");
           stream.getTracks().forEach((track) => stopCaptureTrack(track));
+          if (streamRef.current === stream) streamRef.current = null;
+          mutedRef.current = true;
           return;
         }
+        if (generation !== recordingGenerationRef.current || ended) {
+          stream.getTracks().forEach((track) => stopCaptureTrack(track));
+          if (streamRef.current === stream) streamRef.current = null;
+          return;
+        }
+        // Capture this bridge's id once and serialize PCM posts per stream:
+        // each window is sent only after the previous one completes, so the
+        // server's arrival order matches capture order. An older bridge can
+        // never have its windows retargeted to a newer stream id, except by an
+        // explicit reconnect of this same bridge.
+        let activeId = streamIdRef.current;
+        if (!activeId) {
+          stream.getTracks().forEach((track) => stopCaptureTrack(track));
+          if (streamRef.current === stream) streamRef.current = null;
+          return;
+        }
+        const retarget = (newId: string) => { activeId = newId; };
+        bridgeRetargetRef.current = retarget;
+        let relayStopped = false;
+        let pcmChain: Promise<unknown> = Promise.resolve();
         const stopRelay = startPcmRelay(stream, (base64) => {
-          const id = streamIdRef.current;
-          if (!id) return;
-          void fetch(`/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/stream`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ streamId: id, audioBase64: base64 }),
+          if (relayStopped) return;
+          pcmChain = pcmChain.then(() => {
+            // Queued windows must still drain after a mute click so the final
+            // audio reaches the provider before DELETE finalizes the stream.
+            // The stream id travels in the URL so the server can key this
+            // window's arrival rank before reading the PCM body.
+            const streamId = activeId;
+            if (!streamId) return; // no bridge to receive this window
+            return fetch(
+              `/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/stream?streamId=${encodeURIComponent(streamId)}`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ streamId, audioBase64: base64 }),
+              },
+            ).catch(() => undefined);
           }).catch(() => undefined);
         });
-        (stream as MediaStream & { __stopRelay?: () => void }).__stopRelay = stopRelay;
+        (stream as MediaStream & { __stopRelay?: () => Promise<void> }).__stopRelay = async () => {
+          relayStopped = true;
+          if (bridgeRetargetRef.current === retarget) bridgeRetargetRef.current = null;
+          stopRelay();
+          // Wait for already-queued PCM posts, but accept no new audio.
+          await pcmChain;
+        };
+        if (mutedRef.current) {
+          // A Mute click arrived while the bridge was opening: honour it.
+          void finalizeLiveBridge();
+          return;
+        }
         streamModeRef.current = true;
         setMuteIntent(false);
         return;
       }
+      // A generation change or end/unmount must not resume batch acquisition.
+      if (generation !== recordingGenerationRef.current || ended) {
+        stream.getTracks().forEach((track) => stopCaptureTrack(track));
+        if (streamRef.current === stream) streamRef.current = null;
+        return;
+      }
 
-      let recorder: MediaRecorder;
-      try {
-        recorder = new MediaRecorder(stream);
-      } catch (error) {
-        stream.getTracks().forEach((track) => stopCaptureTrack(track));
-        streamRef.current = null;
-        throw error;
-      }
+      // Each window is a complete recording: stop the recorder at the boundary,
+      // submit the finished file, then restart on the same stream. Timeslice
+      // blobs are not guaranteed to be independently decodable.
       let pending: Blob[] = [];
-      recorder.ondataavailable = (event) => {
-        if (event.data.size > 0) pending.push(event.data);
+      let finished = false;
+      let forceCancel = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const releaseStream = () => {
+        stream.getTracks().forEach((track) => stopCaptureTrack(track));
+        if (streamRef.current === stream) streamRef.current = null;
       };
-      recorder.onstop = () => {
-        // Cancel (end/unmount) never posts a turn; a normal stop flushes the
-        // final window and always releases the tracks.
-        const cancel = cancelledRecorderRef.current === recorder;
-        if (cancelledRecorderRef.current === recorder) cancelledRecorderRef.current = null;
-        if (!cancel && pending.length > 0) {
-          const window = new Blob(pending, { type: recorder.mimeType || "audio/webm" });
-          pending = [];
-          void submitWindow(window, recorder.mimeType);
+      const flushPending = (mimeType: string) => {
+        if (pending.length === 0) return;
+        const mime = mimeType || "audio/webm";
+        const window = new Blob(pending, { type: mime });
+        pending = [];
+        void submitWindow(window, mime);
+      };
+      const stopLoop = (finalFlush: boolean) => {
+        if (finished) return;
+        finished = true;
+        forceCancel = !finalFlush;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
         }
-        stream.getTracks().forEach((track) => stopCaptureTrack(track));
-        if (streamRef.current === stream) streamRef.current = null;
-        if (recorderRef.current === recorder) recorderRef.current = null;
+        batchLoopRef.current = null;
+        const recorder = recorderRef.current;
+        if (recorder && recorder.state !== "inactive") {
+          try {
+            recorder.stop();
+          } catch {
+            // Already stopped while the tracks were released.
+          }
+        } else {
+          releaseStream();
+        }
       };
-      recorderRef.current = recorder;
+      const scheduleNext = () => {
+        if (finished || generation !== recordingGenerationRef.current || ended) return;
+        timer = setTimeout(() => {
+          timer = null;
+          const recorder = recorderRef.current;
+          if (recorder && recorder.state === "recording") {
+            try {
+              recorder.stop();
+            } catch {
+              // A mic-off/end already stopped it.
+            }
+          }
+        }, 4000);
+      };
+      const createRecorder = (): MediaRecorder => {
+        const recorder = new MediaRecorder(stream);
+        recorder.ondataavailable = (event) => {
+          if (event.data.size > 0) pending.push(event.data);
+        };
+        recorder.onstop = () => {
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          const cancel = forceCancel || generation !== recordingGenerationRef.current
+            || ended || cancelledRecorderRef.current === recorder;
+          if (cancelledRecorderRef.current === recorder) cancelledRecorderRef.current = null;
+          if (!cancel) flushPending(recorder.mimeType);
+          if (recorderRef.current === recorder) recorderRef.current = null;
+          if (cancel || finished) {
+            releaseStream();
+            return;
+          }
+          try {
+            const next = createRecorder();
+            recorderRef.current = next;
+            next.start();
+            scheduleNext();
+          } catch {
+            // Recorder could not be recreated; do not keep the mic live.
+            releaseStream();
+          }
+        };
+        return recorder;
+      };
+      batchLoopRef.current = { stop: stopLoop };
       try {
-        // A window every 4 s keeps transcription near-real-time; each call is
-        // idempotency-keyed.
-        recorder.start(4000);
+        const recorder = createRecorder();
+        recorderRef.current = recorder;
+        recorder.start();
+        scheduleNext();
       } catch (error) {
-        recorderRef.current = null;
-        stream.getTracks().forEach((track) => stopCaptureTrack(track));
-        if (streamRef.current === stream) streamRef.current = null;
+        batchLoopRef.current = null;
+        releaseStream();
         throw error;
       }
-      setMuted(false);
+      // A Mute click during recorder setup wins over this activation.
+      if (!mutedRef.current) setMuted(false);
+      else batchLoopRef.current?.stop(false);
     } catch {
+      // A failure anywhere after acquisition (including PCM relay setup) must
+      // tear down the bridge and the tracks, not merely show a notice.
+      const stream = streamRef.current;
+      void (stream as (MediaStream & { __stopRelay?: () => Promise<void> }) | null)?.__stopRelay?.();
+      if (streamModeRef.current) {
+        const id = streamIdRef.current;
+        if (id) {
+          void fetch(`/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/stream?streamId=${encodeURIComponent(id)}`, { method: "DELETE" }).catch(() => undefined);
+        }
+        eventSourceRef.current?.close();
+        eventSourceRef.current = null;
+        streamModeRef.current = false;
+        streamIdRef.current = null;
+        bridgeRetargetRef.current = null;
+      }
+      stream?.getTracks().forEach((track) => stopCaptureTrack(track));
+      streamRef.current = null;
+      setMuted(true);
+      mutedRef.current = true;
       setVoiceNotice("Microphone access was not granted. You can type your answer instead.");
     } finally {
       acquisitionPendingRef.current = false;
     }
   }
 
+  /**
+   * Mic-off on the live bridge: stop capture, but keep SSE open while DELETE
+   * finalizes so the provider's last transcript can still reach the UI. The
+   * server ends the stream on its terminal event; a bounded wait covers a
+   * provider that never reports completion.
+   */
+  async function finalizeLiveBridge() {
+    const id = streamIdRef.current;
+    const es = eventSourceRef.current;
+    const stream = streamRef.current;
+    const retarget = bridgeRetargetRef.current;
+    // Stop generating PCM but let queued posts reach the server before DELETE
+    // finalizes the stream; a stalled relay cannot block mic-off indefinitely.
+    await withDeadline(
+      (stream as (MediaStream & { __stopRelay?: () => Promise<void> }) | null)?.__stopRelay?.(),
+      2500,
+    );
+    // A mic-on during the waits may have installed a newer bridge. Clear only
+    // state that still belongs to the bridge being finalized, so toggleMic can
+    // still finalize the newer one; DELETE/SSE below use this bridge's saved
+    // id and object regardless of what replaced it.
+    if (streamIdRef.current === id) {
+      streamModeRef.current = false;
+      streamIdRef.current = null;
+    }
+    if (bridgeRetargetRef.current === retarget) bridgeRetargetRef.current = null;
+    if (id) {
+      await withDeadline(
+        fetch(`/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/stream?streamId=${encodeURIComponent(id)}`, { method: "DELETE" }).catch(() => undefined),
+        2500,
+      );
+    }
+    if (es) {
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          es.removeEventListener("error", finish);
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(finish, 2500);
+        es.addEventListener("error", finish);
+      });
+    }
+    es?.close();
+    if (eventSourceRef.current === es) eventSourceRef.current = null;
+    // Stop and clear only this capture; a mic-on during the finalize wait may
+    // already have installed a newer stream.
+    stream?.getTracks().forEach((track) => stopCaptureTrack(track));
+    if (streamRef.current === stream) streamRef.current = null;
+  }
+
   function toggleMic() {
     if (!muted) {
+      // Explicit mic-off intent: the ref stays authoritative while the bridge
+      // drains and the tracks are released asynchronously.
+      mutedRef.current = true;
       setMuted(true);
       if (streamModeRef.current) {
-        const id = streamIdRef.current;
-        (streamRef.current as (MediaStream & { __stopRelay?: () => void }) | null)?.__stopRelay?.();
-        eventSourceRef.current?.close();
-        eventSourceRef.current = null;
-        streamModeRef.current = false;
-        streamIdRef.current = null;
-        if (id) {
-          void fetch(`/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/stream?streamId=${encodeURIComponent(id)}`, { method: "DELETE" }).catch(() => undefined);
-        }
+        void finalizeLiveBridge();
+      } else if (batchLoopRef.current) {
+        // onstop flushes the final complete window before releasing the tracks.
+        batchLoopRef.current.stop(true);
       } else {
-        // onstop flushes the final audio window before releasing the tracks.
         recorderRef.current?.stop();
       }
       streamRef.current?.getAudioTracks().forEach((track) => { track.enabled = false; });
       setMuteIntent(true);
       return;
     }
-    // Record "unmuted" before the async acquisition so a Mute click during
-    // getUserMedia is observed by acquisitionTrackEnabled above.
+    // Record the explicit mic-on intent in both ref and render state before the
+    // async acquisition, so a Mute click during getUserMedia is observed by
+    // acquisitionTrackEnabled above; startMic re-checks it after every await.
     toggleMute();
     void startMic();
   }
@@ -551,8 +1110,9 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
             value={draft}
             onChange={(event) => {
               // A candidate edit invalidates any in-flight transcription
-              // result: it must never overwrite text typed afterwards.
+              // result and the typed retry key for the previous draft.
               draftRevisionRef.current += 1;
+              pendingKeyRef.current = null;
               setDraft(event.target.value);
             }}
             className="h-11 flex-1 rounded-full border border-line bg-raised px-5 text-sm text-ink outline-none placeholder:text-ink-muted focus:border-emerald-400/70"
@@ -574,13 +1134,38 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
             token={token}
             feedbackHref={`/dashboard/interview/${interview.sessionId}/feedback`}
             onEnded={() => {
-              setEnded(true);
+              markEnded();
               setOverlayOpen(false);
             }}
           />
         </div>
       ) : null}
       {voiceNotice ? <p className="text-sm text-amber-300" role="status">{voiceNotice}</p> : null}
+      {!ended ? liveRetries.map((retry) => (
+        <button
+          key={retry.key}
+          type="button"
+          className="btn-ghost self-center"
+          onClick={() => {
+            // The retry must stay in the assessment unit its answer belonged
+            // to. A later unit in the transcript means the original unit was
+            // closed, so a POST would append this answer to a newer question.
+            const movedOn = messages.some(
+              (message) => message.sequenceNumber > retry.lastSequence
+                && Boolean(message.assessmentUnitId)
+                && message.assessmentUnitId !== retry.unitId,
+            );
+            setLiveRetries((current) => current.filter((item) => item.key !== retry.key));
+            if (movedOn) {
+              setVoiceNotice("That answer can no longer be retried because the interview has moved to a new question.");
+              return;
+            }
+            void submitLiveTranscript(retry.text, retry.generation, retry.key);
+          }}
+        >
+          Retry answer
+        </button>
+      )) : null}
       {error ? <p className="text-sm text-red-400" role="alert">{error}</p> : null}
 
       {overlayOpen ? (

@@ -4,6 +4,7 @@ import type { UserProviderConfiguration } from "@/generated/prisma/client";
 import { probeProviderConfiguration, discoverProviderModels, discoverCandidateModels, type ProbeDeps } from "./probe";
 import { encryptApiKey } from "./encryption";
 import type { ProbeSocket, ProbeSocketFactory } from "./stream-probe";
+import { RealtimeTokenError } from "@/lib/interview/realtime-token";
 
 /**
  * Unit tests for the capability probe service (FR-PROVIDER-006). Network
@@ -322,6 +323,55 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
     expect(result.credentialStatus).toBe("invalid");
   });
 
+  it("never leaks a non-sk_ key echoed by the provider into the probe result", async () => {
+    // A non-typed provider error can carry an arbitrary key shape (the config
+    // accepts any non-empty key); the probe detail must stay generic.
+    const echoedKey = "el_1a2b3c4d5e6f7089";
+    const result = await runProbe(
+      configRow({ capabilitiesJson: { realtime: { modelId: "realtime-model" } } }),
+      jsonFetch([]),
+      {
+        realtimeToken: async () => {
+          throw new Error(`provider rejected key ${echoedKey}`);
+        },
+      },
+    );
+    expect(result.capabilities[0]).toMatchObject({
+      status: "failed",
+      errorCode: "provider_error",
+      detail: "The provider rejected the realtime session setup.",
+    });
+    expect(JSON.stringify(result)).not.toContain(echoedKey);
+  });
+
+  it("never leaks a non-sk_ key echoed by the ElevenLabs minter into the probe result", async () => {
+    // End-to-end: the typed RealtimeTokenError from the real minter feeds the
+    // probe's classification, so both surfaces must omit an echoed key.
+    const echoedKey = "el_deadbeefcafebabe";
+    const fetchImpl = jsonFetch([
+      {
+        match: /api\.elevenlabs\.io\/v1\/convai\/realtime\/client_secrets/,
+        status: 500,
+        body: { message: `upstream failure for key ${echoedKey}` },
+      },
+    ]);
+    const result = await runProbe(
+      configRow({
+        providerType: "preset",
+        providerName: "elevenlabs",
+        baseUrl: null,
+        capabilitiesJson: { realtime: { modelId: "eleven_realtime_v1_mini" } },
+      }),
+      fetchImpl,
+    );
+    expect(result.capabilities[0]).toMatchObject({
+      status: "failed",
+      errorCode: "provider_error",
+      detail: "The provider rejected the realtime session setup.",
+    });
+    expect(JSON.stringify(result)).not.toContain(echoedKey);
+  });
+
   it("explains a rejected realtime API key instead of hiding the provider reason", async () => {
     const result = await runProbe(
       configRow({ capabilitiesJson: { realtime: { modelId: "gemini-3.8-live-extended-thinking" } } }),
@@ -338,6 +388,38 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
       endpointReachable: true,
       detail: "The provider rejected the API key.",
     });
+  });
+
+  it("classifies typed realtime errors by errorCode and status, not message wording", async () => {
+    const cases = [
+      {
+        error: new RealtimeTokenError("elevenlabs", "rate_limited", "Provider rate-limited the request.", 429),
+        errorCode: "rate_limited",
+        endpointReachable: true,
+      },
+      {
+        error: new RealtimeTokenError("elevenlabs", "authentication_failed", "Credential rejected.", 401),
+        errorCode: "authentication_failed",
+        endpointReachable: true,
+      },
+      {
+        error: new RealtimeTokenError("openai", "unsupported_provider", "No verified realtime wire."),
+        errorCode: "model_unsupported",
+        endpointReachable: false,
+      },
+    ] as const;
+    for (const testCase of cases) {
+      const result = await runProbe(
+        configRow({ capabilitiesJson: { realtime: { modelId: "realtime-model" } } }),
+        jsonFetch([]),
+        { realtimeToken: async () => { throw testCase.error; } },
+      );
+      expect(result.capabilities[0]).toMatchObject({
+        status: "failed",
+        errorCode: testCase.errorCode,
+        endpointReachable: testCase.endpointReachable,
+      });
+    }
   });
 
   it("skips realtime even on a probeable preset while still validating the row's other capabilities", async () => {
@@ -732,6 +814,86 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
     expect(result.capabilities[0]).toMatchObject({ status: "validated" });
   });
 
+  it("probes a custom row on api.elevenlabs.io on the native TTS wire, matching runtime dispatch", async () => {
+    const seen: Array<{ url: string; headers: Headers; body: string | null }> = [];
+    const captureFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      seen.push({
+        url,
+        headers: new Headers(init?.headers ?? undefined),
+        body: typeof init?.body === "string" ? init.body : null,
+      });
+      if (/\/v1\/models$/.test(url)) {
+        return new Response(JSON.stringify([{ model_id: "eleven_v4" }]), { status: 200 });
+      }
+      if (/\/v1\/text-to-speech\/JBFqnCBsd6RMkjVDRZzb$/.test(url)) {
+        return new Response(new Uint8Array([0xff, 0xfb, 0x90, 0x00]), { status: 200 });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    const result = await runProbe(
+      configRow({
+        providerType: "custom",
+        providerName: "relay",
+        baseUrl: "https://api.elevenlabs.io",
+        capabilitiesJson: { tts: { modelId: "eleven_v4" } },
+      }),
+      captureFetch,
+    );
+
+    // The canonical host — not the row name — selects the native wires, just
+    // as in the runtime TTS adapter: GET /v1/models then the native TTS ping.
+    expect(seen).toHaveLength(2);
+    expect(seen[0]!.url).toBe("https://api.elevenlabs.io/v1/models");
+    const ping = seen[1]!;
+    expect(ping.url).toBe("https://api.elevenlabs.io/v1/text-to-speech/JBFqnCBsd6RMkjVDRZzb");
+    expect(ping.headers.get("xi-api-key")).toBe("sk-plaintext-secret");
+    expect(ping.headers.get("authorization")).toBeNull();
+    expect(JSON.parse(ping.body!)).toMatchObject({ text: "ping", model_id: "eleven_v4" });
+    expect(result.capabilities[0]).toMatchObject({
+      capability: "tts",
+      status: "validated",
+      modelsDiscovered: ["eleven_v4"],
+      selectedModelAccepted: true,
+    });
+  });
+
+  it("probes a custom row on api.anthropic.com on the native Messages wire", async () => {
+    const seen: Array<{ url: string; headers: Headers }> = [];
+    const captureFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      seen.push({ url, headers: new Headers(init?.headers ?? undefined) });
+      if (/\/models$/.test(url)) {
+        return new Response(JSON.stringify({ error: { message: "Not found" } }), { status: 404 });
+      }
+      if (/\/v1\/messages$/.test(url)) {
+        return new Response(JSON.stringify({ id: "msg_ping" }), { status: 200 });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    const result = await runProbe(
+      configRow({
+        providerType: "custom",
+        providerName: "relay",
+        baseUrl: "https://api.anthropic.com",
+        capabilitiesJson: { llm: { modelId: "claude-opus-5-5" } },
+      }),
+      captureFetch,
+    );
+
+    expect(seen.map((call) => call.url)).toEqual([
+      "https://api.anthropic.com/models",
+      "https://api.anthropic.com/v1/messages",
+    ]);
+    const ping = seen[1]!;
+    expect(ping.headers.get("x-api-key")).toBe("sk-plaintext-secret");
+    expect(ping.headers.get("authorization")).toBeNull();
+    expect(ping.headers.get("anthropic-version")).toBe("2023-06-01");
+    expect(result.capabilities[0]).toMatchObject({ capability: "llm", status: "validated" });
+  });
+
   it("classifies a payment-required rejection (402) in the quota family, not as an auth failure", async () => {
     const result = await runProbe(configRow(), jsonFetch([
       { match: /\/models$/, status: 200, body: { data: [{ id: "test-model" }] } },
@@ -895,7 +1057,7 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
     expect(result.credentialStatus).toBe("valid");
   });
 
-  it("probes the google TTS preset on the native interactions wire with the audio output format", async () => {
+  it("rejects the google TTS preset because the interview runtime has no Google TTS wire", async () => {
     const seen: Array<{ url: string; headers: Headers; body: string | null }> = [];
     const captureFetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
@@ -928,28 +1090,15 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
       captureFetch,
     );
 
-    // No /audio/speech, no chat wire: Gemini TTS runs on the Interactions API
-    // (x-goog-api-key) with the exact configured model id preserved.
-    expect(seen.map((call) => call.url)).toEqual([
-      "https://generativelanguage.googleapis.com/v1beta/models",
-      "https://generativelanguage.googleapis.com/v1beta/interactions",
-    ]);
-    const ping = seen[1]!;
-    expect(ping.headers.get("x-goog-api-key")).toBe("sk-plaintext-secret");
-    const parsed = JSON.parse(ping.body!) as {
-      model: string;
-      input: Array<{ type: string; content: Array<{ type: string; text: string }> }>;
-      response_format: { type: string };
-    };
-    expect(parsed.model).toBe("gemini-3.8-flash-tts");
-    expect(parsed.input[0]!.content[0]!.text).toBe("ping"); // synthetic ping only
-    expect(parsed.response_format).toEqual({ type: "audio" });
+    // Fail closed before any provider call: settings cannot save a TTS config
+    // the room cannot serve, and a legacy row is reported as unsupported.
+    expect(seen).toEqual([]);
     expect(result.capabilities[0]).toMatchObject({
       capability: "tts",
-      status: "validated",
-      selectedModelAccepted: true,
+      status: "failed",
+      errorCode: "model_unsupported",
     });
-    expect(result.credentialStatus).toBe("valid");
+    expect(result.credentialStatus).toBe("invalid");
   });
 
   it("probes the anthropic preset on the native Messages wire (x-api-key + anthropic-version)", async () => {
@@ -1044,7 +1193,7 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
     }
   });
 
-  it("probes the elevenlabs preset TTS on the native /v1/text-to-speech/{model_id} wire (xi-api-key)", async () => {
+  it("probes the elevenlabs preset TTS on the native /v1/text-to-speech/{voice_id} wire (xi-api-key)", async () => {
     const seen: Array<{ url: string; headers: Headers; body: string | null }> = [];
     const captureFetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
@@ -1072,9 +1221,10 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
       captureFetch,
     );
 
-    // Native model list, then the native TTS wire: documented voice ID in the
-    // path, xi-api-key credential, no OpenAI-shaped endpoint. The exact model
-    // ID stays in the body and is checked against the discovered catalogue.
+    // Native model list (ElevenLabs GET /v1/models), then the native TTS wire:
+    // documented voice ID in the path, xi-api-key credential, no OpenAI-shaped
+    // endpoint. The exact model ID stays in the body and is checked against
+    // the discovered catalogue.
     expect(seen).toHaveLength(2);
     const ping = seen[1]!;
     expect(ping.url).toBe("https://api.elevenlabs.io/v1/text-to-speech/JBFqnCBsd6RMkjVDRZzb");
@@ -1116,10 +1266,15 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
 
     expect(sttForm).toBeInstanceOf(FormData);
     expect(sttForm!.get("model_id")).toBe("scribe_v2"); // exact selected model
-    const file = sttForm!.get("audio") as File | null;
+    // ElevenLabs Scribe's documented multipart field is `file`, not `audio`.
+    const file = sttForm!.get("file") as File | null;
     expect(file).toBeInstanceOf(File);
-    const wavHead = Buffer.from(await file!.arrayBuffer()).subarray(0, 4).toString("ascii");
-    expect(wavHead).toBe("RIFF");
+    const wav = Buffer.from(await file!.arrayBuffer());
+    expect(wav.subarray(0, 4).toString("ascii")).toBe("RIFF");
+    // The synthetic clip must clear ElevenLabs' 100 ms minimum duration.
+    const sampleRate = wav.readUInt32LE(24);
+    const dataLength = wav.readUInt32LE(40);
+    expect(dataLength / sampleRate).toBeGreaterThanOrEqual(0.1);
     expect(result.capabilities[0]).toMatchObject({
       capability: "asr",
       status: "validated",
