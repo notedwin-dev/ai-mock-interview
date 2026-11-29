@@ -406,19 +406,48 @@ export function ProviderConfigurator({
     patch: Record<string, unknown>,
     key: string,
   ): Promise<boolean> {
+    const savedResult: { configuration: ProviderConfigSummary | null } = { configuration: null };
     const error = await runAction(key, async () => {
       const result = await callApi<{ configuration: ProviderConfigSummary }>(
         `/api/v1/providers/configurations/${encodeURIComponent(row.providerName)}${rowQuery(row)}`,
-        { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch) },
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          // The server conditions the write on this version and returns a
+          // conflict if another tab changed the row first.
+          body: JSON.stringify({ ...patch, configurationVersion: row.configurationVersion }),
+        },
       );
       if (!result.ok) return result.error;
+      savedResult.configuration = result.data.configuration;
       return null;
     });
     if (error === null) {
-      // A PATCH can change which row the server resolves for a capability
-      // (enable/disable, a new credential, or a changed capability set). Re-read
-      // the whole list so every row's resolvedFor matches the server's pick;
-      // a failed PATCH leaves the existing rows untouched.
+      // Reflect the confirmed PATCH immediately; a later re-read only refines
+      // resolvedFor annotations and must not erase this successful write.
+      const saved = savedResult.configuration;
+      if (saved) {
+        setRows((current) =>
+          current.map((candidate) =>
+            candidate.userProviderConfigurationId === saved.userProviderConfigurationId
+              ? saved
+              : candidate,
+          ),
+        );
+      }
+      // A PATCH can change which row the server resolves for a capability.
+      // Keep the control pending through the re-read so the candidate cannot
+      // submit another edit against a stale resolvedFor annotation.
+      setPending(key);
+      try {
+        await refresh();
+      } finally {
+        setPending(null);
+      }
+    }
+    if (error?.code === "config_conflict") {
+      // Another tab won the write: re-read so the candidate can retry against
+      // the current version instead of resubmitting stale data.
       await refresh();
     }
     if (!error && typeof patch.apiKey === "string") {

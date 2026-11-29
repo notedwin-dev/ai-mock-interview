@@ -77,6 +77,8 @@ export const providerConfigPatchSchema = z
     apiKey: z.string().trim().min(1).max(API_KEY_MAX).optional(),
     capabilities: capabilitiesJsonSchema.optional(),
     isEnabled: z.boolean().optional(),
+    /** Version read by the client; stale writes conflict instead of overwriting. */
+    configurationVersion: z.number().int().nonnegative().optional(),
   })
   .strict();
 
@@ -86,6 +88,7 @@ export type ProviderConfigErrorCode =
   | "not_found"
   | "config_exists"
   | "config_ambiguous"
+  | "config_conflict"
   | "missing_credential"
   | "invalid_base_url"
   | "capability_not_supported"
@@ -372,9 +375,14 @@ export async function setActiveRuntimeMode(
   mode: RuntimeMode,
 ): Promise<void> {
   const parsedUser = parseUserId(userId);
-  await db.userAccount.update({
-    where: { userId: parsedUser },
-    data: { activeRuntimeMode: mode },
+  // Use the same account row lock as capability activation and mode inference,
+  // so a mode switch cannot interleave with a locked coverage/read decision.
+  await db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT user_id FROM user_account WHERE user_id = ${parsedUser}::uuid FOR UPDATE`;
+    await tx.userAccount.update({
+      where: { userId: parsedUser },
+      data: { activeRuntimeMode: mode },
+    });
   });
 }
 
@@ -445,6 +453,8 @@ export async function createProviderConfiguration(
   const { envelope, encryptionKeyVersion } = encryptApiKey(parsed.apiKey);
 
   const created = await withSerializableRetry(async (tx) => {
+    // Same account lock as explicit mode switches and capability activation.
+    await tx.$queryRaw`SELECT user_id FROM user_account WHERE user_id = ${parsedUser}::uuid FOR UPDATE`;
     // Atomic conditional write: infer the mode only while the account still
     // has none. A concurrent explicit choice between the check and here wins.
     if (inferredMode) {
@@ -634,6 +644,28 @@ export async function updateProviderConfiguration(
           `"${row.providerName}" is already configured for one of these capabilities. Update that configuration instead.`,
         );
       }
+    }
+    if (parsed.configurationVersion !== undefined) {
+      // Conditional on the version the client read: a concurrent write that
+      // bumped the version makes this update match zero rows, so we fail with
+      // a conflict and the UI can re-read instead of overwriting it.
+      const claim = await tx.userProviderConfiguration.updateMany({
+        where: {
+          userProviderConfigurationId: row.userProviderConfigurationId,
+          configurationVersion: parsed.configurationVersion,
+        },
+        data,
+      });
+      if (claim.count === 0) {
+        throw new ProviderConfigError(
+          "config_conflict",
+          "This configuration changed while it was being edited. Reload and try again.",
+        );
+      }
+      return tx.userProviderConfiguration.findFirstOrThrow({
+        where: { userProviderConfigurationId: row.userProviderConfigurationId },
+        select: CONFIG_SELECT,
+      });
     }
     return tx.userProviderConfiguration.update({
       where: { userProviderConfigurationId: row.userProviderConfigurationId },
@@ -931,16 +963,21 @@ export async function setActiveCapability(
     );
   }
   const cap = parsed.data.capability;
-  // Coverage must follow the same active-mode eligibility as the outbound
-  // resolver; pickServingRow() needs it to decide whether a staying row is a
-  // real replacement for one of the candidate's other capabilities.
-  const activeMode = await getActiveRuntimeMode(parsedUser);
 
   const updated = await db.$transaction(async (tx) => {
     // Serialize activations for this user: overlapping calls (double submit,
     // two dashboard tabs) must see each other's committed writes, instead of
     // both reading "no active row" and enabling one row each.
     await tx.$queryRaw`SELECT user_id FROM user_account WHERE user_id = ${parsedUser}::uuid FOR UPDATE`;
+    // Read the mode inside the locked transaction: all mode-writing paths use
+    // this same account lock, so coverage decisions see the protected value.
+    const account = await tx.userAccount.findUnique({
+      where: { userId: parsedUser },
+      select: { activeRuntimeMode: true },
+    });
+    const rawMode = account?.activeRuntimeMode;
+    const activeMode: RuntimeMode | null =
+      rawMode === "realtime" || rawMode === "custom" ? rawMode : null;
 
     const sameProvider = await tx.userProviderConfiguration.findMany({
       where: { userId: parsedUser, providerName },
