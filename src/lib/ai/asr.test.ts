@@ -92,6 +92,22 @@ describe("transcribeAudio", () => {
     expect(payload.input[0]).toMatchObject({ type: "audio", data: "AQID", mime_type: "audio/wav" });
   });
 
+  it("custom Google host with a compatibility path still uses the origin's native interactions endpoint", async () => {
+    const { fetchImpl, calls } = mockFetch({ output_text: "Path prefix ignored." });
+    const route: AsrRoute = {
+      providerName: "my-google-relay",
+      providerType: "custom",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+      modelId: "gemini-3.5-transcribe",
+      apiKey: "secret-key",
+    };
+
+    await transcribeAudio(route, new Uint8Array([1]), "audio/wav", { fetchImpl });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe("https://generativelanguage.googleapis.com/v1beta/interactions");
+  });
+
   it("google preset reads the transcript from steps when output_text is absent", async () => {
     const { fetchImpl } = mockFetch({
       steps: [{ content: [{ type: "text", text: "Second answer." }] }],

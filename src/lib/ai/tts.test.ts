@@ -66,9 +66,10 @@ describe("synthesizeSpeech", () => {
   it("always sends the exact configured model in the Fish Audio model header", async () => {
     const { fetchImpl, calls } = mockFetch({ ok: true, status: 200 });
 
-    const bytes = await synthesizeSpeech(fishRoute, "Hello", { fetchImpl });
+    const { bytes, mimeType } = await synthesizeSpeech(fishRoute, "Hello", { fetchImpl });
 
     expect(Array.from(bytes)).toEqual([1, 2, 3]);
+    expect(mimeType).toBe("audio/mpeg"); // Fish native wire returns MP3
     expect(calls).toHaveLength(1);
     expect(calls[0]!.url).toBe("https://api.fish.audio/v1/tts");
     // Omitting the header silently serves the PAID s2.1-pro — never do that.
@@ -106,9 +107,14 @@ describe("synthesizeSpeech", () => {
       bytes: new TextEncoder().encode(JSON.stringify(payload)),
     });
 
-    const bytes = await synthesizeSpeech({ ...googleRoute, voiceId: "Zephyr" }, "Good morning", { fetchImpl });
+    const { bytes, mimeType } = await synthesizeSpeech(
+      { ...googleRoute, voiceId: "Zephyr" },
+      "Good morning",
+      { fetchImpl },
+    );
 
     expect(Array.from(bytes)).toEqual([4, 5, 6]);
+    expect(mimeType).toBe("audio/wav"); // Gemini's unary audio is WAV, not MP3
     expect(calls).toHaveLength(1);
     expect(calls[0]!.url).toBe("https://generativelanguage.googleapis.com/v1beta/interactions");
     expect(calls[0]!.headers["x-goog-api-key"]).toBe("goog-tts-secret");
@@ -145,7 +151,7 @@ describe("synthesizeSpeech", () => {
       voiceId: "Zephyr",
     };
 
-    expect(Array.from(await synthesizeSpeech(route, "Hi", { fetchImpl }))).toEqual([8, 9, 10]);
+    expect(Array.from((await synthesizeSpeech(route, "Hi", { fetchImpl })).bytes)).toEqual([8, 9, 10]);
     expect(calls).toHaveLength(1);
     expect(calls[0]!.url).toBe("https://generativelanguage.googleapis.com/v1beta/interactions");
     expect(calls[0]!.headers["x-goog-api-key"]).toBe("goog-tts-secret");
@@ -155,6 +161,80 @@ describe("synthesizeSpeech", () => {
       response_format: { type: "audio" },
       generation_config: { speech_config: [{ voice: "Zephyr" }] },
     });
+  });
+
+  it("dispatch by host, not name: a custom 'ElevenLabs' row on Google's host uses the Gemini wire", async () => {
+    // A custom row's name is a label, not executable identity. Name-based
+    // routing must apply to presets only, or the probe validates one wire and
+    // synthesis sends a differently shaped request (PR #14 review).
+    const audio = new Uint8Array([11]);
+    const payload = {
+      steps: [{ content: [{ type: "audio", data: Buffer.from(audio).toString("base64") }] }],
+    };
+    const { fetchImpl, calls } = mockFetch({
+      ok: true,
+      status: 200,
+      bytes: new TextEncoder().encode(JSON.stringify(payload)),
+    });
+    const route: TtsRoute = {
+      providerName: "ElevenLabs",
+      providerType: "custom",
+      baseUrl: "https://generativelanguage.googleapis.com",
+      modelId: "gemini-3.8-flash-tts",
+      apiKey: "goog-tts-secret",
+    };
+
+    const result = await synthesizeSpeech(route, "Hi", { fetchImpl });
+
+    expect(Array.from(result.bytes)).toEqual([11]);
+    expect(result.mimeType).toBe("audio/wav");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe("https://generativelanguage.googleapis.com/v1beta/interactions");
+    expect(calls[0]!.headers["x-goog-api-key"]).toBe("goog-tts-secret");
+    expect(calls[0]!.headers["xi-api-key"]).toBeUndefined();
+    expect(JSON.parse(calls[0]!.body)).toMatchObject({ model: "gemini-3.8-flash-tts" });
+  });
+
+  it("custom rows named like a preset but on a generic host keep the OpenAI-compatible wire", async () => {
+    const { fetchImpl, calls } = mockFetch({ ok: true, status: 200 });
+    const route: TtsRoute = {
+      providerName: "fish-audio",
+      providerType: "custom",
+      baseUrl: "https://gw.example/v1",
+      modelId: "voice-model",
+      apiKey: "sk-secret",
+    };
+
+    const result = await synthesizeSpeech(route, "Hi", { fetchImpl });
+
+    expect(result.mimeType).toBe("audio/mpeg");
+    expect(calls[0]!.url).toBe("https://gw.example/v1/audio/speech");
+    expect(calls[0]!.headers["model"]).toBeUndefined();
+    expect(JSON.parse(calls[0]!.body)).toMatchObject({ model: "voice-model", response_format: "mp3" });
+  });
+
+  it("builds native Gemini TTS from the Base URL origin, not a configured gateway path", async () => {
+    const payload = {
+      steps: [{ content: [{ type: "audio", data: Buffer.from([12]).toString("base64") }] }],
+    };
+    const { fetchImpl, calls } = mockFetch({
+      ok: true,
+      status: 200,
+      bytes: new TextEncoder().encode(JSON.stringify(payload)),
+    });
+    const route: TtsRoute = {
+      providerName: "my-google-relay",
+      providerType: "custom",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+      modelId: "gemini-3.8-flash-tts",
+      apiKey: "goog-tts-secret",
+    };
+
+    await synthesizeSpeech(route, "Hi", { fetchImpl });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe("https://generativelanguage.googleapis.com/v1beta/interactions");
+    expect(calls[0]!.url).not.toContain("/v1beta/openai/v1beta/");
   });
 
   it("custom Google canonical-host row fails closed for an unapproved TTS model", async () => {
@@ -209,7 +289,7 @@ describe("synthesizeSpeech", () => {
   it("elevenlabs preset: native TTS path with xi-api-key, exact model, NO voice field", async () => {
     const { fetchImpl, calls } = mockFetch({ ok: true, status: 200 });
 
-    const bytes = await synthesizeSpeech(elevenRoute, "Welcome to the interview.", { fetchImpl });
+    const { bytes } = await synthesizeSpeech(elevenRoute, "Welcome to the interview.", { fetchImpl });
 
     expect(Array.from(bytes)).toEqual([1, 2, 3]);
     expect(calls).toHaveLength(1);

@@ -491,9 +491,13 @@ describe("runRoomTurn", () => {
 
     const withAudio = await runRoomTurn(TOKEN, { contentText: "my answer" }, {
       ...base,
-      tts: { resolveRoute: async () => ttsRoute, synthesize: async () => new Uint8Array([1, 2, 3]) },
+      tts: {
+        resolveRoute: async () => ttsRoute,
+        synthesize: async () => ({ bytes: new Uint8Array([1, 2, 3]), mimeType: "audio/mpeg" as const }),
+      },
     });
     expect(withAudio.audioBase64).toBe(Buffer.from([1, 2, 3]).toString("base64"));
+    expect(withAudio.audioMimeType).toBe("audio/mpeg");
     expect(withAudio.messages).toHaveLength(2);
 
     const failedVoice = await runRoomTurn(TOKEN, { contentText: "another answer" }, {
@@ -501,6 +505,7 @@ describe("runRoomTurn", () => {
       tts: { resolveRoute: async () => ttsRoute, synthesize: async () => { throw new Error("voice down"); } },
     });
     expect(failedVoice.audioBase64).toBeNull();
+    expect(failedVoice.audioMimeType).toBeNull();
     expect(failedVoice.messages).toHaveLength(4); // turn text still persisted
   });
 

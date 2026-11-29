@@ -131,6 +131,26 @@ describe("validateProviderTarget (target rules independent of capabilities)", ()
       expect((error as ProviderConfigError).code).toBe("reserved_preset_name");
     }
   });
+
+  it("reserves preset names case-insensitively for custom rows", () => {
+    for (const name of ["ElevenLabs", "OPENAI", "Fish-Audio", "  google  "]) {
+      expect(() =>
+        validateProviderTarget({
+          providerType: "custom",
+          providerName: name,
+          baseUrl: "https://api.example.com/v1",
+        }),
+      ).toThrowError(expect.objectContaining({ code: "reserved_preset_name" }));
+    }
+    // An unrelated custom label is still allowed.
+    expect(
+      validateProviderTarget({
+        providerType: "custom",
+        providerName: "My ElevenLabs Relay",
+        baseUrl: "https://api.example.com/v1",
+      }).normalizedBaseUrl,
+    ).toBe("https://api.example.com/v1");
+  });
 });
 
 describe("validateProviderRules", () => {

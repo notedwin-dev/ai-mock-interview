@@ -8,6 +8,7 @@ import {
   CAPABILITIES,
   getPresetAdapter,
   GOOGLE_TTS_MODEL_IDS,
+  PRESET_ADAPTERS,
   type Capability,
 } from "./registry";
 import type { ProviderRoute } from "./provider-route";
@@ -177,8 +178,14 @@ export function validateProviderTarget(
     return { normalizedBaseUrl: null };
   }
 
-  // Custom OpenAI-compatible endpoint.
-  if (getPresetAdapter(input.providerName)) {
+  // Custom OpenAI-compatible endpoint. A user label is case-insensitively
+  // reserved: "ElevenLabs" must not shadow the preset just because the exact
+  // key is lowercase (runtime dispatch would otherwise treat it as a preset).
+  if (
+    PRESET_ADAPTERS.some(
+      (preset) => preset.providerName.toLowerCase() === input.providerName.trim().toLowerCase(),
+    )
+  ) {
     throw new ProviderConfigError(
       "reserved_preset_name",
       "This name is reserved by a preset provider; choose a different name for a custom endpoint.",

@@ -32,6 +32,8 @@ type TurnBody = {
   error?: { message: string };
   endCall?: boolean;
   audioBase64?: string | null;
+  /** Format of audioBase64 from the server (Gemini WAV, other wires MP3). */
+  audioMimeType?: string | null;
 };
 
 /** A live answer whose delivery failed, kept with its own idempotency key. */
@@ -338,7 +340,10 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     const playbackToken = ++playbackTokenRef.current;
     if (body.audioBase64) {
       try {
-        const audio = new Audio(`data:audio/mp3;base64,${body.audioBase64}`);
+        // Use the format the synthesis wire actually returned; the fallback
+        // keeps older responses (which had no mime field) playing unchanged.
+        const mimeType = body.audioMimeType ?? "audio/mpeg";
+        const audio = new Audio(`data:${mimeType};base64,${body.audioBase64}`);
         // Only this reply's callbacks may change the speaking state; a newer
         // answer or a late-finishing older audio element is ignored (PR #13).
         audio.onended = () => {

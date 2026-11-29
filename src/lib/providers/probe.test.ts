@@ -1461,6 +1461,45 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
     }
   });
 
+  it("probes native Gemini TTS at the origin even when a custom Base URL carries the compatibility path", async () => {
+    const seen: string[] = [];
+    const captureFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input.toString();
+      seen.push(url);
+      if (/\/v1beta\/models$/.test(url)) {
+        return new Response(
+          JSON.stringify({ models: [{ name: "models/gemini-3.8-flash-tts" }] }),
+          { status: 200 },
+        );
+      }
+      if (/\/v1beta\/interactions$/.test(url)) {
+        return new Response(
+          JSON.stringify({
+            steps: [{ content: [{ type: "audio", data: Buffer.from([1, 2, 3]).toString("base64") }] }],
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    const result = await runProbe(
+      configRow({
+        providerType: "custom",
+        providerName: "my-google-relay",
+        baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+        capabilitiesJson: { tts: { modelId: "gemini-3.8-flash-tts" } },
+      }),
+      captureFetch,
+    );
+
+    expect(seen).toEqual([
+      "https://generativelanguage.googleapis.com/v1beta/models",
+      "https://generativelanguage.googleapis.com/v1beta/interactions",
+    ]);
+    expect(result.capabilities[0]).toMatchObject({ capability: "tts", status: "validated" });
+  });
+
   it("probes the anthropic preset on the native Messages wire (x-api-key + anthropic-version)", async () => {
     const seen: Array<{ url: string; headers: Headers; body: string | null }> = [];
     const captureFetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -1741,6 +1780,43 @@ describe("discoverProviderModels (FR-PROVIDER-009)", () => {
       cache: new Map(),
     });
     expect(result).toMatchObject({ ok: false, errorCode: "network_unreachable" });
+  });
+
+  it("bounds a stalled model-discovery body with fixed, privacy-safe timeout copy", async () => {
+    vi.useFakeTimers();
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException("Timeout", "TimeoutError")), ms);
+      return controller.signal;
+    });
+    // Headers arrive promptly; the JSON body never settles. The deadline must
+    // cover body consumption, not just the fetch headers (PR #14 review).
+    const fetchImpl = (async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({ start() { /* never enqueue or close */ } }),
+        { status: 200 },
+      )) as typeof fetch;
+
+    try {
+      const settled = discoverProviderModels(USER_ID, CONFIG_ID, {
+        load: async () => configRow(),
+        fetchImpl,
+        cache: new Map(),
+      }).then((value) => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error }));
+      await vi.advanceTimersByTimeAsync(30_000);
+      const outcome = await settled;
+      expect(timeoutSpy).toHaveBeenCalledWith(30_000);
+      if (!outcome.ok) throw outcome.error;
+      expect(outcome.value).toMatchObject({
+        ok: false,
+        errorCode: "network_unreachable",
+        detail: "The provider did not respond in time.",
+      });
+      expect(JSON.stringify(outcome.value)).not.toContain("sk-plaintext-secret");
+    } finally {
+      vi.useRealTimers();
+      timeoutSpy.mockRestore();
+    }
   });
 
   it("resolves a preset row's registry Base URL so preset rows are discoverable", async () => {

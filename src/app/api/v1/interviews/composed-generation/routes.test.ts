@@ -90,7 +90,10 @@ describe("composed generation routes", () => {
       modelId: "exact-tts-model",
       apiKey: "sk-secret",
     });
-    mocks.synthesizeSpeech.mockResolvedValue(new Uint8Array([1, 2, 3]));
+    mocks.synthesizeSpeech.mockResolvedValue({
+      bytes: new Uint8Array([1, 2, 3]),
+      mimeType: "audio/mpeg",
+    });
     mocks.completeComposedGeneration.mockResolvedValue({ invitationPath: "/interview/token" });
   });
 
@@ -148,6 +151,17 @@ describe("composed generation routes", () => {
       "Which role?",
     );
     expect(JSON.stringify({ url: response.url })).not.toContain("sk-secret");
+  });
+
+  it("serves the synthesis wire's real MIME type (Gemini WAV is not relabelled MP3)", async () => {
+    mocks.synthesizeSpeech.mockResolvedValueOnce({
+      bytes: new Uint8Array([4, 5, 6]),
+      mimeType: "audio/wav",
+    });
+    const response = await tts(ttsRequest({ text: "Which role?" }), ctx);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("audio/wav");
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(new Uint8Array([4, 5, 6]));
   });
 
   it("reports missing TTS config, unsupported wires and provider failures safely", async () => {

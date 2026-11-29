@@ -577,6 +577,16 @@ function hostOf(url: string | null): string {
 }
 
 /**
+ * Native Gemini resources live at the provider ORIGIN. A custom row may carry
+ * a compatibility path in its Base URL; appending `/v1beta/interactions` to
+ * that path would probe an endpoint that does not exist (PR #14 review).
+ * Generic OpenAI-compatible gateways keep their configured paths verbatim.
+ */
+function googleNativeUrl(baseUrl: string, path: string): string {
+  return `${new URL(baseUrl).origin}${path}`;
+}
+
+/**
  * The ElevenLabs TTS URL path segment is a VOICE id, not a model id — the
  * exact configured model id stays in the `model_id` body field. This is the
  * premade voice from the documented text-to-speech example: a catalogue
@@ -954,7 +964,7 @@ export async function probeProviderConfiguration(
           // candidate's saved voice), so the probe never sends interview
           // content or user-chosen styling. This is the same wire selector
           // the runtime synthesis adapter uses.
-          pingUrl = `${root}${GOOGLE_INTERACTIONS_PATH}`;
+          pingUrl = googleNativeUrl(root, GOOGLE_INTERACTIONS_PATH);
           pingRequest = {
             method: "POST",
             headers: { [X_GOOG_API_KEY_HEADER]: apiKey, "content-type": "application/json" },
@@ -1138,7 +1148,7 @@ export async function probeProviderConfiguration(
           // adapter uses. The synthesised probe WAV never comes from a real
           // interview or microphone.
           const wavBytes = new Uint8Array(synthesisedProbeWav());
-          pingUrl = `${root}${GOOGLE_INTERACTIONS_PATH}`;
+          pingUrl = googleNativeUrl(root, GOOGLE_INTERACTIONS_PATH);
           pingRequest = {
             method: "POST",
             headers: { [X_GOOG_API_KEY_HEADER]: apiKey, "content-type": "application/json" },
@@ -1428,11 +1438,35 @@ async function fetchModelList(
 ): Promise<string[] | null> {
   const root = stripTrailingSlash(normalizedBaseUrl);
   const wire = presetName ? PRESET_MODEL_LIST_WIRES[presetName] : undefined;
+  // One deadline spans headers AND body for the whole discovery (all pages):
+  // discovery runs before the capability ping, so a provider that sends
+  // headers promptly and then stalls on JSON must not hang the probe.
+  const deadline = AbortSignal.timeout(HTTP_PROBE_TIMEOUT_MS);
+  const listFetch = async (url: string, init: RequestInit): Promise<Response> => {
+    try {
+      return await withDeadline(fetchImpl(url, { ...init, signal: deadline }), deadline);
+    } catch (error) {
+      if (deadline.aborted) throw new ProbeTimeoutError();
+      throw error;
+    }
+  };
+  const readBody = async <T>(response: Response): Promise<T> => {
+    try {
+      return await withDeadline(response.json() as Promise<T>, deadline);
+    } catch (error) {
+      if (deadline.aborted) throw new ProbeTimeoutError();
+      throw error;
+    }
+  };
+  // Error bodies are advisory: the HTTP status alone drives the taxonomy, so
+  // a stalled error body must not replace the classification with a timeout.
+  const readErrorText = (response: Response): Promise<string | undefined> =>
+    withDeadline(response.text(), deadline).catch(() => undefined);
 
   if (wire && wire.format === "elevenlabs") {
     // ElevenLabs lists models at GET /v1/models with xi-api-key; the response
     // is a bare array of objects carrying `model_id` (documented API).
-    const response = await fetchImpl(`${root}${wire.path}`, {
+    const response = await listFetch(`${root}${wire.path}`, {
       headers: { "xi-api-key": apiKey },
     });
     if (!response.ok) {
@@ -1440,10 +1474,10 @@ async function fetchModelList(
       throw new ProbeHttpError(
         response.status,
         "models",
-        (await response.text().catch(() => undefined))?.slice(0, 500),
+        (await readErrorText(response))?.slice(0, 500),
       );
     }
-    const body = (await response.json()) as Array<{ model_id?: string }>;
+    const body = await readBody<Array<{ model_id?: string }>>(response);
     return Array.isArray(body)
       ? body.map((entry) => String(entry.model_id ?? "")).filter((id) => id.length > 0)
       : null;
@@ -1464,19 +1498,21 @@ async function fetchModelList(
       const pageUrl = pageToken
         ? `${listRoot}${wire.path}?pageToken=${encodeURIComponent(pageToken)}`
         : `${listRoot}${wire.path}`;
-      const response = await fetchImpl(pageUrl, { headers: { [X_GOOG_API_KEY_HEADER]: apiKey } });
+      const response = await listFetch(pageUrl, {
+        headers: { [X_GOOG_API_KEY_HEADER]: apiKey },
+      });
       if (!response.ok) {
         if (response.status === 404 || response.status === 405) return null;
         throw new ProbeHttpError(
           response.status,
           "models",
-          (await response.text().catch(() => undefined))?.slice(0, 500),
+          (await readErrorText(response))?.slice(0, 500),
         );
       }
-      const body = (await response.json()) as {
+      const body = await readBody<{
         models?: Array<{ name?: string }>;
         nextPageToken?: string;
-      };
+      }>(response);
       for (const entry of Array.isArray(body.models) ? body.models : []) {
         const modelId = String(entry.name ?? "").replace(/^models\//, "");
         if (modelId.length > 0) collected.push(modelId);
@@ -1487,11 +1523,11 @@ async function fetchModelList(
     return collected;
   }
 
-  const response = await fetchImpl(`${root}/models`, {
+  const response = await listFetch(`${root}/models`, {
     headers: { authorization: `Bearer ${apiKey}` },
   });
   if (response.ok) {
-    const body = (await response.json()) as { data?: Array<{ id?: string }> };
+    const body = await readBody<{ data?: Array<{ id?: string }> }>(response);
     return Array.isArray(body.data)
       ? body.data.map((entry) => String(entry.id ?? "")).filter((id) => id.length > 0)
       : null;
@@ -1503,7 +1539,7 @@ async function fetchModelList(
   throw new ProbeHttpError(
     response.status,
     "models",
-    (await response.text().catch(() => undefined))?.slice(0, 500),
+    (await readErrorText(response))?.slice(0, 500),
   );
 }
 

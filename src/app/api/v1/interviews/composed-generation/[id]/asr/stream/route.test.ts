@@ -77,8 +77,10 @@ import { DELETE, GET, POST } from "./route";
 const USER = "33333333-3333-4333-8333-333333333333";
 const STREAM_URL = "http://localhost/api/v1/interviews/composed-generation/g1/asr/stream";
 const STREAM_URL_G2 = "http://localhost/api/v1/interviews/composed-generation/g2/asr/stream";
+const STREAM_URL_G3 = "http://localhost/api/v1/interviews/composed-generation/g3/asr/stream";
 const ctx = { params: Promise.resolve({ id: "g1" }) } as never;
 const ctxG2 = { params: Promise.resolve({ id: "g2" }) } as never;
+const ctxG3 = { params: Promise.resolve({ id: "g3" }) } as never;
 const ctxOther = { params: Promise.resolve({ id: "other" }) } as never;
 const GOOGLE_LIVE = {
   providerName: "google",
@@ -243,5 +245,46 @@ describe("composed ASR live-stream route", () => {
     const response = await DELETE(deleteRequest(g2.streamId, STREAM_URL_G2), ctxG2);
     expect(response.status).toBe(200);
     expect(g2.session.endAudioStream).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a slow body-only POST ahead of a later URL-keyed POST on the same stream", async () => {
+    // A dedicated generation avoids the intentionally stalled upload left
+    // behind by the previous test (same generation scope would legitimately
+    // block this POST too).
+    mocks.assertComposedOwner.mockImplementation(async (_userId: string, id: string) => ({
+      id,
+      userId: USER,
+    }));
+    const { streamId, session } = await startBridge(STREAM_URL_G3, ctxG3);
+    let releaseBody!: (value: { streamId: string; audioBase64: string }) => void;
+    const slowBody = new Promise<{ streamId: string; audioBase64: string }>((resolve) => {
+      releaseBody = resolve;
+    });
+    const slowRequest = new Request(STREAM_URL_G3, { method: "POST" });
+    vi.spyOn(slowRequest, "json").mockImplementation(() => slowBody as never);
+
+    // A enters first without a URL stream id: its rank is unkeyed until the
+    // body is parsed (which we hold open here).
+    const slowPost = POST(slowRequest, ctxG3);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    // B arrives later with the stream id in the URL. It must wait for the
+    // earlier, still-unkeyed A in the SAME generation rather than overtaking it.
+    const fastPost = POST(
+      new Request(`${STREAM_URL_G3}?streamId=${streamId}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ streamId, audioBase64: B }),
+      }),
+      ctxG3,
+    );
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(session.events).toEqual([]);
+
+    releaseBody({ streamId, audioBase64: A });
+    const [a, b] = await Promise.all([slowPost, fastPost]);
+    expect(a.status).toBe(200);
+    expect(b.status).toBe(200);
+    expect(session.events).toEqual([`audio:${A}`, `audio:${B}`]);
   });
 });

@@ -30,10 +30,12 @@ import { withDeadline } from "@/lib/utils/deadline";
  *   `model` HEADER always carries the exact configured SYNTHESIS model, and a
  *   chosen VOICE travels separately as `reference_id` in the JSON body.
  *
- * Credentials are used only for this outbound call; failures are sanitised so
- * no key or provider URL reaches the UI (NFR-SEC-008). The deadline covers the
- * WHOLE request, including body consumption, so a stalled provider loses its
- * voice rather than blocking the persisted turn.
+ * Synthesis returns the provider's exact bytes WITH their wire MIME type —
+ * native Gemini audio is WAV, every other wire is MP3; nothing is transcoded
+ * or relabelled. Credentials are used only for this outbound call; failures
+ * are sanitised so no key or provider URL reaches the UI (NFR-SEC-008). The
+ * deadline covers the WHOLE request, including body consumption, so a stalled
+ * provider loses its voice rather than blocking the persisted turn.
  *
  * Wire literals (header names, endpoint paths, the OpenAI-compatible default
  * voice) come from the shared constants module (`@/lib/utils/constants`) so
@@ -54,6 +56,16 @@ export interface TtsRoute {
   apiKey: string;
   /** Capability-scoped voice choice (FR-PROVIDER-004); absent = default. */
   voiceId?: string;
+}
+
+/**
+ * Synthesised audio plus its ACTUAL wire format (PR #14 review). Gemini's
+ * unary Interactions response carries base64 WAV, while every other wire
+ * returns MP3; the audio must never be silently transcoded or mislabelled.
+ */
+export interface SynthesizedSpeech {
+  bytes: Uint8Array;
+  mimeType: "audio/wav" | "audio/mpeg";
 }
 
 export class TtsError extends Error {
@@ -81,18 +93,25 @@ function hostOf(baseUrl: string): string {
   }
 }
 
+/**
+ * Name-based dispatch is for PRESETS only (PR #14 review). A custom row is a
+ * user-chosen label: it must route by its canonical host, or fall through to
+ * the generic OpenAI-compatible wire. Otherwise a custom row on Google's host
+ * named "ElevenLabs" would be validated on Gemini's native wire and then sent
+ * an ElevenLabs-shaped request at synthesis time.
+ */
 function isFishAudio(route: TtsRoute): boolean {
+  const host = hostOf(route.baseUrl);
   return (
-    route.providerName === "fish-audio" ||
-    hostOf(route.baseUrl) === "fish.audio" ||
-    hostOf(route.baseUrl).endsWith(".fish.audio")
+    (route.providerType === "preset" && route.providerName === "fish-audio") ||
+    (route.providerType === "custom" && (host === "fish.audio" || host.endsWith(".fish.audio")))
   );
 }
 
 function isElevenLabs(route: TtsRoute): boolean {
   return (
-    route.providerName.toLowerCase() === "elevenlabs" ||
-    hostOf(route.baseUrl) === "api.elevenlabs.io"
+    (route.providerType === "preset" && route.providerName.toLowerCase() === "elevenlabs") ||
+    (route.providerType === "custom" && hostOf(route.baseUrl) === "api.elevenlabs.io")
   );
 }
 
@@ -209,7 +228,7 @@ export async function synthesizeSpeech(
   route: TtsRoute,
   text: string,
   deps: TtsDeps = {},
-): Promise<Uint8Array> {
+): Promise<SynthesizedSpeech> {
   assertTtsWireSupported(route);
   const fetchImpl = deps.fetchImpl ?? fetch;
   const base = route.baseUrl.replace(/\/+$/, "");
@@ -244,9 +263,11 @@ export async function synthesizeSpeech(
     });
   } else if (usesGoogleTtsWire(route)) {
     // Native Gemini TTS on the Interactions API: unary JSON whose speech
-    // metadata carries the chosen (or default) prebuilt voice.
+    // metadata carries the chosen (or default) prebuilt voice. A custom row
+    // may carry a gateway path in its Base URL; the native resource always
+    // lives at the provider ORIGIN, never underneath that path.
     googleWire = true;
-    url = `${base}${GOOGLE_INTERACTIONS_PATH}`;
+    url = `${new URL(base).origin}${GOOGLE_INTERACTIONS_PATH}`;
     headers = { [X_GOOG_API_KEY_HEADER]: route.apiKey, "content-type": "application/json" };
     body = JSON.stringify({
       model: route.modelId,
@@ -310,5 +331,7 @@ export async function synthesizeSpeech(
   if (bytes.length === 0) {
     throw new TtsError("invalid_audio", "The configured voice provider returned no audio.");
   }
-  return bytes;
+  // Report the format the wire actually returned (no transcoding). Consumers
+  // use this for response headers / playback so WAV is never served as MP3.
+  return { bytes, mimeType: googleWire ? "audio/wav" : "audio/mpeg" };
 }

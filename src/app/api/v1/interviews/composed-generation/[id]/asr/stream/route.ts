@@ -320,7 +320,11 @@ export async function POST(
     // slot on this generation (and any DELETE waiting on it).
     const auth = await owner(request, ctx);
     if (!auth.ok) return auth.error;
-    if (streamKey) streamSlot = arrivalOrder.reserve(streamKey, sequence);
+    // A body-only POST that entered earlier on this generation is still
+    // unkeyed while its body parses. Include those ranks so a later URL-keyed
+    // POST cannot relay its audio ahead of an earlier upload on the same
+    // stream; the generation scope keeps unrelated generations unaffected.
+    if (streamKey) streamSlot = arrivalOrder.reserve(streamKey, sequence, true, scope);
     const parsed = audioPostSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) {
       return jsonError(400, "invalid_input", "Invalid stream or audio payload.");

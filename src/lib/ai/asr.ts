@@ -247,7 +247,10 @@ export async function transcribeAudio(
 
   let response: Response;
   try {
-    response = await fetchImpl(`${base}${GOOGLE_INTERACTIONS_PATH}`, {
+    // Native Gemini resources live at the provider origin; a custom row's
+    // Base URL may carry a compatibility path that must not be doubled here
+    // (same rule as the TTS adapter and the capability probe).
+    response = await fetchImpl(`${new URL(base).origin}${GOOGLE_INTERACTIONS_PATH}`, {
       method: "POST",
       headers: {
         [X_GOOG_API_KEY_HEADER]: route.apiKey,

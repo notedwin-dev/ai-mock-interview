@@ -43,10 +43,12 @@ export async function POST(
       body.text,
     );
     // ArrayBuffer-backed copy: Response does not accept a shared-buffer view.
-    const bytes = new Uint8Array(audio.length);
-    bytes.set(audio);
+    // Serve the format the provider actually returned (Gemini is WAV); never
+    // relabel it as MP3 or silently transcode.
+    const bytes = new Uint8Array(audio.bytes.length);
+    bytes.set(audio.bytes);
     return new Response(bytes, {
-      headers: { "content-type": "audio/mpeg", "cache-control": "no-store" },
+      headers: { "content-type": audio.mimeType, "cache-control": "no-store" },
     });
   } catch (error) {
     if (error instanceof GenerationError && error.code === "not_found") {

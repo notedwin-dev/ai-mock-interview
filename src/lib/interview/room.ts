@@ -1,5 +1,5 @@
 import { generateStructured, type StructuredOptions } from "@/lib/ai/llm";
-import { assertTtsWireSupported, TtsError } from "@/lib/ai/tts";
+import { assertTtsWireSupported, TtsError, type SynthesizedSpeech } from "@/lib/ai/tts";
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
 import { UnitConflictError } from "@/lib/interview/unit-conflict";
 import { resolveForOutboundCall } from "@/lib/providers/config";
@@ -116,8 +116,10 @@ export interface RoomTurnResult {
   messages: TranscriptEntry[];
   endCall: boolean;
   created: boolean;
-  /** MP3 bytes of the interviewer turn, base64 — null when no voice is configured. */
+  /** Bytes of the interviewer turn, base64 — null when no voice is configured. */
   audioBase64: string | null;
+  /** Format of `audioBase64` (Gemini WAV, other wires MP3); null with no audio. */
+  audioMimeType: string | null;
 }
 
 export type RoomErrorCode =
@@ -151,7 +153,7 @@ export type RoomLlmOutput = z.infer<typeof roomLlmOutputSchema>;
 /** Voice is opt-in at the route boundary: no TTS config means no audio, not a failure. */
 export interface RoomTtsDeps {
   resolveRoute: (userId: string) => Promise<ProviderRoute | null>;
-  synthesize: (route: ProviderRoute, text: string) => Promise<Uint8Array>;
+  synthesize: (route: ProviderRoute, text: string) => Promise<SynthesizedSpeech>;
 }
 
 export interface RoomDeps {
@@ -275,6 +277,7 @@ export async function runRoomTurn(
         endCall: true,
         created: false,
         audioBase64: null,
+        audioMimeType: null,
       };
     }
     throw new RoomError("invalid_state", "This interview is not accepting turns.");
@@ -324,6 +327,7 @@ export async function runRoomTurn(
         endCall: true,
         created: false,
         audioBase64: null,
+        audioMimeType: null,
       };
         }
         throw new RoomError("invalid_state", "This interview is not accepting turns.");
@@ -375,6 +379,7 @@ export async function runRoomTurn(
           endCall: closing,
           created: false,
           audioBase64: null,
+          audioMimeType: null,
         };
       }
     }
@@ -492,13 +497,16 @@ async function completeTurn(
   // TTS call never blocks the conversation (FR-INTERVIEW-003). The provider
   // wire was pre-checked above; only a transport/provider failure is caught.
   let audioBase64: string | null = null;
+  let audioMimeType: string | null = null;
   if (deps.tts && ttsRoute) {
     try {
       const audio = await deps.tts.synthesize(ttsRoute, output.interviewerText);
-      audioBase64 = Buffer.from(audio).toString("base64");
+      audioBase64 = Buffer.from(audio.bytes).toString("base64");
+      audioMimeType = audio.mimeType;
     } catch (error) {
       if (error instanceof TtsError && error.code === "unsupported_provider") throw error;
       audioBase64 = null;
+      audioMimeType = null;
     }
   }
 
@@ -507,5 +515,11 @@ async function completeTurn(
   // reply and the completion land atomically here.
   const endCall = output.endCall || primaryCount + 1 > primaryQuestionLimit(context);
   if (endCall) await store.complete(context.sessionId);
-  return { messages: await store.messages(context.sessionId), endCall, created, audioBase64 };
+  return {
+    messages: await store.messages(context.sessionId),
+    endCall,
+    created,
+    audioBase64,
+    audioMimeType,
+  };
 }
