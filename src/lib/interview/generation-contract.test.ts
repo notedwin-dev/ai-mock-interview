@@ -59,8 +59,11 @@ describe("voice generation contract", () => {
 
   it("lets code own the closing line and permits explaining failures", () => {
     const instructions = buildInstructions("Adrian");
-    expect(instructions).toContain("call the submit_interview_config tool exactly once");
-    expect(instructions).toContain("after any tool result, stay silent");
+    expect(instructions).toContain("If the save fails, wait for the candidate to confirm the details");
+    expect(instructions).toContain("After a successful save, never call it again");
+    expect(instructions).toContain("after any tool result stay silent");
+    expect(instructions).toContain("asks to end the call before all six answers are collected");
+    expect(instructions).toContain("never claim it has");
     expect(instructions).toContain("Never refuse to discuss an error");
     // The model must NOT also speak the closing line — the tool does that,
     // otherwise the candidate hears it twice and the call can stall.
