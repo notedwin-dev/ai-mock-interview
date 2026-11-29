@@ -278,7 +278,7 @@ export function ProviderConfigurator({
     realtime: true,
   });
 
-  async function refresh(): Promise<void> {
+  async function refresh(): Promise<boolean> {
     const result = await callApi<{ configurations: ProviderConfigSummary[] }>(
       "/api/v1/providers/configurations",
       { cache: "no-store" },
@@ -286,6 +286,7 @@ export function ProviderConfigurator({
     // Only replace the rows on success: a failed re-sync must not erase a
     // configuration that was just saved and is already shown to the user.
     if (result.ok) setRows(result.data.configurations);
+    return result.ok;
   }
 
   /** Switch the active runtime; saved rows of both modes are kept untouched. */
@@ -306,6 +307,9 @@ export function ProviderConfigurator({
     setSwitching(false);
     if (result.ok) {
       setMode(next);
+      // The resolved-for indicator is mode-dependent; re-read it from the
+      // server so the active selector reflects the new runtime immediately.
+      await refresh();
     } else {
       // Only a failed current attempt keeps its error.
       setActionError((current) => ({ ...current, "mode:switch": result.error }));
@@ -403,21 +407,50 @@ export function ProviderConfigurator({
     patch: Record<string, unknown>,
     key: string,
   ): Promise<boolean> {
+    const savedResult: { configuration: ProviderConfigSummary | null } = { configuration: null };
     const error = await runAction(key, async () => {
       const result = await callApi<{ configuration: ProviderConfigSummary }>(
         `/api/v1/providers/configurations/${encodeURIComponent(row.providerName)}${rowQuery(row)}`,
-        { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch) },
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          // The server conditions the write on this version and returns a
+          // conflict if another tab changed the row first.
+          body: JSON.stringify({ ...patch, configurationVersion: row.configurationVersion }),
+        },
       );
       if (!result.ok) return result.error;
-      setRows((current) =>
-        current.map((candidate) =>
-          candidate.userProviderConfigurationId === result.data.configuration.userProviderConfigurationId
-            ? result.data.configuration
-            : candidate,
-        ),
-      );
+      savedResult.configuration = result.data.configuration;
       return null;
     });
+    if (error === null) {
+      // Reflect the confirmed PATCH immediately; a later re-read only refines
+      // resolvedFor annotations and must not erase this successful write.
+      const saved = savedResult.configuration;
+      if (saved) {
+        setRows((current) =>
+          current.map((candidate) =>
+            candidate.userProviderConfigurationId === saved.userProviderConfigurationId
+              ? saved
+              : candidate,
+          ),
+        );
+      }
+      // A PATCH can change which row the server resolves for a capability.
+      // Keep the control pending through the re-read so the candidate cannot
+      // submit another edit against a stale resolvedFor annotation.
+      setPending(key);
+      try {
+        await refresh();
+      } finally {
+        setPending(null);
+      }
+    }
+    if (error?.code === "config_conflict") {
+      // Another tab won the write: re-read so the candidate can retry against
+      // the current version instead of resubmitting stale data.
+      await refresh();
+    }
     if (!error && typeof patch.apiKey === "string") {
       // The cached probe was produced with the old credential. Discard it
       // only after the key save succeeds; a failed PATCH keeps the old result.
@@ -452,6 +485,48 @@ export function ProviderConfigurator({
       return null;
     });
     if (error === null) await refresh();
+  }
+
+  /** Owner decision 2026-11-24: pick which saved config is ACTIVE per capability. */
+  async function setActive(row: ProviderConfigSummary, capability: Capability) {
+    // A new attempt supersedes every failed activation for this capability,
+    // including ones keyed to a previously selected provider; errors for
+    // other capabilities stay visible.
+    setActionError((current) => {
+      const next: Record<string, ApiError> = {};
+      const suffix = `:active:${capability}`;
+      for (const [key, error] of Object.entries(current)) {
+        if (!key.endsWith(suffix)) next[key] = error;
+      }
+      return next;
+    });
+    const key = `${row.userProviderConfigurationId}:active:${capability}`;
+    const error = await runAction(key, async () => {
+      const response = await fetch(
+        `/api/v1/providers/configurations/${encodeURIComponent(row.providerName)}/active`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ capability }),
+        },
+      );
+      if (!response.ok) {
+        const body = (await response.json().catch(() => null)) as { error?: ApiError } | null;
+        return body?.error ?? { code: "internal_error", message: "Could not change active configuration." };
+      }
+      return null;
+    });
+    if (error === null && !(await refresh())) {
+      // The activation succeeded but the follow-up read failed. Surface that
+      // explicitly instead of leaving the candidate with a silently stale view.
+      setActionError((current) => ({
+        ...current,
+        [key]: {
+          code: "internal_error",
+          message: "Active configuration saved, but the list could not be refreshed. Reload to see it.",
+        },
+      }));
+    }
   }
 
   /**
@@ -506,12 +581,12 @@ export function ProviderConfigurator({
   }
 
   // Count only rows that cannot serve the selected view. A mixed row still
-  // supplies its custom cards (LLM/ASR/TTS); a scorer-only row can be used for
-  // reports while a realtime session runs, so neither is "inactive".
+  // supplies its custom cards (LLM/ASR/TTS); a scorer-only row is usable for
+  // reports in either mode, so it is never "inactive".
   const inactiveCount = rows.filter((row) =>
     mode === "realtime"
       ? !row.capabilities.realtime && !row.capabilities.scorer
-      : !(row.capabilities.llm || row.capabilities.asr || row.capabilities.tts),
+      : !(row.capabilities.llm || row.capabilities.asr || row.capabilities.tts || row.capabilities.scorer),
   ).length;
 
   if (mode === null) {
@@ -595,6 +670,7 @@ export function ProviderConfigurator({
                 onProbe={runProbe}
                 onPatch={patchRow}
                 onDelete={deleteRow}
+                onSetActive={setActive}
                 onCreated={async () => {
                   await refresh();
                 }}
@@ -1067,6 +1143,7 @@ interface CapabilitySectionProps {
     key: string,
   ) => Promise<boolean>;
   onDelete: (row: ProviderConfigSummary) => void;
+  onSetActive: (row: ProviderConfigSummary, capability: Capability) => void;
   onCreated: (created: ProviderConfigSummary) => void;
 }
 
@@ -1077,6 +1154,12 @@ function CapabilitySection(props: CapabilitySectionProps) {
     [rows, section.capability],
   );
   const readiness = readinessFor(rows, section.capability);
+  // runAction stores a failed activation under the row the candidate picked.
+  // Surface it here; rows are refreshed only on success, so the selector
+  // still shows the previously active configuration after a failure.
+  const activeError = serving
+    .map((row) => props.actionError[`${row.userProviderConfigurationId}:active:${section.capability}`])
+    .find((error) => error !== undefined);
 
   return (
     <section
@@ -1112,6 +1195,34 @@ function CapabilitySection(props: CapabilitySectionProps) {
 
       {!collapsed ? (
         <div className="flex flex-col gap-4 border-t border-line p-5 sm:p-6">
+          {serving.length > 1 ? (
+            <label className="flex flex-wrap items-center gap-2 rounded-xl border border-line bg-raised/40 px-4 py-3 text-xs text-ink-muted">
+              Active configuration
+              <select
+                aria-label={`Active configuration for ${section.title}`}
+                value={
+                  serving.find((row) => row.resolvedFor.includes(section.capability))
+                    ?.userProviderConfigurationId ?? ""
+                }
+                onChange={(event) => {
+                  const row = serving.find((r) => r.userProviderConfigurationId === event.target.value);
+                  if (row) props.onSetActive(row, section.capability);
+                }}
+                disabled={props.pending !== null}
+                className="h-9 rounded-full border border-line bg-surface px-4 text-xs text-ink outline-none focus:border-emerald-400/70">
+                <option value="">None selected</option>
+                {serving.map((row) => (
+                  <option key={row.userProviderConfigurationId} value={row.userProviderConfigurationId}>
+                    {row.providerName} · {row.capabilities[section.capability]?.modelId}
+                  </option>
+                ))}
+              </select>
+              <span>One active per capability; the newest saved is active by default.</span>
+              {activeError ? (
+                <span className="block w-full text-xs text-red-400" role="alert">{activeError.message}</span>
+              ) : null}
+            </label>
+          ) : null}
           {serving.length === 0 ? (
             <p className="rounded-xl border border-dashed border-line bg-surface/50 px-4 py-3 text-sm text-ink-muted">
               No configuration serves this capability yet. Pick a provider tag below.
@@ -1146,7 +1257,7 @@ function CapabilitySection(props: CapabilitySectionProps) {
 
 /* ------------------------------- row detail --------------------------------- */
 
-interface ConfigurationRowCardProps extends Omit<CapabilitySectionProps, "section" | "rows" | "collapsed" | "onToggle" | "onCreated"> {
+interface ConfigurationRowCardProps extends Omit<CapabilitySectionProps, "section" | "rows" | "collapsed" | "onToggle" | "onCreated" | "onSetActive"> {
   row: ProviderConfigSummary;
   capability: Capability;
 }
