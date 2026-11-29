@@ -131,7 +131,7 @@ describe("composed ASR config and batch routes", () => {
     expect(unsupported.status).toBe(422);
     const body = await unsupported.json();
     expect(body.error).toMatchObject({ code: "voice_unsupported" });
-    expect(body.error.message).toContain("typed mode");
+    expect(body.error.message).toContain("Type your answer instead");
     expect(JSON.stringify(body)).not.toContain("sk-secret");
 
     mocks.transcribeAudio.mockRejectedValueOnce(new AsrError("empty_transcript", "no speech"));

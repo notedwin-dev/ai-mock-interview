@@ -1,11 +1,18 @@
 import { describe, expect, it, vi } from "vitest";
 import type { LlmRoute } from "@/lib/ai/llm";
 import {
+  AGENT_FIELDS,
+  agentLlmOutputSchema,
   agentTurnInputSchema,
   createInterviewFromAgentConfig,
   runAgentTurn,
   type AgentLlmOutput,
 } from "./agent";
+import {
+  buildInstructions,
+  GENERATION_FIELDS,
+  mapAnswersToConfig,
+} from "./generation-contract.mjs";
 
 /**
  * Hermetic tests for the AI Interview Agent (FR-SETUP-006). The LLM and the
@@ -24,20 +31,48 @@ const route: LlmRoute = {
 
 const llmOutput: AgentLlmOutput = {
   reply: "Which role are you preparing for?",
-  missingFields: ["jobRole"],
-  config: null,
+  missingFields: ["role"],
+  type: "technical",
+  level: "Mid",
+  techstack: "Node.js",
+  amount: "5",
+  strictness: "Balanced",
 };
 
+const fullAnswers = {
+  role: "Frontend Engineer",
+  type: "mixed",
+  level: "Senior",
+  techstack: "React, TypeScript",
+  amount: "5",
+  strictness: "Rigorous",
+};
+
+describe("planner prompt and schema alignment", () => {
+  it("uses the six-field Gemini Live prompt verbatim", () => {
+    const instructions = buildInstructions();
+    for (const field of GENERATION_FIELDS) {
+      expect(instructions).toContain(field.description);
+    }
+    expect(AGENT_FIELDS).toEqual(GENERATION_FIELDS.map((field) => field.name));
+  });
+
+  it("carries reply, missingFields and the six answers — never a model-supplied config", () => {
+    expect(Object.keys(agentLlmOutputSchema.shape)).toEqual([
+      "reply",
+      "missingFields",
+      ...AGENT_FIELDS,
+    ]);
+    expect(agentLlmOutputSchema.safeParse({ ...llmOutput, config: {} }).success).toBe(false);
+  });
+});
+
 describe("runAgentTurn", () => {
-  it("uses the configured LLM route and returns the agent's validated conversational reply", async () => {
+  it("uses the same prompt as the live planner and returns the validated conversational reply", async () => {
     const resolveRoute = vi.fn(async () => route);
     const generate = vi.fn(async (_route: LlmRoute, options: { instructions: string; prompt: string }) => {
-      expect(options.instructions).toContain("purpose");
-      expect(options.instructions).toContain("job description");
-      expect(options.instructions).toContain("strictness");
-      expect(options.instructions).toContain("Supportive");
-      expect(options.instructions).toContain("Balanced");
-      expect(options.instructions).toContain("Rigorous");
+      expect(options.instructions).toBe(buildInstructions());
+      expect(options.instructions).toContain("Ask the following six questions IN ORDER");
       expect(options.prompt).toContain("I want interview practice");
       return llmOutput;
     });
@@ -51,21 +86,45 @@ describe("runAgentTurn", () => {
     expect(resolveRoute).toHaveBeenCalledWith(USER_ID);
     expect(generate).toHaveBeenCalledTimes(1);
     expect(result.reply).toBe("Which role are you preparing for?");
-    expect(result.missingFields).toEqual(["jobRole"]);
+    expect(result.missingFields).toEqual(["role"]);
     expect(result.config).toBeNull();
   });
 
-  it("never exposes a generated config while required fields are still missing", async () => {
+  it("maps a complete six-field turn through mapAnswersToConfig", async () => {
+    const generate = vi.fn(async () => ({ reply: "Your plan is ready.", missingFields: [], ...fullAnswers }));
+    const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "done" }] }, {
+      resolveRoute: async () => route,
+      generate: generate as never,
+    });
+
+    expect(result.ready).toBe(true);
+    expect(result.config).toEqual(mapAnswersToConfig(fullAnswers));
+  });
+
+  it("counts empty answers as missing even when the model reports none", async () => {
     const generate = vi.fn(async () => ({
-      reply: "What job description should I use?",
-      missingFields: ["jobDescription"],
-      config: {
-        purpose: "practice",
-        jobRole: "Engineer",
-        jobDescription: "",
-        strictness: "balanced",
-        category: "technical",
-      },
+      reply: "What technologies should the interview cover?",
+      missingFields: [],
+      ...fullAnswers,
+      techstack: "",
+    }));
+    const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "go" }] }, {
+      resolveRoute: async () => route,
+      generate: generate as never,
+    });
+
+    expect(result.ready).toBe(false);
+    expect(result.config).toBeNull();
+    expect(result.missingFields).toEqual(["techstack"]);
+  });
+
+  it("never exposes a generated config while required fields are still missing", async () => {
+    // Even with every answer present, an outstanding strictness answer blocks
+    // the mapped config — the model cannot short-circuit the gather phase.
+    const generate = vi.fn(async () => ({
+      reply: "How strict should the feedback be?",
+      missingFields: ["strictness"],
+      ...fullAnswers,
     }));
 
     const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "hi" }] }, {
@@ -75,6 +134,7 @@ describe("runAgentTurn", () => {
 
     expect(result.ready).toBe(false);
     expect(result.config).toBeNull();
+    expect(result.missingFields).toEqual(["strictness"]);
   });
 
   it("rejects malformed conversation input before calling the provider", async () => {
@@ -83,9 +143,15 @@ describe("runAgentTurn", () => {
     const base = { resolveRoute, generate: generate as never };
 
     expect(() => agentTurnInputSchema.parse({ messages: [] })).toThrow();
+    // The final six-field answer is message 13; the cap stops at 14.
     expect(() =>
       agentTurnInputSchema.parse({
         messages: Array.from({ length: 13 }, () => ({ role: "candidate", content: "x" })),
+      }),
+    ).not.toThrow();
+    expect(() =>
+      agentTurnInputSchema.parse({
+        messages: Array.from({ length: 14 }, () => ({ role: "candidate", content: "x" })),
       }),
     ).toThrow();
     expect(() =>

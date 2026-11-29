@@ -28,3 +28,4 @@ export const ASR_STREAM_MAX_AGE_MS: number;
 
 export const CAPTION_TOPIC: string;
 export const LK_TRANSCRIPTION_TOPIC: string;
+export const TYPED_TURN_TOPIC: string;

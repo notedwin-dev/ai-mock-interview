@@ -109,3 +109,13 @@ export const CAPTION_TOPIC = "aimis-caption";
 
 /** LiveKit Agents' built-in transcription text-stream topic. */
 export const LK_TRANSCRIPTION_TOPIC = "lk.transcription";
+
+/**
+ * LiveKit room data topic for typed planner turns in the generation room.
+ * The candidate publishes a small JSON `{ text }` packet here instead of
+ * speaking; the generator worker validates the sender participant identity
+ * and feeds the text to `session.generateReply({ userInput })`. Shared so the
+ * browser client and the standalone worker can never drift apart; the room
+ * minted participant identity is the only authorisation for this topic.
+ */
+export const TYPED_TURN_TOPIC = "aimis-typed-turn";

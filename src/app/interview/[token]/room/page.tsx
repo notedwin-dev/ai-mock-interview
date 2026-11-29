@@ -27,10 +27,15 @@ export default async function InterviewRoomPage(
 
   return (
     <>
-      <RoomHeader title="Live interview" />
+      <RoomHeader title={`Mock Interview for ${interview.jobRole}`} />
       <main className="mx-auto w-full max-w-[72rem] flex-1 px-4 py-4 lg:px-8">
         {isRealtime ? (
-          <WebRTCRoom token={token} sessionId={interview.sessionId} autoJoin={autoJoin} />
+          <WebRTCRoom
+            token={token}
+            sessionId={interview.sessionId}
+            jobRole={interview.jobRole}
+            autoJoin={autoJoin}
+          />
         ) : (
           <InterviewRoom token={token} interview={interview} />
         )}

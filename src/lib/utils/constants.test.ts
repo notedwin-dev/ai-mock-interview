@@ -15,6 +15,7 @@ import {
   LK_TRANSCRIPTION_TOPIC,
   LLM_TIMEOUT_MS,
   OPENAI_COMPAT_DEFAULT_VOICE,
+  TYPED_TURN_TOPIC,
   X_API_KEY_HEADER,
   X_GOOG_API_KEY_HEADER,
   XI_API_KEY_HEADER,
@@ -101,6 +102,14 @@ describe("shared provider wire constants (OWNER-023 centralization)", () => {
   it("fixes the LiveKit room topics", () => {
     expect(CAPTION_TOPIC).toBe("aimis-caption");
     expect(LK_TRANSCRIPTION_TOPIC).toBe("lk.transcription");
+    expect(TYPED_TURN_TOPIC).toBe("aimis-typed-turn");
+  });
+
+  it("makes the typed-turn topic shared with the LiveKit worker", () => {
+    const source = readFileSync("scripts/livekit-agent.mjs", "utf8");
+    expect(source).toMatch(
+      /import\s*\{[^}]*TYPED_TURN_TOPIC[^}]*\}\s*from\s*"\.\.\/src\/lib\/utils\/constants\.mjs"/s,
+    );
   });
 
   it("matches the LiveKit agent's worker token header (source boundary)", () => {

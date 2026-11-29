@@ -1,9 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import Link from "next/link";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
-import { Loader2, PhoneOff } from "lucide-react";
+import { Loader2, PhoneOff, Send } from "lucide-react";
 import {
   GenerationConfirmation,
   type ConfirmableConfig,
@@ -35,7 +34,10 @@ interface ApiError {
 
 type Mode = "stream" | "batch";
 
-const MAX_MESSAGES = 12;
+// Six planner fields need the opening answer plus six answers: the final turn
+// POSTs 13 messages. Completion retries reuse the saved config and spend no
+// extra turn, so no larger budget is needed.
+const MAX_MESSAGES = 13;
 const OPENING = "Let's start planning my interview.";
 const PRIMARY_PILL =
   "inline-flex h-11 cursor-pointer items-center gap-2 rounded-full bg-emerald-400 px-6 text-sm font-semibold text-emerald-950 outline-none transition-all hover:bg-emerald-300 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:cursor-not-allowed disabled:opacity-60";
@@ -101,6 +103,7 @@ export function ComposedVoiceGenerationRoom() {
   const [mode, setMode] = useState<Mode | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [candidateCaption, setCandidateCaption] = useState("");
+  const [typedDraft, setTypedDraft] = useState("");
   const [micOn, setMicOn] = useState(false);
   const [busy, setBusy] = useState(false);
   const [isAgentSpeaking, setIsAgentSpeaking] = useState(false);
@@ -285,7 +288,7 @@ export function ComposedVoiceGenerationRoom() {
           }).then(async (response) => {
             const body = (await response.json().catch(() => null)) as (ApiError & { id?: string }) | null;
             if (!response.ok || !body?.id) {
-              throw new Error(body?.error?.message ?? "The voice planner could not start.");
+              throw new Error(body?.error?.message ?? "Interview generation could not start.");
             }
             return body.id;
           });
@@ -308,8 +311,8 @@ export function ComposedVoiceGenerationRoom() {
           }
         } else {
           const body = (await configResponse.json().catch(() => null)) as ApiError | null;
-          // The planner can still speak; the candidate can switch to the typed
-          // planner if no speech provider is configured at all.
+          // The planner can still be used through the inline typed answer even
+          // when no speech provider is configured at all.
           setError(
             body?.error?.message ??
               "Voice input is unavailable. Use the typed planner instead.",
@@ -320,7 +323,7 @@ export function ComposedVoiceGenerationRoom() {
         await runTurnRef.current(OPENING);
       } catch (cause) {
         if (!active) return;
-        setError(cause instanceof Error ? cause.message : "The voice planner could not start.");
+        setError(cause instanceof Error ? cause.message : "Interview generation could not start.");
       }
     }
     void boot();
@@ -562,7 +565,7 @@ export function ComposedVoiceGenerationRoom() {
       if (isStale()) return;
       teardownRef.current?.();
       teardownRef.current = null;
-      setError("Microphone access was denied. Use the typed planner instead.");
+      setError("Microphone access was denied. Type your answer below instead.");
     } finally {
       if (epoch === micStartupEpochRef.current) micStartingRef.current = false;
     }
@@ -571,6 +574,15 @@ export function ComposedVoiceGenerationRoom() {
   function toggleMic() {
     if (micOn) stopMic();
     else void startMic();
+  }
+
+  /** A typed answer takes the same idempotent completion path as a spoken one. */
+  function submitTyped(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const text = typedDraft.trim();
+    if (!text || busy || !generationId || finalConfig) return;
+    setTypedDraft("");
+    void runTurn(text);
   }
 
   function leave() {
@@ -603,7 +615,7 @@ export function ComposedVoiceGenerationRoom() {
     <div className="flex min-h-[calc(100vh-2rem)] flex-col gap-4">
       <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-surface px-5 py-3">
         <div>
-          <h1 className="font-display text-lg font-semibold text-ink">Composed voice planning</h1>
+          <h1 className="font-display text-lg font-semibold text-ink">Interview generation</h1>
           <p className="mt-1 text-xs text-ink-muted">
             {finalConfig
               ? "Your interview is ready to review."
@@ -632,7 +644,7 @@ export function ComposedVoiceGenerationRoom() {
             muted={!micOn}
             transcriptLines={transcriptLines}
             onToggleMute={toggleMic}
-            agentTitle="Composed planner"
+            agentTitle="AI Interviewer"
             agentState={isAgentSpeaking ? "Speaking" : busy ? "Thinking" : "Listening"}
             userState={
               mode === "stream"
@@ -655,11 +667,22 @@ export function ComposedVoiceGenerationRoom() {
               {busy ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : null}
               {micOn ? "Microphone on" : "Turn on microphone"}
             </button>
-            <Link
-              href="/dashboard/interview/agent"
-              className="text-sm text-ink-soft underline decoration-line underline-offset-4">
-              Use typed mode instead
-            </Link>
+            <form onSubmit={submitTyped} className="flex w-full max-w-xl items-center gap-2">
+              <input
+                value={typedDraft}
+                onChange={(event) => setTypedDraft(event.target.value)}
+                maxLength={5000}
+                aria-label="Type your answer to the planner"
+                placeholder="Or type your answer…"
+                className="h-11 min-w-0 flex-1 rounded-full border border-line bg-raised px-5 text-sm text-ink outline-none placeholder:text-ink-muted focus:border-emerald-400/70"
+              />
+              <button
+                type="submit"
+                disabled={!typedDraft.trim() || busy || !generationId || Boolean(finalConfig)}
+                className="inline-flex h-11 shrink-0 items-center gap-2 rounded-full border border-line px-5 text-sm text-ink-soft disabled:cursor-not-allowed disabled:opacity-60">
+                <Send className="h-4 w-4" aria-hidden /> Send
+              </button>
+            </form>
           </div>
         </>
       )}

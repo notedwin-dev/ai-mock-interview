@@ -27,11 +27,11 @@ describe("voice generation contract", () => {
     expect(instructions).toContain("Never repeat the candidate's answer back to them");
   });
 
-  it("exposes all five tool fields as required", () => {
+  it("exposes all six tool fields as required", () => {
     expect(TOOL_PARAMETERS.required).toEqual(GENERATION_FIELDS.map((field) => field.name));
   });
 
-  it("maps the five submitted answers onto the approved agent config", () => {
+  it("maps the six submitted answers onto the approved agent config", () => {
     expect(
       mapAnswersToConfig({
         role: "Frontend Engineer",

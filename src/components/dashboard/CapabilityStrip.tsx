@@ -145,13 +145,7 @@ export function ConsoleBanner({
             {interviewerReady ? (
               <>
                 <Link href="/dashboard/interview/generate" className={PRIMARY_PILL}>
-                  Plan interview by voice
-                </Link>
-                <Link
-                  href="/dashboard/interview/agent"
-                  className="text-sm font-medium text-ink-soft underline decoration-line underline-offset-4 outline-none transition-colors hover:text-ink"
-                >
-                  Plan with text instead
+                  Interview generation
                 </Link>
               </>
             ) : (
@@ -162,7 +156,7 @@ export function ConsoleBanner({
                   aria-disabled
                   className="inline-flex h-11 cursor-not-allowed items-center rounded-full bg-surface px-6 text-sm font-semibold text-ink-muted"
                 >
-                  Launch AI Interview Agent
+                  Interview generation
                 </button>
                 {!readinessFailed ? (
                   <Link

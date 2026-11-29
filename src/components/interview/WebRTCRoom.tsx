@@ -47,10 +47,12 @@ const TRANSCRIPT_POLL_TIMEOUT_MS = 10_000;
 export function WebRTCRoom({
   token,
   sessionId,
+  jobRole,
   autoJoin = false,
 }: {
   token: string;
   sessionId: string;
+  jobRole: string;
   autoJoin?: boolean;
 }) {
   const roomRef = useRef<Room | null>(null);
@@ -423,7 +425,7 @@ export function WebRTCRoom({
     <div className="flex min-h-[calc(100vh-2rem)] flex-col gap-4">
       <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-surface px-5 py-3">
         <div>
-          <h1 className="font-display text-lg font-semibold text-ink">Live interview room</h1>
+          <h1 className="font-display text-lg font-semibold text-ink">Mock Interview for {jobRole}</h1>
           <p className="mt-1 text-xs text-ink-muted">
             {status === "connected"
               ? `Connected · ${participants.length} other participant(s)`

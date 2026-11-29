@@ -2,6 +2,7 @@ import "dotenv/config";
 import { fileURLToPath } from "node:url";
 import { cli, defineAgent, tool, voice, WorkerOptions } from "@livekit/agents";
 import * as google from "@livekit/agents-plugin-google";
+import { RoomEvent } from "@livekit/rtc-node";
 import {
   buildInstructions as buildPlannerInstructions,
   CAPTION_TOPIC,
@@ -9,7 +10,11 @@ import {
   greeting,
   TOOL_PARAMETERS,
 } from "../src/lib/interview/generation-contract.mjs";
-import { AIMIS_REALTIME_MODEL_ID, AIMIS_WORKER_TOKEN_HEADER } from "../src/lib/utils/constants.mjs";
+import {
+  AIMIS_REALTIME_MODEL_ID,
+  AIMIS_WORKER_TOKEN_HEADER,
+  TYPED_TURN_TOPIC,
+} from "../src/lib/utils/constants.mjs";
 
 /**
  * AIMIS single LiveKit agent (Gemini Live). One deployment serves both roles:
@@ -195,6 +200,43 @@ function relatedText(a, b) {
   return a === b || a.includes(b) || b.includes(a);
 }
 
+/* --------------------------- typed turns (FR-SETUP-006) ---------------------- */
+
+/** Bounds a typed planner answer on both wires (browser input and worker parse). */
+export const TYPED_TURN_MAX_CHARS = 2000;
+const TYPED_TURN_MAX_BYTES = 8192;
+const CANDIDATE_IDENTITY_PREFIX = "candidate-";
+
+/**
+ * Validates one typed-turn data packet. A typed answer is only accepted from a
+ * minted candidate participant already present in this room: the DataReceived
+ * identity must carry the candidate prefix, must be a remote participant (not
+ * this agent) and must be known to the room. The payload must be a small JSON
+ * object with a non-empty string `text`. Every invalid packet returns null, so
+ * a malformed frame can never turn into a planner reply or bypass the room's
+ * participant authorisation.
+ */
+export function parseTypedTurn(payload, participant, room = null) {
+  const identity = participant?.identity;
+  if (typeof identity !== "string" || !identity.startsWith(CANDIDATE_IDENTITY_PREFIX)) return null;
+  if (room?.localParticipant?.identity === identity) return null;
+  if (room?.remoteParticipants && !room.remoteParticipants.has(identity)) return null;
+  if (!(payload instanceof Uint8Array) || payload.length === 0 || payload.length > TYPED_TURN_MAX_BYTES) {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(payload));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  if (typeof parsed.text !== "string") return null;
+  const text = parsed.text.trim();
+  if (!text || text.length > TYPED_TURN_MAX_CHARS) return null;
+  return text;
+}
+
 /* ----------------------------- generator role ------------------------------- */
 
 export async function runGeneratorJob(ctx, meta) {
@@ -215,6 +257,8 @@ export async function runGeneratorJob(ctx, meta) {
   // closing line, signal done and shut the session down.
   let completion = null;
   let inFlight = null;
+  // Stable ids for typed candidate captions (no provider item id exists).
+  let typedTurnCounter = 0;
 
   const say = async (text) => {
     if (!text) return;
@@ -343,6 +387,26 @@ export async function runGeneratorJob(ctx, meta) {
     agent: new voice.Agent({ instructions: buildPlannerInstructions(userName), tools: [submitInterviewConfig] }),
     room: ctx.room,
   });
+
+  // Typed planning runs through the same session as speech. After a successful
+  // save there is nothing left to plan, and a save already in flight owns the
+  // turn, so both cases ignore late typed packets.
+  ctx.room.on(RoomEvent.DataReceived, (payload, participant, _kind, topic) => {
+    if (topic !== TYPED_TURN_TOPIC || completion?.ok || inFlight) return;
+    const text = parseTypedTurn(payload, participant, ctx.room);
+    if (!text) return;
+    const id = `candidate-typed-${++typedTurnCounter}`;
+    // Use the candidate caption wire of the spoken path so the client panel
+    // and the persisted generation transcript see the same final line.
+    publish("candidate", text, true, id);
+    void fetch(
+      `${API_BASE}/api/v1/interviews/generation/${encodeURIComponent(generationId)}/worker/caption`,
+      { method: "POST", headers, body: JSON.stringify({ speaker: "candidate", text: text.slice(0, 1000) }) },
+    ).catch(() => undefined);
+    // Public SDK API: treat the typed text as this turn's user input.
+    session.generateReply({ userInput: text });
+  });
+
   await say(greeting(userName));
 }
 

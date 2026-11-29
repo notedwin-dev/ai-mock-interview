@@ -1,14 +1,14 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
-import { Loader2, PhoneOff, RotateCcw } from "lucide-react";
+import { Loader2, PhoneOff, RotateCcw, Send } from "lucide-react";
 import { Room, RoomEvent, Track } from "livekit-client";
 import { GenerationConfirmation, type ConfirmableConfig } from "@/components/interview/GenerationConfirmation";
 import { VoiceRoomPanels } from "@/components/interview/VoiceRoomPanels";
 import { setBrowserMicEnabled } from "@/lib/interview/livekit-mic";
 import { CAPTION_TOPIC } from "@/lib/interview/generation-contract.mjs";
-import { LK_TRANSCRIPTION_TOPIC } from "@/lib/utils/constants";
+import { LK_TRANSCRIPTION_TOPIC, TYPED_TURN_TOPIC } from "@/lib/utils/constants";
 import { applyLatestMuteIntent } from "@/lib/interview/mute-intent";
 
 /**
@@ -20,6 +20,9 @@ type Status = "starting" | "connecting" | "connected" | "reconnecting" | "comple
 
 /** Advisory warning when a dispatched planner never joins the room. */
 const NO_AGENT_WARNING = "The planner did not join in time. Leave and start a new voice session.";
+
+/** Browser-side bound for a typed answer; the worker re-validates every packet. */
+const TYPED_TURN_MAX_CHARS = 2000;
 
 // The startup gate moved to the effect's `active` flag plus server-side
 // deduplication (PR #13), and setBrowserMicEnabled is now the shared helper in
@@ -78,6 +81,7 @@ export function VoiceGenerationRoom() {
   // candidate captions so Repeat works before any answer has been stored.
   const [lastPlannerCaption, setLastPlannerCaption] = useState<string | null>(null);
   const [agentPresent, setAgentPresent] = useState(false);
+  const [typedDraft, setTypedDraft] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   /** Close the voice call once the agent's closing TTS has finished.
@@ -490,6 +494,26 @@ export function VoiceGenerationRoom() {
     window.speechSynthesis.speak(utterance);
   }
 
+  /**
+   * Typed planning answer. LiveKit requires the room participant identity for
+   * authorship; the minted candidate token owns that identity, so no separate
+   * credential is sent. The worker validates the same packet before it feeds
+   * the text to the planner session.
+   */
+  function sendTyped(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const text = typedDraft.trim();
+    const room = roomRef.current;
+    if (!text || !room || status === "completed" || callFinished) return;
+    void room.localParticipant
+      .publishData(new TextEncoder().encode(JSON.stringify({ text })), {
+        topic: TYPED_TURN_TOPIC,
+        reliable: true,
+      })
+      .then(() => setTypedDraft(""))
+      .catch(() => setError("Your answer could not be sent. Try again."));
+  }
+
   function leave() {
     void roomRef.current?.disconnect();
     router.push("/dashboard");
@@ -515,8 +539,8 @@ export function VoiceGenerationRoom() {
               : status === "connecting" ? "Connecting…"
                 : status === "reconnecting" ? "Reconnecting…"
                   : status === "completed" ? "Your interview is ready."
-                    : status === "error" ? "Could not start the voice planner."
-                      : "Starting the voice planner…"}
+                    : status === "error" ? "Could not start interview generation."
+                      : "Starting interview generation…"}
           </p>
         </div>
         <button type="button" onClick={leave} className="inline-flex h-10 items-center gap-2 rounded-full bg-red-500 px-5 text-sm font-semibold text-white">
@@ -543,6 +567,22 @@ export function VoiceGenerationRoom() {
               Repeat
             </button>
           </div>
+          <form onSubmit={sendTyped} className="flex flex-wrap items-center justify-center gap-2">
+            <input
+              value={typedDraft}
+              onChange={(event) => setTypedDraft(event.target.value)}
+              maxLength={TYPED_TURN_MAX_CHARS}
+              aria-label="Type your answer to the planner"
+              placeholder="Or type your answer…"
+              className="h-11 w-full max-w-xl rounded-full border border-line bg-raised px-5 text-sm text-ink outline-none placeholder:text-ink-muted focus:border-emerald-400/70"
+            />
+            <button
+              type="submit"
+              disabled={!typedDraft.trim() || status === "completed" || callFinished}
+              className="inline-flex h-11 items-center gap-2 rounded-full bg-emerald-400 px-6 text-sm font-semibold text-emerald-950 disabled:cursor-not-allowed disabled:opacity-60">
+              <Send className="h-4 w-4" aria-hidden /> Send
+            </button>
+          </form>
         </>
       )}
       <div ref={audioRef} aria-hidden />

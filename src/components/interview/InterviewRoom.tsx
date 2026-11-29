@@ -1100,7 +1100,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     <div className="flex min-h-[calc(100vh-2rem)] flex-col gap-4">
       <header className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-surface px-5 py-3">
         <div>
-          <h1 className="font-display text-lg font-semibold text-ink">Mock interview · {interview.jobRole}</h1>
+          <h1 className="font-display text-lg font-semibold text-ink">Mock Interview for {interview.jobRole}</h1>
           <p className="text-xs text-ink-muted">{interview.categoryNameSnapshot} · {evaluationModeLabel(interview.evaluationMode)} mode</p>
         </div>
         <button type="button" onClick={() => setOverlayOpen((open) => !open)} className="btn-ghost">

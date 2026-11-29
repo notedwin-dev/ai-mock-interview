@@ -157,7 +157,7 @@ describe("composed generation helpers", () => {
 
     mocks.updateMany.mockClear();
     await expect(
-      completeComposedGeneration(USER, "g1", { config: CONFIG, missingFields: ["purpose"] }),
+      completeComposedGeneration(USER, "g1", { config: CONFIG, missingFields: ["strictness"] }),
     ).rejects.toMatchObject({ code: "invalid_input" });
     expect(mocks.updateMany).toHaveBeenCalledWith({
       where: { id: "g1", status: "completing" },
