@@ -37,6 +37,20 @@ interface LiveCallbacks {
 const LIVE_ENDPOINT =
   "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
+/**
+ * Owner decision 2026-11-30: be slightly more patient before treating a
+ * spoken answer as complete. END_SENSITIVITY_LOW ends speech less often and
+ * silenceDurationMs gives Chinese/Malay/English speakers room to pause. This
+ * is the composed/custom ASR path's equivalent of the agent's turn patience —
+ * no language is pinned; the provider still auto-detects.
+ */
+const LIVE_REALTIME_INPUT_CONFIG = {
+  automaticActivityDetection: {
+    endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
+    silenceDurationMs: 800,
+  },
+};
+
 /** True when the configured ASR model is a Gemini Live transcription model. */
 export function isLiveTranscribeModel(modelId: string): boolean {
   return modelId.includes("transcribe-live");
@@ -101,6 +115,7 @@ export function openLiveTranscription(
       setup: {
         model: modelName(route.modelId),
         generationConfig: { responseModalities: ["TEXT"] },
+        realtimeInputConfig: LIVE_REALTIME_INPUT_CONFIG,
         inputAudioTranscription: {},
       },
     });
