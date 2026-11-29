@@ -278,7 +278,7 @@ export function ProviderConfigurator({
     realtime: true,
   });
 
-  async function refresh(): Promise<void> {
+  async function refresh(): Promise<boolean> {
     const result = await callApi<{ configurations: ProviderConfigSummary[] }>(
       "/api/v1/providers/configurations",
       { cache: "no-store" },
@@ -286,6 +286,7 @@ export function ProviderConfigurator({
     // Only replace the rows on success: a failed re-sync must not erase a
     // configuration that was just saved and is already shown to the user.
     if (result.ok) setRows(result.data.configurations);
+    return result.ok;
   }
 
   /** Switch the active runtime; saved rows of both modes are kept untouched. */
@@ -515,7 +516,17 @@ export function ProviderConfigurator({
       }
       return null;
     });
-    if (error === null) await refresh();
+    if (error === null && !(await refresh())) {
+      // The activation succeeded but the follow-up read failed. Surface that
+      // explicitly instead of leaving the candidate with a silently stale view.
+      setActionError((current) => ({
+        ...current,
+        [key]: {
+          code: "internal_error",
+          message: "Active configuration saved, but the list could not be refreshed. Reload to see it.",
+        },
+      }));
+    }
   }
 
   /**
@@ -1199,6 +1210,7 @@ function CapabilitySection(props: CapabilitySectionProps) {
                 }}
                 disabled={props.pending !== null}
                 className="h-9 rounded-full border border-line bg-surface px-4 text-xs text-ink outline-none focus:border-emerald-400/70">
+                <option value="">None selected</option>
                 {serving.map((row) => (
                   <option key={row.userProviderConfigurationId} value={row.userProviderConfigurationId}>
                     {row.providerName} · {row.capabilities[section.capability]?.modelId}

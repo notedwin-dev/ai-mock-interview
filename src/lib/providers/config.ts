@@ -1007,6 +1007,15 @@ export async function setActiveCapability(
       row.credentialStatus as "unvalidated" | "valid" | "invalid",
       true,
     );
+    // Realtime routing is valid-only (see pickServingRow): an unvalidated
+    // target must not displace a working realtime row before it has been
+    // proven by the capability probe.
+    if (cap === "realtime" && row.credentialStatus !== "valid") {
+      throw new ProviderConfigError(
+        "probe_failed",
+        "Test the realtime configuration before making it active.",
+      );
+    }
 
     // Deactivate other enabled rows that serve the capability, but keep a
     // shared row enabled when it is the only enabled row for one of its OTHER
