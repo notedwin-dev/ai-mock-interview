@@ -1,0 +1,362 @@
+import { z } from "zod";
+import { jsonError } from "@/lib/api/respond";
+import {
+  isLiveTranscribeRoute,
+  openLiveTranscription,
+  type LiveTranscriptionSession,
+} from "@/lib/ai/live-transcribe";
+import { requireApiAccount } from "@/lib/auth/guard";
+import { assertComposedOwner, GenerationError } from "@/lib/interview/generation";
+import { createStreamOrder } from "@/lib/interview/stream-order";
+import { resolveForOutboundCall } from "@/lib/providers/config";
+import { ASR_STREAM_MAX_AGE_MS } from "@/lib/utils/constants";
+
+/**
+ * Owner-scoped SSE bridge for the composed planner's Google live transcription.
+ *
+ * GET  -> SSE stream of incremental transcripts and final-turn markers.
+ * POST -> relay a base64 16 kHz PCM window into that session.
+ * DELETE -> signal end of speech and close the session.
+ *
+ * The browser never holds a provider key; it lives only in this module's
+ * session map for the lifetime of one stream. This bridge ALWAYS dials Google:
+ * no other provider's credential is ever handed to it (other ASR providers use
+ * the batch route instead).
+ */
+interface StreamEntry {
+  id: string;
+  generationId: string;
+  userId: string;
+  session: LiveTranscriptionSession;
+  createdAt: number;
+  push: (value: string) => void;
+  closeSse: () => void;
+  removeAbort: () => void;
+  closeTimer?: ReturnType<typeof setTimeout>;
+  endRequested: boolean;
+  queued: Map<number, string>;
+  drainInFlight: Promise<void> | null;
+}
+
+const streams = new Map<string, StreamEntry>();
+const MAX_STREAMS_PER_GENERATION = 2;
+const FINALIZE_TIMEOUT_MS = 2000;
+const CLIENT_CLOSE_GRACE_MS = 5000;
+const MAX_AUDIO_BASE64_CHARS = 128 * 1024;
+let arrivalCounter = 0;
+const arrivalOrder = createStreamOrder();
+
+const audioBase64Schema = z
+  .string()
+  .min(4)
+  .max(MAX_AUDIO_BASE64_CHARS)
+  .refine(
+    (value) => value.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(value),
+    "Audio is not valid base64.",
+  )
+  .refine((value) => {
+    try {
+      return atob(value).length % 2 === 0;
+    } catch {
+      return false;
+    }
+  }, "Audio does not contain complete PCM samples.");
+const audioPostSchema = z.object({ streamId: z.uuid().optional(), audioBase64: audioBase64Schema });
+
+function sse(value: unknown): string {
+  return `data: ${JSON.stringify(value)}\n\n`;
+}
+
+function clearCloseTimer(entry: StreamEntry) {
+  if (entry.closeTimer) {
+    clearTimeout(entry.closeTimer);
+    entry.closeTimer = undefined;
+  }
+}
+
+/** One idempotent teardown path for every exit (close, error, cancel, abort, expiry). */
+function cleanup(id: string) {
+  const entry = streams.get(id);
+  if (!entry) return;
+  streams.delete(id);
+  clearCloseTimer(entry);
+  entry.removeAbort();
+  entry.session.close();
+  // Stop EventSource from silently opening a replacement bridge after close.
+  entry.push("retry: 3600000\n\n");
+  entry.closeSse();
+}
+
+function reap() {
+  const now = Date.now();
+  for (const [id, entry] of streams) {
+    if (now - entry.createdAt > ASR_STREAM_MAX_AGE_MS || entry.session.closed) cleanup(id);
+  }
+}
+
+/** Relay queued PCM in capture order, even across overlapping POSTs. */
+function drain(entry: StreamEntry): Promise<void> {
+  if (entry.drainInFlight) return entry.drainInFlight;
+  let settle!: () => void;
+  let fail!: (error: unknown) => void;
+  const run = new Promise<void>((resolve, reject) => {
+    settle = () => resolve();
+    fail = (error) => reject(error);
+  });
+  entry.drainInFlight = run;
+  try {
+    while (entry.queued.size > 0) {
+      const sequence = Math.min(...entry.queued.keys());
+      const audio = entry.queued.get(sequence)!;
+      entry.queued.delete(sequence);
+      if (streams.get(entry.id) === entry) entry.session.sendAudio(audio);
+    }
+    settle();
+  } catch (error) {
+    fail(error);
+  } finally {
+    entry.drainInFlight = null;
+  }
+  return run;
+}
+
+type OwnerResult =
+  | { ok: true; userId: string; id: string }
+  | { ok: false; error: Response };
+
+async function owner(
+  _request: Request,
+  ctx: { params: Promise<{ id: string }> },
+): Promise<OwnerResult> {
+  const account = await requireApiAccount({ role: "candidate" });
+  if (!account) {
+    return { ok: false, error: jsonError(401, "unauthenticated", "Sign in as a candidate first.") };
+  }
+  const userId = account.account.userId;
+  const { id } = await ctx.params;
+  try {
+    await assertComposedOwner(userId, id);
+  } catch (error) {
+    if (error instanceof GenerationError && error.code === "not_found") {
+      return { ok: false, error: jsonError(404, error.code, error.message) };
+    }
+    return { ok: false, error: jsonError(500, "internal_error", "Something went wrong. Try again.") };
+  }
+  return { ok: true, userId, id };
+}
+
+export async function GET(
+  request: Request,
+  ctx: RouteContext<"/api/v1/interviews/composed-generation/[id]/asr/stream">,
+): Promise<Response> {
+  const auth = await owner(request, ctx);
+  if (!auth.ok) return auth.error;
+  const { userId, id } = auth;
+  try {
+    reap();
+    let resolved;
+    try {
+      resolved = await resolveForOutboundCall(userId, "asr");
+    } catch {
+      return jsonError(409, "voice_not_configured", "No speech-recognition provider is enabled.");
+    }
+    // The bridge always dials Google. Never hand a custom provider's key to it.
+    if (!isLiveTranscribeRoute(resolved)) {
+      return jsonError(
+        409,
+        "streaming_not_supported",
+        "The configured speech-recognition provider does not support live transcription.",
+      );
+    }
+    const active = [...streams.values()].filter((entry) => entry.generationId === id).length;
+    if (active >= MAX_STREAMS_PER_GENERATION) {
+      return jsonError(429, "stream_limit", "Too many live transcription streams are open.");
+    }
+
+    const streamId = crypto.randomUUID();
+    const encoder = new TextEncoder();
+    let controllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let sseClosed = false;
+    const closeSse = () => {
+      if (sseClosed) return;
+      sseClosed = true;
+      try {
+        controllerRef?.close();
+      } catch {
+        /* already closed */
+      }
+    };
+    let push: (value: string) => void = () => undefined;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controllerRef = controller;
+        push = (value: string) => {
+          if (sseClosed) return;
+          try {
+            controller.enqueue(encoder.encode(value));
+          } catch {
+            /* already closed */
+          }
+        };
+        const session = openLiveTranscription(
+          {
+            providerName: resolved.providerName,
+            providerType: resolved.providerType,
+            baseUrl: resolved.baseUrl,
+            modelId: resolved.modelId,
+            apiKey: resolved.apiKey,
+          },
+          {
+            // Ready is announced only after the provider's setupComplete, so
+            // no PCM window is sent into an unready socket.
+            onReady: () => push(sse({ type: "ready", streamId })),
+            onTranscript: (text) => push(sse({ type: "transcript", text })),
+            // turnComplete is a final-turn signal, not a teardown signal: the
+            // provider may still deliver its last transcript segment. DELETE's
+            // bounded timeout is the fallback that closes the session.
+            onFinal: () => push(sse({ type: "final" })),
+            onError: (message) => {
+              push(sse({ type: "error", message }));
+              cleanup(streamId);
+            },
+            onClose: () => cleanup(streamId),
+          },
+        );
+        const onAbort = () => cleanup(streamId);
+        streams.set(streamId, {
+          id: streamId,
+          generationId: id,
+          userId,
+          session,
+          createdAt: Date.now(),
+          push,
+          closeSse,
+          removeAbort: () => request.signal.removeEventListener("abort", onAbort),
+          endRequested: false,
+          queued: new Map(),
+          drainInFlight: null,
+        });
+        // An already-aborted signal never fires the listener; close explicitly.
+        if (request.signal.aborted) {
+          cleanup(streamId);
+          return;
+        }
+        request.signal.addEventListener("abort", onAbort, { once: true });
+      },
+      cancel() {
+        const entry = streams.get(streamId);
+        if (!entry) return;
+        // Mic-off closes SSE before DELETE; keep the session briefly so the
+        // last utterance can still be finalised.
+        clearCloseTimer(entry);
+        entry.closeTimer = setTimeout(() => cleanup(streamId), CLIENT_CLOSE_GRACE_MS);
+      },
+    });
+    return new Response(body, {
+      headers: {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache, no-transform",
+        connection: "keep-alive",
+      },
+    });
+  } catch {
+    return jsonError(500, "internal_error", "Something went wrong. Try again.");
+  }
+}
+
+export async function POST(
+  request: Request,
+  ctx: RouteContext<"/api/v1/interviews/composed-generation/[id]/asr/stream">,
+): Promise<Response> {
+  // Fix the arrival rank at entry, before the body read, so a slow parse cannot
+  // let a later window overtake this one on the same stream.
+  const sequence = ++arrivalCounter;
+  const urlStreamId = new URL(request.url).searchParams.get("streamId");
+  const streamKey = urlStreamId && z.uuid().safeParse(urlStreamId).success ? urlStreamId : null;
+  arrivalOrder.open(sequence, streamKey);
+  let streamSlot: ReturnType<typeof arrivalOrder.reserve> | null = null;
+  let streamId = streamKey ?? "";
+  const auth = await owner(request, ctx);
+  if (!auth.ok) {
+    arrivalOrder.abandon(sequence);
+    return auth.error;
+  }
+  try {
+    if (streamKey) streamSlot = arrivalOrder.reserve(streamKey, sequence);
+    const parsed = audioPostSchema.safeParse(await request.json().catch(() => null));
+    if (!parsed.success) {
+      arrivalOrder.abandon(sequence);
+      return jsonError(400, "invalid_input", "Invalid stream or audio payload.");
+    }
+    if (streamKey) {
+      if (parsed.data.streamId && parsed.data.streamId !== streamKey) {
+        return jsonError(400, "invalid_input", "Stream id does not match the relay URL.");
+      }
+    } else if (!parsed.data.streamId) {
+      return jsonError(400, "invalid_input", "Invalid stream or audio payload.");
+    } else {
+      streamId = parsed.data.streamId;
+      streamSlot = arrivalOrder.reserve(streamId, sequence);
+    }
+    if (streamSlot) await streamSlot.previous;
+
+    const entry = streams.get(streamId);
+    if (!entry || entry.generationId !== auth.id || entry.userId !== auth.userId) {
+      return jsonError(404, "generation_not_found", "This voice session no longer exists.");
+    }
+    if (!entry.session.ready || entry.session.closed) {
+      return jsonError(409, "stream_not_ready", "Live transcription is not ready.");
+    }
+    if (entry.endRequested) {
+      return jsonError(409, "stream_finalizing", "The live transcription is being finalized.");
+    }
+    entry.queued.set(sequence, parsed.data.audioBase64);
+    await drain(entry);
+    return Response.json({ ok: true });
+  } catch {
+    return jsonError(500, "internal_error", "Something went wrong. Try again.");
+  } finally {
+    if (streamSlot) await streamSlot.release();
+    else arrivalOrder.abandon(sequence);
+  }
+}
+
+export async function DELETE(
+  request: Request,
+  ctx: RouteContext<"/api/v1/interviews/composed-generation/[id]/asr/stream">,
+): Promise<Response> {
+  const rank = ++arrivalCounter;
+  const streamId = new URL(request.url).searchParams.get("streamId") ?? "";
+  arrivalOrder.open(rank, streamId || null);
+  let slot: ReturnType<typeof arrivalOrder.reserve> | null = null;
+  const auth = await owner(request, ctx);
+  if (!auth.ok) {
+    arrivalOrder.abandon(rank);
+    return auth.error;
+  }
+  try {
+    const entry = streams.get(streamId);
+    if (!entry || entry.generationId !== auth.id || entry.userId !== auth.userId) {
+      return jsonError(404, "generation_not_found", "This voice session no longer exists.");
+    }
+    slot = arrivalOrder.reserve(streamId, rank, true);
+    await slot.previous;
+    if (streams.get(streamId) !== entry || entry.session.closed) {
+      return jsonError(409, "stream_unavailable", "The live transcription is no longer available.");
+    }
+    entry.endRequested = true;
+    await drain(entry);
+    if (streams.get(streamId) !== entry || entry.session.closed) {
+      return jsonError(409, "stream_unavailable", "The live transcription is no longer available.");
+    }
+    entry.session.endAudioStream();
+    clearCloseTimer(entry);
+    entry.closeTimer = setTimeout(() => cleanup(entry.id), FINALIZE_TIMEOUT_MS);
+    return Response.json({ ok: true });
+  } catch {
+    return jsonError(500, "internal_error", "Something went wrong. Try again.");
+  } finally {
+    if (slot) await slot.release();
+    else arrivalOrder.abandon(rank);
+  }
+}
