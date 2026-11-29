@@ -2,6 +2,10 @@
 # Single AIMIS agent image (Build plan allows one deployed agent):
 #   docker build -f agents/Dockerfile -t aimis-agent .
 #
+# DO NOT deploy with plain `lk agent deploy` from the repo root: that uses the
+# root app Dockerfile (Next.js) and the agent CrashLoops with a missing
+# /etc/run/run.sh. See agents/DEPLOY.md for the safe procedure.
+#
 # Based on the official LiveKit Agent Dockerfile guidance:
 # https://docs.livekit.io/deploy/agents/builds/
 # ca-certificates is required by the SDK's native Rust core for TLS.

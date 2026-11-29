@@ -1,0 +1,95 @@
+# LiveKit agent deployment — read before running `lk agent deploy`
+
+This repository contains **two different Docker images**:
+
+| Dockerfile | Purpose | Entrypoint |
+| --- | --- | --- |
+| `Dockerfile` (repo root) | Next.js **web app** (`next build`, `node server.js`) | web server on port 3000 |
+| `agents/Dockerfile` | LiveKit **agent worker** (`node:24-slim`, `@livekit/agents`) | `pnpm agent` → `node scripts/livekit-agent.mjs start` |
+
+> **RULE — never run plain `lk agent deploy` from the repository root.**
+> `lk agent deploy` builds from the `Dockerfile` in its working directory. From the
+> repo root that is the **web app** image, not the agent image.
+
+## Failure mode (observed 2026-11-29)
+
+Deploying from the repo root built the Next.js app image for the agent. LiveKit Cloud
+could not start its runner inside that image and the production agent entered
+`CrashLoop` with:
+
+```
+starting container: starting sub-container [/etc/run/run.sh]:
+creating process: failed to load /etc/run/run.sh: no such file or directory
+```
+
+The build log made the mistake obvious: it showed `next build` and app routes such
+as `/dashboard/configuration`, and a `node:22-alpine` base — none of which belong to
+an agent image. `lk agent versions` showed the broken version recorded
+`git_commit: fafbc2f`, a commit whose tree did not even contain `agents/Dockerfile`.
+
+## Correct deployment
+
+### Preferred — local Docker available
+
+```powershell
+pnpm agent:deploy
+```
+
+This runs `docker build -f agents/Dockerfile -t aimis-agent .` followed by
+`lk agent deploy --image aimis-agent`. The `--image` flag is what guarantees the
+agent image is used, because no Dockerfile is inferred from the repo root.
+
+### Fallback — no local Docker daemon (verified working)
+
+Deploy from an **isolated worktree** whose root `Dockerfile` is a copy of
+`agents/Dockerfile`. Never modify the shared main checkout.
+
+```powershell
+$main = "D:\Programming\ai-mock-interview"
+$wt   = "C:\Users\bojio\AppData\Local\Temp\opencode\aimis-review\deploy-fix"
+
+git -C $main worktree add --detach $wt <target-commit>
+Copy-Item -LiteralPath "$wt\agents\Dockerfile" -Destination "$wt\Dockerfile" -Force
+Set-Location $wt
+lk agent deploy --yes
+git -C $main worktree remove --force $wt   # after verification
+```
+
+`livekit.toml` is tracked in current branches; if it is absent in the chosen
+worktree, copy it from an agent worktree before deploying.
+
+## Mandatory post-deploy verification
+
+Do **not** report a deploy as successful until all of these pass:
+
+1. `lk agent logs --log-type build` must show:
+   - `FROM docker.io/library/node:24-slim`
+   - `RUN pnpm install --frozen-lockfile`
+   - `@livekit/agents` being installed
+   - **no** `next build` and no `node:22-alpine`
+2. `lk agent status` — `Status: Running`, version matches the new deploy.
+3. `lk agent logs` — contains `node scripts/livekit-agent.mjs start`,
+   `registered worker`, and `Server is listening on port 8081`. No
+   `/etc/run/run.sh` error.
+4. `lk agent versions` — the new version's `git_commit` attribute matches the
+   intended commit.
+
+## Recovery
+
+- Restore service immediately with an **explicit version**:
+  `lk agent versions` then `lk agent rollback --version <VERSION> --yes`.
+  A bare `lk agent rollback` fails with `tag not found`.
+- Rollback only restores an earlier build; if that build was also made from the
+  wrong Dockerfile it will crashloop too. **Redeploy correctly** using one of the
+  procedures above rather than relying on rollback alone.
+- Free ngrok URLs change on every tunnel restart. After restarting the tunnel,
+  update the agent secret:
+  `lk agent update --secrets "APP_URL=<new-url>" --yes`, then confirm with
+  `lk agent secrets`.
+
+## Related
+
+- `livekit.toml` — records the `pnpm agent:deploy` rule and agent ID.
+- `AGENTS.md` §6 — agent-facing rule.
+- Local LiveKit Cloud plan may not include paid instant rollback; prefer a correct
+  redeploy over repeated rollback attempts.
