@@ -6,10 +6,11 @@ import {
   discoverProviderModels,
   discoverCandidateModels,
   elevenLabsFrameVerdict,
+  elevenLabsRealtimeFrameVerdict,
   type ProbeDeps,
 } from "./probe";
 import { encryptApiKey } from "./encryption";
-import type { ProbeSocket, ProbeSocketFactory } from "./stream-probe";
+import { probeWebSocketSession, type ProbeSocket, type ProbeSocketFactory } from "./stream-probe";
 import { RealtimeTokenError } from "@/lib/interview/realtime-token";
 
 /**
@@ -321,10 +322,11 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
     expect(result.capabilities[0]).toMatchObject({ status: "validated" });
   });
 
-  it("fails ElevenLabs realtime when the socket reports an error instead of session_started", async () => {
-    for (const [errorType, expectedCode] of [
-      ["auth_error", "authentication_failed"],
-      ["quota_exceeded", "rate_limited"],
+  it("fails ElevenLabs realtime when the socket reports an error instead of session.created", async () => {
+    for (const [errorType, expectedCode, expectedCredentialValid] of [
+      ["auth_error", "authentication_failed", false],
+      ["quota_exceeded", "rate_limited", true],
+      ["server_error", "provider_error", true],
     ] as const) {
       const { factory } = makeSocketFactory({
         serverFrame: { type: "error", error: { type: errorType } },
@@ -345,7 +347,11 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
         ]),
         { socketFactory: factory },
       );
-      expect(result.capabilities[0]).toMatchObject({ status: "failed", errorCode: expectedCode });
+      expect(result.capabilities[0]).toMatchObject({
+        status: "failed",
+        errorCode: expectedCode,
+        credentialValid: expectedCredentialValid,
+      });
     }
   });
 
@@ -365,8 +371,8 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
         capabilitiesJson: { realtime: { modelId: "eleven_realtime_v1_mini" } },
       }),
       fetchImpl,
-      // The ElevenLabs realtime wire only signals success with `session_started`.
-      { socketFactory: makeSocketFactory({ serverFrame: { type: "session_started" } }).factory },
+      // Conversational realtime acknowledges setup with `session.created`.
+      { socketFactory: makeSocketFactory({ serverFrame: { type: "session.created" } }).factory },
     );
     expect(result.capabilities[0]).toMatchObject({
       capability: "realtime",
@@ -768,7 +774,9 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
   });
 
   it("probes ElevenLabs realtime Scribe over WebSocket and closes the session", async () => {
-    const { factory, sockets } = makeSocketFactory({ serverFrame: { type: "session_started" } });
+    const { factory, sockets } = makeSocketFactory({
+      serverFrame: { message_type: "session_started" },
+    });
     const result = await runProbe(
       configRow({
         providerType: "preset",
@@ -1528,25 +1536,73 @@ describe("discoverProviderModels (FR-PROVIDER-009)", () => {
   });
 });
 
-describe("elevenLabsFrameVerdict", () => {
-  it("accepts only the decisive session_started frame", () => {
-    expect(elevenLabsFrameVerdict(JSON.stringify({ type: "session_started" }))).toEqual({
+describe("elevenLabsFrameVerdict (Scribe)", () => {
+  it("accepts only the decisive session_started frame via message_type", () => {
+    expect(elevenLabsFrameVerdict(JSON.stringify({ message_type: "session_started" }))).toEqual({
       kind: "accepted",
     });
   });
 
   it("rejects auth and quota error frames and ignores informational frames", () => {
     expect(
-      elevenLabsFrameVerdict(JSON.stringify({ type: "error", error: { type: "auth_error" } })),
+      elevenLabsFrameVerdict(
+        JSON.stringify({ message_type: "error", error: { type: "auth_error" } }),
+      ),
     ).toMatchObject({ kind: "rejected", message: expect.stringContaining("credential") });
     expect(
-      elevenLabsFrameVerdict(JSON.stringify({ type: "error", error: { type: "quota_exceeded" } })),
+      elevenLabsFrameVerdict(
+        JSON.stringify({ message_type: "error", error: { type: "quota_exceeded" } }),
+      ),
     ).toMatchObject({ kind: "rejected", message: expect.stringContaining("rate-limited") });
-    expect(elevenLabsFrameVerdict(JSON.stringify({ type: "session_update" }))).toEqual({
+    expect(elevenLabsFrameVerdict(JSON.stringify({ message_type: "session_update" }))).toEqual({
       kind: "ignored",
     });
     expect(elevenLabsFrameVerdict(null)).toEqual({ kind: "ignored" });
     expect(elevenLabsFrameVerdict("not json")).toEqual({ kind: "ignored" });
+  });
+
+  it("maps a generic server_error to provider_error, not authentication_failed", async () => {
+    const { factory } = makeSocketFactory({
+      serverFrame: { message_type: "error", error: { type: "server_error" } },
+    });
+    const result = await probeWebSocketSession({
+      url: "wss://example.test/v1/speech-to-text/realtime",
+      classifyFrame: elevenLabsFrameVerdict,
+      awaitServerFrame: true,
+      factory,
+    });
+    expect(result).toMatchObject({
+      ok: false,
+      errorCode: "provider_error",
+      endpointReachable: true,
+    });
+  });
+});
+
+describe("elevenLabsRealtimeFrameVerdict", () => {
+  it("accepts session.created and session.updated setup acknowledgements via type", () => {
+    for (const type of ["session.created", "session.updated"]) {
+      expect(elevenLabsRealtimeFrameVerdict(JSON.stringify({ type, session: {} }))).toEqual({
+        kind: "accepted",
+      });
+    }
+  });
+
+  it("rejects explicit errors, stays neutral for generic errors, and ignores informational frames", () => {
+    expect(
+      elevenLabsRealtimeFrameVerdict(JSON.stringify({ type: "error", error: { type: "auth_error" } })),
+    ).toMatchObject({ kind: "rejected", message: expect.stringContaining("credential") });
+    expect(
+      elevenLabsRealtimeFrameVerdict(JSON.stringify({ type: "error", error: { type: "quota_exceeded" } })),
+    ).toMatchObject({ kind: "rejected", message: expect.stringContaining("rate-limited") });
+    expect(
+      elevenLabsRealtimeFrameVerdict(JSON.stringify({ type: "error", error: { type: "server_error" } })),
+    ).toEqual({ kind: "rejected", message: "The streaming session setup did not succeed." });
+    expect(elevenLabsRealtimeFrameVerdict(JSON.stringify({ type: "input_text", text: "ping" }))).toEqual({
+      kind: "ignored",
+    });
+    expect(elevenLabsRealtimeFrameVerdict(null)).toEqual({ kind: "ignored" });
+    expect(elevenLabsRealtimeFrameVerdict("not json")).toEqual({ kind: "ignored" });
   });
 });
 

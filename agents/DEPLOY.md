@@ -29,7 +29,7 @@ an agent image. `lk agent versions` showed the broken version recorded
 
 ## Correct deployment
 
-### Preferred — local Docker available
+### Preferred — local Docker available **and** Enterprise entitlement
 
 ```powershell
 pnpm agent:deploy
@@ -38,6 +38,12 @@ pnpm agent:deploy
 This runs `docker build -f agents/Dockerfile -t aimis-agent .` followed by
 `lk agent deploy --image aimis-agent`. The `--image` flag is what guarantees the
 agent image is used, because no Dockerfile is inferred from the repo root.
+
+`--image` uploads a **prebuilt image**, which requires a **LiveKit Enterprise
+entitlement** on the project. Local Docker alone is not sufficient. If the
+project does not have that entitlement, use the worktree procedure in
+“Fallback — no local Docker daemon (verified working)” below, even when local
+Docker is available.
 
 ### Fallback — no local Docker daemon (verified working)
 
@@ -60,13 +66,22 @@ worktree, copy it from an agent worktree before deploying.
 
 ## Mandatory post-deploy verification
 
-Do **not** report a deploy as successful until all of these pass:
+Do **not** report a deploy as successful until all of these pass. Steps 2–4
+apply to both deployment paths; only the build check differs.
 
-1. `lk agent logs --log-type build` must show:
-   - `FROM docker.io/library/node:24-slim`
-   - `RUN pnpm install --frozen-lockfile`
-   - `@livekit/agents` being installed
-   - **no** `next build` and no `node:22-alpine`
+1. **Build verification — use the check for the path you deployed:**
+   - **Preferred local-build path (`pnpm agent:deploy` → `--image`):** LiveKit
+     does not run a Cloud build for an uploaded prebuilt image, so there is no
+     Cloud build log to inspect. Check the **local Docker build output** from
+     `docker build -f agents/Dockerfile -t aimis-agent .`: it must show
+     `FROM docker.io/library/node:24-slim`, `RUN pnpm install --frozen-lockfile`
+     and `@livekit/agents` being installed, and must **not** show `next build`
+     or `node:22-alpine`.
+   - **Worktree path (`lk agent deploy --yes`):** check
+     `lk agent logs --log-type build`, which must show
+     `FROM docker.io/library/node:24-slim`, `RUN pnpm install --frozen-lockfile`
+     and `@livekit/agents` being installed, and **no** `next build` and no
+     `node:22-alpine`.
 2. `lk agent status` — `Status: Running`, version matches the new deploy.
 3. `lk agent logs` — contains `node scripts/livekit-agent.mjs start`,
    `registered worker`, and `Server is listening on port 8081`. No

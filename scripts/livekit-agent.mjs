@@ -101,9 +101,15 @@ function captionPublisher(ctx) {
     ) {
       return id;
     }
-    lastByItem.set(id, { text, at: Date.now() });
+    // Revision is content order for this item (distinct from transport arrival
+    // order): the client rejects an older revision, including a shorter draft
+    // that arrived after a longer one.
+    const revision = previous ? previous.revision + 1 : 0;
+    lastByItem.set(id, { text, at: Date.now(), revision });
     void ctx.room.localParticipant.publishData(
-      encoder.encode(JSON.stringify({ speaker, itemId: id, text: text.slice(0, 1000), isFinal })),
+      encoder.encode(
+        JSON.stringify({ speaker, itemId: id, text: text.slice(0, 1000), isFinal, revision }),
+      ),
       { topic: CAPTION_TOPIC, reliable: isFinal },
     );
     return id;
@@ -113,6 +119,21 @@ function captionPublisher(ctx) {
   publish.draftId = function draftId(speaker) {
     draftCounter += 1;
     return `${speaker}-draft-${draftCounter}`;
+  };
+
+  /**
+   * Clear a draft that was abandoned before its words were played. The client
+   * replaces the same itemId, and an empty final text makes it render nothing.
+   */
+  publish.retract = function retract(speaker, itemId) {
+    if (!itemId) return;
+    const previous = lastByItem.get(itemId);
+    const revision = previous ? previous.revision + 1 : 0;
+    lastByItem.set(itemId, { text: "", at: Date.now(), revision });
+    void ctx.room.localParticipant.publishData(
+      encoder.encode(JSON.stringify({ speaker, itemId, text: "", isFinal: true, revision })),
+      { topic: CAPTION_TOPIC, reliable: true },
+    );
   };
 
   publish.done = function done() {
@@ -178,15 +199,32 @@ export async function runGeneratorJob(ctx, meta) {
     const id = publish.draftId("agent");
     pendingSay = { id, text };
     publish("agent", text, false, id);
+    let handle;
     try {
-      await session.generateReply({
+      handle = session.generateReply({
         instructions: `Speak exactly these words to the candidate: "${text}". Do not answer, paraphrase, add anything, or repeat an earlier user message.`,
-      }).waitForPlayout();
+      });
+      await handle.waitForPlayout();
     } finally {
       speaking = false;
       if (pendingSay?.id === id) {
-        publish("agent", pendingSay.text, true, id);
         pendingSay = null;
+        // waitForPlayout() also resolves for interrupted or failed speech. Only
+        // promote the draft to the full text when playout actually succeeded
+        // and no matching assistant conversation item arrived; otherwise the
+        // words were never delivered, so clear the draft instead.
+        let abandoned = true;
+        if (handle) {
+          try {
+            abandoned = Boolean(handle.interrupted || handle.exception());
+          } catch {
+            // exception() throws until the handle is done; an unfinished
+            // handle cannot establish successful playout.
+            abandoned = true;
+          }
+        }
+        if (abandoned) publish.retract("agent", id);
+        else publish("agent", text, true, id);
       }
     }
   };

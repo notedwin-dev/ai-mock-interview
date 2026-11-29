@@ -204,6 +204,9 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   const bridgeRetargetRef = useRef<((streamId: string) => void) | null>(null);
   // Last live-bridge failure, reported when the configured bridge cannot start.
   const bridgeErrorRef = useRef<string | null>(null);
+  // A bridge still waiting for its "ready" ack. streamModeRef flips only on
+  // that ack, so mic-off must cancel this pending bridge explicitly.
+  const pendingBridgeRef = useRef<{ es: EventSource; cancel: () => void } | null>(null);
 
   /** Releases a track; an already-ended track is a no-op. */
   const stopCaptureTrack = useCallback((track: MediaStreamTrack) => {
@@ -640,6 +643,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
       // SAME provider. After `ready` the EventSource stays open so it can
       // reconnect — closing it would strand a live bridge with no transcript.
       const detach = () => {
+        if (pendingBridgeRef.current?.es === es) pendingBridgeRef.current = null;
         if (eventSourceRef.current === es) eventSourceRef.current = null;
         es.onmessage = null;
         es.onerror = null;
@@ -652,6 +656,19 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
         detach();
         bridgeErrorRef.current = message;
         resolve(false);
+      };
+      // Cancel an opening handshake on mic-off. Resolving `true` (not `false`)
+      // keeps this deliberate mute from surfacing a bridge-failure notice;
+      // startMic's post-await stream-id guard releases the acquired tracks.
+      pendingBridgeRef.current = {
+        es,
+        cancel: () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          detach();
+          resolve(true);
+        },
       };
       const timer = setTimeout(
         () => fail("Live transcription did not start. Check your connection and try again."),
@@ -677,6 +694,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
           }
           ready = true;
           settled = true;
+          if (pendingBridgeRef.current?.es === es) pendingBridgeRef.current = null;
           streamIdRef.current = data.streamId;
           streamModeRef.current = true;
           clearTimeout(timer);
@@ -762,6 +780,10 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
         return;
       }
       if (generation !== recordingGenerationRef.current || ended) return;
+      // A Mute click while the ASR config request was pending is newer than
+      // this activation: do not acquire the microphone after mic-off. The
+      // generation/ended guards above still own cancellation of stale starts.
+      if (mutedRef.current) return;
 
       // Prefer the microphone chosen in the waiting room (seeded into micIdRef
       // after mount); "ideal" falls back to the browser default when that
@@ -1042,8 +1064,16 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
       } else if (batchLoopRef.current) {
         // onstop flushes the final complete window before releasing the tracks.
         batchLoopRef.current.stop(true);
-      } else {
-        recorderRef.current?.stop();
+      } else if (recorderRef.current) {
+        recorderRef.current.stop();
+      } else if (pendingBridgeRef.current) {
+        // streamModeRef flips only when the bridge acks "ready": a mic-off
+        // during the handshake must cancel that bridge and release the stream
+        // startMic already acquired, not wait for the ack/timeout.
+        pendingBridgeRef.current.cancel();
+        const acquired = streamRef.current;
+        acquired?.getTracks().forEach((track) => stopCaptureTrack(track));
+        if (streamRef.current === acquired) streamRef.current = null;
       }
       streamRef.current?.getAudioTracks().forEach((track) => { track.enabled = false; });
       setMuteIntent(true);

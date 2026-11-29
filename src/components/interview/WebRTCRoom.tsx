@@ -30,6 +30,8 @@ type CaptionFrame = {
   itemId: string;
   text: string;
   isFinal: boolean;
+  /** Producer-supplied content order for this item (not arrival order). */
+  revision?: number;
   /** Monotonic arrival order, used to pick the newest line per speaker. */
   sequence: number;
 };
@@ -142,16 +144,47 @@ export function WebRTCRoom({
     audioRef.current?.replaceChildren();
   }
 
-  /** Apply a caption frame: same id replaces old text; stale/shorter drafts lose. */
+  /**
+   * Apply a caption frame: same id replaces old text; stale drafts lose.
+   * `sequence` is arrival order only — the producer's per-item `revision` is
+   * the sole ordering signal for competing drafts of the same item.
+   */
   const applyCaptionFrame = useCallback(
-    (frame: { speaker: CaptionSpeaker; itemId: string; text: string; isFinal: boolean }) => {
+    (frame: {
+      speaker: CaptionSpeaker;
+      itemId: string;
+      text: string;
+      isFinal: boolean;
+      revision?: number;
+    }) => {
       const sequence = ++captionSequenceRef.current;
       setCaptions((current) => {
         const previous = current[frame.itemId];
         // A late draft must never overwrite a final for the same item.
         if (previous?.isFinal && !frame.isFinal) return current;
-        // A shorter non-final frame is stale; longer or final frames win.
-        if (previous && !frame.isFinal && frame.text.length < previous.text.length) return current;
+        if (previous) {
+          // Reject older content: arrival sequence is not content order.
+          if (
+            frame.revision !== undefined &&
+            previous.revision !== undefined &&
+            frame.revision < previous.revision
+          ) {
+            return current;
+          }
+          // A shorter non-final frame is only a valid auto-correction when the
+          // producer's revision proves it is newer than the held draft.
+          if (
+            !frame.isFinal &&
+            frame.text.length < previous.text.length &&
+            !(
+              frame.revision !== undefined &&
+              previous.revision !== undefined &&
+              frame.revision > previous.revision
+            )
+          ) {
+            return current;
+          }
+        }
         return { ...current, [frame.itemId]: { ...frame, sequence } };
       });
     },
@@ -219,7 +252,16 @@ export function WebRTCRoom({
             itemId?: unknown;
             text?: unknown;
             isFinal?: unknown;
+            revision?: unknown;
           };
+          // A missing/invalid revision is treated as "no ordering signal":
+          // safer than trusting arrival order for same-item corrections.
+          const revision =
+            typeof parsed.revision === "number" &&
+            Number.isSafeInteger(parsed.revision) &&
+            parsed.revision >= 0
+              ? parsed.revision
+              : undefined;
           // Ignore malformed or incomplete packets; never let them clear or
           // corrupt a live caption line.
           if (
@@ -234,6 +276,7 @@ export function WebRTCRoom({
               itemId: parsed.itemId,
               text: parsed.text,
               isFinal: parsed.isFinal,
+              revision,
             });
           }
         } catch {

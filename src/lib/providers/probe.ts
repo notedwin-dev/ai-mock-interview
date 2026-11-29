@@ -238,14 +238,62 @@ async function classifyProbeFailure(
 }
 
 /**
- * ElevenLabs Realtime/Scribe speaks JSON frames. Only `session_started` proves
- * the session was accepted; error frames (`auth_error`, `quota_exceeded`,
- * generic `error`) must fail the probe instead of being counted as success.
- * Everything else is informational and keeps the probe waiting (the overall
- * timeout bounds it). Rejection messages are fixed and taxonomy-safe — raw
- * provider text is never echoed because it may carry a credential.
+ * ElevenLabs Scribe streaming speaks JSON frames whose event discriminator is
+ * `message_type` (not `type`). Only `session_started` proves the session was
+ * accepted; error frames (`auth_error`, `quota_exceeded`, generic `error`)
+ * must fail the probe instead of being counted as success. Everything else is
+ * informational and keeps the probe waiting (the overall timeout bounds it).
+ * Rejection messages are fixed and taxonomy-safe — raw provider text is never
+ * echoed because it may carry a credential. A generic setup error uses neutral
+ * wording so it maps to `provider_error`, not `authentication_failed`: only an
+ * auth-specific error may mark the credential invalid. The conversational
+ * realtime wire is classified separately (see elevenLabsRealtimeFrameVerdict).
  */
 export function elevenLabsFrameVerdict(frame: string | null): ServerFrameVerdict {
+  if (!frame) return { kind: "ignored" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(frame);
+  } catch {
+    return { kind: "ignored" };
+  }
+  if (!parsed || typeof parsed !== "object") return { kind: "ignored" };
+  const object = parsed as { message_type?: unknown; error?: unknown };
+  const type =
+    typeof object.message_type === "string" ? object.message_type.toLowerCase() : "";
+  const error =
+    object.error && typeof object.error === "object"
+      ? (object.error as { type?: unknown; code?: unknown })
+      : null;
+  const errorType = String(error?.type ?? error?.code ?? "").toLowerCase();
+  const signal = `${type} ${errorType}`;
+  if (/quota_exceeded|quota|rate[ _-]?limit|resource_exhausted|\b429\b/.test(signal)) {
+    return { kind: "rejected", message: "The provider rate-limited the streaming session." };
+  }
+  if (/auth_error|unauthor|permission_denied|invalid.?api.?key/.test(signal)) {
+    return {
+      kind: "rejected",
+      message: "The provider rejected the streaming session credential.",
+    };
+  }
+  if (type === "error") {
+    // Neutral wording maps to provider_error in probeWebSocketSession; the
+    // "rejected" wording belongs only to the auth branch above.
+    return { kind: "rejected", message: "The streaming session setup did not succeed." };
+  }
+  if (type === "session_started") return { kind: "accepted" };
+  return { kind: "ignored" };
+}
+
+/**
+ * ElevenLabs conversational realtime uses a different wire from Scribe: setup
+ * is acknowledged by `session.created` / `session.updated` frames carrying a
+ * `type` discriminator. This classifier is deliberately separate from
+ * `elevenLabsFrameVerdict` so neither wire's field name changes the other.
+ * Explicit auth/quota/error events still fail the probe; a generic setup error
+ * stays neutral so a server-side failure cannot invalidate a valid credential.
+ */
+export function elevenLabsRealtimeFrameVerdict(frame: string | null): ServerFrameVerdict {
   if (!frame) return { kind: "ignored" };
   let parsed: unknown;
   try {
@@ -271,10 +319,10 @@ export function elevenLabsFrameVerdict(frame: string | null): ServerFrameVerdict
       message: "The provider rejected the streaming session credential.",
     };
   }
-  if (type === "error") {
-    return { kind: "rejected", message: "The provider rejected the streaming session setup." };
+  if (type === "error" || /error/.test(errorType)) {
+    return { kind: "rejected", message: "The streaming session setup did not succeed." };
   }
-  if (type === "session_started") return { kind: "accepted" };
+  if (type === "session.created" || type === "session.updated") return { kind: "accepted" };
   return { kind: "ignored" };
 }
 
@@ -624,7 +672,9 @@ export async function probeProviderConfiguration(
           ...(isElevenLabsSession
             ? {
                 headers: { authorization: `Bearer ${session.token}` },
-                classifyFrame: elevenLabsFrameVerdict,
+                // Conversational realtime acknowledges setup with session.created /
+                // session.updated (type discriminator), not Scribe's message_type.
+                classifyFrame: elevenLabsRealtimeFrameVerdict,
               }
             : {}),
           ...(openFrame ? { openFrame } : {}),
