@@ -278,6 +278,17 @@ export const PRESET_MODEL_SUGGESTIONS: Readonly<
 };
 
 /**
+ * The ONLY Google models with a verified native TTS wire (the Interactions
+ * API audio response). Fixed here so the config validator, capability probe
+ * and synthesis adapter fail closed together on any other id — no model is
+ * ever guessed or substituted.
+ */
+export const GOOGLE_TTS_MODEL_IDS: ReadonlySet<string> = new Set([
+  "gemini-3.8-flash-tts",
+  "gemini-3.8-flash-lite-tts",
+]);
+
+/**
  * Per-preset overrides for the list-models wire (FR-PROVIDER-009). A preset
  * listed here negotiates its own documented list endpoint and envelope;
  * every other preset (and every custom endpoint) uses the OpenAI shape

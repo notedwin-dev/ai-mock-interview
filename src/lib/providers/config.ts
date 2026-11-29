@@ -4,7 +4,12 @@ import { db } from "@/lib/db";
 import { decryptApiKey, encryptApiKey } from "./encryption";
 // Admin-fixed realtime model IDs are enforced on create and on PATCH (runtime batch).
 import { applyRealtimeModelRules } from "./realtime-models";
-import { CAPABILITIES, getPresetAdapter, type Capability } from "./registry";
+import {
+  CAPABILITIES,
+  getPresetAdapter,
+  GOOGLE_TTS_MODEL_IDS,
+  type Capability,
+} from "./registry";
 import type { ProviderRoute } from "./provider-route";
 import { evaluateBaseUrl } from "./ssrf";
 
@@ -27,6 +32,7 @@ import { evaluateBaseUrl } from "./ssrf";
 const PROVIDER_NAME_MAX = 120; // user_provider_configuration.provider_name VARCHAR(120)
 const BASE_URL_MAX = 2048; // user_provider_configuration.base_url VARCHAR(2048)
 const MODEL_ID_MAX = 200;
+const VOICE_ID_MAX = 200;
 const API_KEY_MAX = 4096;
 
 export const PROVIDER_TYPES = ["preset", "custom"] as const;
@@ -43,6 +49,17 @@ export const capabilitySettingsSchema = z.object({
     .trim()
     .min(1, "model_id is required.")
     .max(MODEL_ID_MAX, `model_id must be at most ${MODEL_ID_MAX} characters.`),
+  /**
+   * Optional provider voice id (FR-PROVIDER-004). Stored WITH the capability
+   * it belongs to; omitting it means "provider default" and keeps every
+   * existing row valid. Never a display name and never substituted.
+   */
+  voiceId: z
+    .string()
+    .trim()
+    .min(1)
+    .max(VOICE_ID_MAX, `voice_id must be at most ${VOICE_ID_MAX} characters.`)
+    .optional(),
 });
 
 /** Capability → settings map; at least one capability must be configured. */
@@ -194,14 +211,20 @@ export function validateProviderRules(
   if (input.providerType === "preset") {
     const preset = getPresetAdapter(input.providerName)!;
     for (const capability of Object.keys(input.capabilities)) {
-      // The interview runtime has no Google TTS wire (SUPPORTED_TTS_PRESETS
-      // omits it). Reject the setting here rather than saving a configuration
-      // the room would reject on every answer.
-      const googleTtsUnsupported = input.providerName === "google" && capability === "tts";
+      // Google TTS speaks the native Interactions wire, but only for the two
+      // approved Gemini TTS models. Reject any other id here rather than save
+      // a configuration the runtime and probe would reject on every answer.
+      const settings = input.capabilities[capability as Capability]!;
+      const googleTtsUnsupported =
+        input.providerName === "google" &&
+        capability === "tts" &&
+        !GOOGLE_TTS_MODEL_IDS.has(settings.modelId);
       if (googleTtsUnsupported || !preset.capabilities.includes(capability as Capability)) {
         throw new ProviderConfigError(
           "capability_not_supported",
-          `Preset "${preset.displayName}" does not support the ${capability} capability.`,
+          googleTtsUnsupported
+            ? "This Google TTS model is not supported. Choose an approved Gemini TTS model."
+            : `Preset "${preset.displayName}" does not support the ${capability} capability.`,
         );
       }
     }
@@ -877,6 +900,9 @@ export async function resolveForOutboundCall(
     providerType: row.providerType as ProviderType,
     baseUrl,
     modelId,
+    // Capability-scoped voice choice (FR-PROVIDER-004); absent means the
+    // provider's own default voice at synthesis time.
+    voiceId: capabilities[capability]?.voiceId,
     // Prisma 7 driver adapters deliver Bytes as Uint8Array (no Buffer
     // toString encodings); decode explicitly to the envelope string.
     apiKey: decryptApiKey(new TextDecoder().decode(envelopeBytes)),

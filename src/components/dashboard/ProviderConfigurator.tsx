@@ -23,6 +23,7 @@ import type {
   ConfigurationProbeResult,
   DiscoveryResult,
 } from "@/lib/providers/probe";
+import type { VoiceListResult } from "@/lib/providers/voice-catalog";
 
 /**
  * AI configuration experience (FR-PROVIDER-001..009; ADR-028/029/030; owner
@@ -184,6 +185,20 @@ interface ModelListState {
 
 const IDLE_MODEL_LIST: ModelListState = { state: "idle", models: [], source: null };
 
+/**
+ * Voice picker state (FR-PROVIDER-004). Loaded only for the TTS capability,
+ * after a model is chosen; the empty value always means "Provider default"
+ * and is omitted from the saved capability settings.
+ */
+interface VoiceListState {
+  state: "idle" | "loading" | "ready" | "failed";
+  voices: Array<{ id: string; label: string }>;
+  source: "provider" | "catalogue" | null;
+  note?: string;
+}
+
+const IDLE_VOICE_LIST: VoiceListState = { state: "idle", voices: [], source: null };
+
 function resolveModelList(
   raw: RowModelList,
   catalogue: readonly ModelSuggestion[],
@@ -287,6 +302,7 @@ export function ProviderConfigurator({
   });
   const [switching, setSwitching] = useState(false);
   const [modelsByRow, setModelsByRow] = useState<Record<string, RowModelList>>({});
+  const [voicesByRow, setVoicesByRow] = useState<Record<string, VoiceListState>>({});
   const [probeByRow, setProbeByRow] = useState<Record<string, ConfigurationProbeResult>>({});
   const [pending, setPending] = useState<string | null>(null);
   const [actionError, setActionError] = useState<Record<string, ApiError>>({});
@@ -373,6 +389,11 @@ export function ProviderConfigurator({
       delete next[rowId];
       return next;
     });
+    setVoicesByRow((current) => {
+      const next = { ...current };
+      delete next[rowId];
+      return next;
+    });
   }
 
   async function findModels(row: ProviderConfigSummary) {
@@ -401,6 +422,27 @@ export function ProviderConfigurator({
       }));
       return null;
     });
+  }
+
+  /** TTS-only voice listing with the stored key; the key never reaches the UI. */
+  async function loadVoices(row: ProviderConfigSummary, modelId?: string): Promise<VoiceListState> {
+    const rowId = row.userProviderConfigurationId;
+    const suffix = modelId ? `&modelId=${encodeURIComponent(modelId)}` : "";
+    setVoicesByRow((current) => ({ ...current, [rowId]: { state: "loading", voices: [], source: null } }));
+    const response = await callApi<VoiceListResult>(
+      `/api/v1/providers/configurations/${encodeURIComponent(row.providerName)}/voices${rowQuery(row)}${suffix}`,
+      { cache: "no-store" },
+    );
+    const resolved: VoiceListState = response.ok
+      ? {
+          state: "ready",
+          voices: response.data.voices,
+          source: response.data.source,
+          ...(response.data.note ? { note: response.data.note } : {}),
+        }
+      : { state: "failed", voices: [], source: null, note: response.error.message };
+    setVoicesByRow((current) => ({ ...current, [rowId]: resolved }));
+    return resolved;
   }
 
   async function runProbe(row: ProviderConfigSummary) {
@@ -683,6 +725,8 @@ export function ProviderConfigurator({
                   setCollapsed((c) => ({ ...c, [section.capability]: !c[section.capability] }))
                 }
                 modelsByRow={modelsByRow}
+                voicesByRow={voicesByRow}
+                onLoadVoices={loadVoices}
                 probeByRow={probeByRow}
                 pending={pending}
                 actionError={actionError}
@@ -1152,6 +1196,8 @@ interface CapabilitySectionProps {
   collapsed: boolean;
   onToggle: () => void;
   modelsByRow: Record<string, RowModelList>;
+  voicesByRow: Record<string, VoiceListState>;
+  onLoadVoices: (row: ProviderConfigSummary, modelId?: string) => Promise<VoiceListState>;
   probeByRow: Record<string, ConfigurationProbeResult>;
   pending: string | null;
   actionError: Record<string, ApiError>;
@@ -1254,6 +1300,8 @@ function CapabilitySection(props: CapabilitySectionProps) {
                 row={row}
                 capability={section.capability}
                 modelsByRow={props.modelsByRow}
+                voicesByRow={props.voicesByRow}
+                onLoadVoices={props.onLoadVoices}
                 probeByRow={props.probeByRow}
                 pending={props.pending}
                 actionError={props.actionError}
@@ -1286,6 +1334,8 @@ function ConfigurationRowCard({
   row,
   capability,
   modelsByRow,
+  voicesByRow,
+  onLoadVoices,
   probeByRow,
   pending,
   actionError,
@@ -1298,6 +1348,7 @@ function ConfigurationRowCard({
   const servingCapability = row.capabilities[capability];
   const [editingModel, setEditingModel] = useState(false);
   const [modelDraft, setModelDraft] = useState(servingCapability?.modelId ?? "");
+  const [voiceDraft, setVoiceDraft] = useState(servingCapability?.voiceId ?? "");
   const [editingKey, setEditingKey] = useState(false);
   const [keyDraft, setKeyDraft] = useState("");
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
@@ -1316,6 +1367,9 @@ function ConfigurationRowCard({
   // the two, so they never ask the user to type an ID.
   const allowManual = row.providerType === "custom" && list.state === "failed";
   const savedModelId = servingCapability?.modelId ?? "";
+  const savedVoiceId = servingCapability?.voiceId ?? "";
+  const isTts = capability === "tts";
+  const voiceState = voicesByRow[rowId] ?? IDLE_VOICE_LIST;
 
   const modelBusy = pending === `${rowId}:model` || rawList.state === "loading";
 
@@ -1349,12 +1403,19 @@ function ConfigurationRowCard({
             <code className="rounded-full bg-surface px-3 py-1.5 text-sm text-ink">
               {savedModelId}
             </code>
+            {isTts ? (
+              <span className="rounded-full bg-surface px-2.5 py-1.5 text-xs text-ink-muted">
+                Voice: {savedVoiceId || "Provider default"}
+              </span>
+            ) : null}
             <button
               type="button"
               onClick={() => {
                 setModelDraft(savedModelId);
+                setVoiceDraft(savedVoiceId);
                 setEditingModel(true);
                 onFindModels(row);
+                if (isTts) void onLoadVoices(row, savedModelId);
               }}
               disabled={pending !== null}
               className={GHOST_PILL}
@@ -1368,7 +1429,15 @@ function ConfigurationRowCard({
             onSubmit={async (event) => {
               event.preventDefault();
               if (!modelDraft.trim()) return;
-              const nextCapabilities = { ...row.capabilities, [capability]: { modelId: modelDraft.trim() } };
+              // A voice is capability-scoped (FR-PROVIDER-004): omit it when
+              // the provider default is chosen so no stale id survives.
+              const nextCapabilities = {
+                ...row.capabilities,
+                [capability]: {
+                  modelId: modelDraft.trim(),
+                  ...(isTts && voiceDraft ? { voiceId: voiceDraft } : {}),
+                },
+              };
               const ok = await onPatch(row, { capabilities: nextCapabilities }, `${rowId}:model`);
               if (ok) setEditingModel(false);
             }}
@@ -1377,7 +1446,14 @@ function ConfigurationRowCard({
               {list.state === "ready" ? (
                 <select
                   value={modelDraft}
-                  onChange={(event) => setModelDraft(event.target.value)}
+                  onChange={(event) => {
+                    const next = event.target.value;
+                    setModelDraft(next);
+                    // Voices belong to a model: reset to default and reload
+                    // the catalogue for the newly selected model.
+                    setVoiceDraft("");
+                    if (isTts && next) void onLoadVoices(row, next);
+                  }}
                   className={FIELD_CLASS}
                   aria-label={`Model for ${CAPABILITY_LABELS[capability]}`}
                 >
@@ -1396,7 +1472,13 @@ function ConfigurationRowCard({
               ) : allowManual ? (
                 <input
                   value={modelDraft}
-                  onChange={(event) => setModelDraft(event.target.value)}
+                  onChange={(event) => {
+                    setModelDraft(event.target.value);
+                    setVoiceDraft("");
+                  }}
+                  onBlur={() => {
+                    if (isTts && modelDraft.trim()) void onLoadVoices(row, modelDraft.trim());
+                  }}
                   className={FIELD_CLASS}
                   placeholder="Exact provider model ID"
                   aria-label={`Model ID for ${CAPABILITY_LABELS[capability]}`}
@@ -1428,6 +1510,37 @@ function ConfigurationRowCard({
                 </button>
               </div>
             </div>
+            {isTts ? (
+              <label className="flex flex-col gap-1">
+                <span className={LABEL_CLASS}>Voice</span>
+                {voiceState.state === "ready" ? (
+                  <select
+                    value={voiceDraft}
+                    onChange={(event) => setVoiceDraft(event.target.value)}
+                    className={FIELD_CLASS}
+                    aria-label="Voice"
+                  >
+                    <option value="">Provider default</option>
+                    {voiceDraft && !voiceState.voices.some((voice) => voice.id === voiceDraft) ? (
+                      <option value={voiceDraft}>{voiceDraft} (currently saved)</option>
+                    ) : null}
+                    {voiceState.voices.map((voice) => (
+                      <option key={voice.id} value={voice.id}>{voice.label}</option>
+                    ))}
+                  </select>
+                ) : voiceState.state === "loading" ? (
+                  <div className="flex h-11 items-center gap-2 rounded-full bg-raised px-5 text-sm text-ink-muted">
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                    Loading voices…
+                  </div>
+                ) : (
+                  <div className="flex h-11 items-center rounded-full bg-raised px-5 text-sm text-ink-muted">
+                    Voice list unavailable — the saved voice or provider default will be used.
+                  </div>
+                )}
+                {voiceState.note ? <span className="text-xs text-amber-300">{voiceState.note}</span> : null}
+              </label>
+            ) : null}
             {list.state === "ready" && list.source === "discovery" ? (
               <p className="text-xs text-ink-muted">
                 {list.models.length} models loaded from the provider&apos;s list.
@@ -1622,6 +1735,8 @@ function AddProviderArea({
   const [apiKey, setApiKey] = useState("");
   const [modelId, setModelId] = useState("");
   const [list, setList] = useState<ModelListState>(IDLE_MODEL_LIST);
+  const [voiceId, setVoiceId] = useState("");
+  const [voices, setVoices] = useState<VoiceListState>(IDLE_VOICE_LIST);
   const [pendingCreate, setPendingCreate] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
 
@@ -1652,12 +1767,16 @@ function AddProviderArea({
     setApiKey("");
     setModelId("");
     setList(IDLE_MODEL_LIST);
+    setVoiceId("");
+    setVoices(IDLE_VOICE_LIST);
     setError(null);
   }
 
   /** Any target change invalidates the loaded list — it belongs to the key. */
   function invalidateList() {
     setList(IDLE_MODEL_LIST);
+    setVoiceId("");
+    setVoices(IDLE_VOICE_LIST);
   }
 
   /**
@@ -1698,6 +1817,39 @@ function AddProviderArea({
     return resolved;
   }
 
+  /** TTS-only: once a model is chosen, list its voices with the pending key. */
+  async function loadVoices(model: string) {
+    if (capability !== "tts" || !model.trim()) return;
+    const trimmedKey = apiKey.trim();
+    const isPreset = mode === "preset" && chosenPreset !== null;
+    if (!trimmedKey || (!isPreset && (!name.trim() || !baseUrl.trim()))) return;
+    setVoices({ state: "loading", voices: [], source: null });
+    const response = await callApi<VoiceListResult>("/api/v1/providers/discover-voices", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        providerType: isPreset ? "preset" : "custom",
+        providerName: isPreset ? chosenPreset!.providerName : name.trim(),
+        ...(isPreset ? {} : { baseUrl: baseUrl.trim() }),
+        apiKey: trimmedKey,
+        modelId: model.trim(),
+      }),
+    });
+    const resolved: VoiceListState = response.ok
+      ? {
+          state: "ready",
+          voices: response.data.voices,
+          source: response.data.source,
+          ...(response.data.note ? { note: response.data.note } : {}),
+        }
+      : { state: "failed", voices: [], source: null, note: response.error.message };
+    setVoices(resolved);
+    // A voice from the previous model cannot be reused for a different model.
+    if (resolved.state === "ready" && voiceId && !resolved.voices.some((voice) => voice.id === voiceId)) {
+      setVoiceId("");
+    }
+  }
+
   async function submit() {
     setError(null);
     if (mode === "preset" && !chosenPreset) return;
@@ -1728,7 +1880,12 @@ function AddProviderArea({
       providerName: mode === "preset" ? chosenPreset!.providerName : name.trim(),
       ...(mode === "custom" ? { baseUrl: baseUrl.trim() } : {}),
       apiKey: apiKey.trim(),
-      capabilities: { [capability]: { modelId: modelId.trim() } },
+      capabilities: {
+        [capability]: {
+          modelId: modelId.trim(),
+          ...(capability === "tts" && voiceId ? { voiceId } : {}),
+        },
+      },
     };
     const result = await callApi<{ configuration: ProviderConfigSummary }>(
       "/api/v1/providers/configurations",
@@ -1834,7 +1991,11 @@ function AddProviderArea({
           {list.state === "ready" ? (
             <select
               value={modelId}
-              onChange={(e) => setModelId(e.target.value)}
+              onChange={(e) => {
+                setModelId(e.target.value);
+                setVoiceId("");
+                void loadVoices(e.target.value);
+              }}
               className={FIELD_CLASS}
               aria-label={`Model for ${CAPABILITY_LABELS[capability]}`}
             >
@@ -1850,7 +2011,8 @@ function AddProviderArea({
           ) : allowManual ? (
             <input
               value={modelId}
-              onChange={(e) => setModelId(e.target.value)}
+              onChange={(e) => { setModelId(e.target.value); setVoiceId(""); }}
+              onBlur={() => void loadVoices(modelId)}
               className={FIELD_CLASS}
               placeholder="Exact provider model ID"
               maxLength={200}
@@ -1891,6 +2053,38 @@ function AddProviderArea({
             </span>
           ) : null}
         </div>
+        {capability === "tts" ? (
+          <div className="flex flex-col gap-1.5">
+            <span className={LABEL_CLASS}>Voice</span>
+            {!modelId ? (
+              <div className="flex h-11 items-center rounded-full bg-raised px-5 text-sm text-ink-muted">
+                Choose a model to see its voices.
+              </div>
+            ) : voices.state === "ready" ? (
+              <select
+                value={voiceId}
+                onChange={(e) => setVoiceId(e.target.value)}
+                className={FIELD_CLASS}
+                aria-label="Voice"
+              >
+                <option value="">Provider default</option>
+                {voices.voices.map((voice) => (
+                  <option key={voice.id} value={voice.id}>{voice.label}</option>
+                ))}
+              </select>
+            ) : voices.state === "loading" ? (
+              <div className="flex h-11 items-center gap-2 rounded-full bg-raised px-5 text-sm text-ink-muted">
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                Loading voices…
+              </div>
+            ) : (
+              <div className="flex h-11 items-center rounded-full bg-raised px-5 text-sm text-ink-muted">
+                Voice list unavailable — Provider default will be used.
+              </div>
+            )}
+            {voices.note ? <span className="text-xs text-amber-300">{voices.note}</span> : null}
+          </div>
+        ) : null}
         {error ? <p className="text-xs text-red-400">{error.message}</p> : null}
         <div className="flex gap-2">
           <button type="button" onClick={submit} disabled={pendingCreate} className={PRIMARY_PILL}>

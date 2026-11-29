@@ -1,0 +1,189 @@
+import { describe, expect, it } from "vitest";
+import {
+  listProviderVoices,
+  openAiVoicesForModel,
+  VoiceListError,
+  type VoiceListTarget,
+} from "./voice-catalog";
+
+/**
+ * Hermetic tests for every voice-list wire and its owner-mandated filter.
+ * Each fetch is asserted against the documented URL, credential header and
+ * response envelope; no real provider is contacted.
+ */
+function recorder(responses: Array<{ status?: number; body?: unknown; raw?: string }>) {
+  const calls: Array<{ url: string; headers: Record<string, string> }> = [];
+  let index = 0;
+  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+    calls.push({
+      url: String(input),
+      headers: Object.fromEntries(new Headers(init?.headers).entries()),
+    });
+    const next = responses[Math.min(index, responses.length - 1)]!;
+    index += 1;
+    const text = next.raw ?? JSON.stringify(next.body ?? {});
+    return new Response(text, { status: next.status ?? 200 });
+  }) as typeof fetch;
+  return { fetchImpl, calls };
+}
+
+const preset = (overrides: Partial<VoiceListTarget> = {}): VoiceListTarget => ({
+  providerType: "preset",
+  providerName: "openai",
+  modelId: "gpt-4o-mini-tts",
+  apiKey: "super-secret-key",
+  ...overrides,
+});
+
+describe("listProviderVoices — Fish Audio", () => {
+  it("uses the licensed-only official voice wire and maps _id/title", async () => {
+    const { fetchImpl, calls } = recorder([
+      {
+        body: {
+          items: [
+            { _id: "official-1", title: "Official One", licensed: true },
+            { _id: "community-1", title: "Community One", licensed: false },
+          ],
+          has_more: false,
+        },
+      },
+    ]);
+
+    const result = await listProviderVoices(preset({ providerName: "fish-audio" }), { fetchImpl });
+
+    expect(result).toEqual({
+      voices: [{ id: "official-1", label: "Official One" }],
+      source: "provider",
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe(
+      "https://api.fish.audio/model?licensed=true&type=tts&state=trained&page_size=100",
+    );
+    expect(calls[0]!.headers["authorization"]).toBe("Bearer super-secret-key");
+  });
+});
+
+describe("listProviderVoices — ElevenLabs", () => {
+  it("keeps only premade voices and follows next_page_token", async () => {
+    const { fetchImpl, calls } = recorder([
+      {
+        body: {
+          voices: [
+            { voice_id: "v1", name: "Premade One", category: "premade" },
+            { voice_id: "v2", name: "Library Two", category: "voice_library" },
+          ],
+          has_more: true,
+          next_page_token: "token 1",
+        },
+      },
+      {
+        body: {
+          voices: [{ voice_id: "v3", name: "Premade Three", category: "premade" }],
+          has_more: false,
+          next_page_token: null,
+        },
+      },
+    ]);
+
+    const result = await listProviderVoices(preset({ providerName: "elevenlabs" }), { fetchImpl });
+
+    expect(result.voices).toEqual([
+      { id: "v1", label: "Premade One" },
+      { id: "v3", label: "Premade Three" },
+    ]);
+    expect(calls[0]!.url).toBe("https://api.elevenlabs.io/v2/voices?page_size=100");
+    expect(calls[0]!.headers["xi-api-key"]).toBe("super-secret-key");
+    expect(calls[1]!.url).toBe(
+      "https://api.elevenlabs.io/v2/voices?page_size=100&next_page_token=token%201",
+    );
+  });
+
+  it("bounds pagination to five pages", async () => {
+    const { fetchImpl, calls } = recorder([
+      {
+        body: {
+          voices: [{ voice_id: "v1", name: "One", category: "premade" }],
+          has_more: true,
+          next_page_token: "next",
+        },
+      },
+    ]);
+
+    await listProviderVoices(preset({ providerName: "elevenlabs" }), { fetchImpl });
+    expect(calls).toHaveLength(5);
+  });
+});
+
+describe("listProviderVoices — Google", () => {
+  it("uses x-goog-api-key and page_token, mapping id/display_name", async () => {
+    const { fetchImpl, calls } = recorder([
+      {
+        body: {
+          voices: [{ id: "Kore", display_name: "Kore", type: "PREBUILT" }],
+          next_page_token: "p2",
+        },
+      },
+      {
+        body: {
+          voices: [{ id: "Zephyr", display_name: "Zephyr", type: "PREBUILT" }],
+        },
+      },
+    ]);
+
+    const result = await listProviderVoices(preset({ providerName: "google" }), { fetchImpl });
+
+    expect(result.voices).toEqual([
+      { id: "Kore", label: "Kore" },
+      { id: "Zephyr", label: "Zephyr" },
+    ]);
+    expect(result.source).toBe("provider");
+    expect(calls[0]!.url).toBe(
+      "https://generativelanguage.googleapis.com/v1beta/voices?page_size=100",
+    );
+    expect(calls[0]!.headers["x-goog-api-key"]).toBe("super-secret-key");
+    expect(calls[1]!.url).toBe(
+      "https://generativelanguage.googleapis.com/v1beta/voices?page_size=100&page_token=p2",
+    );
+  });
+});
+
+describe("listProviderVoices — OpenAI catalogue", () => {
+  it("filters legacy tts-1 models to the voices they actually support", () => {
+    const legacy = openAiVoicesForModel("tts-1").map((voice) => voice.id);
+    const hd = openAiVoicesForModel("tts-1-hd").map((voice) => voice.id);
+    const modern = openAiVoicesForModel("gpt-4o-mini-tts").map((voice) => voice.id);
+
+    expect(legacy).toEqual(hd);
+    expect(legacy).not.toContain("verse");
+    expect(legacy).not.toContain("marin");
+    expect(modern).toContain("alloy");
+    expect(modern).toContain("verse");
+    expect(modern).toContain("marin");
+    expect(modern).toContain("cedar");
+  });
+
+  it("reports the fixed catalogue without any network call", async () => {
+    const { fetchImpl, calls } = recorder([]);
+    const result = await listProviderVoices(preset({ modelId: "tts-1" }), { fetchImpl });
+    expect(result.source).toBe("catalogue");
+    expect(result.voices.map((voice) => voice.id)).not.toContain("verse");
+    expect(result.note).toContain("no voice list");
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe("listProviderVoices — failures", () => {
+  it("returns fixed errors that never echo the key or a provider body", async () => {
+    const fetchImpl = (async () =>
+      new Response(`invalid key ${"super-secret-key"} at https://secret.host`, { status: 401 })) as typeof fetch;
+    try {
+      await listProviderVoices(preset({ providerName: "elevenlabs" }), { fetchImpl });
+      expect.unreachable("a failed list must reject");
+    } catch (error) {
+      expect(error).toBeInstanceOf(VoiceListError);
+      const message = (error as Error).message;
+      expect(message).not.toContain("super-secret-key");
+      expect(message).not.toContain("secret.host");
+    }
+  });
+});

@@ -60,6 +60,22 @@ describe("capabilitiesJsonSchema", () => {
       capabilitiesJsonSchema.parse({ llm: { modelId: "m".repeat(201) } }),
     ).toThrow();
   });
+
+  it("stores an optional, trimmed voiceId with the capability (FR-PROVIDER-004)", () => {
+    const parsed = capabilitiesJsonSchema.parse({
+      tts: { modelId: "gpt-4o-mini-tts", voiceId: "  nova  " },
+    });
+    expect(parsed.tts?.voiceId).toBe("nova");
+    // Existing rows have no voice setting and stay valid.
+    expect(capabilitiesJsonSchema.parse({ tts: { modelId: "tts-1" } }).tts?.voiceId).toBeUndefined();
+  });
+
+  it("rejects a blank or over-long voiceId", () => {
+    expect(() => capabilitiesJsonSchema.parse({ tts: { modelId: "m", voiceId: "  " } })).toThrow();
+    expect(() =>
+      capabilitiesJsonSchema.parse({ tts: { modelId: "m", voiceId: "v".repeat(201) } }),
+    ).toThrow();
+  });
 });
 
 describe("providerConfigInputSchema", () => {
@@ -173,6 +189,33 @@ describe("validateProviderRules", () => {
         capabilities: { tts: { modelId: "gpt-4o-mini-tts" } },
       }),
     ).not.toThrow();
+  });
+
+  it("accepts Google TTS only for the two approved native Gemini models", () => {
+    expect(() =>
+      validateProviderRules({
+        providerType: "preset",
+        providerName: "google",
+        capabilities: { tts: { modelId: "gemini-3.8-flash-tts", voiceId: "Kore" } },
+      }),
+    ).not.toThrow();
+    expect(() =>
+      validateProviderRules({
+        providerType: "preset",
+        providerName: "google",
+        capabilities: { tts: { modelId: "gemini-3.8-flash-lite-tts" } },
+      }),
+    ).not.toThrow();
+    try {
+      validateProviderRules({
+        providerType: "preset",
+        providerName: "google",
+        capabilities: { tts: { modelId: "gemini-tts-2.5-flash-preview" } },
+      });
+      expect.unreachable("an unsupported Google TTS model must fail closed");
+    } catch (error) {
+      expect((error as ProviderConfigError).code).toBe("capability_not_supported");
+    }
   });
 
   it("rejects a preset used for a capability it does not declare (deepseek+asr)", () => {

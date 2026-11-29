@@ -228,6 +228,28 @@ d("provider configuration service (integration)", () => {
     expect(resolved.apiKey).toBe("sk-openai-stored-key");
   });
 
+  it("stores the TTS voice with its capability and resolves it for outbound calls", async () => {
+    const userId = await createUser();
+    await createProviderConfiguration(userId, {
+      providerType: "preset",
+      providerName: "openai",
+      apiKey: "sk-openai-voice",
+      capabilities: { tts: { modelId: "gpt-4o-mini-tts", voiceId: "nova" } },
+    });
+
+    const listed = await listProviderConfigurations(userId);
+    expect(listed[0]!.capabilities.tts?.voiceId).toBe("nova");
+    const resolved = await resolveForOutboundCall(userId, "tts");
+    expect(resolved.voiceId).toBe("nova");
+
+    // Choosing "Provider default" omits voiceId, clearing the stored choice.
+    await updateProviderConfiguration(userId, "openai", {
+      capabilities: { tts: { modelId: "gpt-4o-mini-tts" } },
+    });
+    const cleared = await resolveForOutboundCall(userId, "tts");
+    expect(cleared.voiceId).toBeUndefined();
+  });
+
   it("rejects unknown presets, reserved custom names and missing credentials/URL", async () => {
     const userId = await createUser();
     await expect(

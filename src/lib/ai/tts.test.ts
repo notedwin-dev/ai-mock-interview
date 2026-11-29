@@ -33,7 +33,7 @@ const googleRoute: TtsRoute = {
   providerName: "google",
   providerType: "preset",
   baseUrl: "https://generativelanguage.googleapis.com",
-  modelId: "gemini-tts-2.5-flash-preview",
+  modelId: "gemini-3.8-flash-tts",
   apiKey: "goog-tts-secret",
 };
 
@@ -93,18 +93,67 @@ describe("synthesizeSpeech", () => {
     });
   });
 
-  it("google preset: fail closed without calling the undocumented audio/speech wire", async () => {
-    const { fetchImpl, calls } = mockFetch({ ok: true, status: 200 });
+  it("google preset: native Interactions wire with the exact model and chosen voice", async () => {
+    const audio = new Uint8Array([4, 5, 6]);
+    const payload = {
+      steps: [
+        { type: "model_output", content: [{ type: "audio", data: Buffer.from(audio).toString("base64") }] },
+      ],
+    };
+    const { fetchImpl, calls } = mockFetch({
+      ok: true,
+      status: 200,
+      bytes: new TextEncoder().encode(JSON.stringify(payload)),
+    });
 
+    const bytes = await synthesizeSpeech({ ...googleRoute, voiceId: "Zephyr" }, "Good morning", { fetchImpl });
+
+    expect(Array.from(bytes)).toEqual([4, 5, 6]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe("https://generativelanguage.googleapis.com/v1beta/interactions");
+    expect(calls[0]!.headers["x-goog-api-key"]).toBe("goog-tts-secret");
+    const body = JSON.parse(calls[0]!.body);
+    expect(body.model).toBe("gemini-3.8-flash-tts");
+    expect(body.response_format).toEqual({ type: "audio" });
+    expect(body.input[0].content[0]).toEqual({
+      type: "text",
+      text: "Good morning",
+      annotations: [{ type: "speech_metadata", style: "cheerful and friendly" }],
+    });
+    expect(body.generation_config).toEqual({ speech_config: [{ voice: "Zephyr" }] });
+  });
+
+  it("google preset: uses the default voice when none is stored", async () => {
+    const payload = {
+      steps: [{ content: [{ type: "audio", data: Buffer.from([7]).toString("base64") }] }],
+    };
+    const { fetchImpl, calls } = mockFetch({
+      ok: true,
+      status: 200,
+      bytes: new TextEncoder().encode(JSON.stringify(payload)),
+    });
+
+    await synthesizeSpeech(googleRoute, "Hi", { fetchImpl });
+
+    expect(JSON.parse(calls[0]!.body).generation_config).toEqual({ speech_config: [{ voice: "Kore" }] });
+  });
+
+  it("google preset: fails closed for an unsupported model or a response with no audio", async () => {
+    const { fetchImpl, calls } = mockFetch({ ok: true, status: 200 });
     try {
-      await synthesizeSpeech(googleRoute, "Good morning", { fetchImpl });
-      expect.unreachable("an unverified speech endpoint must be rejected");
+      await synthesizeSpeech({ ...googleRoute, modelId: "gemini-tts-2.5-flash-preview" }, "Hi", { fetchImpl });
+      expect.unreachable("an unsupported model must be rejected");
     } catch (error) {
       expect(error).toBeInstanceOf(TtsError);
       expect((error as TtsError).code).toBe("unsupported_provider");
       expect((error as Error).message).not.toContain("goog-tts-secret");
     }
     expect(calls).toHaveLength(0);
+
+    const noAudio = mockFetch({ ok: true, status: 200, bytes: new TextEncoder().encode("{}") });
+    await expect(synthesizeSpeech(googleRoute, "Hi", { fetchImpl: noAudio.fetchImpl })).rejects.toMatchObject({
+      code: "invalid_audio",
+    });
   });
 
   it("elevenlabs preset: native TTS path with xi-api-key, exact model, NO voice field", async () => {
@@ -125,6 +174,40 @@ describe("synthesizeSpeech", () => {
     // OWNER-021: Voice Library voices are unavailable on the free tier, so the
     // adapter must never send a voice id (provider default is correct).
     expect(body.voice).toBeUndefined();
+  });
+
+  it("uses the chosen premade voice in the ElevenLabs path but keeps the exact model id in the body", async () => {
+    const { fetchImpl, calls } = mockFetch({ ok: true, status: 200 });
+
+    await synthesizeSpeech({ ...elevenRoute, voiceId: "21m00Tcm4TlvDq8ikWAM" }, "Hi", { fetchImpl });
+
+    expect(calls[0]!.url).toBe(
+      "https://api.elevenlabs.io/v1/text-to-speech/21m00Tcm4TlvDq8ikWAM?output_format=mp3_44100_128",
+    );
+    expect(JSON.parse(calls[0]!.body).model_id).toBe("eleven_v3");
+    expect(JSON.parse(calls[0]!.body).voice).toBeUndefined();
+  });
+
+  it("uses the chosen voice in the Fish Audio model header without changing the validated model", async () => {
+    const { fetchImpl, calls } = mockFetch({ ok: true, status: 200 });
+
+    await synthesizeSpeech({ ...fishRoute, voiceId: "official-voice-id" }, "Hi", { fetchImpl });
+
+    expect(calls[0]!.headers["model"]).toBe("official-voice-id");
+    expect(JSON.parse(calls[0]!.body)).toEqual({ text: "Hi", format: "mp3" });
+  });
+
+  it("uses the chosen voice for OpenAI-compatible TTS and rejects a model-invalid voice", async () => {
+    const { fetchImpl, calls } = mockFetch({ ok: true, status: 200 });
+
+    await synthesizeSpeech({ ...openAiRoute, voiceId: "verse" }, "Hi", { fetchImpl });
+    expect(JSON.parse(calls[0]!.body).voice).toBe("verse");
+
+    const invalid = { ...openAiRoute, modelId: "tts-1", voiceId: "verse" };
+    expect(() => assertTtsWireSupported(invalid)).toThrowError(
+      expect.objectContaining({ code: "unsupported_provider" }),
+    );
+    expect(calls).toHaveLength(1);
   });
 
   it("a custom row pointing at api.elevenlabs.io uses the native wire by host", async () => {
@@ -216,7 +299,7 @@ describe("synthesizeSpeech", () => {
   });
 
   it("reports provider failures as typed errors without leaking the key (all wires)", async () => {
-    for (const route of [fishRoute, openAiRoute, elevenRoute]) {
+    for (const route of [fishRoute, openAiRoute, elevenRoute, googleRoute]) {
       const fetchImpl = (async () =>
         new Response(`no credit for key ${route.apiKey} at ${route.baseUrl}`, { status: 402 })) as typeof fetch;
       try {

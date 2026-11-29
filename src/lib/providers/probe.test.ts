@@ -1254,7 +1254,7 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
     expect(result.capabilities[0]).toMatchObject({ status: "validated" });
   });
 
-  it("rejects the google TTS preset because the interview runtime has no Google TTS wire", async () => {
+  it("validates the google TTS preset on the native Interactions wire with a fixed voice", async () => {
     const seen: Array<{ url: string; headers: Headers; body: string | null }> = [];
     const captureFetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
@@ -1287,8 +1287,43 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
       captureFetch,
     );
 
-    // Fail closed before any provider call: settings cannot save a TTS config
-    // the room cannot serve, and a legacy row is reported as unsupported.
+    expect(seen.map((call) => call.url)).toEqual([
+      "https://generativelanguage.googleapis.com/v1beta/models",
+      "https://generativelanguage.googleapis.com/v1beta/interactions",
+    ]);
+    const synthesis = seen[1]!;
+    expect(synthesis.headers.get("x-goog-api-key")).toBe("sk-plaintext-secret");
+    const body = JSON.parse(synthesis.body!);
+    expect(body.model).toBe("gemini-3.8-flash-tts");
+    expect(body.generation_config).toEqual({ speech_config: [{ voice: "Kore" }] });
+    expect(body.input[0].content[0].annotations).toEqual([
+      { type: "speech_metadata", style: "cheerful and friendly" },
+    ]);
+    expect(result.capabilities[0]).toMatchObject({
+      capability: "tts",
+      status: "validated",
+      selectedModelAccepted: true,
+    });
+    expect(result.credentialStatus).toBe("valid");
+  });
+
+  it("fails closed for an unsupported Google TTS model without contacting the provider", async () => {
+    const seen: string[] = [];
+    const captureFetch = (async (input: string | URL | Request) => {
+      seen.push(typeof input === "string" ? input : input.toString());
+      throw new Error("no fetch expected");
+    }) as typeof fetch;
+
+    const result = await runProbe(
+      configRow({
+        providerType: "preset",
+        providerName: "google",
+        baseUrl: null,
+        capabilitiesJson: { tts: { modelId: "gemini-tts-2.5-flash-preview" } },
+      }),
+      captureFetch,
+    );
+
     expect(seen).toEqual([]);
     expect(result.capabilities[0]).toMatchObject({
       capability: "tts",
@@ -1296,6 +1331,29 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
       errorCode: "model_unsupported",
     });
     expect(result.credentialStatus).toBe("invalid");
+  });
+
+  it("does not validate Google TTS when the audio response has no audio step", async () => {
+    const captureFetch = jsonFetch([
+      { match: /\/v1beta\/models$/, status: 200, body: { models: [{ name: "models/gemini-3.8-flash-tts" }] } },
+      { match: /\/v1beta\/interactions$/, status: 200, body: { steps: [{ content: [{ type: "text", text: "no audio" }] }] } },
+    ]);
+
+    const result = await runProbe(
+      configRow({
+        providerType: "preset",
+        providerName: "google",
+        baseUrl: null,
+        capabilitiesJson: { tts: { modelId: "gemini-3.8-flash-tts" } },
+      }),
+      captureFetch,
+    );
+
+    expect(result.capabilities[0]).toMatchObject({
+      capability: "tts",
+      status: "failed",
+      errorCode: "provider_error",
+    });
   });
 
   it("probes the anthropic preset on the native Messages wire (x-api-key + anthropic-version)", async () => {

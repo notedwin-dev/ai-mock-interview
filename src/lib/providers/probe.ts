@@ -12,7 +12,17 @@ import {
 } from "@/lib/interview/realtime-token";
 import { capabilitiesJsonSchema, ProviderConfigError, validateProviderTarget } from "./config";
 import { ProviderCryptoError, decryptApiKey } from "./encryption";
-import { getPresetAdapter, PRESET_MODEL_LIST_WIRES, type Capability } from "./registry";
+import {
+  getPresetAdapter,
+  GOOGLE_TTS_MODEL_IDS,
+  PRESET_MODEL_LIST_WIRES,
+  type Capability,
+} from "./registry";
+import {
+  GOOGLE_TTS_DEFAULT_VOICE,
+  GOOGLE_TTS_SPEECH_STYLE,
+  googleAudioBytesFrom,
+} from "@/lib/ai/tts";
 import { evaluateBaseUrl } from "./ssrf";
 import {
   decodeMsgpack,
@@ -548,6 +558,8 @@ function hostOf(url: string | null): string {
  * constant, not a user-selected voice or a model substitution.
  */
 const ELEVENLABS_PROBE_VOICE_ID = "JBFqnCBsd6RMkjVDRZzb";
+/** Fixed prebuilt Gemini voice for the probe — a catalogue constant, never user data. */
+const GOOGLE_PROBE_VOICE_ID = GOOGLE_TTS_DEFAULT_VOICE;
 const FISH_AUDIO_WS_TTS_PATH = "/v1/tts/live";
 const FISH_AUDIO_WS_ASR_PATH = "/v1/asr/realtime";
 // Google's documented Live API endpoint uses a DOT between the service and
@@ -612,10 +624,10 @@ export async function probeProviderConfiguration(
 
   for (const capability of Object.keys(capabilities) as Capability[]) {
     const settings = capabilities[capability]!;
-    // A Google preset TTS row cannot be served by the interview runtime; fail
-    // closed here too instead of validating a configuration that would error
-    // on every answer. Existing saved rows are therefore reported as failed.
-    if (capability === "tts" && row.providerType === "preset" && row.providerName === "google") {
+    // Google TTS now has a verified native wire, but only for the two approved
+    // Gemini TTS models. Fail closed BEFORE any network call for every other
+    // model so an unsupported configuration can never be marked valid.
+    if (capability === "tts" && isGoogleWire && !GOOGLE_TTS_MODEL_IDS.has(settings.modelId)) {
       results.push({
         capability,
         status: "failed",
@@ -624,7 +636,7 @@ export async function probeProviderConfiguration(
         modelsDiscovered: null,
         selectedModelAccepted: null,
         errorCode: "model_unsupported",
-        detail: "Google TTS is not supported by the interview runtime.",
+        detail: "This Google TTS model is not supported. Choose an approved Gemini TTS model.",
       });
       continue;
     }
@@ -906,20 +918,32 @@ export async function probeProviderConfiguration(
             body: JSON.stringify({ text: "ping", format: "mp3" }),
           };
         } else if (isGoogleWire) {
-          // Native Gemini TTS: the Interactions API with the audio output
-          // format (POST /v1beta/interactions, x-goog-api-key). The exact
-          // configured model id is preserved; the prebuilt voice is the
-          // probe's only styling choice (the registry's TTS models are
-          // text-in/audio-out and accept `speech_config`).
+          // Native Gemini TTS on the exact configured model. The fixed
+          // prebuilt voice and style are catalogue constants (never the
+          // candidate's saved voice), so the probe never sends interview
+          // content or user-chosen styling.
           pingUrl = `${root}${GOOGLE_INTERACTIONS_PATH}`;
           pingRequest = {
             method: "POST",
             headers: { [X_GOOG_API_KEY_HEADER]: apiKey, "content-type": "application/json" },
             body: JSON.stringify({
               model: settings.modelId,
-              input: [{ type: "user_input", content: [{ type: "text", text: "ping" }] }],
+              input: [
+                {
+                  type: "user_input",
+                  content: [
+                    {
+                      type: "text",
+                      text: "ping",
+                      annotations: [
+                        { type: "speech_metadata", style: GOOGLE_TTS_SPEECH_STYLE },
+                      ],
+                    },
+                  ],
+                },
+              ],
               response_format: { type: "audio" },
-              generation_config: { speech_config: [{ voice: "Kore" }] },
+              generation_config: { speech_config: [{ voice: GOOGLE_PROBE_VOICE_ID }] },
             }),
           };
         } else if (isElevenLabsWire) {
@@ -1162,6 +1186,19 @@ export async function probeProviderConfiguration(
       const pingResponse = await fetchImpl(pingUrl, pingRequest);
       if (!pingResponse.ok) {
         throw new ProbeHttpError(pingResponse.status, "capability", (await pingResponse.text().catch(() => undefined))?.slice(0, 500));
+      }
+      // A 2xx with no audio step proves nothing about TTS. Require real audio
+      // bytes on the native Gemini wire before reporting the model as valid.
+      if (capability === "tts" && isGoogleWire) {
+        let payload: unknown;
+        try {
+          payload = await pingResponse.json();
+        } catch {
+          throw new ProbeHttpError(502, "capability", "The provider returned no audio for the selected voice.");
+        }
+        if (!googleAudioBytesFrom(payload)) {
+          throw new ProbeHttpError(502, "capability", "The provider returned no audio for the selected voice.");
+        }
       }
 
       // For fish-shaped rows, modelsDiscovered stays null:

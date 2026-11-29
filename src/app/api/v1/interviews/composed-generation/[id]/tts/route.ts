@@ -38,6 +38,7 @@ export async function POST(
         baseUrl: resolved.baseUrl,
         modelId: resolved.modelId,
         apiKey: resolved.apiKey,
+        voiceId: resolved.voiceId,
       },
       body.text,
     );
