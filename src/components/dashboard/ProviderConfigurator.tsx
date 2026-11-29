@@ -17,6 +17,7 @@ import type { Capability, ModelSuggestion } from "@/lib/providers/registry";
 import { REALTIME_PROVIDERS, realtimeModelFor } from "@/lib/providers/realtime-models";
 import { PRESET_ADAPTERS, PRESET_MODEL_SUGGESTIONS } from "@/lib/providers/registry";
 import type { ProviderConfigSummary, RuntimeMode } from "@/lib/providers/config";
+import { scopeModelsToCapability } from "@/lib/providers/model-capability";
 import type {
   CapabilityProbeResult,
   ConfigurationProbeResult,
@@ -186,6 +187,8 @@ const IDLE_MODEL_LIST: ModelListState = { state: "idle", models: [], source: nul
 function resolveModelList(
   raw: RowModelList,
   catalogue: readonly ModelSuggestion[],
+  capability: Capability,
+  providerType: "preset" | "custom",
 ): ModelListState {
   if (raw.state === "loading") return { state: "loading", models: [], source: null };
   const result = raw.result;
@@ -193,7 +196,24 @@ function resolveModelList(
   const catalogueIds = catalogue.map((s) => s.modelId);
   if (result.ok) {
     if (result.models && result.models.length > 0) {
-      return { state: "ready", models: result.models, source: "discovery" };
+      // FR-PROVIDER-009 / ADR-029: a model-list endpoint returns every model
+      // the key can see, so scope it to this capability's curated catalogue
+      // before offering it in the picker.
+      const scoped = scopeModelsToCapability(
+        result.models,
+        catalogue,
+        capability,
+        providerType,
+      );
+      if (scoped.models.length === 0) {
+        return { state: "failed", models: [], source: null, note: scoped.note };
+      }
+      return {
+        state: "ready",
+        models: scoped.models,
+        source: scoped.source,
+        note: scoped.note,
+      };
     }
     if (catalogueIds.length > 0) {
       return {
@@ -1287,7 +1307,7 @@ function ConfigurationRowCard({
   // The editor always opens with a fresh list load ("Change" triggers
   // discovery), so an absent entry renders as loading until it lands.
   const rawList = modelsByRow[rowId] ?? { state: "loading" as const, result: null };
-  const list = resolveModelList(rawList, suggestions);
+  const list = resolveModelList(rawList, suggestions, capability, row.providerType);
   const probe = probeByRow[rowId];
   const probeForCapability = probe?.capabilities.find((r) => r.capability === capability);
   const noteById = new Map(suggestions.map((s) => [s.modelId, s.note] as const));
@@ -1668,7 +1688,12 @@ function AddProviderArea({
         ? response.data
         : { ok: false, errorCode: "provider_error", detail: response.error.message },
     };
-    const resolved = resolveModelList(raw, catalogue);
+    const resolved = resolveModelList(
+      raw,
+      catalogue,
+      capability,
+      isPreset ? "preset" : "custom",
+    );
     setList(resolved);
     return resolved;
   }
