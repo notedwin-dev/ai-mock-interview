@@ -128,7 +128,7 @@ export function ComposedVoiceGenerationRoom() {
   const playbackTokenRef = useRef(0);
   const audioUrlRef = useRef<string | null>(null);
   const audioElementRef = useRef<HTMLAudioElement | null>(null);
-  const runTurnRef = useRef<(text: string) => Promise<void>>(async () => undefined);
+  const runTurnRef = useRef<(text: string) => Promise<boolean>>(async () => false);
   // Synchronous startup gate: a second click cannot open another capture while
   // bridge readiness or microphone permission is still pending. The epoch is
   // bumped on stop/unmount to invalidate an in-flight startup.
@@ -215,17 +215,18 @@ export function ComposedVoiceGenerationRoom() {
     setFinalConfig(result.config);
   }, [stopMic]);
 
-  const runTurn = useCallback(async (text: string) => {
+  /** Resolves true only when the answer is in the conversation (or queued there). */
+  const runTurn = useCallback(async (text: string): Promise<boolean> => {
     const id = idRef.current;
-    if (!id || completedRef.current || !mountedRef.current) return;
+    if (!id || completedRef.current || !mountedRef.current) return false;
     if (busyRef.current) {
       pendingTurnsRef.current.push(text);
-      return;
+      return true; // accepted for later delivery, not a failure to retry
     }
     const next: ChatMessage[] = [...messagesRef.current, { role: "candidate", content: text }];
     if (next.length > MAX_MESSAGES) {
       setError("This planning conversation has reached its limit — start a new one to continue.");
-      return;
+      return false;
     }
     messagesRef.current = next;
     setMessages(next);
@@ -240,7 +241,7 @@ export function ComposedVoiceGenerationRoom() {
     );
     busyRef.current = false;
     setBusy(false);
-    if (!mountedRef.current) return;
+    if (!mountedRef.current) return false;
     if (!response.ok) {
       // Roll back the submit so the candidate can retry the same answer.
       messagesRef.current = messagesRef.current.slice(0, -1);
@@ -248,7 +249,7 @@ export function ComposedVoiceGenerationRoom() {
       setError(response.message);
       const queued = pendingTurnsRef.current.shift();
       if (queued) queueMicrotask(() => void runTurnRef.current(queued));
-      return;
+      return false;
     }
     // The planner just answered the REVISED conversation: any ready result
     // saved before this turn is now stale. Clear it before handling the reply
@@ -263,10 +264,11 @@ export function ComposedVoiceGenerationRoom() {
     void speak(id, result.reply);
     if (result.ready && result.config) {
       void complete(id, result);
-      return;
+      return true;
     }
     const queued = pendingTurnsRef.current.shift();
     if (queued) queueMicrotask(() => void runTurnRef.current(queued));
+    return true;
   }, [complete, speak]);
 
   // Keep the latest turn callback for async/EventSource paths without touching
@@ -582,7 +584,12 @@ export function ComposedVoiceGenerationRoom() {
     const text = typedDraft.trim();
     if (!text || busy || !generationId || finalConfig) return;
     setTypedDraft("");
-    void runTurn(text);
+    // The clear is display-only: a failed turn rolls its answer back, so keep
+    // that text unless the candidate typed something newer in the meantime.
+    void runTurn(text).then((accepted) => {
+      if (accepted || !mountedRef.current) return;
+      setTypedDraft((current) => (current === "" ? text : current));
+    });
   }
 
   function leave() {

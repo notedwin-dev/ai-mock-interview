@@ -71,6 +71,36 @@ describe("POST .../realtime/token", () => {
     );
   });
 
+  it("bakes server instructions for a custom row on Google's canonical host", async () => {
+    // The minter selects Google by canonical host, not by a free-form label.
+    // The invitation route must use that same identity or the instructions
+    // are silently dropped from the minted client secret.
+    mocks.resolveForOutboundCall.mockResolvedValueOnce({
+      providerName: "my-google-relay",
+      providerType: "custom",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+      modelId: "gemini-3.1-flash-live-preview",
+      apiKey: "secret-key",
+    });
+
+    const response = await POST(new Request("http://localhost/x", { method: "POST" }), ctx);
+    expect(response.status).toBe(200);
+    expect(JSON.stringify(await response.json())).not.toContain("secret-key");
+
+    const call = mocks.createRealtimeToken.mock.calls[0]!;
+    expect(call[0]).toMatchObject({
+      providerName: "my-google-relay",
+      modelId: "gemini-3.1-flash-live-preview",
+    });
+    const sessionArg = call[1] as
+      | { instructions: string; sessionConfig: { instructions: string } }
+      | undefined;
+    expect(sessionArg).toBeDefined();
+    expect(sessionArg!.instructions).toContain("Backend Engineer");
+    expect(sessionArg!.instructions).toContain("Design APIs");
+    expect(sessionArg!.sessionConfig.instructions).toBe(sessionArg!.instructions);
+  });
+
   it("returns only the ElevenLabs client secret and WS URL for an elevenlabs route", async () => {
     mocks.resolveForOutboundCall.mockResolvedValueOnce({
       providerName: "elevenlabs", providerType: "preset", baseUrl: "https://api.elevenlabs.io",
@@ -99,6 +129,8 @@ describe("POST .../realtime/token", () => {
         apiKey: "sk_elevenlabs_secret_key",
       }),
     );
+    // No Google-style session payload on the ElevenLabs wire.
+    expect(mocks.createRealtimeToken.mock.calls[0]).toHaveLength(1);
   });
 
   it("refuses invalid links", async () => {

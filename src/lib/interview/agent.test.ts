@@ -101,6 +101,34 @@ describe("runAgentTurn", () => {
     expect(result.config).toEqual(mapAnswersToConfig(fullAnswers));
   });
 
+  it.each([
+    { amount: "0", ready: false },
+    { amount: "51", ready: false },
+    { amount: "not-a-number", ready: false },
+    { amount: "5", ready: true },
+  ])("validates the question budget $amount before declaring ready", async ({ amount, ready }) => {
+    const generate = vi.fn(async () => ({
+      reply: "Your plan is ready.",
+      missingFields: [],
+      ...fullAnswers,
+      amount,
+    }));
+    const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "done" }] }, {
+      resolveRoute: async () => route,
+      generate: generate as never,
+    });
+
+    if (ready) {
+      expect(result.ready).toBe(true);
+      expect(result.missingFields).not.toContain("amount");
+      expect(result.config?.questionCount).toBe(5);
+    } else {
+      expect(result.ready).toBe(false);
+      expect(result.missingFields).toContain("amount");
+      expect(result.config).toBeNull();
+    }
+  });
+
   it("counts empty answers as missing even when the model reports none", async () => {
     const generate = vi.fn(async () => ({
       reply: "What technologies should the interview cover?",

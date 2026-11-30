@@ -33,6 +33,10 @@ export type AgentField = (typeof AGENT_FIELDS)[number];
 export const AGENT_CATEGORIES = ["general", "technical", "behavioral"] as const;
 export const AGENT_STRICTNESS = ["supportive", "balanced", "rigorous"] as const;
 
+/** Supported question budget, shared by the config schema and answer validation. */
+export const MIN_QUESTION_COUNT = 1;
+export const MAX_QUESTION_COUNT = 50;
+
 export const agentConfigSchema = z
   .object({
     purpose: z.string().trim().min(1).max(500),
@@ -40,7 +44,12 @@ export const agentConfigSchema = z
     jobDescription: z.string().trim().max(8000).default(""),
     experienceLevel: z.string().trim().max(120).optional(),
     techStack: z.array(z.string().trim().min(1).max(80)).max(40).optional(),
-    questionCount: z.number().int().min(1).max(50).optional(),
+    questionCount: z
+      .number()
+      .int()
+      .min(MIN_QUESTION_COUNT)
+      .max(MAX_QUESTION_COUNT)
+      .optional(),
     strictness: z.enum(AGENT_STRICTNESS),
     category: z.enum(AGENT_CATEGORIES),
   })
@@ -169,10 +178,20 @@ export async function runAgentTurn(
   // The model cannot bypass the gather phase: the config is derived from the
   // six answers only when none is outstanding, through the shared mapping.
   const answers = collectedAnswers(output);
+  // `mapAnswersToConfig` silently drops 0 / non-numeric amounts, and a value
+  // above the schema maximum fails with no field named in the result. Either
+  // case must keep the plan unready and ask for the amount again.
+  const questionCount = Number.parseInt(answers.amount, 10);
+  const amountValid =
+    Number.isInteger(questionCount) &&
+    questionCount >= MIN_QUESTION_COUNT &&
+    questionCount <= MAX_QUESTION_COUNT;
   const missingFields = [
     ...new Set<AgentField>([
       ...output.missingFields,
-      ...AGENT_FIELDS.filter((field) => answers[field].length === 0),
+      ...AGENT_FIELDS.filter(
+        (field) => answers[field].length === 0 || (field === "amount" && !amountValid),
+      ),
     ]),
   ];
   const mapped = missingFields.length === 0

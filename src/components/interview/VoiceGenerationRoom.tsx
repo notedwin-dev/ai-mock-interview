@@ -21,6 +21,13 @@ type Status = "starting" | "connecting" | "connected" | "reconnecting" | "comple
 /** Advisory warning when a dispatched planner never joins the room. */
 const NO_AGENT_WARNING = "The planner did not join in time. Leave and start a new voice session.";
 
+/**
+ * A typed answer is held in the box until the worker joins: reliable LiveKit
+ * data packets are not buffered for a participant that is not yet present.
+ */
+const TYPED_NOT_READY_NOTICE =
+  "The planner is not ready yet. Your answer stays in the box — send it again once the planner joins.";
+
 /** Browser-side bound for a typed answer; the worker re-validates every packet. */
 const TYPED_TURN_MAX_CHARS = 2000;
 
@@ -101,6 +108,11 @@ export function VoiceGenerationRoom() {
     let active = true;
     roomRef.current = null;
     startedAtRef.current = Date.now();
+    // A joined worker resolves these two notices; unrelated errors stay put.
+    const clearJoinNotices = () =>
+      setError((current) =>
+        current === NO_AGENT_WARNING || current === TYPED_NOT_READY_NOTICE ? null : current,
+      );
 
     async function start() {
       try {
@@ -137,9 +149,7 @@ export function VoiceGenerationRoom() {
           agentPresentRef.current = true;
           if (active) {
             setAgentPresent(true);
-            // A late join clears only the timed-out warning; never erase an
-            // unrelated mic-unavailable or room-failure error.
-            setError((current) => (current === NO_AGENT_WARNING ? null : current));
+            clearJoinNotices();
           }
         });
         room.on(RoomEvent.ParticipantDisconnected, () => {
@@ -350,7 +360,10 @@ export function VoiceGenerationRoom() {
         );
         if (earlyParticipant) {
           agentPresentRef.current = true;
-          if (active) setAgentPresent(true);
+          if (active) {
+            setAgentPresent(true);
+            clearJoinNotices();
+          }
         }
         // Browser mute is applied before any publication exists; the helper
         // then re-reads the intent after each async boundary, so a Mute click
@@ -502,15 +515,27 @@ export function VoiceGenerationRoom() {
    */
   function sendTyped(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const text = typedDraft.trim();
+    const submitted = typedDraft;
+    const text = submitted.trim();
+    if (!text || status === "completed" || callFinished) return;
     const room = roomRef.current;
-    if (!text || !room || status === "completed" || callFinished) return;
+    if (!room || !agentPresentRef.current) {
+      // Reliable data packets are not buffered for an absent receiver: keep
+      // the draft and say why it was not sent instead of dropping it silently.
+      setError(TYPED_NOT_READY_NOTICE);
+      return;
+    }
     void room.localParticipant
       .publishData(new TextEncoder().encode(JSON.stringify({ text })), {
         topic: TYPED_TURN_TOPIC,
         reliable: true,
       })
-      .then(() => setTypedDraft(""))
+      .then(() => {
+        // Only clear the exact text that was published: a newer edit made
+        // while publication was pending must survive, and a failure never
+        // clears the draft (the candidate can retry).
+        setTypedDraft((current) => (current === submitted ? "" : current));
+      })
       .catch(() => setError("Your answer could not be sent. Try again."));
   }
 
