@@ -143,8 +143,9 @@ async function DashboardContent() {
     sessionsFailed = true;
   }
 
-  // A candidate needs ONE runtime: a native realtime agent or the custom LLM
-  // pipeline. The scorer is independent and never gates launching (ADR-006).
+  // A candidate needs ONE runtime: a native realtime agent or the custom
+  // ASR+LLM+TTS pipeline. Custom readiness (all three validated) gates launch;
+  // the scorer is independent and never gates launching (ADR-006).
   const runtime = selectRuntime(configurations, activeMode);
 
   return (
@@ -155,6 +156,7 @@ async function DashboardContent() {
         runtimeReady={!readinessFailed && runtime.ready}
         runtimeMode={runtime.mode}
         runtimeProvider={runtime.servingProvider}
+        runtimeRequiredCapabilities={runtime.requiredCapabilities}
       />
 
       <section aria-labelledby="upcoming-sessions-heading">

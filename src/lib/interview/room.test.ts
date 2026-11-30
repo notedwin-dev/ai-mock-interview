@@ -509,6 +509,93 @@ describe("runRoomTurn", () => {
     expect(failedVoice.messages).toHaveLength(4); // turn text still persisted
   });
 
+  it("rejects a custom-mode turn with no TTS deps before persisting anything", async () => {
+    const { store, messages } = fakeStore({ ...context, runtimeMode: "custom" });
+    const generate = vi.fn(async () => ({
+      interviewerText: "Q1?", messageKind: "primary_question" as const, endCall: false,
+    }));
+
+    await expect(
+      runRoomTurn(
+        TOKEN,
+        { contentText: "hello", idempotencyKey: "turn-1" },
+        { store, resolveRoute: async () => llmRoute, generate },
+      ),
+    ).rejects.toMatchObject({
+      code: "tts_unavailable",
+      message: expect.stringContaining("Speech output is not configured"),
+    });
+    expect(messages).toHaveLength(0);
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it("rejects a custom-mode turn when TTS resolution returns null", async () => {
+    const { store, messages } = fakeStore({ ...context, runtimeMode: "custom" });
+    const generate = vi.fn(async () => ({
+      interviewerText: "Q1?", messageKind: "primary_question" as const, endCall: false,
+    }));
+
+    await expect(
+      runRoomTurn(TOKEN, { contentText: "hello", idempotencyKey: "turn-1" }, {
+        store,
+        resolveRoute: async () => llmRoute,
+        generate,
+        tts: {
+          resolveRoute: async () => null,
+          synthesize: async () => { throw new Error("must not synthesize"); },
+        },
+      }),
+    ).rejects.toMatchObject({ code: "tts_unavailable" });
+    expect(messages).toHaveLength(0);
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it("rejects a custom-mode turn on an unsupported TTS wire", async () => {
+    const { store, messages } = fakeStore({ ...context, runtimeMode: "custom" });
+    const unsupported: ProviderRoute = {
+      providerName: "no-voice", providerType: "preset", baseUrl: "https://x/v1", modelId: "m", apiKey: "k",
+    };
+    await expect(
+      runRoomTurn(TOKEN, { contentText: "hello" }, {
+        store,
+        resolveRoute: async () => llmRoute,
+        generate: async () => ({ interviewerText: "Q1?", messageKind: "primary_question" as const, endCall: false }),
+        tts: { resolveRoute: async () => unsupported, synthesize: async () => { throw new Error("must not synthesize"); } },
+      }),
+    ).rejects.toMatchObject({ code: "tts_unavailable" });
+    expect(messages).toHaveLength(0);
+  });
+
+  it("keeps the exact wire MIME type for an audio-bearing custom-mode turn", async () => {
+    const { store } = fakeStore({ ...context, runtimeMode: "custom" });
+    const ttsRoute: ProviderRoute = {
+      providerName: "fish-audio", providerType: "preset", baseUrl: "https://api.fish.audio", modelId: "s2.1-pro-free", apiKey: "k",
+    };
+    const result = await runRoomTurn(TOKEN, { contentText: "my answer" }, {
+      store,
+      resolveRoute: async () => llmRoute,
+      generate: async () => ({ interviewerText: "Tell me more.", messageKind: "follow_up_question" as const, endCall: false }),
+      tts: {
+        resolveRoute: async () => ttsRoute,
+        synthesize: async () => ({ bytes: new Uint8Array([4, 5]), mimeType: "audio/wav" as const }),
+      },
+    });
+    expect(result.audioBase64).toBe(Buffer.from([4, 5]).toString("base64"));
+    expect(result.audioMimeType).toBe("audio/wav");
+  });
+
+  it("keeps legacy text-only turns for non-custom sessions", async () => {
+    const { store, messages } = fakeStore({ ...context, runtimeMode: "preset_realtime" });
+    const result = await runRoomTurn(TOKEN, { contentText: "my answer" }, {
+      store,
+      resolveRoute: async () => llmRoute,
+      generate: async () => ({ interviewerText: "Tell me more.", messageKind: "follow_up_question" as const, endCall: false }),
+    });
+    expect(result.audioBase64).toBeNull();
+    expect(result.audioMimeType).toBeNull();
+    expect(messages).toHaveLength(2);
+  });
+
   it("stores a closing transition as an acknowledgement with no assessment unit", async () => {
     const { store, messages, units } = fakeStore();
     const result = await runRoomTurn(

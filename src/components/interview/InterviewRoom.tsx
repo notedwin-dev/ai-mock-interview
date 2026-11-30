@@ -18,6 +18,16 @@ import type { TranscriptEntry } from "@/lib/interview/room";
  * while the candidate has explicitly turned the microphone on (owner decision
  * 2026-11-25); typed answers remain available alongside it.
  */
+/**
+ * Custom-mode microphone entry requires an ASR provider (owner decision
+ * 2026-11-30). The inline typed answer stays available; the notice must ask
+ * for setup rather than offering voice as an optional extra.
+ */
+const ASR_SETUP_REQUIRED =
+  "Speech recognition is not configured for this interview. Set up speech recognition (ASR) in AI configuration before using the microphone; you can still type your answer.";
+const ASR_UNAVAILABLE =
+  "Speech recognition is not available for this interview. Configure a validated ASR provider in AI configuration; you can still type your answer.";
+
 /** Candidate-facing wording; storage-level message kinds stay out of the UI. */
 function messageKindLabel(message: TranscriptEntry): string {
   if (message.speakerType === "candidate") return "Answer";
@@ -769,6 +779,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   }
 
   async function startMic() {
+    const customMode = interview.runtimeMode === "custom";
     // One microphone request at a time: a second activation while the first is
     // pending is ignored instead of acquiring a second stream (and leaking it).
     if (acquisitionPendingRef.current || recorderRef.current?.state === "recording" || ended) return;
@@ -792,7 +803,11 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
       // failure must be shown while typed answers remain available.
       if (!configResponse.ok) {
         const configBody = (await configResponse.json().catch(() => null)) as { error?: { message?: string } } | null;
-        setVoiceNotice(configBody?.error?.message ?? "Speech-to-text is not configured. You can type your answer instead.");
+        setVoiceNotice(
+          customMode
+            ? configBody?.error?.message ?? ASR_SETUP_REQUIRED
+            : configBody?.error?.message ?? "Speech-to-text is not configured. You can type your answer instead.",
+        );
         // Reset the rendered mute state too: startMic() set the mic-on intent
         // before this failure, so the UI must not show an enabled microphone.
         setMuteIntent(true);
@@ -800,7 +815,11 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
       }
       const config = (await configResponse.json().catch(() => null)) as { mode?: string } | null;
       if (config?.mode !== "stream" && config?.mode !== "batch") {
-        setVoiceNotice("Speech-to-text is not available. You can type your answer instead.");
+        setVoiceNotice(
+          customMode
+            ? ASR_UNAVAILABLE
+            : "Speech-to-text is not available. You can type your answer instead.",
+        );
         setMuteIntent(true);
         return;
       }

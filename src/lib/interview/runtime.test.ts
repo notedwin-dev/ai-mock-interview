@@ -22,6 +22,15 @@ function row(
   };
 }
 
+/** A fully ready custom account: all three capabilities validated. */
+function readyCustomRows(): ProviderConfigSummary[] {
+  return [
+    row("speech-input", { asr: { modelId: "asr-1" } }),
+    row("openrouter", { llm: { modelId: "baidu/ernie-5.5-flash-preview:free" } }),
+    row("fish-audio", { tts: { modelId: "s2.1-pro-free" } }),
+  ];
+}
+
 describe("selectRuntime (ADR-006 mutually exclusive runtimes)", () => {
   it("chooses the realtime path when only a realtime agent is configured", () => {
     const result = selectRuntime([
@@ -44,25 +53,54 @@ describe("selectRuntime (ADR-006 mutually exclusive runtimes)", () => {
     expect(result.ready).toBe(true);
   });
 
-  it("uses the custom path only when no realtime row exists, gating on LLM", () => {
-    const result = selectRuntime([
-      row("openrouter", { llm: { modelId: "baidu/ernie-5.5-flash-preview:free" } }),
-      row("fish-audio", { tts: { modelId: "s2.1-pro-free" } }),
-    ]);
+  it("uses the custom path only when no realtime row exists and all three are valid", () => {
+    const result = selectRuntime(readyCustomRows());
     expect(result).toMatchObject({ mode: "custom", ready: true, servingProvider: "openrouter" });
+    expect(result.requiredCapabilities).toEqual([]);
   });
 
-  it("reports the missing LLM for a custom account with only TTS/scorer", () => {
+  it("reports every missing custom capability, not just the LLM", () => {
     const result = selectRuntime([
       row("fish", { tts: { modelId: "s2.1-pro-free" } }),
       row("scorer", { scorer: { modelId: "gpt" } }),
     ]);
+    expect(result).toMatchObject({ mode: "custom", ready: false });
+    expect(result.requiredCapabilities).toEqual(["asr", "llm"]);
+  });
+
+  it("is not ready when TTS is missing, even with ASR and LLM valid", () => {
+    const result = selectRuntime(readyCustomRows().filter((entry) => !entry.capabilities.tts));
+    expect(result).toMatchObject({ mode: "custom", ready: false });
+    expect(result.requiredCapabilities).toEqual(["tts"]);
+  });
+
+  it("is not ready when ASR is unvalidated", () => {
+    const result = selectRuntime(
+      readyCustomRows().map((entry) =>
+        entry.capabilities.asr
+          ? { ...entry, credentialStatus: "unvalidated" as const }
+          : entry,
+      ),
+    );
+    expect(result).toMatchObject({ mode: "custom", ready: false, servingProvider: "openrouter" });
+    expect(result.requiredCapabilities).toEqual(["asr"]);
+  });
+
+  it("is not ready when the LLM is unvalidated", () => {
+    const result = selectRuntime(
+      readyCustomRows().map((entry) =>
+        entry.capabilities.llm
+          ? { ...entry, credentialStatus: "unvalidated" as const }
+          : entry,
+      ),
+    );
     expect(result).toMatchObject({ mode: "custom", ready: false });
     expect(result.requiredCapabilities).toEqual(["llm"]);
   });
 
   it("prefers a validated provider over an older unvalidated one", () => {
     const result = selectRuntime([
+      ...readyCustomRows().filter((entry) => !entry.capabilities.llm),
       row("old-dummy", { llm: { modelId: "dummy" } }, { credentialStatus: "unvalidated" }),
       row("OpenRouter Free", { llm: { modelId: "free-model" } }, { credentialStatus: "valid" }),
     ]);
@@ -80,6 +118,7 @@ describe("selectRuntime (ADR-006 mutually exclusive runtimes)", () => {
     ];
     expect(selectRuntime(rows, "custom")).toMatchObject({
       mode: "custom",
+      ready: false, // LLM alone no longer launches custom mode
       servingProvider: "OpenRouter Free",
     });
     expect(selectRuntime(rows, "realtime")).toMatchObject({

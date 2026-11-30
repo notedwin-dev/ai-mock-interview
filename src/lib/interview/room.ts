@@ -126,7 +126,8 @@ export type RoomErrorCode =
   | "invitation_not_found"
   | "invalid_state"
   | "invalid_input"
-  | "turn_pending";
+  | "turn_pending"
+  | "tts_unavailable";
 
 export class RoomError extends Error {
   readonly code: RoomErrorCode;
@@ -150,7 +151,11 @@ export const roomLlmOutputSchema = z
   .strict();
 export type RoomLlmOutput = z.infer<typeof roomLlmOutputSchema>;
 
-/** Voice is opt-in at the route boundary: no TTS config means no audio, not a failure. */
+/**
+ * TTS resolution at the route boundary. In custom mode speech output is
+ * required: a null route or an unsupported wire fails the turn. The typed
+ * route keeps this optional only for non-custom (legacy/realtime) sessions.
+ */
 export interface RoomTtsDeps {
   resolveRoute: (userId: string) => Promise<ProviderRoute | null>;
   synthesize: (route: ProviderRoute, text: string) => Promise<SynthesizedSpeech>;
@@ -300,19 +305,38 @@ export async function runRoomTurn(
   }
 
   // Voice resolution and wire pre-flight happen BEFORE any write
-  // (fail closed, FR-PROVIDER-006): when the configured voice provider has
-  // no implemented wire, the turn is rejected with a typed error — nothing
-  // is persisted, so the candidate loses nothing. A MISSING tts
-  // configuration is not an error: the turn runs text-only (FR-INTERVIEW-003
-  // — audio is an enhancement, never a blocker). Resolved inside the claim
-  // scope so a rejection still releases the turn claim instead of making the
-  // retry wait for the lease to expire.
+  // (fail closed, FR-PROVIDER-006). In custom mode TTS is REQUIRED (owner
+  // decision 2026-11-30): a missing route or an unsupported wire rejects the
+  // turn with a typed, privacy-safe error and persists no text-only reply.
+  // Non-custom sessions keep the legacy optional-voice behaviour; their voice
+  // is the native realtime agent's, not this typed route. Resolution inside
+  // the claim scope lets a rejection release the claim immediately.
+  const voiceRequired = context.runtimeMode === "custom";
+  const TTS_REQUIRED_MESSAGE =
+    "Speech output is not configured for this interview. Set up a validated TTS provider in AI configuration before answering.";
   let ttsRoute: ProviderRoute | null = null;
 
   try {
+    if (voiceRequired && !deps.tts) {
+      throw new RoomError("tts_unavailable", TTS_REQUIRED_MESSAGE);
+    }
     if (deps.tts) {
       ttsRoute = await deps.tts.resolveRoute(context.userId);
-      if (ttsRoute) assertTtsWireSupported(ttsRoute);
+      if (!ttsRoute && voiceRequired) {
+        throw new RoomError("tts_unavailable", TTS_REQUIRED_MESSAGE);
+      }
+      if (ttsRoute) {
+        try {
+          assertTtsWireSupported(ttsRoute);
+        } catch (error) {
+          // The wire check's messages are credential-free; surface them as a
+          // typed envelope instead of a 500 (no key or URL is echoed).
+          if (error instanceof TtsError) {
+            throw new RoomError("tts_unavailable", error.message);
+          }
+          throw error;
+        }
+      }
     }
 
     // Atomic admission BEFORE the candidate row is inserted: a concurrent
@@ -493,9 +517,10 @@ async function completeTurn(
     );
   }
 
-  // Voice is an enhancement on top of the persisted transcript: a failing
-  // TTS call never blocks the conversation (FR-INTERVIEW-003). The provider
-  // wire was pre-checked above; only a transport/provider failure is caught.
+  // The wire was pre-checked above (and is mandatory in custom mode). Once a
+  // valid route exists, a transport/provider failure at synthesis time still
+  // does not block the persisted transcript; the exact wire MIME type is
+  // propagated unchanged when audio is produced.
   let audioBase64: string | null = null;
   let audioMimeType: string | null = null;
   if (deps.tts && ttsRoute) {

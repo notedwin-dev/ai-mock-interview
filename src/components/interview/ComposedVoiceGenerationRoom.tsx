@@ -39,6 +39,9 @@ type Mode = "stream" | "batch";
 // extra turn, so no larger budget is needed.
 const MAX_MESSAGES = 13;
 const OPENING = "Let's start planning my interview.";
+/** Custom mode requires ASR; the inline typed field stays available. */
+const ASR_SETUP_REQUIRED =
+  "Speech recognition is not configured for this interview. Set up speech recognition (ASR) in AI configuration before using the microphone; you can still type your answer.";
 const PRIMARY_PILL =
   "inline-flex h-11 cursor-pointer items-center gap-2 rounded-full bg-emerald-400 px-6 text-sm font-semibold text-emerald-950 outline-none transition-all hover:bg-emerald-300 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:cursor-not-allowed disabled:opacity-60";
 
@@ -313,12 +316,9 @@ export function ComposedVoiceGenerationRoom() {
           }
         } else {
           const body = (await configResponse.json().catch(() => null)) as ApiError | null;
-          // The planner can still be used through the inline typed answer even
-          // when no speech provider is configured at all.
-          setError(
-            body?.error?.message ??
-              "Voice input is unavailable. Use the typed planner instead.",
-          );
+          // Custom mode requires ASR: ask for setup instead of presenting voice
+          // as an optional extra. The inline typed answer remains available.
+          setError(body?.error?.message ?? ASR_SETUP_REQUIRED);
         }
         if (!active || openingRef.current) return;
         openingRef.current = true;
@@ -662,7 +662,7 @@ export function ComposedVoiceGenerationRoom() {
                   ? micOn
                     ? "Recording answer windows"
                     : "Turn on the microphone to answer"
-                  : "Voice input unavailable"
+                  : "Voice input needs setup in AI configuration"
             }
           />
           <div className="flex flex-wrap items-center justify-center gap-3">

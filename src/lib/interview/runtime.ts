@@ -6,10 +6,22 @@ import type { InterviewSetupInput } from "./validation";
 /**
  * Runtime selection (ADR-006): an interview uses exactly ONE runtime —
  * Option A (native realtime agent) OR Option B (composed custom pipeline).
- * A realtime row on its own is sufficient; ASR/LLM/TTS are only required for
- * the custom path, and the scorer never gates an interview (it gates reports).
+ * A realtime row on its own is sufficient; the custom path requires ASR, LLM
+ * AND TTS, each with a serving row and a VALID credential (owner decision
+ * 2026-11-30 — nothing is optional in custom mode). The scorer never gates an
+ * interview (it gates reports).
  */
 export type InterviewRuntimeMode = "realtime" | "custom" | "none";
+
+/** The three custom capabilities that must all be ready before launch. */
+export type CustomCapability = "asr" | "llm" | "tts";
+type RuntimeCapability = "realtime" | CustomCapability;
+
+export const CUSTOM_REQUIRED_CAPABILITIES: readonly CustomCapability[] = [
+  "asr",
+  "llm",
+  "tts",
+];
 
 /** Pure, server-free filter: a realtime row carries the realtime capability. */
 function rowsForRuntime(
@@ -31,13 +43,14 @@ export interface RuntimeSelection {
   mode: InterviewRuntimeMode;
   ready: boolean;
   servingProvider: string | null;
-  requiredCapabilities: string[];
+  /** Custom capabilities without a serving row or a VALID credential. */
+  requiredCapabilities: CustomCapability[];
   row: ProviderConfigSummary | null;
 }
 
 function bestServingRow(
   rows: ProviderConfigSummary[],
-  capability: "realtime" | "llm",
+  capability: RuntimeCapability,
 ): ProviderConfigSummary | null {
   return (
     rows
@@ -97,15 +110,25 @@ export function selectRuntime(
     };
   }
 
-  const llm = bestServingRow(scoped, "llm");
+  // Custom mode: every interview capability needs a serving row AND a
+  // credential that has actually passed its capability probe. A missing or
+  // merely unvalidated ASR/TTS row is as blocking as a missing LLM row.
+  const serving = CUSTOM_REQUIRED_CAPABILITIES.map((capability) => ({
+    capability,
+    row: bestServingRow(scoped, capability),
+  }));
+  const llm = serving.find((entry) => entry.capability === "llm")?.row ?? null;
   const hasCustomRows = scoped.some(
     (row) => row.capabilities.llm || row.capabilities.asr || row.capabilities.tts,
   );
+  const requiredCapabilities = serving
+    .filter((entry) => !entry.row || entry.row.credentialStatus !== "valid")
+    .map((entry) => entry.capability);
   return {
     mode: llm || hasCustomRows ? "custom" : "none",
-    ready: Boolean(llm && llm.credentialStatus !== "invalid"),
+    ready: requiredCapabilities.length === 0,
     servingProvider: llm?.providerName ?? null,
-    requiredCapabilities: llm ? [] : ["llm"],
+    requiredCapabilities,
     row: llm,
   };
 }

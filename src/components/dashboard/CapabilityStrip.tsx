@@ -2,6 +2,10 @@ import Link from "next/link";
 import Image from "next/image";
 import { AudioLines, Brain, ClipboardCheck, Mic } from "lucide-react";
 import type { ProviderConfigSummary } from "@/lib/providers/config";
+import {
+  CUSTOM_REQUIRED_CAPABILITIES,
+  type CustomCapability,
+} from "@/lib/interview/runtime";
 import illustration from "../../../public/illustration.png";
 
 /**
@@ -12,8 +16,10 @@ import illustration from "../../../public/illustration.png";
  * capabilities (FR-PROVIDER-001..003) with real credential states — never key
  * material (ADR-0005). Honesty rules encoded here:
  *
- * - Only the interviewer (LLM) gates starting a session (FR-INTERVIEW-001
- *   resolves the llm capability; ASR/TTS are not required to start).
+ * - Custom mode requires ALL THREE interview capabilities — speech
+ *   recognition (ASR), interviewer (LLM) and speech output (TTS) — to have a
+ *   serving row with a validated credential before a session can launch
+ *   (owner decision 2026-11-30). Realtime mode uses its own agent instead.
  * - Speech recognition and speech output are the voice-loop providers, not
  *   the user's microphone or speaker — the wording never suggests a device
  *   check.
@@ -59,7 +65,7 @@ const PRIMARY_PILL =
 
 function servingRow(
   configurations: ProviderConfigSummary[],
-  capability: CapabilityKey,
+  capability: CapabilityKey | "realtime",
 ): ProviderConfigSummary | null {
   return (
     configurations.find((row) => row.isEnabled && row.capabilities[capability]) ??
@@ -115,6 +121,16 @@ interface CapabilityStripProps {
   runtimeReady?: boolean;
   runtimeMode?: "realtime" | "custom" | "none";
   runtimeProvider?: string | null;
+  /** Custom capabilities still missing or unvalidated, from selectRuntime. */
+  runtimeRequiredCapabilities?: CustomCapability[];
+}
+
+/** All three custom capabilities configured AND proven by their probe. */
+function customInterviewReady(configurations: ProviderConfigSummary[]): boolean {
+  return CUSTOM_REQUIRED_CAPABILITIES.every((capability) => {
+    const row = servingRow(configurations, capability);
+    return row !== null && row.credentialStatus === "valid";
+  });
 }
 
 export function ConsoleBanner({
@@ -123,9 +139,16 @@ export function ConsoleBanner({
   runtimeReady,
   runtimeMode,
   runtimeProvider,
+  runtimeRequiredCapabilities = [],
 }: CapabilityStripProps) {
   const interviewerReady =
-    runtimeReady ?? (!readinessFailed && servingRow(configurations, "llm") !== null);
+    runtimeReady ??
+    (!readinessFailed &&
+      (runtimeMode === "realtime"
+        ? servingRow(configurations, "realtime") !== null
+        : customInterviewReady(configurations)));
+  const customBlocked = !interviewerReady && !readinessFailed && runtimeMode !== "realtime";
+  const missing = runtimeRequiredCapabilities.map((capability) => capability.toUpperCase());
 
   return (
     <section className="rounded-3xl border border-line bg-raised p-8 sm:p-10 lg:p-12">
@@ -138,8 +161,12 @@ export function ConsoleBanner({
             {readinessFailed
               ? "Capability status could not be loaded. Check back shortly."
               : interviewerReady
-                ? `Your ${runtimeMode === "realtime" ? "realtime agent" : "interviewer"} connection${runtimeProvider ? ` (${runtimeProvider})` : ""} is set up. Launch an interview and step into the room.`
-                : "Configure either a pre-configured realtime agent or a custom interviewer connection before starting a session."}
+                ? runtimeMode === "realtime"
+                  ? `Your realtime agent${runtimeProvider ? ` (${runtimeProvider})` : ""} is set up. Launch an interview and step into the room.`
+                  : `All three interview capabilities${runtimeProvider ? ` (interviewer: ${runtimeProvider})` : ""} are set up. Launch an interview and step into the room.`
+                : customBlocked
+                  ? `Configure and validate all three capabilities — speech recognition (ASR), interviewer (LLM) and speech output (TTS) — before starting a session.${missing.length ? ` Still needed: ${missing.join(", ")}.` : ""}`
+                  : "Configure a pre-configured realtime agent before starting a session."}
           </p>
           <div className="mt-8 flex flex-col items-start gap-3 sm:flex-row sm:items-center">
             {interviewerReady ? (
@@ -163,7 +190,9 @@ export function ConsoleBanner({
                     href="/dashboard/configuration"
                     className="text-sm font-medium text-emerald-400 underline decoration-emerald-400/40 underline-offset-4 outline-none transition-colors hover:text-emerald-300 focus-visible:ring-2 focus-visible:ring-emerald-400"
                   >
-                    Set up the interviewer connection
+                    {customBlocked
+                      ? "Set up all three AI capabilities"
+                      : "Set up the realtime agent"}
                   </Link>
                 ) : null}
               </>
@@ -185,12 +214,7 @@ export function CapabilityStrip({
   configurations,
   readinessFailed,
 }: CapabilityStripProps) {
-  const interviewerConfigured =
-    !readinessFailed && servingRow(configurations, "llm") !== null;
-  const voiceConfigured =
-    !readinessFailed &&
-    servingRow(configurations, "asr") !== null &&
-    servingRow(configurations, "tts") !== null;
+  const interviewReady = !readinessFailed && customInterviewReady(configurations);
   const scorerConfigured =
     !readinessFailed && servingRow(configurations, "scorer") !== null;
 
@@ -241,16 +265,11 @@ export function CapabilityStrip({
           );
         })}
       </ul>
-      {!readinessFailed && !interviewerConfigured ? (
+      {!readinessFailed && !interviewReady ? (
         <p className="mt-2 px-1.5 text-xs text-ink-muted">
-          Interviews need a configured interviewer — set one up in AI
-          configuration.
-        </p>
-      ) : null}
-      {!readinessFailed && interviewerConfigured && !voiceConfigured ? (
-        <p className="mt-2 px-1.5 text-xs text-ink-muted">
-          Spoken interviews also need speech recognition and speech output
-          configured — both live in AI configuration.
+          Custom interviews need all three capabilities — speech recognition
+          (ASR), interviewer (LLM) and speech output (TTS) — configured and
+          validated in AI configuration.
         </p>
       ) : null}
       {!readinessFailed && !scorerConfigured ? (

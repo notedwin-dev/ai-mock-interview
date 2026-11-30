@@ -21,7 +21,11 @@ export async function GET(
     try {
       resolved = await resolveForOutboundCall(interview.userId, "asr");
     } catch {
-      return jsonError(409, "voice_not_configured", "No speech-recognition provider is enabled.");
+      return jsonError(
+        409,
+        "voice_not_configured",
+        "Speech recognition is not configured for this interview. Set up speech recognition (ASR) in AI configuration before using the microphone; you can still type your answer.",
+      );
     }
     return Response.json({
       mode: isLiveTranscribeRoute(resolved) ? "stream" : "batch",

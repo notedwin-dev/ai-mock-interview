@@ -323,7 +323,7 @@ export function SetupForm({ categories, configurations }: SetupFormProps) {
                 href="/dashboard/configuration"
                 className="font-medium underline"
               >
-                Configure a provider
+                Configure AI capabilities
               </Link>
             </>
           ) : null}

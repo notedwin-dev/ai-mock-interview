@@ -44,6 +44,27 @@ async function makeUser(): Promise<string> {
   return account.userId;
 }
 
+/** Custom mode needs all three capabilities configured AND validated. */
+async function configureCustomRuntime(userId: string): Promise<void> {
+  for (const capabilities of [
+    { llm: { modelId: "test-model" } },
+    { asr: { modelId: "test-asr" } },
+    { tts: { modelId: "test-tts" } },
+  ]) {
+    await createProviderConfiguration(userId, {
+      providerType: "custom",
+      providerName: `gen-${Object.keys(capabilities)[0]}`,
+      baseUrl: "https://api.example.com/v1",
+      apiKey: "sk-test",
+      capabilities,
+    });
+  }
+  await db.userProviderConfiguration.updateMany({
+    where: { userId },
+    data: { credentialStatus: "valid" },
+  });
+}
+
 d("voice interview generation (integration)", () => {
   afterAll(async () => {
     await db.$disconnect();
@@ -51,13 +72,7 @@ d("voice interview generation (integration)", () => {
 
   it("carries a worker-only capability through to captioning and interview creation", async () => {
     const userId = await makeUser();
-    await createProviderConfiguration(userId, {
-      providerType: "custom",
-      providerName: "gen-llm",
-      baseUrl: "https://api.example.com/v1",
-      apiKey: "sk-test",
-      capabilities: { llm: { modelId: "test-model" } },
-    });
+    await configureCustomRuntime(userId);
     await setActiveRuntimeMode(userId, "custom");
     await db.interviewCategory.upsert({
       where: { categoryCode: "technical" },
@@ -140,13 +155,7 @@ d("voice interview generation (integration)", () => {
 
   it("replays a same-config confirmation when another request wins the claim", async () => {
     const userId = await makeUser();
-    await createProviderConfiguration(userId, {
-      providerType: "custom",
-      providerName: "gen-llm",
-      baseUrl: "https://api.example.com/v1",
-      apiKey: "sk-test",
-      capabilities: { llm: { modelId: "test-model" } },
-    });
+    await configureCustomRuntime(userId);
     await setActiveRuntimeMode(userId, "custom");
     await db.interviewCategory.upsert({
       where: { categoryCode: "technical" },
