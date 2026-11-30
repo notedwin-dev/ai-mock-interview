@@ -60,6 +60,9 @@ interface StreamEntry {
   audioBytes: number;
   /** Current best full text for this turn (latest interim or final segment). */
   transcript: string;
+  /** Increments once per provider final so a decisive reply can be bound to
+   * the exact utterance the client has armed, never to a later/older one. */
+  revision: number;
   decisionInFlight: boolean;
 }
 
@@ -150,7 +153,7 @@ function appendPcm(entry: StreamEntry, base64: string) {
  */
 async function handleFinal(id: string): Promise<void> {
   const entry = streams.get(id);
-  if (!entry || entry.decisionInFlight) return;
+  if (!entry) return;
   const transcript = entry.transcript.trim();
   // Take ownership of the buffer now: PCM arriving during the request belongs
   // to the NEXT turn decision, not to this one.
@@ -158,12 +161,18 @@ async function handleFinal(id: string): Promise<void> {
   entry.audioChunks = [];
   entry.audioBytes = 0;
   entry.transcript = "";
-  // The provider boundary is only a CANDIDATE end of turn. Announce it so the
-  // client starts its quiet grace immediately; that event never commits by
-  // itself. The semantic gate may follow with an immediate decisive commit or
-  // an open-turn partial. With no consent this is the whole flow.
-  entry.push(sse({ type: "final" }));
+  // The provider boundary is only a CANDIDATE end of turn. Every final gets a
+  // fresh revision and is announced BEFORE any guard, so a later final is
+  // never discarded just because an earlier decision is still in flight.
+  // That event never commits by itself; the client arms its quiet grace with
+  // this revision. The semantic gate may follow with a decisive commit for
+  // this exact revision or an open-turn partial.
+  const revision = ++entry.revision;
+  entry.push(sse({ type: "final", revision }));
   if (!entry.turnDecisionEnabled || audio.length === 0) return;
+  // Only the start of another Decisions request is guarded. A pending gate
+  // must not swallow the plain final above.
+  if (entry.decisionInFlight) return;
   entry.decisionInFlight = true;
   try {
     const decision = await decideTurnCompletion({
@@ -177,7 +186,7 @@ async function handleFinal(id: string): Promise<void> {
     // A failed/rate-limited decision keeps the plain `final` above as-is.
     if (!decision) return;
     if (decision.complete) {
-      entry.push(sse({ type: "final", decisive: true }));
+      entry.push(sse({ type: "final", decisive: true, revision }));
     } else {
       // Keep the turn open. Use any newer transcript that arrived while the
       // decision was in flight; the client re-arms its quiet timer from it.
@@ -310,6 +319,16 @@ export async function GET(
     const turnDecisionEnabled =
       Boolean(decisionsApiKey) && (await hasAudioProcessingConsent(userId));
 
+    // Recheck after the awaits. Concurrent GETs can all pass the first count
+    // before either registers its stream; nothing may await between this check
+    // and the synchronous `streams.set` in the ReadableStream `start` below.
+    const activeAfterAwait = [...streams.values()].filter(
+      (entry) => entry.generationId === id,
+    ).length;
+    if (activeAfterAwait >= MAX_STREAMS_PER_GENERATION) {
+      return jsonError(429, "stream_limit", "Too many live transcription streams are open.");
+    }
+
     const streamId = crypto.randomUUID();
     const encoder = new TextEncoder();
     let controllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
@@ -398,6 +417,7 @@ export async function GET(
           audioChunks: [],
           audioBytes: 0,
           transcript: "",
+          revision: 0,
           decisionInFlight: false,
         });
         // An already-aborted signal never fires the listener; close explicitly.

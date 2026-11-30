@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createQuietCommitter, QUIET_COMMIT_MS } from "./ComposedVoiceGenerationRoom";
+import {
+  clearPendingQuietGrace,
+  createFinalRevisionTracker,
+  createQuietCommitter,
+  nextDraftText,
+  QUIET_COMMIT_MS,
+} from "./ComposedVoiceGenerationRoom";
 
 interface Commit {
   text: string;
@@ -92,5 +98,70 @@ describe("composed stream quiet-commit grace", () => {
     expect(committer.isArmed()).toBe(false);
     await vi.advanceTimersByTimeAsync(QUIET_COMMIT_MS * 2);
     expect(commits).toEqual([]);
+  });
+
+  it("a replacement answer disarms the pending grace before submitting", async () => {
+    const { committer, commits } = setup();
+    committer.arm("Earlier spoken draft", "g1");
+    expect(committer.isArmed()).toBe(true);
+    // runTurn calls this on every accepted replacement answer, before it
+    // clears the draft refs. Timer-originated calls are already disarmed.
+    clearPendingQuietGrace(committer);
+    commits.push({ text: "Typed replacement", id: "g1" });
+    await vi.advanceTimersByTimeAsync(QUIET_COMMIT_MS * 2);
+    expect(commits).toEqual([{ text: "Typed replacement", id: "g1" }]);
+  });
+
+  it("combines a boundary continuation with the armed draft and refreshes the timer", async () => {
+    const { committer, commits } = setup();
+    committer.arm("First segment", "g1");
+    await vi.advanceTimersByTimeAsync(1000);
+    // A new transcript after the provider boundary carries only the NEW text.
+    const combined = nextDraftText("Second segment", committer.armedText());
+    expect(combined).toBe("First segment Second segment");
+    committer.refresh(combined);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(commits).toEqual([]); // grace re-armed, not left to expire
+    await vi.advanceTimersByTimeAsync(500);
+    expect(commits).toEqual([{ text: "First segment Second segment", id: "g1" }]);
+  });
+
+  it("does not duplicate cumulative text and replaces normally with no timer", () => {
+    expect(nextDraftText("First Second", "First")).toBe("First Second");
+    expect(nextDraftText("Second", null)).toBe("Second");
+    expect(nextDraftText("  Second  ", "")).toBe("Second");
+  });
+});
+
+describe("decisive final revision binding", () => {
+  it("commits a matching revision", () => {
+    const tracker = createFinalRevisionTracker();
+    tracker.observe(1);
+    expect(tracker.canCommit(1)).toBe(true);
+    tracker.markSubmitted(1);
+  });
+
+  it("ignores a decisive reply for a stale revision", () => {
+    const tracker = createFinalRevisionTracker();
+    tracker.observe(1);
+    tracker.observe(2); // a later provider final superseded it
+    expect(tracker.canCommit(1)).toBe(false);
+    expect(tracker.canCommit(2)).toBe(true);
+  });
+
+  it("ignores a duplicate decisive reply for an already-submitted revision", () => {
+    const tracker = createFinalRevisionTracker();
+    tracker.observe(1);
+    tracker.markSubmitted(1);
+    expect(tracker.canCommit(1)).toBe(false);
+  });
+
+  it("starts clean when a new server stream resets revisions", () => {
+    const tracker = createFinalRevisionTracker();
+    tracker.observe(4);
+    tracker.markSubmitted(4);
+    tracker.reset();
+    tracker.observe(4);
+    expect(tracker.canCommit(4)).toBe(true);
   });
 });

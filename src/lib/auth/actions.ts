@@ -26,7 +26,9 @@ export async function registerAction(
     password: formData.get("password"),
     displayName: formData.get("displayName"),
     role: formData.get("role"),
-    audioConsent: formData.get("audioConsent"),
+    // FormData.get returns null for an absent checkbox (recruiters have no
+    // consent field). The schema accepts undefined, not null.
+    audioConsent: formData.get("audioConsent") ?? undefined,
   });
   if (!parsed.success) {
     const consentIssue = parsed.error.issues.find(

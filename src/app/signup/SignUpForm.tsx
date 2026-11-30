@@ -1,6 +1,6 @@
 "use client";
 
-import { useActionState, useEffect, useState } from "react";
+import { useActionState, useEffect, useRef, useState } from "react";
 import { registerAction } from "@/lib/auth/actions";
 import {
   AUDIO_PROCESSING_NOTICE,
@@ -19,15 +19,59 @@ export function SignUpForm() {
   );
   const [role, setRole] = useState("candidate");
   const [noticeOpen, setNoticeOpen] = useState(false);
+  const noticeTriggerRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const wasNoticeOpenRef = useRef(false);
 
-  // Escape closes the notice; focusing stays with the dialog while it is open.
+  // Move focus into the dialog on open and return it to the trigger on close
+  // (Escape, overlay click or the Close button all use setNoticeOpen(false)).
+  useEffect(() => {
+    if (noticeOpen) {
+      wasNoticeOpenRef.current = true;
+      closeButtonRef.current?.focus();
+    } else if (wasNoticeOpenRef.current) {
+      wasNoticeOpenRef.current = false;
+      noticeTriggerRef.current?.focus();
+    }
+  }, [noticeOpen]);
+
+  // Escape dismisses; Tab and Shift+Tab stay inside the modal while it is open.
   useEffect(() => {
     if (!noticeOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setNoticeOpen(false);
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setNoticeOpen(false);
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const dialog = dialogRef.current;
+      if (!dialog) return;
+      const focusable = Array.from(
+        dialog.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      );
+      if (focusable.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusable[0]!;
+      const last = focusable[focusable.length - 1]!;
+      if (!dialog.contains(document.activeElement)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      } else if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
   }, [noticeOpen]);
 
   return (
@@ -108,6 +152,7 @@ export function SignUpForm() {
                 I have read and acknowledge the{" "}
                 <button
                   type="button"
+                  ref={noticeTriggerRef}
                   onClick={() => setNoticeOpen(true)}
                   className="text-emerald-300 underline decoration-emerald-300 underline-offset-4"
                 >
@@ -141,6 +186,7 @@ export function SignUpForm() {
           }}
         >
           <div
+            ref={dialogRef}
             role="dialog"
             aria-modal="true"
             aria-labelledby="audio-notice-title"
@@ -159,6 +205,7 @@ export function SignUpForm() {
             </div>
             <button
               type="button"
+              ref={closeButtonRef}
               onClick={() => setNoticeOpen(false)}
               className="mt-6 h-10 rounded-full border border-line px-5 text-sm text-ink outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
             >

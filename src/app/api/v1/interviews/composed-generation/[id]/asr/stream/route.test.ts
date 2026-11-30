@@ -139,6 +139,7 @@ async function readEvent(reader: ReadableStreamDefaultReader<Uint8Array>, decode
     type: string;
     text?: string;
     decisive?: boolean;
+    revision?: number;
   };
 }
 
@@ -207,7 +208,7 @@ describe("composed ASR live-stream route", () => {
     mocks.opened.at(-1)!.callbacks.onTranscript?.("Hello ");
     expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: "Hello " });
     mocks.opened.at(-1)!.callbacks.onFinal?.();
-    expect(await readEvent(reader, decoder)).toEqual({ type: "final" });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
   });
 
   it("rejects a relay from a different generation", async () => {
@@ -325,6 +326,39 @@ describe("composed ASR live-stream route", () => {
     expect(session.events).toEqual([`audio:${A}`, `audio:${B}`]);
   });
 
+  it("caps concurrent stream opens at two per generation after the consent await", async () => {
+    mocks.assertComposedOwner.mockImplementation(async (_userId: string, id: string) => ({
+      id,
+      userId: USER,
+    }));
+    consent(true);
+    const url = "http://localhost/api/v1/interviews/composed-generation/concurrent/asr/stream";
+    const concurrentCtx = { params: Promise.resolve({ id: "concurrent" }) } as never;
+
+    // Hold every consent lookup so all three GETs pass the FIRST capacity count
+    // before any of them has registered a stream. The recheck after the await
+    // must still reject the third opener.
+    let releaseLookups!: () => void;
+    const held = new Promise<void>((resolve) => {
+      releaseLookups = resolve;
+    });
+    mocks.findUnique.mockImplementation(
+      () => held.then(() => ({ audioProcessingConsentAt: new Date() })) as never,
+    );
+
+    const opens = [
+      GET(new Request(url), concurrentCtx),
+      GET(new Request(url), concurrentCtx),
+      GET(new Request(url), concurrentCtx),
+    ];
+    await flush();
+    await flush();
+    releaseLookups();
+    const responses = await Promise.all(opens);
+    expect(responses.map((response) => response.status)).toEqual([200, 200, 429]);
+    expect(mocks.opened).toHaveLength(2);
+  });
+
   describe("semantic turn-completion gate", () => {
     const startGate = () => startBridge(STREAM_URL_GATE, ctxGate);
     const postGate = (streamId: string, audio: string) =>
@@ -371,8 +405,8 @@ describe("composed ASR live-stream route", () => {
       });
       // The provider boundary arms the client's grace; only the second event
       // is decisive and commits immediately.
-      expect(await readEvent(reader, decoder)).toEqual({ type: "final" });
-      expect(await readEvent(reader, decoder)).toEqual({ type: "final", decisive: true });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", decisive: true, revision: 1 });
     });
 
     it("keeps the turn open with a partial when the decision says incomplete", async () => {
@@ -391,7 +425,7 @@ describe("composed ASR live-stream route", () => {
       // Provider interim -> plain final (arms grace) -> gate's open-turn
       // partial (re-arms grace with the accumulated text). No decisive event.
       expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: "Still thinking" });
-      expect(await readEvent(reader, decoder)).toEqual({ type: "final" });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
       expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: "Still thinking" });
     });
 
@@ -403,7 +437,7 @@ describe("composed ASR live-stream route", () => {
       mocks.opened.at(-1)!.callbacks.onFinal?.();
       await flush();
 
-      expect(await readEvent(reader, decoder)).toEqual({ type: "final" });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
     });
 
     it("never calls the gate when the candidate has not consented", async () => {
@@ -413,7 +447,7 @@ describe("composed ASR live-stream route", () => {
       await flush();
 
       expect(mocks.decideTurnCompletion).not.toHaveBeenCalled();
-      expect(await readEvent(reader, decoder)).toEqual({ type: "final" });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
     });
 
     it("falls back when the consent lookup itself fails", async () => {
@@ -424,7 +458,7 @@ describe("composed ASR live-stream route", () => {
       await flush();
 
       expect(mocks.decideTurnCompletion).not.toHaveBeenCalled();
-      expect(await readEvent(reader, decoder)).toEqual({ type: "final" });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
     });
 
     it("bounds the rolling PCM buffer to the last eight seconds", async () => {
@@ -448,8 +482,8 @@ describe("composed ASR live-stream route", () => {
       expect(audio.length).toBe(8 * 30_000); // the oldest window was dropped
       expect(audio.includes(1)).toBe(false);
       expect(audio.includes(9)).toBe(true);
-      expect(await readEvent(reader, decoder)).toEqual({ type: "final" });
-      expect(await readEvent(reader, decoder)).toEqual({ type: "final", decisive: true });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", decisive: true, revision: 1 });
     });
 
     it("disables the gate when no admin-configured Decisions key exists", async () => {
@@ -462,7 +496,7 @@ describe("composed ASR live-stream route", () => {
 
       // No candidate key substitution: we simply keep the timed-grace fallback.
       expect(mocks.decideTurnCompletion).not.toHaveBeenCalled();
-      expect(await readEvent(reader, decoder)).toEqual({ type: "final" });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
     });
 
     it("clears the buffer after a decision so a second final cannot re-submit", async () => {
@@ -476,13 +510,57 @@ describe("composed ASR live-stream route", () => {
       await postGate(streamId, A);
       mocks.opened.at(-1)!.callbacks.onFinal?.();
       await flush();
-      expect(await readEvent(reader, decoder)).toEqual({ type: "final" });
-      expect(await readEvent(reader, decoder)).toEqual({ type: "final", decisive: true });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", decisive: true, revision: 1 });
 
       mocks.opened.at(-1)!.callbacks.onFinal?.();
       await flush();
       expect(mocks.decideTurnCompletion).toHaveBeenCalledTimes(1);
-      expect(await readEvent(reader, decoder)).toEqual({ type: "final" });
+      // A second provider final is still announced, with the next revision.
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 2 });
+    });
+
+    it("emits a later final while an earlier decision is still in flight", async () => {
+      consent(true);
+      interface Decision {
+        complete: boolean;
+        scores: { is_turn_complete: number; is_thinking_pause: number; is_filler_only: number };
+        decidedAt: number;
+      }
+      let resolveDecision!: (value: Decision) => void;
+      mocks.decideTurnCompletion.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveDecision = resolve;
+          }),
+      );
+      const { streamId, reader, decoder } = await startGate();
+      await postGate(streamId, A);
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(mocks.decideTurnCompletion).toHaveBeenCalledTimes(1);
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
+
+      // The gate has not answered yet. A second provider boundary must still
+      // emit its plain final instead of being dropped by the in-flight guard.
+      await postGate(streamId, B);
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 2 });
+      expect(mocks.decideTurnCompletion).toHaveBeenCalledTimes(1);
+
+      // The stale decision stays bound to revision 1, never the newer answer.
+      resolveDecision({
+        complete: true,
+        scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
+        decidedAt: 1,
+      });
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "final",
+        decisive: true,
+        revision: 1,
+      });
     });
   });
 });

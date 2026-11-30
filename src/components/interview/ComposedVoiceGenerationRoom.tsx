@@ -124,6 +124,63 @@ export interface QuietCommitter {
   armedText(): string;
 }
 
+/**
+ * Binds a decisive Decisions reply to the provider final it evaluated. The
+ * server increments `revision` once per final and echoes it on both the plain
+ * and decisive events. A decisive reply for an older utterance or one already
+ * submitted must never commit again.
+ */
+export interface FinalRevisionTracker {
+  /** A non-decisive final marks the utterance whose grace is now armed. */
+  observe(revision: number): void;
+  /** A decisive reply may commit only for the current, unsubmitted revision. */
+  canCommit(revision: number): boolean;
+  markSubmitted(revision: number): void;
+  /** A new server stream restarts revisions at zero. */
+  reset(): void;
+}
+
+export function createFinalRevisionTracker(): FinalRevisionTracker {
+  let current = -1;
+  let submitted: number | null = null;
+  return {
+    observe(revision) {
+      current = revision;
+    },
+    canCommit(revision) {
+      return revision === current && submitted !== revision;
+    },
+    markSubmitted(revision) {
+      submitted = revision;
+    },
+    reset() {
+      current = -1;
+      submitted = null;
+    },
+  };
+}
+
+/**
+ * After a non-decisive provider boundary the quiet timer holds the earlier
+ * segment. Google's next interim/final may contain ONLY the new segment, so
+ * append it instead of replacing the armed draft. A cumulative transcript that
+ * already starts with the armed text is used as-is. With no timer armed this
+ * is the normal same-turn cumulative replacement.
+ */
+export function nextDraftText(incoming: string, armedText: string | null): string {
+  const next = incoming.trim();
+  if (armedText === null) return next;
+  const armed = armedText.trim();
+  if (!armed || !next) return next || armed;
+  if (next === armed || next.startsWith(`${armed} `)) return next;
+  return `${armed} ${next}`;
+}
+
+/** Any replacement answer (typed/queued/another path) disarms a pending grace. */
+export function clearPendingQuietGrace(committer: QuietCommitter | null): void {
+  committer?.cancel();
+}
+
 export function createQuietCommitter(
   onCommit: (text: string, id: string) => void,
   options: {
@@ -226,6 +283,7 @@ export function ComposedVoiceGenerationRoom() {
   const audioElementRef = useRef<HTMLAudioElement | null>(null);
   const runTurnRef = useRef<(text: string) => Promise<boolean>>(async () => false);
   const quietRef = useRef<QuietCommitter | null>(null);
+  const finalRevisionRef = useRef<FinalRevisionTracker | null>(null);
   useEffect(() => {
     const committer = createQuietCommitter((text, id) => {
       if (id !== idRef.current || completedRef.current || !mountedRef.current) return;
@@ -234,9 +292,11 @@ export function ComposedVoiceGenerationRoom() {
       void runTurnRef.current(text);
     });
     quietRef.current = committer;
+    finalRevisionRef.current = createFinalRevisionTracker();
     return () => {
       committer.cancel();
       quietRef.current = null;
+      finalRevisionRef.current = null;
     };
   }, []);
   // Synchronous startup gate: a second click cannot open another capture while
@@ -251,6 +311,7 @@ export function ComposedVoiceGenerationRoom() {
     micStartupEpochRef.current += 1;
     micStartingRef.current = false;
     quietRef.current?.cancel();
+    finalRevisionRef.current?.reset();
     teardownRef.current?.();
     teardownRef.current = null;
     setMicOn(false);
@@ -330,6 +391,10 @@ export function ComposedVoiceGenerationRoom() {
   const runTurn = useCallback(async (text: string): Promise<boolean> => {
     const id = idRef.current;
     if (!id || completedRef.current || !mountedRef.current) return false;
+    // A replacement answer supersedes any pending quiet grace. Calls that came
+    // FROM the timer already disarmed it in the committer before invoking us,
+    // so this is a no-op there and cannot cause a double submission.
+    clearPendingQuietGrace(quietRef.current);
     if (busyRef.current) {
       pendingTurnsRef.current.push(text);
       return true; // accepted for later delivery, not a failure to retry
@@ -490,6 +555,7 @@ export function ComposedVoiceGenerationRoom() {
             settled = true;
             clearTimeout(timer);
             quietRef.current?.cancel();
+            finalRevisionRef.current?.reset();
             es.close();
             if (teardownRef.current) {
               teardownRef.current = null;
@@ -498,6 +564,18 @@ export function ComposedVoiceGenerationRoom() {
             resolve(false);
           };
           const timer = setTimeout(() => fail("Live transcription did not start. Try again."), 12000);
+          // A draft after a non-decisive boundary may carry only the newest
+          // segment, so append it to the armed text instead of losing it.
+          const applyDraft = (text: string) => {
+            const armed = quietRef.current?.isArmed() ?? false;
+            const nextText = nextDraftText(
+              text,
+              armed ? (quietRef.current?.armedText() ?? "") : null,
+            );
+            partialRef.current = nextText;
+            setCandidateCaption(nextText);
+            if (armed) quietRef.current?.refresh(nextText);
+          };
           es.onmessage = (event) => {
             const data = JSON.parse(event.data) as {
               type: string;
@@ -505,40 +583,43 @@ export function ComposedVoiceGenerationRoom() {
               text?: string;
               message?: string;
               decisive?: boolean;
+              revision?: number;
             };
             if (data.type === "ready" && data.streamId) {
               streamId = data.streamId;
+              // A fresh server stream starts its revisions at zero again.
+              finalRevisionRef.current?.reset();
               if (!settled) {
                 settled = true;
                 clearTimeout(timer);
                 resolve(true);
               }
             } else if (data.type === "partial" && data.text) {
-              // Google's interim transcript is cumulative for this turn:
-              // replace the draft so it updates live as the candidate speaks.
-              partialRef.current = data.text;
-              setCandidateCaption(data.text);
-              quietRef.current?.refresh(data.text);
+              applyDraft(data.text);
             } else if (data.type === "transcript" && data.text) {
-              // The final segment is authoritative; it supersedes any interim
-              // hypothesis instead of appending to it.
-              partialRef.current = data.text;
-              setCandidateCaption(data.text);
-              quietRef.current?.refresh(data.text);
+              applyDraft(data.text);
             } else if (data.type === "final") {
-              const spoken = partialRef.current.trim();
+              const revision = data.revision ?? -1;
               if (data.decisive === true) {
-                // Semantic gate agreed the answer is finished: commit now.
+                // Commit only for the utterance this decision evaluated, and
+                // never twice for the same revision (stale/duplicate replies).
+                const tracker = finalRevisionRef.current;
+                if (!tracker || !tracker.canCommit(revision)) return;
+                tracker.markSubmitted(revision);
+                const spoken = partialRef.current.trim();
                 partialRef.current = "";
                 setCandidateCaption("");
                 quietRef.current?.commitNow(spoken, idRef.current ?? "");
               } else {
-                // Provider boundary only. Keep the draft visible and start (or
-                // re-arm) the quiet grace; only expiry or "Done speaking" sends.
+                // Provider boundary only. Record the revision whose grace is
+                // now armed; a later decisive reply must match it to commit.
+                finalRevisionRef.current?.observe(revision);
+                const spoken = partialRef.current.trim();
                 if (spoken) quietRef.current?.arm(spoken, idRef.current ?? "");
               }
             } else if (data.type === "error") {
               quietRef.current?.cancel();
+              finalRevisionRef.current?.reset();
               if (!settled) fail(data.message ?? "Live transcription failed.");
               else setError(data.message ?? "Live transcription failed.");
             }
