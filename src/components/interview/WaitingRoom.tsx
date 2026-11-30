@@ -60,6 +60,8 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
   const [speakerId, setSpeakerId] = useState("");
   const [cameraId, setCameraId] = useState("");
   const [busy, setBusy] = useState(false);
+  const [micPermissionPending, setMicPermissionPending] = useState(false);
+  const micRequestRef = useRef(0);
   const [notice, setNotice] = useState<string | null>(null);
   const hydrated = useHydrated();
 
@@ -132,10 +134,35 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
     else void startCamera();
   }
 
+  async function requestMicPermission() {
+    if (!navigator.mediaDevices?.getUserMedia || micRequestRef.current > 0) return;
+    const request = ++micRequestRef.current;
+    setMicPermissionPending(true);
+    setNotice(null);
+    try {
+      // Tap-time request so the browser actually prompts. The stream is
+      // released immediately: the waiting room only needs permission and
+      // device labels, never audio capture or delivery.
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: micId ? { deviceId: { ideal: micId } } : true,
+      });
+      stream.getTracks().forEach((track) => track.stop());
+      if (request === micRequestRef.current && mountedRef.current) loadDevices();
+    } catch {
+      if (request === micRequestRef.current && mountedRef.current) {
+        setNotice("Microphone access was not granted. You can still join and answer by typing.");
+      }
+    } finally {
+      if (request === micRequestRef.current && mountedRef.current) setMicPermissionPending(false);
+    }
+  }
+
   function toggleMute() {
-    // Mic state is a preference for the live room ΓÇö the waiting room never
-    // captures audio. It is independent of the camera preview.
+    // Mic state is a preference for the live room — the waiting room never
+    // keeps captured audio. The tap also requests permission so the browser
+    // can show its prompt and the device picker gets real labels.
     setMuted((current) => !current);
+    void requestMicPermission();
   }
 
   function changeCamera(deviceId: string) {
@@ -197,13 +224,20 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
               <button
                 type="button"
                 onClick={toggleMute}
+                disabled={micPermissionPending}
                 title={muted ? "Unmute" : "Mute"}
                 aria-label="Microphone"
                 aria-pressed={muted}
-                className={`flex h-11 w-11 items-center justify-center rounded-full transition-colors ${
+                className={`flex h-11 w-11 items-center justify-center rounded-full transition-colors disabled:opacity-60 ${
                   muted ? "bg-rose-200 text-rose-900" : "bg-white/90 text-neutral-900 hover:bg-white"
                 }`}>
-                {muted ? <MicOff className="h-5 w-5" aria-hidden /> : <Mic className="h-5 w-5" aria-hidden />}
+                {micPermissionPending ? (
+                  <Loader2 className="h-5 w-5 animate-spin" aria-hidden />
+                ) : muted ? (
+                  <MicOff className="h-5 w-5" aria-hidden />
+                ) : (
+                  <Mic className="h-5 w-5" aria-hidden />
+                )}
               </button>
               <button
                 type="button"
