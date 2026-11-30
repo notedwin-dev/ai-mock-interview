@@ -114,6 +114,26 @@ export function createTurnOrderQueue<T>(apply: (value: T | null) => void) {
   };
 }
 
+/** Handshake outcome. A deliberate mic-off cancellation is NOT a failure. */
+export type BridgeOpenResult = "opened" | "cancelled" | "failed";
+
+/**
+ * Post-await guard for a just-acquired microphone stream. A Mute click while
+ * permission was pending, or a bridge handshake cancelled by mic-off, both
+ * mean the acquired stream must be released and startup abandoned — before a
+ * PCM relay (which no later teardown could stop) or a batch recorder starts.
+ * A failed bridge is handled separately so its failure notice is preserved;
+ * a Mute click on an already-open bridge is still finalized after draining.
+ */
+export function abandonAcquiredStream(input: {
+  /** Live mute intent; omit when only the bridge outcome is being checked. */
+  muted?: boolean;
+  /** Null before the handshake; the bridge result once it settles. */
+  bridge: BridgeOpenResult | null;
+}): boolean {
+  return input.muted === true || input.bridge === "cancelled";
+}
+
 export function InterviewRoom({ token, interview }: { token: string; interview: InvitationView }) {
   const [messages, setMessages] = useState<TranscriptEntry[]>([]);
   // Authoritative transcript for async retry bookkeeping; the render closure
@@ -634,14 +654,14 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   }
 
   /** Open the server-side Gemini Live transcription bridge for this mic session. */
-  async function openLiveBridge(): Promise<boolean> {
+  async function openLiveBridge(): Promise<BridgeOpenResult> {
     const generation = recordingGenerationRef.current;
     const es = new EventSource(
       `/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/stream`,
     );
     eventSourceRef.current = es;
     bridgeErrorRef.current = null;
-    return await new Promise<boolean>((resolve) => {
+    return await new Promise<BridgeOpenResult>((resolve) => {
       let ready = false;
       let settled = false;
       // Before `ready` a failure closes the bridge so the caller can retry the
@@ -660,11 +680,11 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
         clearTimeout(timer);
         detach();
         bridgeErrorRef.current = message;
-        resolve(false);
+        resolve("failed");
       };
-      // Cancel an opening handshake on mic-off. Resolving `true` (not `false`)
-      // keeps this deliberate mute from surfacing a bridge-failure notice;
-      // startMic's post-await stream-id guard releases the acquired tracks.
+      // Cancel an opening handshake on mic-off. This is a distinct outcome:
+      // callers abandon the acquired tracks without surfacing a bridge-failure
+      // notice and, critically, without starting a PCM relay.
       pendingBridgeRef.current = {
         es,
         cancel: () => {
@@ -672,7 +692,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
           settled = true;
           clearTimeout(timer);
           detach();
-          resolve(true);
+          resolve("cancelled");
         },
       };
       const timer = setTimeout(
@@ -704,7 +724,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
           streamModeRef.current = true;
           clearTimeout(timer);
           // Keep the bridge open: it must keep delivering transcripts.
-          resolve(true);
+          resolve("opened");
         } else if (data.type === "transcript" && data.text) {
           void submitLiveTranscript(data.text, generation);
         } else if (data.type === "error") {
@@ -802,14 +822,31 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
         stream.getTracks().forEach((track) => stopCaptureTrack(track));
         return;
       }
-      // A Mute click while the permission prompt was pending is newer than
-      // this render's `muted`: read the ref so that intent is not lost.
+      // A Mute click while the permission prompt was pending wins over this
+      // activation: release every returned track BEFORE the mode branch, so
+      // neither a live bridge nor a batch recorder can start for a muted room.
+      if (abandonAcquiredStream({ muted: mutedRef.current, bridge: null })) {
+        stream.getTracks().forEach((track) => stopCaptureTrack(track));
+        return;
+      }
+      // Keep the track-enabled intent for the unmuted case: the ref is read
+      // after the last await, so a newer mute click is still honoured.
       const trackEnabled = acquisitionTrackEnabled(() => mutedRef.current);
       stream.getAudioTracks().forEach((track) => { track.enabled = trackEnabled; });
       streamRef.current = stream;
 
       if (config.mode === "stream") {
-        if (!(await openLiveBridge())) {
+        const bridge = await openLiveBridge();
+        if (abandonAcquiredStream({ bridge })) {
+          // Mic-off cancelled the handshake: stop the acquired tracks and clear
+          // this stream, then return BEFORE starting any relay. A relay started
+          // with a stale stream id can never be stopped by a later teardown.
+          // Cancellation is not a bridge failure, so no notice is surfaced.
+          stream.getTracks().forEach((track) => stopCaptureTrack(track));
+          if (streamRef.current === stream) streamRef.current = null;
+          return;
+        }
+        if (bridge === "failed") {
           // A bridge failure must stay on the configured streaming provider:
           // never silently switch to batch transcription. The mic is released
           // and the failure is surfaced for an explicit retry.

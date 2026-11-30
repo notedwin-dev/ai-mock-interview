@@ -18,7 +18,8 @@ import {
   type ProbeSocket,
   type ProbeSocketFactory,
 } from "./stream-probe";
-import { RealtimeTokenError } from "@/lib/interview/realtime-token";
+import { createRealtimeToken, RealtimeTokenError } from "@/lib/interview/realtime-token";
+import type { ProviderType } from "./config";
 
 /**
  * Unit tests for the capability probe service (FR-PROVIDER-006). Network
@@ -291,6 +292,47 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
       }),
     );
     expect(result.credentialStatus).toBe("valid");
+  });
+
+  it("admits a custom Google-host realtime row with a non-preset label and mints on that wire", async () => {
+    let seenModel: string | null = null;
+    const getToken = vi.fn(async (options: { model: string }) => {
+      seenModel = options.model;
+      return {
+        token: "relay-secret",
+        url: "wss://generativelanguage.googleapis.com/ws/BidiGenerateContent",
+        expiresAt: 1,
+      };
+    });
+    const { factory, sockets } = makeSocketFactory();
+    const row = configRow({
+      providerType: "custom",
+      providerName: "my-google-relay",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+      capabilitiesJson: { realtime: { modelId: "gemini-3.1-flash-live-preview" } },
+    });
+
+    const result = await runProbe(row, jsonFetch([]), {
+      // The injected minter runs the REAL minting decision hermetically: if
+      // admission and minting disagreed, this throws unsupported_provider.
+      realtimeToken: (route, liveSession) =>
+        createRealtimeToken(
+          { ...route, providerType: route.providerType as ProviderType },
+          liveSession ?? { instructions: "probe", sessionConfig: {} },
+          { createProvider: () => ({ experimental_realtime: { getToken } }) },
+        ),
+      socketFactory: factory,
+    });
+
+    expect(result.capabilities[0]).toMatchObject({
+      capability: "realtime",
+      status: "validated",
+      credentialValid: true,
+    });
+    expect(getToken).toHaveBeenCalledTimes(1);
+    expect(seenModel).toBe("gemini-3.1-flash-live-preview");
+    // Google's native auth is a query token: the socket shares the mint wire.
+    expect(sockets[0]?.url).toContain("access_token=relay-secret");
   });
 
   it("opens the minted realtime WebSocket and closes it after the probe", async () => {

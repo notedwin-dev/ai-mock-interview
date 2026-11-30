@@ -7,6 +7,7 @@ import { db } from "@/lib/db";
 import {
   createRealtimeToken,
   ELEVENLABS_REALTIME_WS_URL,
+  realtimeWireFor,
   RealtimeTokenError,
   type LiveSessionConfig,
 } from "@/lib/interview/realtime-token";
@@ -698,17 +699,16 @@ export async function probeProviderConfiguration(
       const realtimeBase = presetBase ?? row.baseUrl ?? "";
       // Gemini Live and ElevenLabs Realtime both mint server-side short-lived
       // session secrets over their own native wire; both can be validated here.
-      // The canonical host — not the row name — selects the wire, so a custom
-      // row pointing at Google/ElevenLabs is verifiable too; injected tokens
-      // keep tests hermetic. Other targets stay status-neutral (skipped).
-      const isElevenLabsRealtime =
-        row.providerName === "elevenlabs" &&
-        (row.providerType === "preset" || realtimeBase.includes("api.elevenlabs.io"));
-      const isNativeRealtime =
-        Boolean(deps.realtimeToken) ||
-        row.providerName === "google" ||
-        isElevenLabsRealtime ||
-        realtimeBase.includes("generativelanguage.googleapis.com");
+      // Admission, minting and socket classification share ONE identity: preset
+      // labels keep their wires, custom rows use their canonical host whatever
+      // the label says. An injected minter stays admissible for hermetic tests.
+      // Other targets stay status-neutral (skipped).
+      const realtimeWire = realtimeWireFor({
+        providerType: row.providerType as "custom" | "preset",
+        providerName: row.providerName,
+        baseUrl: realtimeBase,
+      });
+      const isNativeRealtime = Boolean(deps.realtimeToken) || realtimeWire !== null;
       if (!isNativeRealtime) {
         results.push({
           capability,
@@ -754,11 +754,13 @@ export async function probeProviderConfiguration(
         // A minted token alone proves only the HTTP setup call. Probe the
         // actual streaming wire with the short-lived secret, then CLOSE the
         // socket (owner directive 2026-11-26). No interview audio is sent.
+        // Same identity as admission/minting, with the minted URL as a fallback
+        // for injected test sessions that do not carry a canonical host.
         const isGoogleSession =
-          row.providerName === "google" ||
+          realtimeWire === "google" ||
           session.url.includes("generativelanguage.googleapis.com");
         const isElevenLabsSession =
-          row.providerName === "elevenlabs" ||
+          realtimeWire === "elevenlabs" ||
           session.url.startsWith(ELEVENLABS_REALTIME_WS_URL);
         // Google's minter returns the bare WSS URL plus a short-lived token;
         // the SDK itself authenticates by appending `access_token` to that URL.

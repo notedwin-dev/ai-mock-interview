@@ -4,6 +4,7 @@ import {
   XI_API_KEY_HEADER,
 } from "@/lib/utils/constants";
 import type { ProviderRoute } from "@/lib/providers/provider-route";
+import { GOOGLE_API_HOST } from "@/lib/providers/google-tts";
 import type { Experimental_RealtimeSessionConfig } from "ai";
 
 /**
@@ -121,6 +122,39 @@ export const ELEVENLABS_REALTIME_API_BASE = "https://api.elevenlabs.io";
 const ELEVENLABS_CLIENT_SECRET_PATH = "/v1/convai/realtime/client_secrets";
 /** Assumed client-secret TTL; the value is documented, not silently substituted. */
 const CLIENT_SECRET_TTL_SECONDS = 600;
+
+/** Host portion of a custom row's Base URL; empty when absent or malformed. */
+function hostOf(baseUrl: string): string {
+  try {
+    return new URL(baseUrl).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+export type RealtimeWire = "google" | "elevenlabs" | null;
+
+/**
+ * The ONE realtime identity used by probe admission, minting and socket
+ * classification (PR #14 review). Presets keep their label-based wires; a
+ * custom row is identified by its canonical host, never by its free-form
+ * label — so `my-google-relay` pointing at Google's host takes the Google
+ * wire end to end. Everything else is `null` and fails closed: no invented
+ * model, no silent provider substitution (FR-PROVIDER-006).
+ */
+export function realtimeWireFor(
+  route: Pick<ProviderRoute, "providerType" | "providerName" | "baseUrl">,
+): RealtimeWire {
+  if (route.providerType === "preset") {
+    if (route.providerName === "google") return "google";
+    if (route.providerName === "elevenlabs") return "elevenlabs";
+    return null;
+  }
+  const host = hostOf(route.baseUrl);
+  if (host === GOOGLE_API_HOST) return "google";
+  if (host === new URL(ELEVENLABS_REALTIME_API_BASE).hostname) return "elevenlabs";
+  return null;
+}
 
 export type RealtimeTokenErrorCode =
   /** No verified wire for this provider (openai paid-only / fish-audio / unknown). */
@@ -303,10 +337,13 @@ export async function createRealtimeToken(
 
   if (deps.getTokenFor) return deps.getTokenFor(route);
 
-  switch (route.providerName) {
+  // Select the mint wire from the same canonical identity the probe admitted
+  // the row with. A custom row on Google's host with a non-preset label is a
+  // Google row here too; preset labels keep their documented paths.
+  switch (realtimeWireFor(route)) {
     case "elevenlabs":
-      // ElevenLabs preset rows speak the documented native wire; the model is
-      // admin-fixed upstream (realtime-models.ts), never user-substituted.
+      // ElevenLabs rows speak the documented native wire; the model is
+      // admin-fixed upstream for presets and never user-substituted here.
       return mintElevenLabsClientSecret(route, deps);
     case "google": {
       const provider = (
