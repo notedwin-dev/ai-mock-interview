@@ -79,9 +79,31 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
       .catch(() => undefined);
   }, []);
 
+  // Ask for the microphone as soon as this page loads, regardless of any
+  // device-pill or mute-button interaction. The stream is released immediately:
+  // this page only needs permission and real device labels, never audio.
+  const requestMicPermission = useCallback(async () => {
+    if (!navigator.mediaDevices?.getUserMedia || micRequestRef.current > 0) return;
+    const request = ++micRequestRef.current;
+    setMicPermissionPending(true);
+    setNotice(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream.getTracks().forEach((track) => track.stop());
+      if (request === micRequestRef.current && mountedRef.current) loadDevices();
+    } catch {
+      if (request === micRequestRef.current && mountedRef.current) {
+        setNotice("Microphone access was not granted. You can still join and answer by typing.");
+      }
+    } finally {
+      if (request === micRequestRef.current && mountedRef.current) setMicPermissionPending(false);
+    }
+  }, [loadDevices]);
+
   useEffect(() => {
     loadDevices();
-  }, [loadDevices]);
+    void requestMicPermission();
+  }, [loadDevices, requestMicPermission]);
 
   useEffect(() => {
     // StrictMode replays setup after cleanup: restore the mounted flag so a
@@ -134,35 +156,10 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
     else void startCamera();
   }
 
-  async function requestMicPermission() {
-    if (!navigator.mediaDevices?.getUserMedia || micRequestRef.current > 0) return;
-    const request = ++micRequestRef.current;
-    setMicPermissionPending(true);
-    setNotice(null);
-    try {
-      // Tap-time request so the browser actually prompts. The stream is
-      // released immediately: the waiting room only needs permission and
-      // device labels, never audio capture or delivery.
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: micId ? { deviceId: { ideal: micId } } : true,
-      });
-      stream.getTracks().forEach((track) => track.stop());
-      if (request === micRequestRef.current && mountedRef.current) loadDevices();
-    } catch {
-      if (request === micRequestRef.current && mountedRef.current) {
-        setNotice("Microphone access was not granted. You can still join and answer by typing.");
-      }
-    } finally {
-      if (request === micRequestRef.current && mountedRef.current) setMicPermissionPending(false);
-    }
-  }
-
   function toggleMute() {
-    // Mic state is a preference for the live room — the waiting room never
-    // keeps captured audio. The tap also requests permission so the browser
-    // can show its prompt and the device picker gets real labels.
+    // Mic state is only a preference for the live room. Permission is already
+    // requested on page load, so this button never fetches media itself.
     setMuted((current) => !current);
-    void requestMicPermission();
   }
 
   function changeCamera(deviceId: string) {
