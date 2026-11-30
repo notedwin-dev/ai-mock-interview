@@ -169,6 +169,24 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     micIdRef.current = preferences.micId;
     mutedRef.current = true;
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    void fetch(`/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/config`)
+      .then(async (response) => {
+        if (!response.ok) return null;
+        const body = (await response.json().catch(() => null)) as { mode?: string } | null;
+        return body?.mode === "stream" || body?.mode === "batch" ? body.mode : null;
+      })
+      .then((mode) => {
+        if (active) asrModeRef.current = mode;
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [token]);
+
   const [ended, setEnded] = useState(false);
   // A ref keeps the room-lifetime guard reliable inside in-flight async work,
   // whose closure would otherwise keep the pre-end value of `ended`.
@@ -183,6 +201,9 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   const streamRef = useRef<MediaStream | null>(null);
   // Waiting-room microphone choice, consumed by the next acquisition.
   const micIdRef = useRef<string | null>(null);
+  // ASR mode prefetched on mount so the mic click can call getUserMedia
+  // synchronously; mobile Safari drops the user gesture across awaits.
+  const asrModeRef = useRef<"stream" | "batch" | null>(null);
   const overlayRef = useRef<HTMLDivElement | null>(null);
   // True while a getUserMedia request is in flight (ignores duplicate activation).
   const acquisitionPendingRef = useRef(false);
@@ -795,38 +816,44 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     const generation = ++recordingGenerationRef.current;
     bridgeRetargetRef.current = null;
     try {
-      const configResponse = await fetch(
-        `/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/config`,
-      );
-      if (generation !== recordingGenerationRef.current || ended) return;
-      // Never acquire the microphone when no ASR provider is configured: the
-      // failure must be shown while typed answers remain available.
-      if (!configResponse.ok) {
-        const configBody = (await configResponse.json().catch(() => null)) as { error?: { message?: string } } | null;
-        setVoiceNotice(
-          customMode
-            ? configBody?.error?.message ?? ASR_SETUP_REQUIRED
-            : configBody?.error?.message ?? "Speech-to-text is not configured. You can type your answer instead.",
+      // Normally prefetched on mount. Only a slow first load still needs a
+      // request here — getUserMedia stays as close to the tap as possible so
+      // mobile browsers still show the permission prompt.
+      let mode = asrModeRef.current;
+      if (!mode) {
+        const configResponse = await fetch(
+          `/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/config`,
         );
-        // Reset the rendered mute state too: startMic() set the mic-on intent
-        // before this failure, so the UI must not show an enabled microphone.
-        setMuteIntent(true);
-        return;
+        if (generation !== recordingGenerationRef.current || ended) return;
+        // Never acquire the microphone when no ASR provider is configured: the
+        // failure must be shown while typed answers remain available.
+        if (!configResponse.ok) {
+          const configBody = (await configResponse.json().catch(() => null)) as { error?: { message?: string } } | null;
+          setVoiceNotice(
+            customMode
+              ? configBody?.error?.message ?? ASR_SETUP_REQUIRED
+              : configBody?.error?.message ?? "Speech-to-text is not configured. You can type your answer instead.",
+          );
+          // Reset the rendered mute state too: startMic() set the mic-on intent
+          // before this failure, so the UI must not show an enabled microphone.
+          setMuteIntent(true);
+          return;
+        }
+        const config = (await configResponse.json().catch(() => null)) as { mode?: string } | null;
+        if (config?.mode !== "stream" && config?.mode !== "batch") {
+          setVoiceNotice(
+            customMode
+              ? ASR_UNAVAILABLE
+              : "Speech-to-text is not available. You can type your answer instead.",
+          );
+          setMuteIntent(true);
+          return;
+        }
+        mode = config.mode;
+        if (generation !== recordingGenerationRef.current || ended) return;
       }
-      const config = (await configResponse.json().catch(() => null)) as { mode?: string } | null;
-      if (config?.mode !== "stream" && config?.mode !== "batch") {
-        setVoiceNotice(
-          customMode
-            ? ASR_UNAVAILABLE
-            : "Speech-to-text is not available. You can type your answer instead.",
-        );
-        setMuteIntent(true);
-        return;
-      }
-      if (generation !== recordingGenerationRef.current || ended) return;
-      // A Mute click while the ASR config request was pending is newer than
-      // this activation: do not acquire the microphone after mic-off. The
-      // generation/ended guards above still own cancellation of stale starts.
+      // A Mute click while ASR config was pending is newer than this
+      // activation: do not acquire the microphone after mic-off.
       if (mutedRef.current) return;
 
       // Prefer the microphone chosen in the waiting room (seeded into micIdRef
@@ -854,7 +881,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
       stream.getAudioTracks().forEach((track) => { track.enabled = trackEnabled; });
       streamRef.current = stream;
 
-      if (config.mode === "stream") {
+      if (mode === "stream") {
         const bridge = await openLiveBridge();
         if (abandonAcquiredStream({ bridge })) {
           // Mic-off cancelled the handshake: stop the acquired tracks and clear

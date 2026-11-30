@@ -75,6 +75,7 @@ export function LiveVoice({
   const [lines, setLines] = useState<LiveLine[]>([]);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [captureFailed, setCaptureFailed] = useState(false);
+  const [captureReady, setCaptureReady] = useState(false);
   // Live lines are accepted only for an active interview. Activate through the
   // invitation before connecting, and keep Start unavailable until that
   // succeeds so no socket can be opened while transcript saving would 404.
@@ -234,6 +235,7 @@ export function LiveVoice({
       // only now that the socket is ready.
       await resumeAudioCapture();
       setCaptureFailed(false);
+      setCaptureReady(true);
       setSessionNotice(null);
     } catch {
       setCaptureFailed(true);
@@ -241,18 +243,14 @@ export function LiveVoice({
     }
   }, [resumeAudioCapture]);
 
-  useEffect(() => {
-    if (status !== "connected") return;
-    // Defer off the effect body: capture may synchronously resolve its state
-    // update, which an effect must not trigger directly.
-    const timer = setTimeout(() => { void requestCapture(); }, 0);
-    return () => clearTimeout(timer);
-  }, [status, requestCapture]);
-
+  // Capture must be started from the candidate's click, not an effect: mobile
+  // Safari drops the user gesture across the connection handshake and will
+  // otherwise suppress the microphone permission prompt entirely.
   const endSession = useCallback(() => {
     const closed = flushPendingLiveLines(token);
     if (closed.length > 0) setLines((current) => [...current, ...closed]);
     setCaptureFailed(false);
+    setCaptureReady(false);
     void closeSession();
   }, [token, closeSession]);
 
@@ -289,7 +287,10 @@ export function LiveVoice({
           <button
             type="button"
             onClick={() => {
-              if (activation === "ready") void connectSession();
+              if (activation === "ready") {
+                setCaptureReady(false);
+                void connectSession();
+              }
             }}
             disabled={busy || activation !== "ready"}
             className="inline-flex h-10 items-center rounded-full bg-emerald-400 px-5 text-sm font-semibold text-emerald-950 disabled:opacity-50"
@@ -309,6 +310,15 @@ export function LiveVoice({
           onClick={() => void activateInterview()}
         >
           Retry activation
+        </button>
+      ) : null}
+      {connected && !captureReady ? (
+        <button
+          type="button"
+          onClick={() => void requestCapture()}
+          className="inline-flex h-10 self-start items-center rounded-full bg-emerald-400 px-5 text-sm font-semibold text-emerald-950"
+        >
+          Turn on microphone
         </button>
       ) : null}
       {connected && captureFailed ? (

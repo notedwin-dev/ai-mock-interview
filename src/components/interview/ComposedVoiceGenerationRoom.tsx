@@ -534,6 +534,18 @@ export function ComposedVoiceGenerationRoom() {
     const isStale = () => epoch !== micStartupEpochRef.current || !mountedRef.current;
     setError(null);
     try {
+      // Ask for the microphone on the tap itself. Mobile Safari treats the
+      // user gesture as transient: awaiting the SSE handshake first can make
+      // it suppress the permission prompt entirely.
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (isStale()) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      // Preliminary teardown releases the microphone even if the bridge
+      // handshake fails before the full teardown is installed.
+      teardownRef.current = () => stream.getTracks().forEach((track) => track.stop());
+
       if (currentMode === "stream") {
         const es = new EventSource(
           `/api/v1/interviews/composed-generation/${encodeURIComponent(id)}/asr/stream`,
@@ -626,12 +638,9 @@ export function ComposedVoiceGenerationRoom() {
           };
           es.onerror = () => fail("Live transcription connection failed. Check your connection.");
         });
-        if (!ready || isStale()) return;
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        if (isStale()) {
-          // Startup was cancelled while permission was pending: release every
-          // returned track before doing any capture or upload work.
-          stream.getTracks().forEach((track) => track.stop());
+        if (!ready || isStale()) {
+          teardownRef.current?.();
+          teardownRef.current = null;
           return;
         }
         relayStop = startPcmRelay(stream, (base64) => {
@@ -669,11 +678,6 @@ export function ComposedVoiceGenerationRoom() {
       }
 
       // Batch ASR: every finished window becomes one final candidate turn.
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      if (isStale()) {
-        stream.getTracks().forEach((track) => track.stop());
-        return;
-      }
       const recorder = new MediaRecorder(stream);
       let pending: Blob[] = [];
       let stopped = false;
