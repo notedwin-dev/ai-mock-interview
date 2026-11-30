@@ -20,8 +20,10 @@ import { withDeadline } from "@/lib/utils/deadline";
  *   fallback, never a silent provider switch.
  *
  * The installed @google/genai (2.32.0) has no `decisions.create`, so this is a
- * direct REST call with an injectable fetchImpl. The key is used only for this
- * outbound request: no key, response body or transcript is ever logged, and
+ * direct REST call with an injectable fetchImpl. The key is admin-configured
+ * platform configuration (decisions-env.ts), never a candidate credential, so
+ * candidates do not bear the cost. It is used only for this outbound request:
+ * no key, response body or transcript is ever logged, and
  * every failure mode returns the SAME fixed result (null) without an error
  * message that could leak provider data to the client.
  */

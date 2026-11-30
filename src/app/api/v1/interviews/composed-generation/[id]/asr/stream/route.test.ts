@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 interface FakeCallbacks {
   onReady?: () => void;
@@ -155,8 +155,13 @@ function consent(granted: boolean) {
   mocks.findUnique.mockResolvedValue({ audioProcessingConsentAt: granted ? new Date() : null });
 }
 
+const ADMIN_DECISIONS_KEY = "admin-decisions-key";
+
 describe("composed ASR live-stream route", () => {
   beforeEach(() => {
+    // The Decisions key is admin-configured platform config, never the
+    // candidate's ASR key (GOOGLE_LIVE.apiKey).
+    vi.stubEnv("DECISIONS_API_KEY", ADMIN_DECISIONS_KEY);
     // Bridges live in module state; signal provider close so each test starts
     // with a fresh stream budget (the route caps concurrent streams).
     for (const { callbacks } of mocks.opened) callbacks.onClose?.();
@@ -168,6 +173,10 @@ describe("composed ASR live-stream route", () => {
     mocks.resolveForOutboundCall.mockResolvedValue(GOOGLE_LIVE);
     consent(false);
     mocks.decideTurnCompletion.mockResolvedValue(null);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   it("refuses unauthenticated callers and never hands a non-Google key to the bridge", async () => {
@@ -347,7 +356,10 @@ describe("composed ASR live-stream route", () => {
         mimeType: string;
         transcript: string;
       };
-      expect(call.apiKey).toBe(GOOGLE_LIVE.apiKey);
+      // Admin-configured platform key, NEVER the candidate's ASR key: the
+      // platform bears the Decisions cost (owner decision 2026-11-30).
+      expect(call.apiKey).toBe(ADMIN_DECISIONS_KEY);
+      expect(call.apiKey).not.toBe(GOOGLE_LIVE.apiKey);
       expect(call.mimeType).toBe("audio/l16");
       expect(call.transcript).toBe("I have five years of experience.");
       expect(Buffer.from(call.pcmBase64, "base64")).toEqual(
@@ -438,6 +450,19 @@ describe("composed ASR live-stream route", () => {
       expect(audio.includes(9)).toBe(true);
       expect(await readEvent(reader, decoder)).toEqual({ type: "final" });
       expect(await readEvent(reader, decoder)).toEqual({ type: "final", decisive: true });
+    });
+
+    it("disables the gate when no admin-configured Decisions key exists", async () => {
+      consent(true);
+      vi.stubEnv("DECISIONS_API_KEY", "");
+      const { streamId, reader, decoder } = await startGate();
+      await postGate(streamId, A);
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+
+      // No candidate key substitution: we simply keep the timed-grace fallback.
+      expect(mocks.decideTurnCompletion).not.toHaveBeenCalled();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final" });
     });
 
     it("clears the buffer after a decision so a second final cannot re-submit", async () => {

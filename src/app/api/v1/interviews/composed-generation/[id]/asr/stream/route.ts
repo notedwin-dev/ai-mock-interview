@@ -7,6 +7,7 @@ import {
 } from "@/lib/ai/live-transcribe";
 import { requireApiAccount } from "@/lib/auth/guard";
 import { db } from "@/lib/db";
+import { getDecisionsApiKey } from "@/lib/interview/decisions-env";
 import { assertComposedOwner, GenerationError } from "@/lib/interview/generation";
 import { createStreamOrder } from "@/lib/interview/stream-order";
 import { decideTurnCompletion } from "@/lib/interview/turn-decision";
@@ -28,7 +29,9 @@ import { ASR_STREAM_MAX_AGE_MS } from "@/lib/utils/constants";
  * A provider `final` is only a *candidate* turn boundary. For a candidate who
  * acknowledged audio processing, a Google Decisions call judges the last
  * spoken window semantically before the browser commits: decisive completion
- * is pushed immediately, an incomplete turn is kept open. No consent, an
+ * is pushed immediately, an incomplete turn is kept open. The Decisions key is
+ * admin-configured platform configuration (never the candidate's ASR key), so
+ * candidates do not bear the cost. No consent, no configured Decisions key, an
  * unavailable decision or a rate limit keeps the original timed-grace flow.
  */
 interface StreamEntry {
@@ -46,7 +49,11 @@ interface StreamEntry {
   drainInFlight: Promise<void> | null;
   /** Server-side consent flag; never taken from the request body or URL. */
   turnDecisionEnabled: boolean;
-  /** Same Google key the bridge already uses, kept only in this server map. */
+  /**
+   * ADMIN-configured platform key for Decisions, never the candidate's ASR
+   * key: candidates do not bear the API cost (owner decision 2026-11-30).
+   * Kept only in this server map; never returned to the browser.
+   */
   decisionApiKey: string;
   /** Rolling last <=8 s of 16 kHz mono 16-bit PCM, as immutable byte windows. */
   audioChunks: Buffer[];
@@ -296,8 +303,12 @@ export async function GET(
       return jsonError(429, "stream_limit", "Too many live transcription streams are open.");
     }
     // Authoritative consent from the signed-in account, never a client flag.
-    // The same Google key already scoped to this bridge is used for Decisions.
-    const turnDecisionEnabled = await hasAudioProcessingConsent(userId);
+    // The Decisions key is ADMIN-configured platform config, never the
+    // candidate's ASR key: the platform bears the cost (2026-11-30 decision).
+    // Missing config disables only the gate, not the interview.
+    const decisionsApiKey = getDecisionsApiKey();
+    const turnDecisionEnabled =
+      Boolean(decisionsApiKey) && (await hasAudioProcessingConsent(userId));
 
     const streamId = crypto.randomUUID();
     const encoder = new TextEncoder();
@@ -383,7 +394,7 @@ export async function GET(
           queued: new Map(),
           drainInFlight: null,
           turnDecisionEnabled,
-          decisionApiKey: resolved.apiKey,
+          decisionApiKey: decisionsApiKey ?? "",
           audioChunks: [],
           audioBytes: 0,
           transcript: "",
