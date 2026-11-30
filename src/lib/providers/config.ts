@@ -710,9 +710,14 @@ export async function updateProviderConfiguration(
  * Shared selection rule for the outbound route and the credential-free UI
  * indicator. `rows` must already be enabled and ordered newest first. A row
  * dedicated to just this capability takes precedence, but only when it is
- * usable: realtime is valid-only, so a dedicated row with a failed or never
- * validated credential must not hide a working mixed row. Within the pool a
- * validated row wins, then (for non-realtime capabilities) the newest row.
+ * usable: realtime is valid-only, and custom mode requires a VALID credential
+ * for every interview capability (owner decision 2026-11-30), so a dedicated
+ * row with a failed or never validated credential must not hide a working
+ * mixed row. Both rules filter BEFORE the dedicated pool is built, which keeps
+ * outbound routing, readiness and the indicator in agreement. Scorer gates
+ * reports rather than an interview call, so it keeps its mode-independent
+ * resolution. Within the pool a validated row wins, then (where the pool is
+ * not valid-only) the newest row.
  */
 export type SelectionCandidate = {
   userProviderConfigurationId: string;
@@ -741,13 +746,15 @@ export function pickServingRow<T extends SelectionCandidate>(
     }
     return true;
   });
-  // Owner decision: realtime never falls back to an unvalidated credential.
   // Filter the invalid/unvalidated rows BEFORE the dedicated pool is built so
-  // a broken dedicated row cannot shadow a validated mixed row.
-  const usable =
-    capability === "realtime"
-      ? serving.filter((candidate) => candidate.credentialStatus === "valid")
-      : serving;
+  // a broken dedicated row cannot shadow a validated mixed row. Realtime is
+  // always valid-only; custom mode applies the same rule to every interview
+  // capability because no custom route may run on an unproven credential.
+  const validOnly =
+    capability === "realtime" || (activeMode === "custom" && capability !== "scorer");
+  const usable = validOnly
+    ? serving.filter((candidate) => candidate.credentialStatus === "valid")
+    : serving;
   const dedicated = usable.filter((candidate) => {
     const caps = capabilitiesJsonSchema.parse(candidate.capabilitiesJson);
     // Scorer gates reports rather than a runtime call, so it does not make a
@@ -762,7 +769,7 @@ export function pickServingRow<T extends SelectionCandidate>(
   const pool = dedicated.length > 0 ? dedicated : usable;
   return (
     pool.find((candidate) => candidate.credentialStatus === "valid") ??
-    (capability === "realtime" ? undefined : pool[0]) ??
+    (validOnly ? undefined : pool[0]) ??
     null
   );
 }
@@ -849,9 +856,10 @@ export async function resolveForOutboundCall(
   }
 
   // Selection is shared verbatim with the credential-free UI indicator so
-  // the dropdown shows the row the runtime will actually use. Realtime rows
-  // with a failed/unvalidated credential are filtered before the dedicated
-  // pool is built; see pickServingRow().
+  // the dropdown shows the row the runtime will actually use. Rows with a
+  // failed/unvalidated credential are filtered before the dedicated pool is
+  // built (always for realtime, and for every interview capability in custom
+  // mode); see pickServingRow().
   const activeMode = await getActiveRuntimeMode(parsedUser);
   const rows = await db.userProviderConfiguration.findMany({
     where: { userId: parsedUser, isEnabled: true },

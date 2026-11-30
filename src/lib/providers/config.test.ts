@@ -391,6 +391,42 @@ describe("shared capability selection (resolver + UI indicator)", () => {
     );
   });
 
+  it("custom TTS routing ignores a newer unvalidated dedicated row in favour of a validated mixed row", () => {
+    // Exact review pattern: the mixed row is validated for realtime/asr/llm/
+    // tts; the newer dedicated tts row was never probed. Readiness accepts the
+    // mixed row, so outbound routing and the indicator must not shadow it.
+    const rows = [
+      candidate("newer-dedicated-tts", { tts: { modelId: "unvalidated-tts" } }, "unvalidated"),
+      candidate(
+        "validated-mixed",
+        {
+          realtime: { modelId: "gemini-live" },
+          asr: { modelId: "asr-1" },
+          llm: { modelId: "llm-1" },
+          tts: { modelId: "validated-tts" },
+        },
+        "valid",
+      ),
+    ];
+    expect(pickServingRow(rows, "tts", "custom")?.userProviderConfigurationId).toBe(
+      "validated-mixed",
+    );
+    const annotated = withResolvedFor(rows.map(summary), rows, "custom");
+    expect(annotated.find((row) => row.resolvedFor.includes("tts"))?.userProviderConfigurationId).toBe(
+      "validated-mixed",
+    );
+  });
+
+  it("keeps scorer resolvable in custom mode without a validated credential", () => {
+    const rows = [
+      candidate("scorer-only", { scorer: { modelId: "judge" } }, "unvalidated"),
+      candidate("valid-llm", { llm: { modelId: "llm-1" } }, "valid"),
+    ];
+    expect(pickServingRow(rows, "scorer", "custom")?.userProviderConfigurationId).toBe(
+      "scorer-only",
+    );
+  });
+
   it("attaches the server's pick to the matching summary for the active selector", () => {
     // Resolver input is always newest first (see pickServingRow's contract).
     const rows = [

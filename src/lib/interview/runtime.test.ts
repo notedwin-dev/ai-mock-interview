@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ProviderConfigSummary } from "@/lib/providers/config";
+import { pickServingRow, type ProviderConfigSummary } from "@/lib/providers/config";
 import { buildRealtimeLaunchInput, selectRuntime } from "./runtime";
 
 function row(
@@ -139,6 +139,38 @@ describe("selectRuntime (ADR-006 mutually exclusive runtimes)", () => {
   it("reports no runtime when the active mode has no configuration", () => {
     const rows = [row("google", { realtime: { modelId: "gemini-3.8-live-extended-thinking" } })];
     expect(selectRuntime(rows, "custom")).toMatchObject({ mode: "none", ready: false });
+  });
+
+  it("agrees with outbound routing when an unvalidated dedicated TTS row shadows a validated mixed row", () => {
+    // A newer unvalidated dedicated row used to win outbound TTS while
+    // readiness selected the validated mixed row. Both must pick the same row.
+    const rows = [
+      row("newer-dedicated-tts", { tts: { modelId: "unvalidated-tts" } }, {
+        credentialStatus: "unvalidated",
+      }),
+      row("validated-mixed", {
+        realtime: { modelId: "gemini-live" },
+        asr: { modelId: "asr-1" },
+        llm: { modelId: "llm-1" },
+        tts: { modelId: "validated-tts" },
+      }),
+    ];
+    const selection = selectRuntime(rows, "custom");
+    expect(selection).toMatchObject({
+      mode: "custom",
+      ready: true,
+      requiredCapabilities: [],
+    });
+    const serving = pickServingRow(
+      rows.map((candidate) => ({
+        userProviderConfigurationId: candidate.userProviderConfigurationId,
+        capabilitiesJson: candidate.capabilities,
+        credentialStatus: candidate.credentialStatus,
+      })),
+      "tts",
+      "custom",
+    );
+    expect(serving?.userProviderConfigurationId).toBe("validated-mixed");
   });
 });
 

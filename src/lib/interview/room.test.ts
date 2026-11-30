@@ -566,6 +566,65 @@ describe("runRoomTurn", () => {
     expect(messages).toHaveLength(0);
   });
 
+  it("replays a stored custom-mode reply after TTS configuration is removed before the retry", async () => {
+    const { store, messages } = fakeStore({ ...context, runtimeMode: "custom" });
+    const ttsRoute: ProviderRoute = {
+      providerName: "fish-audio", providerType: "preset", baseUrl: "https://api.fish.audio", modelId: "s2.1-pro-free", apiKey: "k",
+    };
+    const generate = vi.fn(async () => ({
+      interviewerText: "Stored question?", messageKind: "primary_question" as const, endCall: false,
+    }));
+    const first = await runRoomTurn(
+      TOKEN,
+      { contentText: "hello", idempotencyKey: "stored-turn" },
+      {
+        store,
+        resolveRoute: async () => llmRoute,
+        generate,
+        tts: {
+          resolveRoute: async () => ttsRoute,
+          synthesize: async () => ({ bytes: new Uint8Array([1]), mimeType: "audio/mpeg" as const }),
+        },
+      },
+    );
+    expect(first.created).toBe(true);
+    expect(messages).toHaveLength(2);
+
+    // Simulate TTS config being removed before the retry: no tts deps at all.
+    // The stored reply must still be replayed, not rejected as tts_unavailable.
+    const replayGenerate = vi.fn(async () => {
+      throw new Error("must not generate on replay");
+    });
+    const replay = await runRoomTurn(
+      TOKEN,
+      { contentText: "hello", idempotencyKey: "stored-turn" },
+      {
+        store,
+        resolveRoute: async () => { throw new Error("must not resolve LLM on replay"); },
+        generate: replayGenerate,
+      },
+    );
+    expect(replay).toMatchObject({
+      created: false,
+      endCall: false,
+      audioBase64: null,
+      audioMimeType: null,
+    });
+    expect(replay.messages.map((m) => m.contentText)).toEqual(["hello", "Stored question?"]);
+    expect(messages).toHaveLength(2);
+    expect(replayGenerate).not.toHaveBeenCalled();
+
+    // A genuinely new turn still fails closed for TTS before any write.
+    await expect(
+      runRoomTurn(
+        TOKEN,
+        { contentText: "new answer", idempotencyKey: "new-turn" },
+        { store, resolveRoute: async () => llmRoute, generate: replayGenerate },
+      ),
+    ).rejects.toMatchObject({ code: "tts_unavailable" });
+    expect(messages).toHaveLength(2);
+  });
+
   it("keeps the exact wire MIME type for an audio-bearing custom-mode turn", async () => {
     const { store } = fakeStore({ ...context, runtimeMode: "custom" });
     const ttsRoute: ProviderRoute = {
