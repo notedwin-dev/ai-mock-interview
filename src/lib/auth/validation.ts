@@ -1,4 +1,8 @@
 import { z } from "zod";
+import {
+  AUDIO_CONSENT_REQUIRED_MESSAGE,
+  AUDIO_PROCESSING_NOTICE_VERSION,
+} from "./audio-consent";
 
 /**
  * Roles that may be self-registered (FR-AUTH-001/004: exactly one role per
@@ -28,12 +32,27 @@ const displayNameSchema = z
   .min(1, "Display name is required.")
   .max(100, "Display name must be at most 100 characters.");
 
-export const registrationSchema = z.object({
-  email: emailSchema,
-  password: passwordSchema,
-  displayName: displayNameSchema,
-  role: z.enum(SELF_SERVICE_ROLES),
-});
+export const registrationSchema = z
+  .object({
+    email: emailSchema,
+    password: passwordSchema,
+    displayName: displayNameSchema,
+    role: z.enum(SELF_SERVICE_ROLES),
+    /** Checkbox value from the sign-up form; required for candidates only. */
+    audioConsent: z.literal("on").optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.role === "candidate" && value.audioConsent !== "on") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["audioConsent"],
+        message: AUDIO_CONSENT_REQUIRED_MESSAGE,
+      });
+    }
+  });
+
+/** Version recorded on every candidate account that acknowledges the notice. */
+export const CURRENT_AUDIO_CONSENT_VERSION = AUDIO_PROCESSING_NOTICE_VERSION;
 
 /**
  * Sign-in accepts any non-empty password: the strength policy governs
