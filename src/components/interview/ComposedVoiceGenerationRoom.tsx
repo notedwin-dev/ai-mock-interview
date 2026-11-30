@@ -100,6 +100,99 @@ function toBase64(buffer: ArrayBuffer): string {
   return btoa(binary);
 }
 
+/**
+ * Quiet-commit grace for streamed speech (owner decision 2026-11-30). A plain
+ * provider `final` is NOT decisive: it arms a short timer, any newer draft
+ * cancels and re-arms it, and only expiry (or an explicit "Done speaking")
+ * submits. A decisive completion from the server's Decisions gate calls
+ * `commitNow` directly and cancels the same timer.
+ *
+ * Exported so the timer/guard rules can be tested without a DOM renderer.
+ */
+export const QUIET_COMMIT_MS = 1500;
+
+export interface QuietCommitter {
+  /** Start (or replace) the grace window for one generation's draft. */
+  arm(text: string, id: string): void;
+  /** A newer interim/final draft restarts the window with the NEW text. */
+  refresh(text: string): void;
+  /** Cancel without submitting (mic-off, unmount, provider error). */
+  cancel(): void;
+  /** Immediate commit (decisive event or manual button); cancels the timer. */
+  commitNow(text?: string, id?: string): void;
+  isArmed(): boolean;
+  armedText(): string;
+}
+
+export function createQuietCommitter(
+  onCommit: (text: string, id: string) => void,
+  options: {
+    delayMs?: number;
+    schedule?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+    cancelTimer?: (handle: ReturnType<typeof setTimeout>) => void;
+  } = {},
+): QuietCommitter {
+  const delayMs = options.delayMs ?? QUIET_COMMIT_MS;
+  const schedule = options.schedule ?? ((fn, ms) => setTimeout(fn, ms));
+  const cancelTimer = options.cancelTimer ?? ((handle) => clearTimeout(handle));
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let text = "";
+  let id = "";
+  let token = 0;
+
+  function stop() {
+    if (timer !== null) cancelTimer(timer);
+    timer = null;
+    text = "";
+    id = "";
+    // Invalidates any already-queued timer callback.
+    token += 1;
+  }
+
+  function arm(nextText: string, nextId: string) {
+    stop();
+    const trimmed = nextText.trim();
+    if (!trimmed || !nextId) return;
+    text = trimmed;
+    id = nextId;
+    const armed = ++token;
+    timer = schedule(() => {
+      // A cancelled/re-armed generation must never submit twice or submit
+      // text that a newer draft replaced.
+      if (timer === null || token !== armed) return;
+      const committedText = text;
+      const committedId = id;
+      timer = null;
+      text = "";
+      id = "";
+      onCommit(committedText, committedId);
+    }, delayMs);
+  }
+
+  return {
+    arm,
+    refresh(nextText) {
+      if (timer === null) return;
+      arm(nextText, id);
+    },
+    cancel() {
+      stop();
+    },
+    commitNow(overrideText, overrideId) {
+      const nextText = (overrideText ?? text).trim();
+      const nextId = overrideId ?? id;
+      stop();
+      if (nextText && nextId) onCommit(nextText, nextId);
+    },
+    isArmed() {
+      return timer !== null;
+    },
+    armedText() {
+      return text;
+    },
+  };
+}
+
 export function ComposedVoiceGenerationRoom() {
   const router = useRouter();
   const [generationId, setGenerationId] = useState<string | null>(null);
@@ -132,6 +225,20 @@ export function ComposedVoiceGenerationRoom() {
   const audioUrlRef = useRef<string | null>(null);
   const audioElementRef = useRef<HTMLAudioElement | null>(null);
   const runTurnRef = useRef<(text: string) => Promise<boolean>>(async () => false);
+  const quietRef = useRef<QuietCommitter | null>(null);
+  useEffect(() => {
+    const committer = createQuietCommitter((text, id) => {
+      if (id !== idRef.current || completedRef.current || !mountedRef.current) return;
+      partialRef.current = "";
+      setCandidateCaption("");
+      void runTurnRef.current(text);
+    });
+    quietRef.current = committer;
+    return () => {
+      committer.cancel();
+      quietRef.current = null;
+    };
+  }, []);
   // Synchronous startup gate: a second click cannot open another capture while
   // bridge readiness or microphone permission is still pending. The epoch is
   // bumped on stop/unmount to invalidate an in-flight startup.
@@ -143,6 +250,7 @@ export function ComposedVoiceGenerationRoom() {
     // permission promise resolves its tracks must be stopped, not captured.
     micStartupEpochRef.current += 1;
     micStartingRef.current = false;
+    quietRef.current?.cancel();
     teardownRef.current?.();
     teardownRef.current = null;
     setMicOn(false);
@@ -334,6 +442,7 @@ export function ComposedVoiceGenerationRoom() {
       mountedRef.current = false;
       micStartupEpochRef.current += 1;
       micStartingRef.current = false;
+      quietRef.current?.cancel();
       teardownRef.current?.();
       teardownRef.current = null;
       const audio = audioElementRef.current;
@@ -380,6 +489,7 @@ export function ComposedVoiceGenerationRoom() {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
+            quietRef.current?.cancel();
             es.close();
             if (teardownRef.current) {
               teardownRef.current = null;
@@ -394,6 +504,7 @@ export function ComposedVoiceGenerationRoom() {
               streamId?: string;
               text?: string;
               message?: string;
+              decisive?: boolean;
             };
             if (data.type === "ready" && data.streamId) {
               streamId = data.streamId;
@@ -407,17 +518,27 @@ export function ComposedVoiceGenerationRoom() {
               // replace the draft so it updates live as the candidate speaks.
               partialRef.current = data.text;
               setCandidateCaption(data.text);
+              quietRef.current?.refresh(data.text);
             } else if (data.type === "transcript" && data.text) {
               // The final segment is authoritative; it supersedes any interim
               // hypothesis instead of appending to it.
               partialRef.current = data.text;
               setCandidateCaption(data.text);
+              quietRef.current?.refresh(data.text);
             } else if (data.type === "final") {
               const spoken = partialRef.current.trim();
-              partialRef.current = "";
-              setCandidateCaption("");
-              if (spoken) void runTurnRef.current(spoken);
+              if (data.decisive === true) {
+                // Semantic gate agreed the answer is finished: commit now.
+                partialRef.current = "";
+                setCandidateCaption("");
+                quietRef.current?.commitNow(spoken, idRef.current ?? "");
+              } else {
+                // Provider boundary only. Keep the draft visible and start (or
+                // re-arm) the quiet grace; only expiry or "Done speaking" sends.
+                if (spoken) quietRef.current?.arm(spoken, idRef.current ?? "");
+              }
             } else if (data.type === "error") {
+              quietRef.current?.cancel();
               if (!settled) fail(data.message ?? "Live transcription failed.");
               else setError(data.message ?? "Live transcription failed.");
             }
@@ -578,6 +699,14 @@ export function ComposedVoiceGenerationRoom() {
     else void startMic();
   }
 
+  /** Manual commit: never wait for the timer, and never submit the same text twice. */
+  function doneSpeaking() {
+    const id = idRef.current;
+    if (!id || busy || completedRef.current) return;
+    const text = quietRef.current?.armedText() || partialRef.current.trim();
+    quietRef.current?.commitNow(text, id);
+  }
+
   /** A typed answer takes the same idempotent completion path as a spoken one. */
   function submitTyped(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -674,6 +803,15 @@ export function ComposedVoiceGenerationRoom() {
               {busy ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : null}
               {micOn ? "Microphone on" : "Turn on microphone"}
             </button>
+            {mode === "stream" && micOn ? (
+              <button
+                type="button"
+                onClick={doneSpeaking}
+                disabled={busy}
+                className="inline-flex h-11 items-center gap-2 rounded-full border border-line px-5 text-sm text-ink-soft hover:bg-surface disabled:cursor-not-allowed disabled:opacity-60">
+                Done speaking
+              </button>
+            ) : null}
             <form onSubmit={submitTyped} className="flex w-full max-w-xl items-center gap-2">
               <input
                 value={typedDraft}

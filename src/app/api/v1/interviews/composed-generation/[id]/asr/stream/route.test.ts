@@ -25,6 +25,8 @@ const mocks = vi.hoisted(() => {
     requireApiAccount: vi.fn(),
     assertComposedOwner: vi.fn(),
     resolveForOutboundCall: vi.fn(),
+    findUnique: vi.fn(),
+    decideTurnCompletion: vi.fn(),
     sessions,
     opened,
     makeSession() {
@@ -50,6 +52,7 @@ const mocks = vi.hoisted(() => {
 });
 
 vi.mock("@/lib/auth/guard", () => ({ requireApiAccount: mocks.requireApiAccount }));
+vi.mock("@/lib/db", () => ({ db: { userAccount: { findUnique: mocks.findUnique } } }));
 vi.mock("@/lib/interview/generation", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/interview/generation")>();
   return { ...actual, assertComposedOwner: mocks.assertComposedOwner };
@@ -58,6 +61,7 @@ vi.mock("@/lib/providers/config", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/providers/config")>();
   return { ...actual, resolveForOutboundCall: mocks.resolveForOutboundCall };
 });
+vi.mock("@/lib/interview/turn-decision", () => ({ decideTurnCompletion: mocks.decideTurnCompletion }));
 vi.mock("@/lib/ai/live-transcribe", () => ({
   // Same guard as the real helper: only the Google live wire may be dialled.
   isLiveTranscribeRoute: (route: { providerType: string; providerName: string; modelId: string }) =>
@@ -78,10 +82,15 @@ const USER = "33333333-3333-4333-8333-333333333333";
 const STREAM_URL = "http://localhost/api/v1/interviews/composed-generation/g1/asr/stream";
 const STREAM_URL_G2 = "http://localhost/api/v1/interviews/composed-generation/g2/asr/stream";
 const STREAM_URL_G3 = "http://localhost/api/v1/interviews/composed-generation/g3/asr/stream";
+// The gate suite owns its generation: an earlier ordering test intentionally
+// leaves a stalled body-only POST on g1, which would block every later upload
+// in that scope.
+const STREAM_URL_GATE = "http://localhost/api/v1/interviews/composed-generation/gate/asr/stream";
 const ctx = { params: Promise.resolve({ id: "g1" }) } as never;
 const ctxG2 = { params: Promise.resolve({ id: "g2" }) } as never;
 const ctxG3 = { params: Promise.resolve({ id: "g3" }) } as never;
 const ctxOther = { params: Promise.resolve({ id: "other" }) } as never;
+const ctxGate = { params: Promise.resolve({ id: "gate" }) } as never;
 const GOOGLE_LIVE = {
   providerName: "google",
   providerType: "preset",
@@ -99,8 +108,8 @@ const OPENAI_BATCH = {
 const A = "AQI=";
 const B = "AwQ=";
 
-function postRequest(streamId: string, audioBase64: string) {
-  return new Request(`${STREAM_URL}?streamId=${encodeURIComponent(streamId)}`, {
+function postRequest(streamId: string, audioBase64: string, url = STREAM_URL) {
+  return new Request(`${url}?streamId=${encodeURIComponent(streamId)}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ streamId, audioBase64 }),
@@ -126,7 +135,24 @@ async function startBridge(url = STREAM_URL, routeCtx = ctx) {
 
 async function readEvent(reader: ReadableStreamDefaultReader<Uint8Array>, decoder: TextDecoder) {
   const { value } = await reader.read();
-  return JSON.parse(decoder.decode(value).replace(/^data: /, "").trim()) as { type: string; text?: string };
+  return JSON.parse(decoder.decode(value).replace(/^data: /, "").trim()) as {
+    type: string;
+    text?: string;
+    decisive?: boolean;
+  };
+}
+
+/** handleFinal is async: let its mocked decision settle before reading SSE. */
+async function flush() {
+  await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+function pcmWindow(bytes: number, fill = 1): string {
+  return Buffer.alloc(bytes, fill).toString("base64");
+}
+
+function consent(granted: boolean) {
+  mocks.findUnique.mockResolvedValue({ audioProcessingConsentAt: granted ? new Date() : null });
 }
 
 describe("composed ASR live-stream route", () => {
@@ -140,6 +166,8 @@ describe("composed ASR live-stream route", () => {
     mocks.requireApiAccount.mockResolvedValue({ account: { userId: USER } });
     mocks.assertComposedOwner.mockResolvedValue({ id: "g1", userId: USER });
     mocks.resolveForOutboundCall.mockResolvedValue(GOOGLE_LIVE);
+    consent(false);
+    mocks.decideTurnCompletion.mockResolvedValue(null);
   });
 
   it("refuses unauthenticated callers and never hands a non-Google key to the bridge", async () => {
@@ -286,5 +314,150 @@ describe("composed ASR live-stream route", () => {
     expect(a.status).toBe(200);
     expect(b.status).toBe(200);
     expect(session.events).toEqual([`audio:${A}`, `audio:${B}`]);
+  });
+
+  describe("semantic turn-completion gate", () => {
+    const startGate = () => startBridge(STREAM_URL_GATE, ctxGate);
+    const postGate = (streamId: string, audio: string) =>
+      POST(postRequest(streamId, audio, STREAM_URL_GATE), ctxGate);
+
+    it("looks up consent server-side and sends the buffered audio to Decisions once", async () => {
+      consent(true);
+      mocks.decideTurnCompletion.mockResolvedValue({
+        complete: true,
+        scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
+        decidedAt: 1,
+      });
+      const { streamId, reader, decoder } = await startGate();
+      expect(mocks.findUnique).toHaveBeenCalledWith({
+        where: { userId: USER },
+        select: { audioProcessingConsentAt: true },
+      });
+
+      expect((await postGate(streamId, A)).status).toBe(200);
+      expect((await postGate(streamId, B)).status).toBe(200);
+      mocks.opened.at(-1)!.callbacks.onTranscript?.("I have five years of experience.");
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+
+      expect(mocks.decideTurnCompletion).toHaveBeenCalledTimes(1);
+      const call = mocks.decideTurnCompletion.mock.calls[0]![0] as {
+        apiKey: string;
+        pcmBase64: string;
+        mimeType: string;
+        transcript: string;
+      };
+      expect(call.apiKey).toBe(GOOGLE_LIVE.apiKey);
+      expect(call.mimeType).toBe("audio/l16");
+      expect(call.transcript).toBe("I have five years of experience.");
+      expect(Buffer.from(call.pcmBase64, "base64")).toEqual(
+        Buffer.concat([Buffer.from(A, "base64"), Buffer.from(B, "base64")]),
+      );
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "transcript",
+        text: "I have five years of experience.",
+      });
+      // The provider boundary arms the client's grace; only the second event
+      // is decisive and commits immediately.
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final" });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", decisive: true });
+    });
+
+    it("keeps the turn open with a partial when the decision says incomplete", async () => {
+      consent(true);
+      mocks.decideTurnCompletion.mockResolvedValue({
+        complete: false,
+        scores: { is_turn_complete: 0.6, is_thinking_pause: 0.7, is_filler_only: 0.1 },
+        decidedAt: 1,
+      });
+      const { streamId, reader, decoder } = await startGate();
+      await postGate(streamId, A);
+      mocks.opened.at(-1)!.callbacks.onPartial?.("Still thinking");
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+
+      // Provider interim -> plain final (arms grace) -> gate's open-turn
+      // partial (re-arms grace with the accumulated text). No decisive event.
+      expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: "Still thinking" });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final" });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: "Still thinking" });
+    });
+
+    it("falls back to the plain final when the decision fails", async () => {
+      consent(true);
+      mocks.decideTurnCompletion.mockResolvedValue(null); // timeout / rate limit / bad reply
+      const { streamId, reader, decoder } = await startGate();
+      await postGate(streamId, A);
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final" });
+    });
+
+    it("never calls the gate when the candidate has not consented", async () => {
+      const { streamId, reader, decoder } = await startGate();
+      await postGate(streamId, A);
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+
+      expect(mocks.decideTurnCompletion).not.toHaveBeenCalled();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final" });
+    });
+
+    it("falls back when the consent lookup itself fails", async () => {
+      mocks.findUnique.mockRejectedValueOnce(new Error("account database unavailable"));
+      const { streamId, reader, decoder } = await startGate();
+      await postGate(streamId, A);
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+
+      expect(mocks.decideTurnCompletion).not.toHaveBeenCalled();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final" });
+    });
+
+    it("bounds the rolling PCM buffer to the last eight seconds", async () => {
+      consent(true);
+      mocks.decideTurnCompletion.mockResolvedValue({
+        complete: true,
+        scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
+        decidedAt: 1,
+      });
+      const { streamId, reader, decoder } = await startGate();
+      // Nine 30 KB windows = 270 KB, more than the 256 KB (8 s) budget.
+      for (let i = 1; i <= 9; i += 1) {
+        await postGate(streamId, pcmWindow(30_000, i));
+      }
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+
+      const call = mocks.decideTurnCompletion.mock.calls[0]![0] as { pcmBase64: string };
+      const audio = Buffer.from(call.pcmBase64, "base64");
+      expect(audio.length).toBeLessThanOrEqual(8 * 16_000 * 2);
+      expect(audio.length).toBe(8 * 30_000); // the oldest window was dropped
+      expect(audio.includes(1)).toBe(false);
+      expect(audio.includes(9)).toBe(true);
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final" });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", decisive: true });
+    });
+
+    it("clears the buffer after a decision so a second final cannot re-submit", async () => {
+      consent(true);
+      mocks.decideTurnCompletion.mockResolvedValue({
+        complete: true,
+        scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
+        decidedAt: 1,
+      });
+      const { streamId, reader, decoder } = await startGate();
+      await postGate(streamId, A);
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final" });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", decisive: true });
+
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(mocks.decideTurnCompletion).toHaveBeenCalledTimes(1);
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final" });
+    });
   });
 });

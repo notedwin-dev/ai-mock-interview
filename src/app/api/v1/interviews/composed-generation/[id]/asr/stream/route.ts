@@ -6,8 +6,10 @@ import {
   type LiveTranscriptionSession,
 } from "@/lib/ai/live-transcribe";
 import { requireApiAccount } from "@/lib/auth/guard";
+import { db } from "@/lib/db";
 import { assertComposedOwner, GenerationError } from "@/lib/interview/generation";
 import { createStreamOrder } from "@/lib/interview/stream-order";
+import { decideTurnCompletion } from "@/lib/interview/turn-decision";
 import { resolveForOutboundCall } from "@/lib/providers/config";
 import { ASR_STREAM_MAX_AGE_MS } from "@/lib/utils/constants";
 
@@ -22,6 +24,12 @@ import { ASR_STREAM_MAX_AGE_MS } from "@/lib/utils/constants";
  * session map for the lifetime of one stream. This bridge ALWAYS dials Google:
  * no other provider's credential is ever handed to it (other ASR providers use
  * the batch route instead).
+ *
+ * A provider `final` is only a *candidate* turn boundary. For a candidate who
+ * acknowledged audio processing, a Google Decisions call judges the last
+ * spoken window semantically before the browser commits: decisive completion
+ * is pushed immediately, an incomplete turn is kept open. No consent, an
+ * unavailable decision or a rate limit keeps the original timed-grace flow.
  */
 interface StreamEntry {
   id: string;
@@ -36,6 +44,16 @@ interface StreamEntry {
   endRequested: boolean;
   queued: Map<number, string>;
   drainInFlight: Promise<void> | null;
+  /** Server-side consent flag; never taken from the request body or URL. */
+  turnDecisionEnabled: boolean;
+  /** Same Google key the bridge already uses, kept only in this server map. */
+  decisionApiKey: string;
+  /** Rolling last <=8 s of 16 kHz mono 16-bit PCM, as immutable byte windows. */
+  audioChunks: Buffer[];
+  audioBytes: number;
+  /** Current best full text for this turn (latest interim or final segment). */
+  transcript: string;
+  decisionInFlight: boolean;
 }
 
 const streams = new Map<string, StreamEntry>();
@@ -43,6 +61,9 @@ const MAX_STREAMS_PER_GENERATION = 2;
 const FINALIZE_TIMEOUT_MS = 2000;
 const CLIENT_CLOSE_GRACE_MS = 5000;
 const MAX_AUDIO_BASE64_CHARS = 128 * 1024;
+/** 8 s of 16 kHz mono 16-bit PCM (32,000 bytes/s). Older windows are dropped. */
+const MAX_TURN_PCM_BYTES = 8 * 16_000 * 2;
+const TURN_DECISION_MIME_TYPE = "audio/l16";
 let arrivalCounter = 0;
 const arrivalOrder = createStreamOrder();
 
@@ -97,12 +118,91 @@ function clearCloseTimer(entry: StreamEntry) {
   }
 }
 
+/** Drop the audio/transcript held for one decision; also called on teardown. */
+function clearTurnBuffer(entry: StreamEntry) {
+  entry.audioChunks.length = 0;
+  entry.audioBytes = 0;
+  entry.transcript = "";
+}
+
+/** Keep only the last <=8 s of PCM so one stream's memory stays bounded. */
+function appendPcm(entry: StreamEntry, base64: string) {
+  const chunk = Buffer.from(base64, "base64");
+  entry.audioChunks.push(chunk);
+  entry.audioBytes += chunk.length;
+  while (entry.audioBytes > MAX_TURN_PCM_BYTES && entry.audioChunks.length > 1) {
+    entry.audioBytes -= entry.audioChunks.shift()!.length;
+  }
+}
+
+/**
+ * A provider `final` is only a candidate boundary. Ask the semantic gate once
+ * (when consent exists), then emit either a decisive completion, an open-turn
+ * partial, or the original `final` fallback. Every branch is a single SSE
+ * event, so the client can never commit twice.
+ */
+async function handleFinal(id: string): Promise<void> {
+  const entry = streams.get(id);
+  if (!entry || entry.decisionInFlight) return;
+  const transcript = entry.transcript.trim();
+  // Take ownership of the buffer now: PCM arriving during the request belongs
+  // to the NEXT turn decision, not to this one.
+  const audio = entry.audioChunks;
+  entry.audioChunks = [];
+  entry.audioBytes = 0;
+  entry.transcript = "";
+  // The provider boundary is only a CANDIDATE end of turn. Announce it so the
+  // client starts its quiet grace immediately; that event never commits by
+  // itself. The semantic gate may follow with an immediate decisive commit or
+  // an open-turn partial. With no consent this is the whole flow.
+  entry.push(sse({ type: "final" }));
+  if (!entry.turnDecisionEnabled || audio.length === 0) return;
+  entry.decisionInFlight = true;
+  try {
+    const decision = await decideTurnCompletion({
+      apiKey: entry.decisionApiKey,
+      pcmBase64: Buffer.concat(audio).toString("base64"),
+      mimeType: TURN_DECISION_MIME_TYPE,
+      transcript: transcript || undefined,
+    });
+    // Teardown may have removed the stream while the provider was answering.
+    if (streams.get(id) !== entry) return;
+    // A failed/rate-limited decision keeps the plain `final` above as-is.
+    if (!decision) return;
+    if (decision.complete) {
+      entry.push(sse({ type: "final", decisive: true }));
+    } else {
+      // Keep the turn open. Use any newer transcript that arrived while the
+      // decision was in flight; the client re-arms its quiet timer from it.
+      entry.push(sse({ type: "partial", text: entry.transcript.trim() || transcript }));
+    }
+  } finally {
+    entry.decisionInFlight = false;
+  }
+}
+
+/** Server-side consent lookup for the semantic gate; failure keeps the fallback. */
+async function hasAudioProcessingConsent(userId: string): Promise<boolean> {
+  try {
+    const account = await db.userAccount.findUnique({
+      where: { userId },
+      select: { audioProcessingConsentAt: true },
+    });
+    return Boolean(account?.audioProcessingConsentAt);
+  } catch {
+    // The gate is an enhancement. An account lookup outage must not silence a
+    // candidate: fall back to the existing timed-grace turn completion.
+    return false;
+  }
+}
+
 /** One idempotent teardown path for every exit (close, error, cancel, abort, expiry). */
 function cleanup(id: string) {
   const entry = streams.get(id);
   if (!entry) return;
   streams.delete(id);
   clearCloseTimer(entry);
+  clearTurnBuffer(entry);
   entry.removeAbort();
   entry.session.close();
   // Stop EventSource from silently opening a replacement bridge after close.
@@ -195,6 +295,9 @@ export async function GET(
     if (active >= MAX_STREAMS_PER_GENERATION) {
       return jsonError(429, "stream_limit", "Too many live transcription streams are open.");
     }
+    // Authoritative consent from the signed-in account, never a client flag.
+    // The same Google key already scoped to this bridge is used for Decisions.
+    const turnDecisionEnabled = await hasAudioProcessingConsent(userId);
 
     const streamId = crypto.randomUUID();
     const encoder = new TextEncoder();
@@ -233,12 +336,23 @@ export async function GET(
             // Ready is announced only after the provider's setupComplete, so
             // no PCM window is sent into an unready socket.
             onReady: () => push(sse({ type: "ready", streamId })),
-            onPartial: (text) => push(sse({ type: "partial", text })),
-            onTranscript: (text) => push(sse({ type: "transcript", text })),
+            onPartial: (text) => {
+              const live = streams.get(streamId);
+              if (live) live.transcript = text;
+              push(sse({ type: "partial", text }));
+            },
+            onTranscript: (text) => {
+              const live = streams.get(streamId);
+              if (live) live.transcript = text;
+              push(sse({ type: "transcript", text }));
+            },
             // turnComplete is a final-turn signal, not a teardown signal: the
             // provider may still deliver its last transcript segment. DELETE's
-            // bounded timeout is the fallback that closes the session.
-            onFinal: () => push(sse({ type: "final" })),
+            // bounded timeout is the fallback that closes the session. The
+            // semantic gate decides whether this boundary is really decisive.
+            onFinal: () => {
+              void handleFinal(streamId);
+            },
             onError: (message) => {
               push(sse({ type: "error", message }));
               cleanup(streamId);
@@ -268,6 +382,12 @@ export async function GET(
           endRequested: false,
           queued: new Map(),
           drainInFlight: null,
+          turnDecisionEnabled,
+          decisionApiKey: resolved.apiKey,
+          audioChunks: [],
+          audioBytes: 0,
+          transcript: "",
+          decisionInFlight: false,
         });
         // An already-aborted signal never fires the listener; close explicitly.
         if (request.signal.aborted) {
@@ -351,6 +471,9 @@ export async function POST(
     if (entry.endRequested) {
       return jsonError(409, "stream_finalizing", "The live transcription is being finalized.");
     }
+    // Only consented streams retain audio for the decision; everyone else pays
+    // no buffering cost and keeps the original timed-grace behaviour.
+    if (entry.turnDecisionEnabled) appendPcm(entry, parsed.data.audioBase64);
     entry.queued.set(sequence, parsed.data.audioBase64);
     await drain(entry);
     return Response.json({ ok: true });
