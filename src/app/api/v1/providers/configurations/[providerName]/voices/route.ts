@@ -5,6 +5,7 @@ import {
   resolveForOutboundCall,
 } from "@/lib/providers/config";
 import {
+  isVoiceLanguage,
   listProviderVoices,
   VoiceListError,
   type VoiceListResult,
@@ -31,6 +32,12 @@ export async function GET(
     // The editor may preview voices for a model it has not saved yet (only
     // the OpenAI catalogue is model-dependent); the stored model is the default.
     const modelIdOverride = params.get("modelId") ?? undefined;
+    // Fish default voices are language-scoped (en/zh/ms); validate at the
+    // boundary so an arbitrary code can never reach the provider URL.
+    const languageParam = params.get("language");
+    if (languageParam !== null && !isVoiceLanguage(languageParam)) {
+      return jsonError(400, "invalid_input", "Unsupported voice language.");
+    }
     // Pin the read to the caller's own row before any credential is resolved.
     const owned = await findOwnedConfigRow(account.account.userId, providerName, configId);
     if (!owned) {
@@ -51,6 +58,7 @@ export async function GET(
       baseUrl: route.baseUrl,
       modelId: modelIdOverride?.trim() || route.modelId,
       apiKey: route.apiKey,
+      language: languageParam ?? "en",
     });
     return Response.json(result);
   } catch (error) {

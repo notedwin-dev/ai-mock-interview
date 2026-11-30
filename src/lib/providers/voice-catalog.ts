@@ -10,10 +10,15 @@ import { withDeadline } from "@/lib/utils/deadline";
  * returned, logged or echoed in an error (ADR-0005, NFR-SEC-008).
  *
  * Wires (verified against official docs, 2026-11-30):
- * - Fish Audio: GET https://api.fish.audio/model?licensed=true&type=tts&
- *   state=trained&page_size=100, `Authorization: Bearer <key>`; response
- *   `{items:[{_id,title}], has_more}`. `licensed=true` is the provider's
- *   rights-cleared ("official") voice filter — community voices are excluded.
+ * - Fish Audio: GET https://api.fish.audio/model/default-voices?language=en,
+ *   `Authorization: Bearer <key>`; response is a BARE ARRAY of official
+ *   default voice models (`{_id,title,type,state,languages,...}`). This
+ *   endpoint IS the official/default catalogue filter — community voices are
+ *   not returned. `language` selects the Malaysian-relevant sets `en` (7
+ *   English defaults), `zh` (Chinese defaults) or `ms` (Malay defaults); the
+ *   parameter name is `language`, not `lang` (verified live). Those entries
+ *   legitimately carry `licensed:false`, so it must NOT be used to exclude
+ *   them; the old `/model?licensed=true` filter is retired.
  * - ElevenLabs: GET https://api.elevenlabs.io/v2/voices?page_size=100,
  *   `xi-api-key`; response `{voices:[{voice_id,name,category}], has_more,
  *   next_page_token}`. Only `category === "premade"` is offered: the approved
@@ -30,6 +35,14 @@ import { withDeadline } from "@/lib/utils/deadline";
  * Pagination is bounded (max 5 pages) so a hostile/looping token cannot turn
  * one UI click into an unbounded request chain.
  */
+
+/** Malaysian-relevant Fish default-voice languages (owner decision: no `ja`). */
+export const VOICE_LANGUAGES = ["en", "zh", "ms"] as const;
+export type VoiceLanguage = (typeof VOICE_LANGUAGES)[number];
+
+export function isVoiceLanguage(value: unknown): value is VoiceLanguage {
+  return typeof value === "string" && (VOICE_LANGUAGES as readonly string[]).includes(value);
+}
 
 export interface VoiceOption {
   /** Exact provider voice id (never a display name). */
@@ -50,6 +63,8 @@ export interface VoiceListTarget {
   apiKey: string;
   /** Custom rows carry a Base URL; presets always use the documented host. */
   baseUrl?: string | null;
+  /** Fish default-voice language; other providers ignore it. */
+  language?: VoiceLanguage;
 }
 
 export interface VoiceListDeps {
@@ -75,8 +90,7 @@ export class VoiceListError extends Error {
   }
 }
 
-const FISH_VOICES_URL =
-  "https://api.fish.audio/model?licensed=true&type=tts&state=trained&page_size=100";
+const FISH_VOICES_URL = "https://api.fish.audio/model/default-voices";
 const ELEVENLABS_VOICES_URL = "https://api.elevenlabs.io/v2/voices?page_size=100";
 const GOOGLE_VOICES_URL =
   "https://generativelanguage.googleapis.com/v1beta/voices?page_size=100";
@@ -191,13 +205,25 @@ function collectVoices(
   return voices;
 }
 
-async function listFishVoices(fetchImpl: typeof fetch, apiKey: string): Promise<VoiceOption[]> {
-  // No continuation token is documented for this endpoint; `licensed=true`
-  // and `page_size=100` bound the single request to official TTS voices.
-  const payload = asRecord(
-    await fetchJson(fetchImpl, FISH_VOICES_URL, { authorization: `Bearer ${apiKey}` }),
+async function listFishVoices(
+  fetchImpl: typeof fetch,
+  apiKey: string,
+  language: VoiceLanguage,
+): Promise<VoiceOption[]> {
+  // One bounded request: `/model/default-voices` is itself the official voice
+  // filter and needs no pagination. `language` selects en/zh/ms default sets;
+  // the verified response is a bare array, with a paged `{items}` envelope
+  // tolerated defensively. `licensed:false` is normal on these official
+  // entries and is NOT an exclusion signal here.
+  const url = `${FISH_VOICES_URL}?language=${encodeURIComponent(language)}`;
+  const payload = await fetchJson(fetchImpl, url, {
+    authorization: `Bearer ${apiKey}`,
+  });
+  const raw = Array.isArray(payload) ? payload : asRecord(payload)?.items;
+  return collectVoices(raw, "_id", "title", (item) =>
+    (item.type === undefined || item.type === "tts") &&
+    (item.state === undefined || item.state === "trained"),
   );
-  return collectVoices(payload?.items, "_id", "title", (item) => item.licensed !== false);
 }
 
 async function listElevenLabsVoices(
@@ -271,7 +297,7 @@ export async function listProviderVoices(
   let source: VoiceListResult["source"];
   let note: string | undefined;
   if (usesFishWire(target)) {
-    voices = await listFishVoices(fetchImpl, target.apiKey);
+    voices = await listFishVoices(fetchImpl, target.apiKey, target.language ?? "en");
     source = "provider";
   } else if (usesElevenLabsWire(target)) {
     voices = await listElevenLabsVoices(fetchImpl, target.apiKey, maxPages);

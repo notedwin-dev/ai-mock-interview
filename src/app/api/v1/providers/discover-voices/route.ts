@@ -4,6 +4,7 @@ import { errorResponse, jsonError, parseJsonBody } from "@/lib/api/respond";
 import { validateProviderTarget } from "@/lib/providers/config";
 import {
   listProviderVoices,
+  VOICE_LANGUAGES,
   VoiceListError,
   type VoiceListResult,
 } from "@/lib/providers/voice-catalog";
@@ -22,6 +23,7 @@ const bodySchema = z
     baseUrl: z.string().trim().max(2048).optional(),
     apiKey: z.string().trim().min(1).max(4096),
     modelId: z.string().trim().min(1).max(200),
+    language: z.enum(VOICE_LANGUAGES).optional(),
   })
   .strict();
 
@@ -38,6 +40,7 @@ export async function POST(request: Request): Promise<Response> {
       baseUrl: normalizedBaseUrl,
       modelId: body.modelId,
       apiKey: body.apiKey,
+      language: body.language ?? "en",
     });
     return Response.json(result);
   } catch (error) {

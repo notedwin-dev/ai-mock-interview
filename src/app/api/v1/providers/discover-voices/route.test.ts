@@ -67,10 +67,30 @@ describe("/api/v1/providers/discover-voices", () => {
       baseUrl: "https://gw.example.com/v1",
       modelId: "tts-1",
       apiKey: "gw-secret",
+      language: "en",
     });
     const text = await response.text();
     expect(JSON.parse(text).voices).toEqual([{ id: "alloy", label: "alloy" }]);
     expect(text).not.toContain("gw-secret");
+  });
+
+  it("passes an explicit Malay language through to the voice list", async () => {
+    const response = await POST(request({ ...body, language: "ms" }));
+    expect(response.status).toBe(200);
+    expect(mocks.listProviderVoices).toHaveBeenCalledWith({
+      providerType: "custom",
+      providerName: "my-gateway",
+      baseUrl: "https://gw.example.com/v1",
+      modelId: "tts-1",
+      apiKey: "gw-secret",
+      language: "ms",
+    });
+  });
+
+  it("rejects an unsupported language before any outbound call", async () => {
+    const response = await POST(request({ ...body, language: "ja" }));
+    expect(response.status).toBe(400);
+    expect(mocks.listProviderVoices).not.toHaveBeenCalled();
   });
 
   it("rejects a malformed body before any outbound call", async () => {

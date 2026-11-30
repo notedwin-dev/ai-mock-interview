@@ -18,6 +18,7 @@ import { REALTIME_PROVIDERS, realtimeModelFor } from "@/lib/providers/realtime-m
 import { PRESET_ADAPTERS, PRESET_MODEL_SUGGESTIONS } from "@/lib/providers/registry";
 import type { ProviderConfigSummary, RuntimeMode } from "@/lib/providers/config";
 import { scopeModelsToCapability } from "@/lib/providers/model-capability";
+import { VOICE_LANGUAGES, type VoiceLanguage } from "@/lib/providers/voice-catalog";
 import type {
   CapabilityProbeResult,
   ConfigurationProbeResult,
@@ -278,6 +279,23 @@ function rowQuery(row: ProviderConfigSummary): string {
   return `?configId=${encodeURIComponent(row.userProviderConfigurationId)}`;
 }
 
+const VOICE_LANGUAGE_LABELS: Record<VoiceLanguage, string> = {
+  en: "English",
+  zh: "Chinese",
+  ms: "Malay",
+};
+
+/** Matches the server's Fish wire selector so the language picker only shows there. */
+function isFishVoiceTarget(providerName: string, baseUrl?: string | null): boolean {
+  let host = "";
+  try {
+    host = new URL(baseUrl ?? "").hostname.toLowerCase();
+  } catch {
+    /* no usable base URL */
+  }
+  return providerName === "fish-audio" || host === "fish.audio" || host.endsWith(".fish.audio");
+}
+
 interface ProviderConfiguratorProps {
   initialConfigurations: ProviderConfigSummary[];
   initialActiveMode: RuntimeMode | null;
@@ -430,13 +448,17 @@ export function ProviderConfigurator({
   }
 
   /** TTS-only voice listing with the stored key; the key never reaches the UI. */
-  async function loadVoices(row: ProviderConfigSummary, modelId?: string): Promise<VoiceListState> {
+  async function loadVoices(
+    row: ProviderConfigSummary,
+    modelId?: string,
+    language: VoiceLanguage = "en",
+  ): Promise<VoiceListState> {
     const rowId = row.userProviderConfigurationId;
     // Every new request for this row supersedes the previous one; only the
     // latest may write picker state (PR #14).
     const requestId = (voiceRequestRef.current[rowId] ?? 0) + 1;
     voiceRequestRef.current[rowId] = requestId;
-    const suffix = modelId ? `&modelId=${encodeURIComponent(modelId)}` : "";
+    const suffix = `${modelId ? `&modelId=${encodeURIComponent(modelId)}` : ""}&language=${encodeURIComponent(language)}`;
     setVoicesByRow((current) => ({ ...current, [rowId]: { state: "loading", voices: [], source: null } }));
     const response = await callApi<VoiceListResult>(
       `/api/v1/providers/configurations/${encodeURIComponent(row.providerName)}/voices${rowQuery(row)}${suffix}`,
@@ -1207,7 +1229,11 @@ interface CapabilitySectionProps {
   onToggle: () => void;
   modelsByRow: Record<string, RowModelList>;
   voicesByRow: Record<string, VoiceListState>;
-  onLoadVoices: (row: ProviderConfigSummary, modelId?: string) => Promise<VoiceListState>;
+  onLoadVoices: (
+    row: ProviderConfigSummary,
+    modelId?: string,
+    language?: VoiceLanguage,
+  ) => Promise<VoiceListState>;
   probeByRow: Record<string, ConfigurationProbeResult>;
   pending: string | null;
   actionError: Record<string, ApiError>;
@@ -1359,6 +1385,7 @@ function ConfigurationRowCard({
   const [editingModel, setEditingModel] = useState(false);
   const [modelDraft, setModelDraft] = useState(servingCapability?.modelId ?? "");
   const [voiceDraft, setVoiceDraft] = useState(servingCapability?.voiceId ?? "");
+  const [voiceLanguage, setVoiceLanguage] = useState<VoiceLanguage>("en");
   const [editingKey, setEditingKey] = useState(false);
   const [keyDraft, setKeyDraft] = useState("");
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
@@ -1520,6 +1547,28 @@ function ConfigurationRowCard({
                 </button>
               </div>
             </div>
+            {isTts && isFishVoiceTarget(row.providerName, row.baseUrl) ? (
+              <label className="flex flex-col gap-1">
+                <span className={LABEL_CLASS}>Voice language</span>
+                <select
+                  value={voiceLanguage}
+                  onChange={(event) => {
+                    const next = event.target.value as VoiceLanguage;
+                    setVoiceLanguage(next);
+                    setVoiceDraft("");
+                    void onLoadVoices(row, savedModelId || modelDraft, next);
+                  }}
+                  className={FIELD_CLASS}
+                  aria-label="Voice language"
+                >
+                  {VOICE_LANGUAGES.map((code) => (
+                    <option key={code} value={code}>
+                      {VOICE_LANGUAGE_LABELS[code]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
             {isTts ? (
               <label className="flex flex-col gap-1">
                 <span className={LABEL_CLASS}>Voice</span>
@@ -1747,6 +1796,7 @@ function AddProviderArea({
   const [list, setList] = useState<ModelListState>(IDLE_MODEL_LIST);
   const [voiceId, setVoiceId] = useState("");
   const [voices, setVoices] = useState<VoiceListState>(IDLE_VOICE_LIST);
+  const [voiceLanguage, setVoiceLanguage] = useState<VoiceLanguage>("en");
   // Add-form voice requests are keyed to this form's target; a response from
   // a previous target/model must never overwrite the current options (PR #14).
   const voiceRequestRef = useRef(0);
@@ -1771,6 +1821,11 @@ function AddProviderArea({
   const catalogue =
     mode === "preset" && chosenPreset ? suggestionsFor(capability, chosenPreset.providerName) : [];
   const noteById = new Map(catalogue.map((s) => [s.modelId, s.note] as const));
+  const fishVoices =
+    capability === "tts" &&
+    (mode === "preset" && chosenPreset
+      ? isFishVoiceTarget(chosenPreset.providerName, null)
+      : isFishVoiceTarget(name.trim(), baseUrl.trim()));
 
   function reset() {
     voiceRequestRef.current += 1;
@@ -1783,6 +1838,7 @@ function AddProviderArea({
     setList(IDLE_MODEL_LIST);
     setVoiceId("");
     setVoices(IDLE_VOICE_LIST);
+    setVoiceLanguage("en");
     setError(null);
   }
 
@@ -1792,6 +1848,7 @@ function AddProviderArea({
     setList(IDLE_MODEL_LIST);
     setVoiceId("");
     setVoices(IDLE_VOICE_LIST);
+    setVoiceLanguage("en");
   }
 
   /**
@@ -1833,7 +1890,7 @@ function AddProviderArea({
   }
 
   /** TTS-only: once a model is chosen, list its voices with the pending key. */
-  async function loadVoices(model: string) {
+  async function loadVoices(model: string, language: VoiceLanguage = voiceLanguage) {
     if (capability !== "tts" || !model.trim()) return;
     const trimmedKey = apiKey.trim();
     const isPreset = mode === "preset" && chosenPreset !== null;
@@ -1849,6 +1906,7 @@ function AddProviderArea({
         ...(isPreset ? {} : { baseUrl: baseUrl.trim() }),
         apiKey: trimmedKey,
         modelId: model.trim(),
+        language,
       }),
     });
     const resolved: VoiceListState = response.ok
@@ -2072,6 +2130,28 @@ function AddProviderArea({
         </div>
         {capability === "tts" ? (
           <div className="flex flex-col gap-1.5">
+            {fishVoices ? (
+              <label className="flex flex-col gap-1">
+                <span className={LABEL_CLASS}>Voice language</span>
+                <select
+                  value={voiceLanguage}
+                  onChange={(event) => {
+                    const next = event.target.value as VoiceLanguage;
+                    setVoiceLanguage(next);
+                    setVoiceId("");
+                    if (modelId.trim()) void loadVoices(modelId.trim(), next);
+                  }}
+                  className={FIELD_CLASS}
+                  aria-label="Voice language"
+                >
+                  {VOICE_LANGUAGES.map((code) => (
+                    <option key={code} value={code}>
+                      {VOICE_LANGUAGE_LABELS[code]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
             <span className={LABEL_CLASS}>Voice</span>
             {!modelId ? (
               <div className="flex h-11 items-center rounded-full bg-raised px-5 text-sm text-ink-muted">

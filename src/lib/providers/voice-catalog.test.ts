@@ -36,30 +36,75 @@ const preset = (overrides: Partial<VoiceListTarget> = {}): VoiceListTarget => ({
 });
 
 describe("listProviderVoices — Fish Audio", () => {
-  it("uses the licensed-only official voice wire and maps _id/title", async () => {
+  it("uses the curated default-voices wire, maps a bare array and keeps licensed:false defaults", async () => {
     const { fetchImpl, calls } = recorder([
       {
-        body: {
-          items: [
-            { _id: "official-1", title: "Official One", licensed: true },
-            { _id: "community-1", title: "Community One", licensed: false },
-          ],
-          has_more: false,
-        },
+        // Verified live shape: GET /model/default-voices is a BARE ARRAY of
+        // official defaults that legitimately carry licensed:false.
+        body: [
+          {
+            _id: "default-1",
+            title: "Sarah",
+            type: "tts",
+            state: "trained",
+            licensed: false,
+            author: { _id: "d8b0991f96b44e489422ca2ddf0bd31d", nickname: "Fish Official" },
+          },
+          {
+            _id: "default-2",
+            title: "Adrian",
+            type: "tts",
+            state: "trained",
+            licensed: false,
+          },
+          { _id: "not-tts", title: "Other", type: "other", state: "trained" },
+          { _id: "not-trained", title: "Draft", type: "tts", state: "draft" },
+        ],
       },
     ]);
 
     const result = await listProviderVoices(preset({ providerName: "fish-audio" }), { fetchImpl });
 
     expect(result).toEqual({
-      voices: [{ id: "official-1", label: "Official One" }],
+      voices: [
+        { id: "default-1", label: "Sarah" },
+        { id: "default-2", label: "Adrian" },
+      ],
       source: "provider",
     });
+    // One bounded request: no query parameters, no pagination.
     expect(calls).toHaveLength(1);
-    expect(calls[0]!.url).toBe(
-      "https://api.fish.audio/model?licensed=true&type=tts&state=trained&page_size=100",
-    );
+    expect(calls[0]!.url).toBe("https://api.fish.audio/model/default-voices?language=en");
     expect(calls[0]!.headers["authorization"]).toBe("Bearer super-secret-key");
+  });
+
+  it("defaults to English and passes explicit Chinese/Malay codes to the wire", async () => {
+    for (const language of ["zh", "ms"] as const) {
+      const { fetchImpl: defaultFetch, calls: defaultCalls } = recorder([
+        { body: [{ _id: "default-en", title: "Sarah", type: "tts", state: "trained" }] },
+      ]);
+      await listProviderVoices(preset({ providerName: "fish-audio" }), { fetchImpl: defaultFetch });
+      expect(defaultCalls[0]!.url).toBe("https://api.fish.audio/model/default-voices?language=en");
+
+      const { fetchImpl, calls } = recorder([
+        { body: [{ _id: `default-${language}`, title: language, type: "tts", state: "trained" }] },
+      ]);
+      const result = await listProviderVoices(preset({ providerName: "fish-audio", language }), {
+        fetchImpl,
+      });
+      expect(result.voices).toEqual([{ id: `default-${language}`, label: language }]);
+      expect(calls[0]!.url).toBe(
+        `https://api.fish.audio/model/default-voices?language=${language}`,
+      );
+    }
+  });
+
+  it("tolerates a paged {items} envelope from the same wire", async () => {
+    const { fetchImpl } = recorder([
+      { body: { items: [{ _id: "default-3", title: "Hannah", type: "tts", state: "trained" }] } },
+    ]);
+    const result = await listProviderVoices(preset({ providerName: "fish-audio" }), { fetchImpl });
+    expect(result.voices).toEqual([{ id: "default-3", label: "Hannah" }]);
   });
 });
 

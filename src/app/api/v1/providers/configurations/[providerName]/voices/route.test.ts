@@ -74,9 +74,20 @@ describe("/api/v1/providers/configurations/[providerName]/voices", () => {
       baseUrl: "https://api.elevenlabs.io",
       modelId: "eleven_v3",
       apiKey: "xi-secret",
+      language: "en",
     });
     // The key travels only to the outbound adapter, never to the browser.
     expect(text).not.toContain("xi-secret");
+  });
+
+  it("accepts only en/zh/ms as a voice language", async () => {
+    const ok = await GET(request(`?configId=${CONFIG_ID}&language=ms`), context);
+    expect(ok.status).toBe(200);
+    expect(mocks.listProviderVoices).toHaveBeenCalledWith(expect.objectContaining({ language: "ms" }));
+
+    const rejected = await GET(request(`?configId=${CONFIG_ID}&language=ja`), context);
+    expect(rejected.status).toBe(400);
+    expect(mocks.listProviderVoices).toHaveBeenCalledTimes(1);
   });
 
   it("reports a foreign row as missing and never resolves a credential", async () => {
