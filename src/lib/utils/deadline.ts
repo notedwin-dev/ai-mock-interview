@@ -7,6 +7,10 @@ export function withDeadline<T>(promise: Promise<T>, signal: AbortSignal): Promi
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => reject(signal.reason);
     if (signal.aborted) {
+      // The operation was started with this already-aborted signal, so it may
+      // still reject (fetch does). Consume that rejection: returning without a
+      // handler would leave it unhandled while the caller only sees the abort.
+      promise.catch(() => undefined);
       onAbort();
       return;
     }
