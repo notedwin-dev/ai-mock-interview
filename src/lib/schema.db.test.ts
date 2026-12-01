@@ -6,7 +6,7 @@
  *
  * The suite truncates all application tables before each test: the database
  * must be a disposable one (Prisma dev `aimis-test` server, or the
- * `aimis_test` database on the compose stack â€” never a dev/prod database).
+ * `aimis_test` database on the compose stack — never a dev/prod database).
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { PrismaPg } from "@prisma/adapter-pg";
@@ -15,7 +15,7 @@ import type { Prisma } from "@/generated/prisma/client";
 
 const TEST_DATABASE_URL = process.env["TEST_DATABASE_URL"];
 
-/** App tables only â€” never _prisma_migrations. */
+/** App tables only — never _prisma_migrations. */
 const APP_TABLES = [
   "media_recording",
   "evaluation_criterion_score",
@@ -497,7 +497,7 @@ d("interview_session", () => {
     );
   });
 
-  it("accepts a valid lifecycle (created â†’ active â†’ completed)", async () => {
+  it("accepts a valid lifecycle (created → active → completed)", async () => {
     const account = await createAccount();
     const category = await createCategory();
     const started = new Date(Date.now() - 1000);
@@ -579,7 +579,7 @@ d("interview_session", () => {
 });
 
 d("conversation_message", () => {
-  it("rejects a duplicate (session_id, sequence_number) â€” idempotent transcript writes (NFR-REL-002)", async () => {
+  it("rejects a duplicate (session_id, sequence_number) — idempotent transcript writes (NFR-REL-002)", async () => {
     const account = await createAccount();
     const category = await createCategory();
     const session = await createSession(account.userId, category.categoryId);
@@ -710,7 +710,7 @@ d("interview_evaluation", () => {
     );
   });
 
-  it("confines the weighted overall score to the approved 1â€“5 scale (FR-EVAL-008/013)", async () => {
+  it("confines the weighted overall score to the approved 1–5 scale (FR-EVAL-008/013)", async () => {
     const account = await createAccount();
     const category = await createCategory();
     const session = await createSession(account.userId, category.categoryId);
@@ -782,7 +782,7 @@ d("answer_evaluation", () => {
     await expect(db.answerEvaluation.create({ data: { ...data, evaluationId: evaluation.evaluationId } })).rejects.toThrow();
   });
 
-  it("confines the unit score to 1â€“5", async () => {
+  it("confines the unit score to 1–5", async () => {
     const { unit, evaluation } = await base();
     const baseData = {
       evaluationId: evaluation.evaluationId,
@@ -849,7 +849,7 @@ d("evaluation_criterion_score", () => {
     weightSnapshot: 0.25,
   };
 
-  it("rejects scores outside the anchored 1â€“5 integers", async () => {
+  it("rejects scores outside the anchored 1–5 integers", async () => {
     const { answer } = await baseScore();
     await expectConstraintError(
       db.evaluationCriterionScore.create({ data: { ...baseData, answerEvaluationId: answer.answerEvaluationId, scoreValue: 0 } }),

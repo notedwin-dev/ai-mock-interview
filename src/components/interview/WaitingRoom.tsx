@@ -187,7 +187,7 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
           Waiting room
         </h1>
         <p className="mt-2 text-sm text-ink-muted">
-          {interview.jobRole} ┬╖ {interview.categoryNameSnapshot} ┬╖{" "}
+          {interview.jobRole} · {interview.categoryNameSnapshot} ·{" "}
           {evaluationModeLabel(interview.evaluationMode)} mode
         </p>
         {interview.scheduledAt ? (
@@ -210,7 +210,7 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
               aria-label="Local camera preview"
             />
             <span className="absolute left-4 top-4 rounded-full bg-black/60 px-3 py-1 text-xs font-medium text-white">
-              You ┬╖ Preview
+              You · Preview
             </span>
             {!cameraOn ? (
               <p className="absolute inset-x-0 top-1/2 -translate-y-1/2 px-6 text-center text-base font-medium text-white">
@@ -257,7 +257,7 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
             </div>
           </div>
 
-          {/* Device pills ΓÇö always available and independent of the camera. */}
+          {/* Device pills — always available and independent of the camera. */}
           <div className="flex flex-wrap gap-2">
             <label className="relative flex items-center">
               <Mic className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-ink-muted" aria-hidden />
