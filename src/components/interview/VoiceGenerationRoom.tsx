@@ -401,6 +401,15 @@ export function VoiceGenerationRoom() {
     };
   }, [finishGeneration]);
 
+  // A finished planner restored from bfcache would keep the old confirmation.
+  useEffect(() => {
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) window.location.reload();
+    };
+    window.addEventListener("pageshow", onPageShow);
+    return () => window.removeEventListener("pageshow", onPageShow);
+  }, []);
+
   useEffect(() => {
     if (!generationId) return;
     let active = true;
@@ -574,7 +583,14 @@ export function VoiceGenerationRoom() {
       </section>
 
       {status === "completed" && callFinished && generation?.config ? (
-        <GenerationConfirmation config={generation.config} onConfirm={confirm} />
+        <GenerationConfirmation
+          config={generation.config}
+          onConfirm={confirm}
+          onStartOver={() => {
+            void roomRef.current?.disconnect();
+            window.location.reload();
+          }}
+        />
       ) : (
         <>
           <VoiceRoomPanels

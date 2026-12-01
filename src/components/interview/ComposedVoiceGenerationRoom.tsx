@@ -482,6 +482,17 @@ export function ComposedVoiceGenerationRoom() {
     runTurnRef.current = runTurn;
   }, [runTurn]);
 
+  // Browser back/forward can restore a finished planner from bfcache with its
+  // confirmation state intact. A reload creates a new generation instead of
+  // trapping the candidate on the previous one.
+  useEffect(() => {
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) window.location.reload();
+    };
+    window.addEventListener("pageshow", onPageShow);
+    return () => window.removeEventListener("pageshow", onPageShow);
+  }, []);
+
   useEffect(() => {
     let active = true;
     mountedRef.current = true;
@@ -880,6 +891,17 @@ export function ComposedVoiceGenerationRoom() {
     router.push("/dashboard");
   }
 
+  /**
+   * A confirmed/finished generation is client state. Returning via browser
+   * back/forward can restore that state from bfcache and leave the planner
+   * showing the previous confirmation forever; reloading starts a fresh
+   * server-created generation.
+   */
+  function startOver() {
+    stopMic();
+    window.location.reload();
+  }
+
   async function confirm(config: ConfirmableConfig) {
     const id = idRef.current;
     if (!id) return;
@@ -930,7 +952,11 @@ export function ComposedVoiceGenerationRoom() {
       </section>
 
       {finalConfig ? (
-        <GenerationConfirmation config={finalConfig} onConfirm={confirm} />
+        <GenerationConfirmation
+          config={finalConfig}
+          onConfirm={confirm}
+          onStartOver={startOver}
+        />
       ) : (
         <>
           <VoiceRoomPanels
