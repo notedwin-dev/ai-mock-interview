@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { encodeMsgpack, decodeMsgpack } from "@/lib/providers/msgpack";
 import { streamFishTts, splitSpeechChunks, type FishTtsSocket } from "./fish-tts-stream";
+import { withFishStyle } from "./tts";
 
 class FakeSocket implements FishTtsSocket {
   readyState = 1;
@@ -32,6 +33,15 @@ class FakeSocket implements FishTtsSocket {
 }
 
 describe("Fish live TTS", () => {
+  it("adds a warm delivery cue only on S2-family models", () => {
+    expect(withFishStyle("Hello.", "s2.1-pro-free")).toBe(
+      "[warm and conversational] Hello.",
+    );
+    expect(withFishStyle("Hello.", "s2-pro")).toContain("[warm and conversational]");
+    expect(withFishStyle("Hello.", "s1")).toBe("Hello.");
+    expect(withFishStyle("Hello.", "unknown-model")).toBe("Hello.");
+  });
+
   it("splits sentences and long text without dropping punctuation", () => {
     expect(splitSpeechChunks("Hello there. How are you?")).toEqual([
       "Hello there.",

@@ -1,6 +1,6 @@
 import WebSocket from "ws";
 import { decodeMsgpack, encodeMsgpack } from "@/lib/providers/msgpack";
-import { TtsError, type TtsRoute } from "./tts";
+import { TtsError, withFishStyle, type TtsRoute } from "./tts";
 
 /**
  * Fish Audio live TTS (`wss://api.fish.audio/v1/tts/live`).
@@ -76,7 +76,7 @@ export async function streamFishTts(
   text: string,
   options: FishTtsStreamOptions,
 ): Promise<void> {
-  const chunks = splitSpeechChunks(text);
+  const chunks = splitSpeechChunks(withFishStyle(text, route.modelId));
   if (chunks.length === 0) {
     throw new TtsError("invalid_audio", "There is no text to synthesize.");
   }
