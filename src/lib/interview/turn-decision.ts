@@ -2,9 +2,9 @@ import { X_GOOG_API_KEY_HEADER } from "@/lib/utils/constants";
 import { withDeadline } from "@/lib/utils/deadline";
 
 /**
- * Semantic end-of-turn decision for the custom/composed planner (owner decision
- * 2026-11-30). Google's Decisions API listens to the last spoken window and
- * answers three `noul` questions in ONE request; the thresholds that turn those
+ * Semantic end-of-turn decision for the custom/composed planner. Google's
+ * Decisions API listens to the last spoken window and answers three `noul`
+ * questions in ONE request; the thresholds that turn those
  * scores into a commit decision live HERE, in code, where they are testable.
  *
  * Wire facts (official docs, verified 2026-11-30):

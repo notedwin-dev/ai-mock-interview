@@ -199,9 +199,9 @@ describe("validateProviderRules", () => {
     }
   });
 
-  it("accepts a preset used for a capability it declares (openai+tts, OWNER-020)", () => {
-    // OWNER-020 amended ADR-030: OpenAI is now an official TTS preset, so
-    // tts is a declared capability and must be accepted.
+  it("accepts a preset used for a capability it declares (openai+tts)", () => {
+    // ADR-030 was amended so OpenAI is an official TTS preset: tts is a
+    // declared capability and must be accepted.
     expect(() =>
       validateProviderRules({
         providerType: "preset",

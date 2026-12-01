@@ -6,10 +6,10 @@ import { EndInterviewButton } from "@/components/interview/EndInterviewButton";
 import { VoiceRoomPanels } from "@/components/interview/VoiceRoomPanels";
 import { useStreamingAudio } from "@/components/interview/use-streaming-audio";
 import { useOverlayFocusTrap } from "@/components/interview/use-overlay-focus-trap";
-import { readDevicePreferences } from "@/lib/interview/device-preferences";
+import { readStoredDevicePreferences } from "@/lib/interview/device-preferences";
 import { acquisitionTrackEnabled } from "@/lib/interview/mute-intent";
 import type { InvitationView } from "@/lib/interview/invitations";
-import { evaluationModeLabel } from "@/lib/interview/labels";
+import { evaluationModeLabel, ASR_SETUP_REQUIRED, ASR_UNAVAILABLE } from "@/lib/interview/labels";
 import type { TranscriptEntry } from "@/lib/interview/room";
 
 /**
@@ -20,16 +20,6 @@ import type { TranscriptEntry } from "@/lib/interview/room";
  * explicitly turned the microphone on; typed answers remain available
  * alongside it.
  */
-/**
- * Custom-mode microphone entry requires a speech-recognition provider. The
- * inline typed answer stays available; the notice must ask for setup rather
- * than offering voice as an optional extra.
- */
-const ASR_SETUP_REQUIRED =
-  "Speech recognition is not configured for this interview. Set up speech recognition in AI configuration before using the microphone; you can still type your answer.";
-const ASR_UNAVAILABLE =
-  "Speech recognition is not available for this interview. Configure a validated speech-recognition provider in AI configuration; you can still type your answer.";
-
 /** Candidate-facing wording; storage-level message kinds stay out of the UI. */
 function messageKindLabel(message: TranscriptEntry): string {
   if (message.speakerType === "candidate") return "Answer";
@@ -162,33 +152,12 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     stop: stopStreamingAudio,
   } = useStreamingAudio();
   const [overlayOpen, setOverlayOpen] = useState(false);
-  // Continuous speech recognition starts with the microphone off: the
-  // candidate must explicitly turn it on before any audio is captured. The
-  // saved device preference is applied after mount, and the ref stays
-  // authoritative for mute clicks made while getUserMedia is pending.
+  // The microphone starts off unless the candidate chose otherwise in the
+  // waiting room; the ref stays authoritative for mute clicks made while
+  // getUserMedia is pending.
   const [muted, setMuted] = useState(true);
   const mutedRef = useRef(muted);
-  const autoStartRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
-
-  // Apply the waiting-room microphone choice after mount (sessionStorage is
-  // browser-only, so reading it during render would break SSR hydration). The
-  // waiting room's Join click is the explicit consent: if the candidate left
-  // it unmuted, start capture immediately instead of showing an enabled mic
-  // that silently does nothing until it is toggled off/on.
-  useEffect(() => {
-    const preferences = readDevicePreferences();
-    micIdRef.current = preferences.micId;
-    mutedRef.current = preferences.muted;
-    if (!preferences.muted && !autoStartRef.current) {
-      autoStartRef.current = true;
-      // startMic() flips the rendered state once capture actually starts; an
-      // unmuted preference that fails permission stays visibly muted.
-      void startMic();
-    }
-    // One-shot application of the waiting-room preference.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   useEffect(() => {
     let active = true;
@@ -988,6 +957,10 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
           // never silently switch to batch transcription. The mic is released
           // and the failure is surfaced for an explicit retry.
           setVoiceNotice(bridgeErrorRef.current ?? "Live transcription could not start. You can type your answer instead.");
+          // The mode is prefetched on mount; a failed bridge means the owner's
+          // ASR configuration may have changed since. Force the next activation
+          // to re-read /asr/config instead of retrying a stale mode forever.
+          asrModeRef.current = null;
           stream.getTracks().forEach((track) => stopCaptureTrack(track));
           if (streamRef.current === stream) streamRef.current = null;
           setMuteIntent(true);
@@ -1177,6 +1150,25 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
       acquisitionPendingRef.current = false;
     }
   }
+
+  // Apply the waiting-room choice after mount (sessionStorage is browser-only,
+  // so reading it during render would break SSR hydration). A stored "mic on"
+  // is the candidate's join decision and starts capture; the LiveKit room
+  // already honours the same preference. A direct room link has no stored
+  // choice, so it keeps the microphone off until the candidate turns it on.
+  // Declared after startMic so the callback never reads an early binding.
+  useEffect(() => {
+    const preferences = readStoredDevicePreferences();
+    micIdRef.current = preferences?.micId ?? null;
+    if (!preferences || preferences.muted) return;
+    // Deferred one task: starting the microphone settles UI state, and the
+    // timer also lets the cleanup cancel a start whose room already unmounted.
+    const timer = setTimeout(() => { void startMic(); }, 0);
+    return () => clearTimeout(timer);
+    // Mount-only: a dependency on startMic would re-run this on every render
+    // and open a second capture for the same session.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   /**
    * Mic-off on the live bridge: stop capture, but keep SSE open while DELETE

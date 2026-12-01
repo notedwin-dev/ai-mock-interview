@@ -1,8 +1,8 @@
 /**
- * Candidate-facing audio-processing acknowledgement (owner decision
- * 2026-11-30). The notice is shown in a modal on sign-up; checking the box is
- * required for candidate accounts and is validated on the server. Keep both
- * pieces in one client-safe module so the UI and the action can never drift.
+ * Candidate-facing audio-processing acknowledgement. The notice is shown in a
+ * modal on sign-up; checking the box is required for candidate accounts and is
+ * validated on the server. Keep both pieces in one client-safe module so the
+ * UI and the action can never drift.
  */
 
 export const AUDIO_PROCESSING_NOTICE_VERSION = "2026-11-30-v2";

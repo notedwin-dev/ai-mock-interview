@@ -62,7 +62,11 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
   const [busy, setBusy] = useState(false);
   const [micPermissionPending, setMicPermissionPending] = useState(false);
   const micRequestRef = useRef(0);
+  const micRequestInFlightRef = useRef(false);
   const [notice, setNotice] = useState<string | null>(null);
+  // Microphone recovery is independent of the camera notice: a camera retry
+  // must not hide the only action that can re-request microphone permission.
+  const [micPermissionFailed, setMicPermissionFailed] = useState(false);
   const hydrated = useHydrated();
 
   const loadDevices = useCallback(() => {
@@ -82,27 +86,37 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
   // Ask for the microphone as soon as this page loads, regardless of any
   // device-pill or mute-button interaction. The stream is released immediately:
   // this page only needs permission and real device labels, never audio.
+  // Only an in-flight attempt is skipped: a denied or dismissed prompt must
+  // still be retryable once the candidate changes the browser decision.
   const requestMicPermission = useCallback(async () => {
-    if (!navigator.mediaDevices?.getUserMedia || micRequestRef.current > 0) return;
+    if (!navigator.mediaDevices?.getUserMedia || micRequestInFlightRef.current) return;
     const request = ++micRequestRef.current;
+    micRequestInFlightRef.current = true;
     setMicPermissionPending(true);
-    setNotice(null);
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       stream.getTracks().forEach((track) => track.stop());
-      if (request === micRequestRef.current && mountedRef.current) loadDevices();
+      if (request === micRequestRef.current && mountedRef.current) {
+        // Only a granted permission clears the recovery state.
+        setMicPermissionFailed(false);
+        loadDevices();
+      }
     } catch {
       if (request === micRequestRef.current && mountedRef.current) {
-        setNotice("Microphone access was not granted. You can still join and answer by typing.");
+        setMicPermissionFailed(true);
       }
     } finally {
+      micRequestInFlightRef.current = false;
       if (request === micRequestRef.current && mountedRef.current) setMicPermissionPending(false);
     }
   }, [loadDevices]);
 
   useEffect(() => {
     loadDevices();
-    void requestMicPermission();
+    // Deferred one task: the request settles this page's own pending flag, and
+    // the cleanup cancels a request whose page already unmounted.
+    const timer = setTimeout(() => { void requestMicPermission(); }, 0);
+    return () => clearTimeout(timer);
   }, [loadDevices, requestMicPermission]);
 
   useEffect(() => {
@@ -221,11 +235,11 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
               <button
                 type="button"
                 onClick={toggleMute}
-                disabled={micPermissionPending}
                 title={muted ? "Unmute" : "Mute"}
                 aria-label="Microphone"
                 aria-pressed={muted}
-                className={`flex h-11 w-11 items-center justify-center rounded-full transition-colors disabled:opacity-60 ${
+                aria-busy={micPermissionPending}
+                className={`flex h-11 w-11 items-center justify-center rounded-full transition-colors ${
                   muted ? "bg-rose-200 text-rose-900" : "bg-white/90 text-neutral-900 hover:bg-white"
                 }`}>
                 {micPermissionPending ? (
@@ -313,6 +327,20 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
             Camera preview stays in this browser. Microphone and speaker choices
             apply when you join.
           </p>
+          {micPermissionFailed ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-xs text-amber-300" role="status">
+                Microphone access was not granted. You can still join and answer by typing.
+              </p>
+              <button
+                type="button"
+                onClick={() => void requestMicPermission()}
+                disabled={micPermissionPending}
+                className="text-xs text-amber-300 underline disabled:opacity-60">
+                Try again
+              </button>
+            </div>
+          ) : null}
           {notice ? <p className="text-xs text-amber-300" role="status">{notice}</p> : null}
         </div>
 

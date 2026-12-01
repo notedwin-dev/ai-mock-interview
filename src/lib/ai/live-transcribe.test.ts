@@ -117,4 +117,38 @@ describe("openLiveTranscription", () => {
     expect(partials).toEqual(["Frontend"]);
     session.close();
   });
+
+  it("ignores frames that finish decoding after close()", async () => {
+    const onReady = vi.fn();
+    const partials: string[] = [];
+    const session = openLiveTranscription(route, {
+      onReady,
+      onPartial: (text) => partials.push(text),
+      onTranscript: () => undefined,
+      onError: () => undefined,
+      onClose: () => undefined,
+    });
+    const socket = FakeSocket.instances[0]!;
+
+    // A Blob frame whose decode is still pending when the session is closed.
+    const frame = new Blob([JSON.stringify({ setupComplete: {} })]);
+    let release!: () => void;
+    const decoding = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.spyOn(frame, "text").mockImplementation(async () => {
+      await decoding;
+      return JSON.stringify({ setupComplete: {} });
+    });
+    socket.emit("message", { data: frame });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    session.close();
+    release();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    expect(onReady).not.toHaveBeenCalled();
+    expect(partials).toEqual([]);
+    expect(session.ready).toBe(false);
+  });
 });

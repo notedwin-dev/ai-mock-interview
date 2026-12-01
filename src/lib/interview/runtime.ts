@@ -7,9 +7,9 @@ import type { InterviewSetupInput } from "./validation";
  * Runtime selection (ADR-006): an interview uses exactly ONE runtime —
  * Option A (native realtime agent) OR Option B (composed custom pipeline).
  * A realtime row on its own is sufficient; the custom path requires ASR, LLM
- * AND TTS, each with a serving row and a VALID credential (owner decision
- * 2026-11-30 — nothing is optional in custom mode). The scorer never gates an
- * interview (it gates reports).
+ * AND TTS, each with a serving row and a VALID credential — nothing is
+ * optional in custom mode. The scorer never gates an interview (it gates
+ * reports).
  */
 export type InterviewRuntimeMode = "realtime" | "custom" | "none";
 
@@ -101,8 +101,8 @@ export function selectRuntime(
   if (realtime) {
     return {
       mode: "realtime",
-      // Owner decision: a realtime interview only launches on a credential
-      // that has actually passed its capability probe.
+      // A realtime interview only launches on a credential that has actually
+      // passed its capability probe.
       ready: realtime.credentialStatus === "valid",
       servingProvider: realtime.providerName,
       requiredCapabilities: [],

@@ -711,10 +711,10 @@ export async function updateProviderConfiguration(
  * indicator. `rows` must already be enabled and ordered newest first. A row
  * dedicated to just this capability takes precedence, but only when it is
  * usable: realtime is valid-only, and custom mode requires a VALID credential
- * for every interview capability (owner decision 2026-11-30), so a dedicated
- * row with a failed or never validated credential must not hide a working
- * mixed row. Both rules filter BEFORE the dedicated pool is built, which keeps
- * outbound routing, readiness and the indicator in agreement. Scorer gates
+ * for every interview capability, so a dedicated row with a failed or never
+ * validated credential must not hide a working mixed row. Both rules filter
+ * BEFORE the dedicated pool is built, which keeps outbound routing, readiness
+ * and the indicator in agreement. Scorer gates
  * reports rather than an interview call, so it keeps its mode-independent
  * resolution. Within the pool a validated row wins, then (where the pool is
  * not valid-only) the newest row.

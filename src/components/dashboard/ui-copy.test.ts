@@ -55,7 +55,7 @@ describe("candidate-facing source copy", () => {
   });
 });
 
-/** Owner decision 2026-11-30: one name per room across both runtimes. */
+/** One name per room across both runtimes. */
 describe("planner and interview room names", () => {
   const composed = rendered("src/components/interview/ComposedVoiceGenerationRoom.tsx");
   const realtime = rendered("src/components/interview/VoiceGenerationRoom.tsx");
@@ -88,7 +88,7 @@ describe("planner and interview room names", () => {
   });
 });
 
-/** Owner decision 2026-11-30: nothing is optional in custom mode. */
+/** Nothing is optional in custom mode. */
 describe("custom-mode all-three launch readiness copy", () => {
   const strip = rendered("src/components/dashboard/CapabilityStrip.tsx");
   const dashboard = rendered("src/app/dashboard/page.tsx");
@@ -123,11 +123,24 @@ describe("custom-mode all-three launch readiness copy", () => {
 
   it("asks for ASR setup instead of calling voice optional in custom rooms", () => {
     const setup = "Set up speech recognition in AI configuration";
-    expect(typedRoom).toContain(setup);
-    expect(composedRoom).toContain(setup);
+    // One shared literal: the rooms and the room APIs must not re-inline it,
+    // otherwise the next copy edit drifts between screens again.
+    const sharedCopy = rendered("src/lib/interview/labels.ts");
+    expect(sharedCopy).toContain(setup);
+    const consumers: Record<string, string> = {
+      typedRoom,
+      composedRoom,
+      invitationAsrConfig,
+      composedAsrConfig,
+    };
+    for (const [name, source] of Object.entries(consumers)) {
+      expect(source, name).toMatch(
+        /import \{[^}]*\bASR_SETUP_REQUIRED\b[^}]*\} from "@\/lib\/interview\/labels"/,
+      );
+      // The literal must exist exactly once: in the shared module above.
+      expect(source, name).not.toContain("Speech recognition is not configured");
+    }
     expect(composedRoom).not.toContain("Voice input is unavailable. Use the typed planner instead.");
-    expect(invitationAsrConfig).toContain(setup);
-    expect(composedAsrConfig).toContain(setup);
   });
 
   it("keeps the inline typed answer in every room", () => {

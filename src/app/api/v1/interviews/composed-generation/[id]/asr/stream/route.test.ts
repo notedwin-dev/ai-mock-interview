@@ -390,8 +390,8 @@ describe("composed ASR live-stream route", () => {
         mimeType: string;
         transcript: string;
       };
-      // Admin-configured platform key, NEVER the candidate's ASR key: the
-      // platform bears the Decisions cost (owner decision 2026-11-30).
+      // Admin-configured platform key, NEVER the candidate's speech-recognition
+      // key: the platform bears the cost.
       expect(call.apiKey).toBe(ADMIN_DECISIONS_KEY);
       expect(call.apiKey).not.toBe(GOOGLE_LIVE.apiKey);
       expect(call.mimeType).toBe("audio/l16");
@@ -426,7 +426,11 @@ describe("composed ASR live-stream route", () => {
       // partial (re-arms grace with the accumulated text). No decisive event.
       expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: "Still thinking" });
       expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
-      expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: "Still thinking" });
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "partial",
+        text: "Still thinking",
+        revision: 1,
+      });
     });
 
     it("falls back to the plain final when the decision fails", async () => {
@@ -560,6 +564,52 @@ describe("composed ASR live-stream route", () => {
         type: "final",
         decisive: true,
         revision: 1,
+      });
+    });
+    it("never publishes a superseded decision's partial", async () => {
+      consent(true);
+      interface Decision {
+        complete: boolean;
+        scores: { is_turn_complete: number; is_thinking_pause: number; is_filler_only: number };
+        decidedAt: number;
+      }
+      let resolveDecision!: (value: Decision) => void;
+      mocks.decideTurnCompletion.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveDecision = resolve;
+          }),
+      );
+      const { streamId, reader, decoder } = await startGate();
+      await postGate(streamId, A);
+      mocks.opened.at(-1)!.callbacks.onTranscript?.("First answer");
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: "First answer" });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
+
+      // A second utterance supersedes revision 1 while its decision is pending.
+      await postGate(streamId, B);
+      mocks.opened.at(-1)!.callbacks.onTranscript?.("Second answer");
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: "Second answer" });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 2 });
+
+      resolveDecision({
+        complete: false,
+        scores: { is_turn_complete: 0.5, is_thinking_pause: 0.4, is_filler_only: 0.1 },
+        decidedAt: 1,
+      });
+      await flush();
+
+      // The gate answered for revision 1, whose text the newer final already
+      // superseded. Publishing it would overwrite the newer draft, so the next
+      // event must be the next real transcript, not "First answer".
+      mocks.opened.at(-1)!.callbacks.onTranscript?.("Second answer continued");
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "transcript",
+        text: "Second answer continued",
       });
     });
   });

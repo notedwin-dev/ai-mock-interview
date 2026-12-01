@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { experimental_useRealtime } from "@ai-sdk/react";
 import { google } from "@ai-sdk/google";
 import { isOutputBoundaryFrame } from "@/lib/interview/live-output-boundary";
@@ -80,6 +80,10 @@ export function LiveVoice({
   // invitation before connecting, and keep Start unavailable until that
   // succeeds so no socket can be opened while transcript saving would 404.
   const [activation, setActivation] = useState<"checking" | "ready" | "failed">("checking");
+  // Identifies the current live connection. A microphone permission prompt can
+  // outlive the session that asked for it, so a resolved capture request may
+  // only touch the UI when its own connection is still current.
+  const connectionRef = useRef(0);
 
   // Restores failed lines on mount and keeps every mounted instance in sync
   // with a drain that was started (and may exhaust) in a previous instance.
@@ -229,15 +233,18 @@ export function LiveVoice({
   const { connect: connectSession, close: closeSession, resumeAudioCapture } = realtime;
 
   const requestCapture = useCallback(async () => {
+    const connection = connectionRef.current;
     try {
       // The installed Google model is turn-based over a client-secret socket,
       // so the SDK does NOT acquire the microphone automatically. Start it
       // only now that the socket is ready.
       await resumeAudioCapture();
+      if (connection !== connectionRef.current) return;
       setCaptureFailed(false);
       setCaptureReady(true);
       setSessionNotice(null);
     } catch {
+      if (connection !== connectionRef.current) return;
       setCaptureFailed(true);
       setSessionNotice("Microphone access is required. Allow it and retry, or end the live session.");
     }
@@ -247,6 +254,9 @@ export function LiveVoice({
   // Safari drops the user gesture across the connection handshake and will
   // otherwise suppress the microphone permission prompt entirely.
   const endSession = useCallback(() => {
+    // Invalidate an in-flight capture request: its permission prompt belongs to
+    // the connection that is ending.
+    connectionRef.current += 1;
     const closed = flushPendingLiveLines(token);
     if (closed.length > 0) setLines((current) => [...current, ...closed]);
     setCaptureFailed(false);
@@ -288,6 +298,7 @@ export function LiveVoice({
             type="button"
             onClick={() => {
               if (activation === "ready") {
+                connectionRef.current += 1;
                 setCaptureReady(false);
                 void connectSession();
               }

@@ -5,21 +5,20 @@ import {
 } from "@/lib/utils/constants";
 
 /**
- * Admin-fixed realtime models (owner decision 2026-11-20): in Pre-configured
- * mode the candidate supplies only a credential — model IDs are fixed by the
- * administrator and never user-editable. IDs below are from official provider
+ * Admin-fixed realtime models: in Pre-configured mode the candidate supplies
+ * only a credential — model IDs are fixed by the administrator and never
+ * user-editable. IDs below are from official provider
  * docs; unsupported/free-tier-excluded options are shown as unavailable
  * rather than invented.
  *
  * The Google entry is the model the LiveKit agent actually runs
  * (`AIMIS_REALTIME_MODEL_ID`); sourcing it from the shared constant keeps the
- * deployed worker and this catalogue from drifting apart (owner decision
- * 2026-11-23).
+ * deployed worker and this catalogue from drifting apart.
  *
  * The ElevenLabs entry is the fixed model ID the token minter mints client
  * secrets with (`AIMIS_ELEVENLABS_REALTIME_MODEL_ID`, shared constants);
  * sourcing it from the shared constant keeps the catalogue and the wire from
- * drifting apart (owner decision 2026-11-25).
+ * drifting apart.
  */
 export interface RealtimeProviderSpec {
   providerName: string;

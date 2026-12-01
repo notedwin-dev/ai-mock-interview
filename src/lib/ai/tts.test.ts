@@ -9,7 +9,7 @@ import {
 
 /**
  * Hermetic tests for the provider-aware interviewer voice adapter
- * (TT-9/TT-26; ADR-0005/006, ADR-030 + OWNER-020/021). Each wire is asserted
+ * (TT-9/TT-26; ADR-0005/006, ADR-030). Each wire is asserted
  * against a mock fetch: exact endpoint, credential header (key only there,
  * never in errors), and the EXACT configured model id in every request.
  */
@@ -304,7 +304,7 @@ describe("synthesizeSpeech", () => {
     const body = JSON.parse(calls[0]!.body);
     expect(body.text).toBe("Welcome to the interview.");
     expect(body.model_id).toBe("eleven_v3");
-    // OWNER-021: Voice Library voices are unavailable on the free tier, so the
+    // Voice Library voices are unavailable on the free tier, so the
     // adapter must never send a voice id (provider default is correct).
     expect(body.voice).toBeUndefined();
   });

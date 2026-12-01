@@ -40,8 +40,8 @@ const LIVE_ENDPOINT =
   "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 /**
- * Owner decision 2026-11-30: be slightly more patient before treating a
- * spoken answer as complete. END_SENSITIVITY_LOW ends speech less often and
+ * Slightly more patient than the provider default before treating a spoken
+ * answer as complete. END_SENSITIVITY_LOW ends speech less often and
  * silenceDurationMs gives Chinese/Malay/English speakers room to pause. This
  * is the composed/custom ASR path's equivalent of the agent's turn patience —
  * no language is pinned; the provider still auto-detects.
@@ -132,9 +132,13 @@ export function openLiveTranscription(
   socket.addEventListener("message", (event: MessageEvent<unknown>) => {
     processing = processing.then(async () => {
       try {
+        // `close()` can land while an earlier frame is still decoding: nothing
+        // from a closed session may mark it ready or publish a transcript.
+        if (closed) return;
         let raw = event.data;
         if (raw instanceof Blob) raw = await raw.text();
         else if (raw instanceof ArrayBuffer) raw = new TextDecoder().decode(raw);
+        if (closed) return;
         const message = JSON.parse(typeof raw === "string" ? raw : "") as {
           setupComplete?: unknown;
           serverContent?: {

@@ -89,6 +89,7 @@ describe("composed generation routes", () => {
       baseUrl: "https://api.example.com/v1",
       modelId: "exact-tts-model",
       apiKey: "sk-secret",
+      voiceId: "configured-voice",
     });
     mocks.synthesizeSpeech.mockResolvedValue({
       bytes: new Uint8Array([1, 2, 3]),
@@ -147,7 +148,7 @@ describe("composed generation routes", () => {
     expect(response.headers.get("content-type")).toBe("audio/mpeg");
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3]));
     expect(mocks.synthesizeSpeech).toHaveBeenCalledWith(
-      expect.objectContaining({ modelId: "exact-tts-model", apiKey: "sk-secret" }),
+      expect.objectContaining({ modelId: "exact-tts-model", voiceId: "configured-voice", apiKey: "sk-secret" }),
       "Which role?",
     );
     expect(JSON.stringify({ url: response.url })).not.toContain("sk-secret");
@@ -161,7 +162,41 @@ describe("composed generation routes", () => {
     const response = await tts(ttsRequest({ text: "Which role?" }), ctx);
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe("audio/wav");
+    expect(response.headers.get("cache-control")).toBe("no-store");
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(new Uint8Array([4, 5, 6]));
+  });
+
+  it("checks generation ownership before resolving a TTS provider", async () => {
+    mocks.assertComposedOwner.mockRejectedValueOnce(new GenerationError("not_found", "not yours"));
+
+    const response = await tts(ttsRequest({ text: "Which role?" }), ctx);
+
+    expect(response.status).toBe(404);
+    expect(mocks.assertComposedOwner).toHaveBeenCalledWith(USER, "g1");
+    expect(mocks.resolveForOutboundCall).not.toHaveBeenCalled();
+    expect(mocks.synthesizeSpeech).not.toHaveBeenCalled();
+  });
+
+  it("trims whitespace before applying the TTS text limit", async () => {
+    const text = "a".repeat(2000);
+    const response = await tts(ttsRequest({ text: `  ${text}  ` }), ctx);
+
+    expect(response.status).toBe(200);
+    expect(mocks.resolveForOutboundCall).toHaveBeenCalledWith(USER, "tts");
+    expect(mocks.synthesizeSpeech).toHaveBeenCalledWith(expect.any(Object), text);
+  });
+
+  it.each([
+    ["blank text", { text: "   " }],
+    ["text over 2,000 characters", { text: "a".repeat(2001) }],
+    ["a client-supplied voice", { text: "Which role?", voiceId: "untrusted-client-override" }],
+  ])("rejects %s before resolving a TTS provider", async (_case, body) => {
+    const response = await tts(ttsRequest(body), ctx);
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: "invalid_input" } });
+    expect(mocks.resolveForOutboundCall).not.toHaveBeenCalled();
+    expect(mocks.synthesizeSpeech).not.toHaveBeenCalled();
   });
 
   it("reports missing TTS config, unsupported wires and provider failures safely", async () => {

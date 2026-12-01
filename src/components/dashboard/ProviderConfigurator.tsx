@@ -1447,7 +1447,7 @@ function ConfigurationRowCard({
                 setVoiceDraft(savedVoiceId);
                 setEditingModel(true);
                 onFindModels(row);
-                if (isTts) void onLoadVoices(row, savedModelId);
+                if (isTts) void onLoadVoices(row, savedModelId, voiceLanguage);
               }}
               disabled={pending !== null}
               className={GHOST_PILL}
@@ -1484,7 +1484,7 @@ function ConfigurationRowCard({
                     // Voices belong to a model: reset to default and reload
                     // the catalogue for the newly selected model.
                     setVoiceDraft("");
-                    if (isTts && next) void onLoadVoices(row, next);
+                    if (isTts && next) void onLoadVoices(row, next, voiceLanguage);
                   }}
                   className={FIELD_CLASS}
                   aria-label={`Model for ${CAPABILITY_LABELS[capability]}`}
@@ -1509,7 +1509,8 @@ function ConfigurationRowCard({
                     setVoiceDraft("");
                   }}
                   onBlur={() => {
-                    if (isTts && modelDraft.trim()) void onLoadVoices(row, modelDraft.trim());
+                    if (isTts && modelDraft.trim())
+                      void onLoadVoices(row, modelDraft.trim(), voiceLanguage);
                   }}
                   className={FIELD_CLASS}
                   placeholder="Exact provider model ID"

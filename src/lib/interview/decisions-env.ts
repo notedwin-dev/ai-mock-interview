@@ -1,6 +1,6 @@
 /**
- * Platform configuration for the semantic turn-detection gate (owner decision
- * 2026-11-30). The Decisions API key is ADMIN-CONFIGURED and server-side only:
+ * Platform configuration for the semantic turn-detection gate. The Decisions
+ * API key is ADMIN-CONFIGURED and server-side only:
  * candidates must never supply it or bear its cost, even on the free tier.
  *
  * This is the interim source while the Admin Portal is deferred (FYP-7). The

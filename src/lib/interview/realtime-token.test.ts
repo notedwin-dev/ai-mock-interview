@@ -178,7 +178,7 @@ describe("createRealtimeToken — custom rows mint on their canonical host's wir
       ...customGoogleRoute,
       providerName: "my-eleven-relay",
       baseUrl: "https://api.elevenlabs.io/v1",
-      modelId: "eleven_realtime_v1_mini",
+      modelId: "custom-realtime-model",
     };
     expect(realtimeWireFor(route)).toBe("elevenlabs");
 
@@ -186,10 +186,14 @@ describe("createRealtimeToken — custom rows mint on their canonical host's wir
       fetchImpl: mockFetch(jsonResponse(200, { value: "relay-secret" }), calls),
     });
 
-    expect(result.url).toBe(ELEVENLABS_REALTIME_WS_URL);
+    expect(result).toMatchObject({ token: "relay-secret", url: ELEVENLABS_REALTIME_WS_URL });
+    expect(calls).toHaveLength(1);
     expect(calls[0]?.url).toBe(
       `${ELEVENLABS_REALTIME_API_BASE}/v1/convai/realtime/client_secrets`,
     );
+    expect(JSON.parse(String(calls[0]?.init.body))).toMatchObject({
+      session: { model: "custom-realtime-model", output_modalities: ["audio"] },
+    });
   });
 
   it("fails closed for an unknown custom host even with a provider-like label", async () => {

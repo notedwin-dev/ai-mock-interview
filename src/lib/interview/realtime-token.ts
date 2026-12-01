@@ -13,7 +13,7 @@ import type { Experimental_RealtimeSessionConfig } from "ai";
  * server; only the ephemeral per-connection credential (Google auth session
  * token / ElevenLabs client secret) is returned to the browser.
  *
- * Provider routing (owner decision 2026-11-25):
+ * Provider routing:
  * - Google keeps the `@ai-sdk/google` `experimental_realtime.getToken` wire.
  *   The server builds the session config (instructions = role/JD/question
  *   budget, FR-INTERVIEW-003) and bakes it into the client secret; a caller
@@ -103,10 +103,10 @@ interface RealtimeProvider {
 }
 
 /**
- * Admin-fixed model ID for the ElevenLabs realtime entry (owner decision
- * 2026-11-25, verified against the official docs). The value lives in the
- * shared constants so the minter, admin catalogue and agent consumer stay in
- * lockstep; this alias keeps the minter's own import surface stable.
+ * Admin-fixed model ID for the ElevenLabs realtime entry, verified against the
+ * official docs. The value lives in the shared constants so the minter, admin
+ * catalogue and agent consumer stay in lockstep; this alias keeps the minter's
+ * own import surface stable.
  */
 export const ELEVENLABS_REALTIME_MODEL_ID = AIMIS_ELEVENLABS_REALTIME_MODEL_ID;
 /** OpenAI-compatible Realtime wire — the only URL the browser is given. */

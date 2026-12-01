@@ -8,7 +8,7 @@ import { createDefaultRoomStore } from "@/lib/interview/room-store";
 
 /**
  * POST /api/v1/webhooks/livekit — owns the interview lifecycle for the
- * LiveKit WebRTC runtime (owner decision 2026-11-21). LiveKit sends
+ * LiveKit WebRTC runtime. LiveKit sends
  * `room_started` and `room_finished`; the room name is the interview session
  * id (see webrtc/token route), so the event can be scoped to exactly one
  * session. Verification uses the documented WebhookReceiver with the raw body

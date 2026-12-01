@@ -2,6 +2,7 @@ import { jsonError } from "@/lib/api/respond";
 import { isLiveTranscribeRoute } from "@/lib/ai/live-transcribe";
 import { requireApiAccount } from "@/lib/auth/guard";
 import { assertComposedOwner, GenerationError } from "@/lib/interview/generation";
+import { ASR_SETUP_REQUIRED } from "@/lib/interview/labels";
 import { resolveForOutboundCall } from "@/lib/providers/config";
 
 /**
@@ -27,7 +28,7 @@ export async function GET(
       return jsonError(
         409,
         "voice_not_configured",
-        "Speech recognition is not configured for this interview. Set up speech recognition in AI configuration before using the microphone; you can still type your answer.",
+        ASR_SETUP_REQUIRED,
       );
     }
     return Response.json({

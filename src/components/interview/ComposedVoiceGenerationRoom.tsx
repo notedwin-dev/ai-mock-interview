@@ -10,6 +10,7 @@ import {
 import { VoiceRoomPanels, type TranscriptLine } from "@/components/interview/VoiceRoomPanels";
 import { useStreamingAudio } from "@/components/interview/use-streaming-audio";
 import type { AgentConfig } from "@/lib/interview/agent";
+import { ASR_SETUP_REQUIRED } from "@/lib/interview/labels";
 
 /**
  * Composed-mode interview generation room. It uses only the caller's custom
@@ -39,9 +40,6 @@ type Mode = "stream" | "batch";
 // POSTs 13 messages. Completion retries reuse the saved config and spend no
 // extra turn, so no larger budget is needed.
 const OPENING = "Let's start planning my interview.";
-/** Custom mode requires ASR; the inline typed field stays available. */
-const ASR_SETUP_REQUIRED =
-  "Speech recognition is not configured for this interview. Set up speech recognition in AI configuration before using the microphone; you can still type your answer.";
 type JsonResult<T> = { ok: true; data: T } | { ok: false; message: string; code?: string };
 
 async function postJson<T>(url: string, body: unknown): Promise<JsonResult<T>> {
@@ -163,14 +161,23 @@ export function createFinalRevisionTracker(): FinalRevisionTracker {
  * append it instead of replacing the armed draft. A cumulative transcript that
  * already starts with the armed text is used as-is. With no timer armed this
  * is the normal same-turn cumulative replacement.
+ *
+ * `boundaryPrefix` must be the text captured AT the boundary and must not be
+ * replaced by the combined result: the provider keeps sending cumulative text
+ * for the new segment ("Second", "Second segment"), so feeding the combination
+ * back would repeat that segment ("First Second Second segment").
+ *
+ * Post-boundary text never repeats the prefix: the stream route clears its
+ * transcript buffer on every provider final, so the provider's next turn starts
+ * from empty and only the new segment is cumulative.
  */
-export function nextDraftText(incoming: string, armedText: string | null): string {
+export function nextDraftText(incoming: string, boundaryPrefix: string | null): string {
   const next = incoming.trim();
-  if (armedText === null) return next;
-  const armed = armedText.trim();
-  if (!armed || !next) return next || armed;
-  if (next === armed || next.startsWith(`${armed} `)) return next;
-  return `${armed} ${next}`;
+  if (boundaryPrefix === null) return next;
+  const prefix = boundaryPrefix.trim();
+  if (!prefix || !next) return next || prefix;
+  if (next === prefix || next.startsWith(`${prefix} `)) return next;
+  return `${prefix} ${next}`;
 }
 
 /** Any replacement answer (typed/queued/another path) disarms a pending grace. */
@@ -278,6 +285,10 @@ export function ComposedVoiceGenerationRoom() {
   const startedRef = useRef<Promise<string> | null>(null);
   const openingRef = useRef(false);
   const partialRef = useRef("");
+  // Text captured at the last provider boundary. It stays FIXED for the open
+  // turn: every later provider update is cumulative for the NEW segment only,
+  // so combining against the ever-growing draft would repeat the new segment.
+  const boundaryPrefixRef = useRef<string | null>(null);
   // A final utterance arriving while the LLM is thinking is queued, not lost.
   const pendingTurnsRef = useRef<string[]>([]);
   const teardownRef = useRef<(() => void) | null>(null);
@@ -297,6 +308,8 @@ export function ComposedVoiceGenerationRoom() {
       if (id !== idRef.current || completedRef.current || !mountedRef.current) return;
       if (!draftFinalRef.current) return;
       partialRef.current = "";
+      boundaryPrefixRef.current = null;
+      draftFinalRef.current = false;
       setCandidateCaption("");
       void runTurnRef.current(text);
     });
@@ -327,6 +340,7 @@ export function ComposedVoiceGenerationRoom() {
     micStartupEpochRef.current += 1;
     micStartingRef.current = false;
     quietRef.current?.cancel();
+    boundaryPrefixRef.current = null;
     finalRevisionRef.current?.reset();
     pendingRevisionRef.current = null;
     lastSpokenRef.current = null;
@@ -442,6 +456,7 @@ export function ComposedVoiceGenerationRoom() {
     setMessages(next);
     setCandidateCaption("");
     partialRef.current = "";
+    boundaryPrefixRef.current = null;
     busyRef.current = true;
     setBusy(true);
     setError(null);
@@ -602,12 +617,14 @@ export function ComposedVoiceGenerationRoom() {
         const es = new EventSource(
           `/api/v1/interviews/composed-generation/${encodeURIComponent(id)}/asr/stream`,
         );
-        // A preliminary teardown covers a failure between opening the bridge
-        // and acquiring the microphone; it is replaced once audio is flowing.
+        // The EventSource-only teardown must still release the microphone: until
+        // the full teardown is installed below, a readiness failure or a mic-off
+        // during the handshake would otherwise strand an open capture.
         teardownRef.current = () => {
           es.onmessage = null;
           es.onerror = null;
           es.close();
+          stream.getTracks().forEach((track) => track.stop());
         };
         let streamId: string | null = null;
         let relayStop: (() => void) | null = null;
@@ -619,36 +636,55 @@ export function ComposedVoiceGenerationRoom() {
             settled = true;
             clearTimeout(timer);
             quietRef.current?.cancel();
+            boundaryPrefixRef.current = null;
             finalRevisionRef.current?.reset();
-            es.close();
-            if (teardownRef.current) {
-              teardownRef.current = null;
-            }
+            // Close the bridge AND release the microphone through the single
+            // teardown path, then forget it: nothing owns those tracks anymore.
+            teardownRef.current?.();
+            teardownRef.current = null;
             setError(message);
             resolve(false);
           };
           const timer = setTimeout(() => fail("Live transcription did not start. Try again."), 12000);
           // A draft after a non-decisive boundary may carry only the newest
-          // segment, so append it to the armed text instead of losing it.
-          const applyDraft = (text: string, finalized: boolean) => {
-            const armed = quietRef.current?.isArmed() ?? false;
-            const nextText = nextDraftText(
-              text,
-              armed ? (quietRef.current?.armedText() ?? "") : null,
-            );
+          // segment, so append it to the fixed boundary prefix instead of
+          // losing it.
+          const applyDraft = (text: string, finalized: boolean, revision?: number) => {
+            // The prefix is fixed at the boundary and survives an interim
+            // cancel; using the ever-growing armed text would lose or repeat
+            // the finalized segment.
+            const nextText = nextDraftText(text, boundaryPrefixRef.current);
             partialRef.current = nextText;
-            draftFinalRef.current = finalized;
             setCandidateCaption(nextText);
+
             if (finalized) {
+              draftFinalRef.current = true;
               // The ASR provider has produced a final transcript. Commit it
               // after a short grace; a later decisive server event commits
               // immediately and supersedes this timer.
               quietRef.current?.arm(nextText, idRef.current ?? "");
-            } else {
-              // A new interim segment means the previous final is no longer
-              // the whole utterance; wait for the next ASR final.
-              quietRef.current?.cancel();
+              return;
             }
+
+            // A server "keep the turn open" partial arrives AFTER the
+            // provider's final transcript. It must refresh the grace, not
+            // invalidate the final draft.
+            const serverOpenTurn =
+              revision !== undefined &&
+              pendingRevisionRef.current !== null &&
+              revision === pendingRevisionRef.current &&
+              draftFinalRef.current;
+
+            if (serverOpenTurn) {
+              if (quietRef.current?.isArmed()) quietRef.current.refresh(nextText);
+              else quietRef.current?.arm(nextText, idRef.current ?? "");
+              return;
+            }
+
+            // A genuine interim means the previous final is no longer the
+            // whole utterance; wait for the next ASR final.
+            draftFinalRef.current = false;
+            quietRef.current?.cancel();
           };
           es.onmessage = (event) => {
             const data = JSON.parse(event.data) as {
@@ -669,7 +705,7 @@ export function ComposedVoiceGenerationRoom() {
                 resolve(true);
               }
             } else if (data.type === "partial" && data.text) {
-              applyDraft(data.text, false);
+              applyDraft(data.text, false, data.revision);
             } else if (data.type === "transcript" && data.text) {
               applyDraft(data.text, true);
             } else if (data.type === "final") {
@@ -680,6 +716,7 @@ export function ComposedVoiceGenerationRoom() {
                 const tracker = finalRevisionRef.current;
                 if (!tracker || !tracker.canCommit(revision)) return;
                 tracker.markSubmitted(revision);
+                boundaryPrefixRef.current = null;
                 submitSpoken(partialRef.current);
               } else {
                 // Provider boundary only. Record the revision whose grace is
@@ -687,12 +724,18 @@ export function ComposedVoiceGenerationRoom() {
                 finalRevisionRef.current?.observe(revision);
                 pendingRevisionRef.current = revision;
                 const spoken = partialRef.current.trim();
-                if (spoken && draftFinalRef.current) {
-                  quietRef.current?.arm(spoken, idRef.current ?? "");
+                if (spoken) {
+                  // Fix the prefix here, once. Later provider updates carry only
+                  // the new cumulative segment and must not extend the prefix.
+                  boundaryPrefixRef.current = spoken;
+                  if (draftFinalRef.current) {
+                    quietRef.current?.arm(spoken, idRef.current ?? "");
+                  }
                 }
               }
             } else if (data.type === "error") {
               quietRef.current?.cancel();
+              boundaryPrefixRef.current = null;
               finalRevisionRef.current?.reset();
               if (!settled) fail(data.message ?? "Live transcription failed.");
               else setError(data.message ?? "Live transcription failed.");
@@ -856,11 +899,13 @@ export function ComposedVoiceGenerationRoom() {
     const last = lastSpokenRef.current;
     if (last && last.key === key && now - last.at < 10_000) {
       partialRef.current = "";
+      boundaryPrefixRef.current = null;
+      draftFinalRef.current = false;
+      quietRef.current?.cancel();
       setCandidateCaption("");
       return true;
     }
     lastSpokenRef.current = { key, at: now };
-    draftFinalRef.current = false;
     const pendingRevision = pendingRevisionRef.current;
     if (pendingRevision !== null) {
       // A transcript-final commit can beat the server's decisive reply.
@@ -870,8 +915,12 @@ export function ComposedVoiceGenerationRoom() {
       pendingRevisionRef.current = null;
     }
     partialRef.current = "";
+    boundaryPrefixRef.current = null;
     setCandidateCaption("");
+    // Commit while draftFinalRef is still true: the committer's onCommit guard
+    // rejects a commit after the final flag is cleared.
     quietRef.current?.commitNow(text, id);
+    draftFinalRef.current = false;
     return true;
   }
 
