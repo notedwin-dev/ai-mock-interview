@@ -57,11 +57,14 @@ describe("planner prompt and schema alignment", () => {
     expect(AGENT_FIELDS).toEqual(GENERATION_FIELDS.map((field) => field.name));
   });
 
-  it("asks for strictness naturally and explains only when asked", () => {
+  it("explains the three feedback modes in one natural strictness question", () => {
     const instructions = buildInstructions();
-    expect(instructions).toContain("Ask about strictness naturally as one short question");
-    expect(instructions).toContain("supportive, balanced, or rigorous");
-    expect(instructions).toContain("Do not recite definitions unless the candidate asks");
+    expect(instructions).toContain("I can give feedback three ways");
+    expect(instructions).toContain("Supportive, if you want encouragement and gentle corrections");
+    expect(instructions).toContain("Balanced, for a realistic mix of strengths and improvements");
+    expect(instructions).toContain("Rigorous, for a demanding, evidence-focused critique");
+    expect(instructions).toContain("Which would you like?");
+    expect(instructions).toContain("do not read it as a bulleted list");
     expect(instructions).not.toContain("Do not wait to be asked before explaining the options");
   });
 
