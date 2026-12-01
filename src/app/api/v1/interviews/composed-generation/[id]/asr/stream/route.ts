@@ -50,9 +50,9 @@ interface StreamEntry {
   /** Server-side consent flag; never taken from the request body or URL. */
   turnDecisionEnabled: boolean;
   /**
-   * ADMIN-configured platform key for Decisions, never the candidate's ASR
-   * key: candidates do not bear the API cost (owner decision 2026-11-30).
-   * Kept only in this server map; never returned to the browser.
+   * ADMIN-configured platform key for the turn-decision service, never the
+   * candidate's speech-recognition key: the platform bears the cost. Kept only
+   * in this server map; never returned to the browser.
    */
   decisionApiKey: string;
   /** Rolling last <=8 s of 16 kHz mono 16-bit PCM, as immutable byte windows. */

@@ -390,8 +390,8 @@ describe("composed ASR live-stream route", () => {
         mimeType: string;
         transcript: string;
       };
-      // Admin-configured platform key, NEVER the candidate's ASR key: the
-      // platform bears the Decisions cost (owner decision 2026-11-30).
+      // Admin-configured platform key, NEVER the candidate's speech-recognition
+      // key: the platform bears the cost.
       expect(call.apiKey).toBe(ADMIN_DECISIONS_KEY);
       expect(call.apiKey).not.toBe(GOOGLE_LIVE.apiKey);
       expect(call.mimeType).toBe("audio/l16");
