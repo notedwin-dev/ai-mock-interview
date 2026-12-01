@@ -12,21 +12,21 @@ import { LK_TRANSCRIPTION_TOPIC, TYPED_TURN_TOPIC } from "@/lib/utils/constants"
 import { applyLatestMuteIntent } from "@/lib/interview/mute-intent";
 
 /**
- * Voice-driven interview generation (FR-SETUP-006). The same two-panel shape
+ * Voice-driven interview generation. The same two-panel shape
  * as the live room, but the conversation plans the interview instead of
  * running it. Powered by the free Gemini Live + LiveKit stack already in use.
  */
 type Status = "starting" | "connecting" | "connected" | "reconnecting" | "completed" | "error";
 
 /** Advisory warning when a dispatched planner never joins the room. */
-const NO_AGENT_WARNING = "The planner did not join in time. Leave and start a new voice session.";
+const NO_AGENT_WARNING = "The AI interviewer did not join in time. Leave and start a new interview generation.";
 
 /**
  * A typed answer is held in the box until the worker joins: reliable LiveKit
  * data packets are not buffered for a participant that is not yet present.
  */
 const TYPED_NOT_READY_NOTICE =
-  "The planner is not ready yet. Your answer stays in the box — send it again once the planner joins.";
+  "The AI interviewer is not ready yet. Your answer stays in the box — send it again once the interviewer joins.";
 
 /** Browser-side bound for a typed answer; the worker re-validates every packet. */
 const TYPED_TURN_MAX_CHARS = 2000;
@@ -380,7 +380,7 @@ export function VoiceGenerationRoom() {
         if (!published && active) {
           mutedRef.current = true;
           setMuted(true);
-          setError("Microphone unavailable — the planner cannot hear you.");
+          setError("Microphone unavailable — the AI interviewer cannot hear you.");
         }
         setBrowserMicEnabled(room, !mutedRef.current);
         // Polling may already have completed the generation while startup was
@@ -546,10 +546,10 @@ export function VoiceGenerationRoom() {
 
   const caption = liveCaption?.text ?? generation?.caption?.text ??
     (status === "connected" && !agentPresent
-      ? "Connected. Waiting for the planner to join…"
+      ? "Connected. Waiting for the AI interviewer to join…"
       : status === "connected"
-        ? "The planner is ready. It will ask the first question shortly."
-        : "The planner will speak shortly. Tell it about the interview you want to practise.");
+        ? "The AI interviewer is ready. It will ask the first question shortly."
+        : "The AI interviewer will speak shortly. Tell it about the interview you want to practise.");
 
   return (
     <div className="flex min-h-[calc(100vh-2rem)] flex-col gap-4">
@@ -559,8 +559,8 @@ export function VoiceGenerationRoom() {
           <p className="mt-1 text-xs text-ink-muted">
             {status === "connected"
               ? agentPresent
-                ? "Connected — answer the planner's questions."
-                : "Connected — waiting for the planner to join."
+                ? "Connected — answer the interviewer's questions."
+                : "Connected — waiting for the AI interviewer to join."
               : status === "connecting" ? "Connecting…"
                 : status === "reconnecting" ? "Reconnecting…"
                   : status === "completed" ? "Your interview is ready."
@@ -569,7 +569,7 @@ export function VoiceGenerationRoom() {
           </p>
         </div>
         <button type="button" onClick={leave} className="inline-flex h-10 items-center gap-2 rounded-full bg-red-500 px-5 text-sm font-semibold text-white">
-          <PhoneOff className="h-4 w-4" aria-hidden /> Leave generation
+          <PhoneOff className="h-4 w-4" aria-hidden /> Leave
         </button>
       </section>
 
@@ -597,7 +597,7 @@ export function VoiceGenerationRoom() {
               value={typedDraft}
               onChange={(event) => setTypedDraft(event.target.value)}
               maxLength={TYPED_TURN_MAX_CHARS}
-              aria-label="Type your answer to the planner"
+              aria-label="Type your answer to the AI interviewer"
               placeholder="Or type your answer…"
               className="h-11 w-full max-w-xl rounded-full border border-line bg-raised px-5 text-sm text-ink outline-none placeholder:text-ink-muted focus:border-emerald-400/70"
             />

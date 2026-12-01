@@ -5,10 +5,10 @@ import { useRouter } from "next/navigation";
 import { ArrowLeft, CalendarClock, Loader2, Play } from "lucide-react";
 
 /**
- * Owner-controlled next step after a generated interview is confirmed
- * (owner decision 2026-11-22). The candidate may start now, choose a time, or
- * leave and set it later from the dashboard. Nothing is forced on them and the
- * interview never starts until they explicitly join the waiting room.
+ * Next step after a generated interview is confirmed. The candidate may start
+ * now, choose a time, or leave and set it later from the dashboard. Nothing is
+ * forced on them and the interview never starts until they explicitly join the
+ * waiting room.
  */
 export function InterviewNextSteps({
   invitationPath,

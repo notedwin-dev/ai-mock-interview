@@ -24,7 +24,7 @@ export async function GET(
       return jsonError(
         409,
         "voice_not_configured",
-        "Speech recognition is not configured for this interview. Set up speech recognition (ASR) in AI configuration before using the microphone; you can still type your answer.",
+        "Speech recognition is not configured for this interview. Set up speech recognition in AI configuration before using the microphone; you can still type your answer.",
       );
     }
     return Response.json({

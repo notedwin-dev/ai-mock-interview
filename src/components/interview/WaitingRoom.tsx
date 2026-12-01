@@ -38,7 +38,7 @@ function useHydrated() {
 }
 
 /**
- * Pre-call waiting room (FR-SETUP-007). The camera is a LOCAL-ONLY preview:
+ * Pre-call waiting room. The camera is a local-only preview:
  * turning it on or off never touches the microphone or speaker. Mic and speaker
  * choices are preferences carried into the live room, where the mic is actually
  * captured. Nothing is sent to the AI until "Join now".

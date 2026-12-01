@@ -69,7 +69,7 @@ export async function POST(
         return jsonError(
           422,
           "voice_unsupported",
-          "This ASR provider has no voice streaming path. Type your answer instead.",
+          "This speech-recognition provider has no voice streaming path. Type your answer instead.",
         );
       }
       return jsonError(

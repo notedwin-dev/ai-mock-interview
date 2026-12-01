@@ -18,14 +18,12 @@ import { ProviderConfigurator } from "@/components/dashboard/ProviderConfigurato
 export const instant = false;
 
 /**
- * AI configuration page (FR-PROVIDER-001..009; ADR-028/029/030; owner mockup
- * + directive 2026-11-16): the dedicated configuration experience mirroring
- * the approved runtime architecture (ADR-006) — Option 1, pre-configured
- * realtime agents (native integrations) and Option 2, the composable custom
- * pipeline (ASR/STT, LLM, TTS and the independent scorer). Keys are stored
- * encrypted and never shown again (write-only, ADR-0005); the server page
- * only loads credential-free summaries, and every mutation and probe goes
- * through /api/v1/providers/configurations.
+ * AI configuration page: the dedicated configuration experience for the two
+ * interview runtime options — pre-configured realtime agents and the custom
+ * speech-recognition, interviewer, speech-output and scorer providers. Keys
+ * are stored encrypted and never shown again; the server page only loads
+ * credential-free summaries, and every mutation and probe goes through
+ * /api/v1/providers/configurations.
  *
  * The dynamic account + data access sits inside a Suspense boundary (this
  * Next.js version streams dynamic routes; same pattern as the dashboard).

@@ -6,10 +6,9 @@ import { Loader2, PhoneOff } from "lucide-react";
 import { requestEndInterview, type EndInterviewSuccess } from "@/lib/interview/end-interview-client";
 
 /**
- * Confirm-then-End control for the invitation room (FR-INTERVIEW-011).
- * Ending is explicit and confirmed; the token-scoped route is idempotent, so a
- * double click or a retry after a dropped response never creates a second
- * completion event.
+ * Confirm-then-End control for the invitation room. Ending is explicit and
+ * confirmed; the token-scoped route is idempotent, so a double click or a
+ * retry after a dropped response never creates a second completion event.
  */
 export function EndInterviewButton({
   token,

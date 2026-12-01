@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 /**
@@ -26,6 +26,34 @@ function rendered(path: string): string {
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/(^|[^:])\/\/.*$/gm, "$1");
 }
+
+/** Every page and component that can render candidate-facing copy. */
+function uiSources(): string[] {
+  const files: string[] = [];
+  for (const root of ["src/app", "src/components"]) {
+    for (const entry of readdirSync(root, { recursive: true, encoding: "utf8" })) {
+      const path = `${root}/${entry}`.replaceAll("\\", "/");
+      if (path.endsWith(".tsx") && !path.endsWith(".test.tsx")) files.push(path);
+    }
+  }
+  return files;
+}
+
+/** Internal IDs and milestone/development wording must never reach the UI. */
+describe("candidate-facing source copy", () => {
+  const INTERNAL_ID =
+    /\b(?:ADR-\d{4}|FR-[A-Z0-9]+(?:-[A-Z0-9]+)*|NFR-[A-Z0-9]+(?:-[A-Z0-9]+)*|TT-\d+|OWNER-\d+|FYP-\d+|M[0-9])\b/;
+  const DEVELOPMENT_COPY =
+    /reference-design|owner mockup|realtime loop|voice loop|evaluation slice|profile slice|round [0-9]/i;
+
+  it("contains no internal IDs or milestone/development copy", () => {
+    for (const path of uiSources()) {
+      const source = rendered(path);
+      expect(source, path).not.toMatch(INTERNAL_ID);
+      expect(source, path).not.toMatch(DEVELOPMENT_COPY);
+    }
+  });
+});
 
 /** Owner decision 2026-11-30: one name per room across both runtimes. */
 describe("planner and interview room names", () => {
@@ -82,7 +110,7 @@ describe("custom-mode all-three launch readiness copy", () => {
 
   it("names all three capabilities and requires them to be validated", () => {
     expect(strip).toContain("CUSTOM_REQUIRED_CAPABILITIES");
-    expect(strip).toContain("speech recognition (ASR), interviewer (LLM) and speech output (TTS)");
+    expect(strip).toContain("speech recognition, AI interviewer and voice output");
     expect(strip).toContain("All three interview capabilities");
   });
 
@@ -94,7 +122,7 @@ describe("custom-mode all-three launch readiness copy", () => {
   });
 
   it("asks for ASR setup instead of calling voice optional in custom rooms", () => {
-    const setup = "Set up speech recognition (ASR) in AI configuration";
+    const setup = "Set up speech recognition in AI configuration";
     expect(typedRoom).toContain(setup);
     expect(composedRoom).toContain(setup);
     expect(composedRoom).not.toContain("Voice input is unavailable. Use the typed planner instead.");

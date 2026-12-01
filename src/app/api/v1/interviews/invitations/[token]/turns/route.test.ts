@@ -66,7 +66,7 @@ describe("token-scoped room turns API", () => {
     mocks.runRoomTurn.mockRejectedValueOnce(
       new RoomError(
         "tts_unavailable",
-        "Speech output is not configured for this interview. Set up a validated TTS provider in AI configuration before answering.",
+        "Speech output is not configured for this interview. Set up a validated voice-output provider in AI configuration before answering.",
       ),
     );
     const response = await POST(request({ contentText: "hi" }), ctx);

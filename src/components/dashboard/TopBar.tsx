@@ -6,9 +6,9 @@ import { signOutAction } from "@/lib/auth/actions";
 import { BrandMark } from "@/components/BrandMark";
 
 /**
- * Dashboard shell navigation (round 4, reference-design-adapted): a sticky top bar —
- * wordmark left, section pills beside it, account block right. Marks the
- * active section from the live pathname; a client component for that reason.
+ * Dashboard shell navigation: a sticky top bar with the wordmark, section
+ * pills and account block. Marks the active section from the live pathname;
+ * a client component for that reason.
  */
 
 const NAV_ITEMS = [

@@ -45,8 +45,8 @@ function hasTextlessFinishedMarker(raw: unknown): boolean {
 }
 
 /**
- * Native Gemini Live realtime session for the token-scoped room (ADR-006
- * Option A). WebSocket transport is provided by the AI SDK; the ephemeral
+ * Native Gemini Live realtime session for the token-scoped room. WebSocket
+ * transport is provided by the AI SDK; the ephemeral
  * client secret is minted by our server route, so the provider key never
  * reaches the browser. Finalized transcript events are persisted to the same
  * chronological transcript as typed turns.
@@ -272,7 +272,7 @@ export function LiveVoice({
                 ? "Connecting…"
                 : status === "error"
                   ? "Disconnected — reconnect to try again"
-                  : "Real-time WebSocket session, not started"}
+                  : "Voice session not started"}
           </p>
         </div>
         {connected ? (

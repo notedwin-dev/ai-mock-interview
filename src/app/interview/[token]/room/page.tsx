@@ -7,8 +7,8 @@ import { resolveInvitation } from "@/lib/interview/invitations";
 export const instant = false;
 
 /**
- * Live interview room at the project route. ADR-006: exactly one runtime UI
- * per session — LiveKit WebRTC for a realtime session, typed agent otherwise.
+ * Live interview room at the project route. Exactly one runtime UI per
+ * session: LiveKit WebRTC for a realtime session, otherwise the typed agent.
  */
 export default async function InterviewRoomPage(
   props: PageProps<"/interview/[token]/room">,

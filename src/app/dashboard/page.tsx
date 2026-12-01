@@ -20,12 +20,10 @@ import { selectRuntime } from "@/lib/interview/runtime";
 export const instant = false;
 
 /**
- * Candidate dashboard (TT-6, reference-design-adapted): a hero banner with the
- * primary action over a signal-chain strip, then "Your past interviews" as a
- * restrained card grid of real sessions. The shell (dashboard/layout.tsx)
- * owns identity, navigation and sign-out. Server components read via Prisma
- * / services directly (ARCHITECTURE §4); readiness summaries carry no
- * credential material (ADR-0005).
+ * Candidate dashboard: a hero banner with the primary action over a capability
+ * status strip, followed by upcoming and past interviews. The shell owns
+ * identity, navigation and sign-out. Server components read through the
+ * service layer; readiness summaries never carry credential material.
  */
 
 interface RecentSessionRow {
@@ -143,9 +141,9 @@ async function DashboardContent() {
     sessionsFailed = true;
   }
 
-  // A candidate needs ONE runtime: a native realtime agent or the custom
-  // ASR+LLM+TTS pipeline. Custom readiness (all three validated) gates launch;
-  // the scorer is independent and never gates launching (ADR-006).
+  // A candidate needs one runtime: a native realtime agent or the custom
+  // speech + interviewer + voice pipeline. All three custom capabilities must
+  // be validated before launch; the scorer only gates reports.
   const runtime = selectRuntime(configurations, activeMode);
 
   return (
@@ -165,7 +163,7 @@ async function DashboardContent() {
             id="upcoming-sessions-heading"
             className="font-display text-xl font-semibold tracking-tight text-ink"
           >
-            Your interviews waiting to happen
+            Upcoming interviews
           </h2>
         </div>
         <div className="mt-4">

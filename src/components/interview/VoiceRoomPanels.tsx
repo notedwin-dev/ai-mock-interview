@@ -88,7 +88,7 @@ export function VoiceRoomPanels({
         {visibleLines ? (
           <div className="flex flex-col gap-1 text-left">
             {visibleLines.length === 0 ? (
-              <p className="text-ink-muted">The planner is starting…</p>
+              <p className="text-ink-muted">The AI interviewer is starting…</p>
             ) : (
               visibleLines.map((line, index) => {
                 const active = index === visibleLines.length - 1;

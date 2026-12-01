@@ -11,10 +11,10 @@ import { VoiceRoomPanels, type TranscriptLine } from "@/components/interview/Voi
 import type { AgentConfig } from "@/lib/interview/agent";
 
 /**
- * Composed-mode voice planner (ADR-006 Option B, owner decision 2026-11-30).
- * It uses ONLY the caller's custom-mode providers: ASR for candidate speech,
- * the LLM for planner turns and TTS for planner speech. No LiveKit room, token
- * or realtime provider is involved.
+ * Composed-mode interview generation room. It uses only the caller's custom
+ * providers: speech recognition for candidate speech, the interviewer model
+ * for turns and speech output for the interviewer's voice. No LiveKit room,
+ * token or realtime provider is involved.
  */
 interface ChatMessage {
   role: "agent" | "candidate";
@@ -40,7 +40,7 @@ type Mode = "stream" | "batch";
 const OPENING = "Let's start planning my interview.";
 /** Custom mode requires ASR; the inline typed field stays available. */
 const ASR_SETUP_REQUIRED =
-  "Speech recognition is not configured for this interview. Set up speech recognition (ASR) in AI configuration before using the microphone; you can still type your answer.";
+  "Speech recognition is not configured for this interview. Set up speech recognition in AI configuration before using the microphone; you can still type your answer.";
 const PRIMARY_PILL =
   "inline-flex h-11 cursor-pointer items-center gap-2 rounded-full bg-emerald-400 px-6 text-sm font-semibold text-emerald-950 outline-none transition-all hover:bg-emerald-300 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:cursor-not-allowed disabled:opacity-60";
 
@@ -100,7 +100,7 @@ function toBase64(buffer: ArrayBuffer): string {
 }
 
 /**
- * Quiet-commit grace for streamed speech (owner decision 2026-11-30). A plain
+ * Quiet-commit grace for streamed speech. A plain
  * provider `final` is NOT decisive: it arms a short timer, any newer draft
  * cancels and re-arms it, and only expiry (or an explicit "Done speaking")
  * submits. A decisive completion from the server's Decisions gate calls
@@ -820,7 +820,7 @@ export function ComposedVoiceGenerationRoom() {
   // Rolling two-line transcript: the live interim draft is active while the
   // candidate speaks; once the planner replies its line becomes the last one.
   const conversationLines: TranscriptLine[] = messages.map((message) => ({
-    speaker: message.role === "agent" ? "Planner" : "You",
+    speaker: message.role === "agent" ? "Interviewer" : "You",
     text: message.content,
   }));
   const liveDraft = candidateCaption.trim();
@@ -836,17 +836,17 @@ export function ComposedVoiceGenerationRoom() {
             {finalConfig
               ? "Your interview is ready to review."
               : mode === "stream"
-                ? "Speaking with your configured speech providers."
+                ? "Your AI interviewer is speaking."
                 : mode === "batch"
-                  ? "Voice input uploads short recordings for transcription."
-                  : "Connecting to your configured providers…"}
+                  ? "Listening through your microphone."
+                  : "Connecting your AI interviewer…"}
           </p>
         </div>
         <button
           type="button"
           onClick={leave}
           className="inline-flex h-10 items-center gap-2 rounded-full bg-red-500 px-5 text-sm font-semibold text-white">
-          <PhoneOff className="h-4 w-4" aria-hidden /> Leave planning
+          <PhoneOff className="h-4 w-4" aria-hidden /> Leave
         </button>
       </section>
 
@@ -897,7 +897,7 @@ export function ComposedVoiceGenerationRoom() {
                 value={typedDraft}
                 onChange={(event) => setTypedDraft(event.target.value)}
                 maxLength={5000}
-                aria-label="Type your answer to the planner"
+                aria-label="Type your answer to the AI interviewer"
                 placeholder="Or type your answer…"
                 className="h-11 min-w-0 flex-1 rounded-full border border-line bg-raised px-5 text-sm text-ink outline-none placeholder:text-ink-muted focus:border-emerald-400/70"
               />

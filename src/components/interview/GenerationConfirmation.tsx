@@ -74,7 +74,7 @@ export function GenerationConfirmation({
     <section className="rounded-3xl border border-line bg-surface p-6">
       <h2 className="font-display text-xl font-semibold text-ink">Confirm your interview</h2>
       <p className="mt-2 text-sm text-ink-muted">
-        The planner generated this structured setup. Review it before opening the waiting room.
+        The AI interviewer generated this structured setup. Review it before opening the waiting room.
       </p>
       <div className="mt-5 grid gap-4 sm:grid-cols-2">
         <label className="flex flex-col gap-1">

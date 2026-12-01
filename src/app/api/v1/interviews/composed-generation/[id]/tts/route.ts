@@ -58,7 +58,7 @@ export async function POST(
       return jsonError(400, "invalid_input", error.message);
     }
     if (error instanceof z.ZodError) {
-      return jsonError(400, "invalid_input", "A short planner message is required.");
+      return jsonError(400, "invalid_input", "A short interviewer message is required.");
     }
     if (error instanceof TtsError) {
       // Provider text can contain URLs or credential fragments; use fixed copy.

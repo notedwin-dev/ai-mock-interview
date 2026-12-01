@@ -11,22 +11,22 @@ import { evaluationModeLabel } from "@/lib/interview/labels";
 import type { TranscriptEntry } from "@/lib/interview/room";
 
 /**
- * Live interview room (FR-INTERVIEW-003/004, TT-8 re-layer): two participant
- * panels with AI states and a chronological transcript in an independently
- * openable OVERLAY (never a sidebar). All turns go through the token-scoped
- * API; the camera is never an AI input (ADR-005). Continuous ASR runs only
- * while the candidate has explicitly turned the microphone on (owner decision
- * 2026-11-25); typed answers remain available alongside it.
+ * Live interview room: two participant panels with AI states and a
+ * chronological transcript in an independently openable overlay (never a
+ * sidebar). All turns go through the token-scoped API; the camera is never an
+ * AI input. Continuous speech recognition runs only while the candidate has
+ * explicitly turned the microphone on; typed answers remain available
+ * alongside it.
  */
 /**
- * Custom-mode microphone entry requires an ASR provider (owner decision
- * 2026-11-30). The inline typed answer stays available; the notice must ask
- * for setup rather than offering voice as an optional extra.
+ * Custom-mode microphone entry requires a speech-recognition provider. The
+ * inline typed answer stays available; the notice must ask for setup rather
+ * than offering voice as an optional extra.
  */
 const ASR_SETUP_REQUIRED =
-  "Speech recognition is not configured for this interview. Set up speech recognition (ASR) in AI configuration before using the microphone; you can still type your answer.";
+  "Speech recognition is not configured for this interview. Set up speech recognition in AI configuration before using the microphone; you can still type your answer.";
 const ASR_UNAVAILABLE =
-  "Speech recognition is not available for this interview. Configure a validated ASR provider in AI configuration; you can still type your answer.";
+  "Speech recognition is not available for this interview. Configure a validated speech-recognition provider in AI configuration; you can still type your answer.";
 
 /** Candidate-facing wording; storage-level message kinds stay out of the UI. */
 function messageKindLabel(message: TranscriptEntry): string {
@@ -152,10 +152,10 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   const [draft, setDraft] = useState("");
   const [state, setState] = useState<"listening" | "thinking" | "speaking">("listening");
   const [overlayOpen, setOverlayOpen] = useState(false);
-  // Continuous ASR starts with the microphone off: PR #14 requires an explicit
-  // "Turn on microphone" action before any audio is captured (owner decision
-  // 2026-11-25). The saved device preference is applied after mount, and the
-  // ref stays authoritative for mute clicks made while getUserMedia is pending.
+  // Continuous speech recognition starts with the microphone off: the
+  // candidate must explicitly turn it on before any audio is captured. The
+  // saved device preference is applied after mount, and the ref stays
+  // authoritative for mute clicks made while getUserMedia is pending.
   const [muted, setMuted] = useState(true);
   const mutedRef = useRef(muted);
   const [error, setError] = useState<string | null>(null);
@@ -305,7 +305,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     streamRef.current = null;
   }, [stopCaptureTrack, token]);
 
-  /** Overlay dialog behaviour is shared with the WebRTC room (TT-8 dedup). */
+  /** Overlay dialog behaviour is shared with the WebRTC room. */
   useOverlayFocusTrap(overlayOpen, overlayRef, () => setOverlayOpen(false));
 
   // End and unmount both cancel capture: a recording must never post a turn
@@ -501,10 +501,10 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   }
 
   /**
-   * Continuous transcription (owner decision 2026-11-25): while the microphone
-   * is on, audio windows are transcribed by the configured ASR provider and
-   * recognised speech becomes a candidate turn. Silence is ignored. A window
-   * that resolves after its mic session was cancelled is discarded.
+   * Continuous transcription: while the microphone is on, audio windows are
+   * transcribed by the configured speech-recognition provider and recognised
+   * speech becomes a candidate turn. Silence is ignored. A window that
+   * resolves after its mic session was cancelled is discarded.
    */
   async function submitWindow(blob: Blob, recorderMime: string) {
     const generation = recordingGenerationRef.current;

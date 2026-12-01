@@ -3,18 +3,15 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Mic } from "lucide-react";
 import { typedTurnSchema } from "@/lib/interview/validation";
+import { evaluationModeLabel } from "@/lib/interview/labels";
 import type { SessionSummary, TranscriptMessage } from "@/lib/interview/service";
 
 /**
- * Meeting-room controls (FR-INTERVIEW-003/004/011), reference-design-adapted: a
- * two-participant layout (AI interviewer tile + candidate tile), the latest
- * interviewer question in a full-width bar, and the AIMIS additions the
- * reference lacks — a chronological conversation sidebar with speaker
- * attribution, AI thinking/listening states driven by real request state,
- * and an explicit mic control (disabled until the realtime voice loop, M2
- * slices 9–10, resolves ASR for the session). State always comes from the
- * backend transcript API — this component renders it and never invents
- * interviewer turns locally.
+ * Meeting-room controls: a two-participant layout (AI interviewer tile +
+ * candidate tile), the latest interviewer question in a full-width bar, and a
+ * chronological conversation sidebar with speaker attribution. State always
+ * comes from the backend transcript API — this component renders it and never
+ * invents interviewer turns locally.
  */
 
 const SESSION_STATUS_WORDS: Record<string, { word: string; dot: string; text: string }> = {
@@ -143,7 +140,6 @@ export function RoomControls({
   /**
    * AI interviewer state, from real request state only: thinking while a
    * turn is in flight, listening while the room waits on the candidate.
-   * A "speaking" state arrives with the voice loop (TTS, slices 9–10).
    */
   const interviewerState = (() => {
     if (session.status === "failed") {
@@ -185,12 +181,8 @@ export function RoomControls({
               {session.jobRole}
             </h1>
             <p className="mt-0.5 truncate text-sm text-ink-muted">
-              {session.categoryNameSnapshot} interview,{" "}
-              {session.evaluationMode} evaluation,{" "}
-              {session.runtimeMode === "preset_realtime"
-                ? "pre-configured realtime agents"
-                : "custom configuration"}{" "}
-              runtime.
+              {session.categoryNameSnapshot} interview ·{" "}
+              {evaluationModeLabel(session.evaluationMode)} feedback
             </p>
           </div>
         </div>
@@ -238,7 +230,7 @@ export function RoomControls({
           <div>
             <p className="text-lg font-semibold text-ink">You</p>
             <p className="mt-1 text-xs text-ink-muted">
-              Typed answers now; voice arrives with the realtime loop
+              Your answers are saved to the transcript
             </p>
           </div>
         </div>
@@ -322,8 +314,8 @@ export function RoomControls({
             <button
               type="button"
               disabled
-              title="Voice input arrives with the realtime voice loop"
-              aria-label="Microphone (voice input not active yet)"
+              title="Voice input is not available in this room. Type your answer below."
+              aria-label="Microphone unavailable - type your answer"
               className="inline-flex h-11 w-11 shrink-0 cursor-not-allowed items-center justify-center rounded-full border border-line bg-raised text-ink-muted"
             >
               <Mic className="h-4 w-4" aria-hidden />
@@ -359,16 +351,15 @@ export function RoomControls({
 
       {session.status === "completed" ? (
         <p className="text-center text-sm text-ink-soft">
-          This interview is completed. Your full transcript is saved for
-          review; the written report arrives with the evaluation slice.
+          This interview is complete. Your transcript is saved here, and your
+          feedback report will appear on the feedback page when it is ready.
         </p>
       ) : null}
 
       {session.status === "failed" ? (
         <p className="text-center text-sm text-ink-soft">
-          This interview failed
-          {session.failureCode ? ` (${session.failureCode})` : ""}. You can
-          start a new interview from the dashboard.
+          This interview could not be completed. You can start a new interview
+          from the dashboard.
         </p>
       ) : null}
     </div>

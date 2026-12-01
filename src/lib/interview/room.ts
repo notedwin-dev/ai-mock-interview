@@ -362,7 +362,7 @@ export async function runRoomTurn(
     // inside the claim scope lets a rejection release the claim immediately.
     const voiceRequired = context.runtimeMode === "custom";
     const TTS_REQUIRED_MESSAGE =
-      "Speech output is not configured for this interview. Set up a validated TTS provider in AI configuration before answering.";
+      "Speech output is not configured for this interview. Set up a validated voice-output provider in AI configuration before answering.";
     let ttsRoute: ProviderRoute | null = null;
 
     if (voiceRequired && !deps.tts) {

@@ -27,61 +27,57 @@ import type {
 import type { VoiceListResult } from "@/lib/providers/voice-catalog";
 
 /**
- * AI configuration experience (FR-PROVIDER-001..009; ADR-028/029/030; owner
- * mockup + directive, 2026-11-16). The page mirrors the approved runtime
- * architecture (ADR-006) with two mutually exclusive interview runtime
- * options:
+ * AI configuration experience. The page supports two mutually exclusive
+ * interview runtime options:
  *
- *  - Option 1 — Pre-configured Realtime Agents ("Native integrations"):
- *    Gemini Live / OpenAI Realtime run the whole interview as one native
- *    realtime session; users don't configure separate ASR, LLM and TTS
- *    models in this mode. One row per provider: when a row for the provider
- *    already exists, adding realtime PATCHes the capability onto it.
- *  - Option 2 — Custom Configuration ("Composable pipeline"): ASR/STT, LLM,
- *    TTS and the evaluation scorer, each with pre-configured provider chips
- *    and its own Custom OpenAI-compatible option (own Base URL, API key and
- *    exact model_id). Nothing is inherited or substituted across
- *    capabilities; the scorer is configured independently of the
- *    interviewer LLM (FR-PROVIDER-003).
+ *  - Pre-configured Realtime Agents: Gemini Live / OpenAI Realtime run the
+ *    whole interview as one native realtime session; users don't configure
+ *    separate speech-recognition, interviewer and speech-output models in
+ *    this mode. One row per provider: when a row for the provider already
+ *    exists, adding realtime PATCHes the capability onto it.
+ *  - Custom Configuration: speech recognition, interviewer, speech output
+ *    and the evaluation scorer, each with pre-configured provider chips and
+ *    its own Custom OpenAI-compatible option (own Base URL, API key and exact
+ *    model_id). Nothing is inherited or substituted across capabilities; the
+ *    scorer is configured independently of the interviewer model.
  *
  * Which option runs an interview is chosen at interview creation, not here.
  *
- * Model setup is list-driven (owner directive 2026-11-16): every form waits
- * for the API key, then loads the provider's model list and the user picks
- * an exact ID — no manual typing by default. Pre-create forms use transient
- * discovery (POST /api/v1/providers/discover-models, key used once, never
- * stored); stored rows use the per-row endpoint with the stored key. When a
- * provider exposes no list endpoint, the approved catalogue offers the
- * choices; only a custom endpoint with neither falls back to manual entry.
+ * Model setup is list-driven: every form waits for the API key, then loads
+ * the provider's model list and the user picks an exact ID — no manual typing
+ * by default. Pre-create forms use transient discovery
+ * (POST /api/v1/providers/discover-models, key used once, never stored);
+ * stored rows use the per-row endpoint with the stored key. When a provider
+ * exposes no list endpoint, the approved catalogue offers the choices; only a
+ * custom endpoint with neither falls back to manual entry.
  *
- * Wire-only invariants preserved here: credentials are write-only (sent to
- * the API, never displayed or stored in client state beyond a password
- * field), model IDs are always the exact provider strings, and a failed test
- * is reported honestly — never smoothed over.
+ * Credentials are write-only (sent to the API, never displayed or stored in
+ * client state beyond a password field), model IDs are always the exact
+ * provider strings, and a failed test is reported honestly.
  */
 
 const CAPABILITY_SECTIONS = [
   {
     capability: "asr",
-    title: "ASR / STT",
+    title: "Speech recognition",
     role: "Speech recognition provider and model.",
     Icon: Mic,
   },
   {
     capability: "llm",
-    title: "LLM",
+    title: "AI interviewer",
     role: "Interview conversation, question generation and follow-ups.",
     Icon: Brain,
   },
   {
     capability: "tts",
-    title: "TTS",
+    title: "Voice output",
     role: "Interviewer speech synthesis provider and model.",
     Icon: AudioLines,
   },
   {
     capability: "scorer",
-    title: "Scorer",
+    title: "Feedback scorer",
     role: "Scores completed interviews separately from the interviewer model.",
     Icon: ClipboardCheck,
   },
@@ -93,10 +89,10 @@ const CAPABILITY_SECTIONS = [
 }>;
 
 const CAPABILITY_LABELS: Record<Capability, string> = {
-  asr: "ASR",
-  llm: "LLM",
-  tts: "TTS",
-  scorer: "Scorer",
+  asr: "Speech recognition",
+  llm: "AI interviewer",
+  tts: "Voice output",
+  scorer: "Feedback scorer",
   realtime: "Realtime",
 };
 
@@ -170,11 +166,10 @@ interface RowModelList {
 }
 
 /**
- * Picker state resolved from a discovery outcome (owner directive
- * 2026-11-16: model setup waits for the API key, then lists the provider's
- * models and the user picks — typing an ID is the honest last resort, never
- * the default). Priority: live discovery → approved catalogue fallback →
- * manual entry when neither exists.
+ * Picker state resolved from a discovery outcome: model setup waits for the
+ * API key, then lists the provider's models and the user picks. Typing an ID
+ * is the last resort, never the default. Priority: live discovery, approved
+ * catalogue fallback, then manual entry when neither exists.
  */
 interface ModelListState {
   state: "idle" | "loading" | "ready" | "failed";
@@ -187,9 +182,9 @@ interface ModelListState {
 const IDLE_MODEL_LIST: ModelListState = { state: "idle", models: [], source: null };
 
 /**
- * Voice picker state (FR-PROVIDER-004). Loaded only for the TTS capability,
- * after a model is chosen; the empty value always means "Provider default"
- * and is omitted from the saved capability settings.
+ * Voice picker state. Loaded only for the speech-output capability, after a
+ * model is chosen; the empty value always means "Provider default" and is
+ * omitted from the saved capability settings.
  */
 interface VoiceListState {
   state: "idle" | "loading" | "ready" | "failed";
@@ -212,9 +207,9 @@ function resolveModelList(
   const catalogueIds = catalogue.map((s) => s.modelId);
   if (result.ok) {
     if (result.models && result.models.length > 0) {
-      // FR-PROVIDER-009 / ADR-029: a model-list endpoint returns every model
-      // the key can see, so scope it to this capability's curated catalogue
-      // before offering it in the picker.
+      // A model-list endpoint returns every model the key can see, so scope
+      // it to this capability's curated catalogue before offering it in the
+      // picker.
       const scoped = scopeModelsToCapability(
         result.models,
         catalogue,
@@ -581,7 +576,7 @@ export function ProviderConfigurator({
     if (error === null) await refresh();
   }
 
-  /** Owner decision 2026-11-24: pick which saved config is ACTIVE per capability. */
+  /** Pick which saved configuration is active for each capability. */
   async function setActive(row: ProviderConfigSummary, capability: Capability) {
     // A new attempt supersedes every failed activation for this capability,
     // including ones keyed to a previously selected provider; errors for
@@ -1466,8 +1461,8 @@ function ConfigurationRowCard({
             onSubmit={async (event) => {
               event.preventDefault();
               if (!modelDraft.trim()) return;
-              // A voice is capability-scoped (FR-PROVIDER-004): omit it when
-              // the provider default is chosen so no stale id survives.
+              // A voice is capability-scoped: omit it when the provider
+              // default is chosen so no stale id survives.
               const nextCapabilities = {
                 ...row.capabilities,
                 [capability]: {
@@ -1726,7 +1721,8 @@ function ConfigurationRowCard({
         <p className="mt-2 text-xs text-red-400">{actionError[`${rowId}:probe`]!.message}</p>
       ) : null}
       <p className="mt-3 text-xs text-ink-muted">
-        Configuration v{row.configurationVersion} · updated {row.updatedAt.slice(0, 10)} · {row.isEnabled ? "enabled" : "disabled"}
+        Updated {row.updatedAt.slice(0, 10)} ·{" "}
+        {row.isEnabled ? "Enabled" : "Disabled"}
       </p>
     </article>
   );
@@ -1852,10 +1848,10 @@ function AddProviderArea({
   }
 
   /**
-   * Owner directive 2026-11-16: once the API key is keyed in, the provider's
-   * model list loads via the transient discovery endpoint and the user picks
-   * from it. Manual entry is only offered for custom endpoints whose gateway
-   * exposes no list and has no catalogue (the honest last resort).
+   * Once the API key is entered, the provider's model list loads through the
+   * transient discovery endpoint and the user picks from it. Manual entry is
+   * only offered for custom endpoints whose gateway exposes no list and has
+   * no catalogue.
    */
   async function loadList(): Promise<ModelListState> {
     const trimmedKey = apiKey.trim();

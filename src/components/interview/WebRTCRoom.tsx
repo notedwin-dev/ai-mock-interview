@@ -13,13 +13,13 @@ import { CAPTION_TOPIC } from "@/lib/interview/generation-contract.mjs";
 import type { TranscriptEntry } from "@/lib/interview/room";
 
 /**
- * LiveKit WebRTC interview room (owner direction 2026-11-20). The invitation
- * token is exchanged server-side for a room-scoped participant credential;
- * only the microphone is published — the camera is never an AI input.
+ * LiveKit WebRTC interview room. The invitation token is exchanged server-side
+ * for a room-scoped participant credential; only the microphone is published —
+ * the camera is never an AI input.
  *
- * The call transport is LiveKit; this component is the candidate's ONE room UI:
+ * The call transport is LiveKit; this component is the candidate's one room UI:
  * two participant panels, AI states and an independently openable live
- * conversation overlay backed by the token-scoped transcript (ADR-006).
+ * conversation overlay backed by the token-scoped transcript.
  */
 type RoomStatus = "idle" | "connecting" | "connected" | "reconnecting";
 type CaptionSpeaker = "agent" | "candidate";
@@ -433,7 +433,7 @@ export function WebRTCRoom({
                 ? "Connecting…"
                 : status === "reconnecting"
                   ? "Reconnecting…"
-                  : "LiveKit audio session, not joined"}
+                  : "Voice session not joined"}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">

@@ -267,7 +267,7 @@ export async function startGeneration(userId: string) {
     // the candidate would wait in an idle room. Only a sanitized error crosses
     // this boundary; provider error text may contain URLs or credentials.
     console.error("generator dispatch failed");
-    throw new GenerationError("not_configured", "The interview planner could not be started. Try again.");
+    throw new GenerationError("not_configured", "Interview generation could not be started. Try again.");
   }
   return { id: record.id, ...session };
 }
