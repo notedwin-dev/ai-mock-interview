@@ -37,7 +37,6 @@ type Mode = "stream" | "batch";
 // Six planner fields need the opening answer plus six answers: the final turn
 // POSTs 13 messages. Completion retries reuse the saved config and spend no
 // extra turn, so no larger budget is needed.
-const MAX_MESSAGES = 13;
 const OPENING = "Let's start planning my interview.";
 /** Custom mode requires ASR; the inline typed field stays available. */
 const ASR_SETUP_REQUIRED =
@@ -400,10 +399,6 @@ export function ComposedVoiceGenerationRoom() {
       return true; // accepted for later delivery, not a failure to retry
     }
     const next: ChatMessage[] = [...messagesRef.current, { role: "candidate", content: text }];
-    if (next.length > MAX_MESSAGES) {
-      setError("This planning conversation has reached its limit — start a new one to continue.");
-      return false;
-    }
     messagesRef.current = next;
     setMessages(next);
     setCandidateCaption("");

@@ -98,9 +98,7 @@ export const agentTurnInputSchema = z
           })
           .strict(),
       )
-      .min(1)
-      // Opening answer + six field answers = seven turns / 13 posted messages.
-      .max(13),
+      .min(1),
   })
   .strict();
 export type AgentTurnInput = z.infer<typeof agentTurnInputSchema>;

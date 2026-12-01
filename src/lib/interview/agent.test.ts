@@ -57,6 +57,23 @@ describe("planner prompt and schema alignment", () => {
     expect(AGENT_FIELDS).toEqual(GENERATION_FIELDS.map((field) => field.name));
   });
 
+  it("explains the three feedback styles before asking for strictness", () => {
+    const instructions = buildInstructions();
+    expect(instructions).toContain("Before asking the strictness question, briefly explain");
+    expect(instructions).toContain("Supportive means encouraging feedback");
+    expect(instructions).toContain("Balanced means a fair mix");
+    expect(instructions).toContain("Rigorous means direct, high-standard critique");
+    expect(instructions).toContain("Do not wait to be asked before explaining the options");
+  });
+
+  it("accepts follow-up turns beyond the old 13-message cap", () => {
+    const messages = Array.from({ length: 40 }, (_, i) => ({
+      role: i % 2 === 0 ? ("candidate" as const) : ("agent" as const),
+      content: `message ${i}`,
+    }));
+    expect(agentTurnInputSchema.safeParse({ messages }).success).toBe(true);
+  });
+
   it("carries reply, missingFields and the six answers — never a model-supplied config", () => {
     expect(Object.keys(agentLlmOutputSchema.shape)).toEqual([
       "reply",
@@ -171,17 +188,12 @@ describe("runAgentTurn", () => {
     const base = { resolveRoute, generate: generate as never };
 
     expect(() => agentTurnInputSchema.parse({ messages: [] })).toThrow();
-    // The final six-field answer is message 13; the cap stops at 14.
-    expect(() =>
-      agentTurnInputSchema.parse({
-        messages: Array.from({ length: 13 }, () => ({ role: "candidate", content: "x" })),
-      }),
-    ).not.toThrow();
+    // Follow-up questions are allowed: no conversation-length cap.
     expect(() =>
       agentTurnInputSchema.parse({
         messages: Array.from({ length: 14 }, () => ({ role: "candidate", content: "x" })),
       }),
-    ).toThrow();
+    ).not.toThrow();
     expect(() =>
       agentTurnInputSchema.parse({ messages: [{ role: "system", content: "x" }] }),
     ).toThrow();

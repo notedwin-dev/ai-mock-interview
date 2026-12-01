@@ -79,6 +79,7 @@ export function buildInstructions(userName) {
     questions,
     "For the type, accept technical, behavioral or mixed. For the amount, accept a number.",
     "For strictness, accept exactly one of Supportive, Balanced or Rigorous.",
+    "Before asking the strictness question, briefly explain the three choices in plain language: Supportive means encouraging feedback that leads with strengths and softens corrections; Balanced means a fair mix of strengths and specific improvement points; Rigorous means direct, high-standard critique with precise expectations. Then ask which one they want. If the candidate asks what a choice means at any point, give that short explanation first, then ask them to pick one. Do not wait to be asked before explaining the options.",
     "Briefly acknowledge each answer, then ask the next question on the list.",
     "When all six answers are known, call the submit_interview_config tool with the values you collected. If the save fails, wait for the candidate to confirm the details, then call the tool again. After a successful save, never call it again and do not ask anything else.",
     "The system owns the outcome message: never say the closing line yourself, and after a SUCCESSFUL save stay silent. Do not invent a closing line and do not narrate what you are doing. The call ends automatically only after the submit tool succeeds.",
