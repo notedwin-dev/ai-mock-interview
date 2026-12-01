@@ -298,6 +298,9 @@ export function ComposedVoiceGenerationRoom() {
   // True only after the provider marks the current draft as final. The VAD
   // must never submit an interim transcript ("Let's get") as a whole answer.
   const draftFinalRef = useRef(false);
+  // If the provider is slow to mark the transcript final, commit the stable
+  // text after this grace instead of making the candidate mute the mic.
+  const fallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     const committer = createQuietCommitter((text, id) => {
       if (id !== idRef.current || completedRef.current || !mountedRef.current) return;
@@ -332,6 +335,7 @@ export function ComposedVoiceGenerationRoom() {
     pendingRevisionRef.current = null;
     lastSpokenRef.current = null;
     draftFinalRef.current = false;
+    clearFallback();
     teardownRef.current?.();
     teardownRef.current = null;
     setMicOn(false);
@@ -561,6 +565,7 @@ export function ComposedVoiceGenerationRoom() {
       micStartupEpochRef.current += 1;
       micStartingRef.current = false;
       quietRef.current?.cancel();
+      clearFallback();
       teardownRef.current?.();
       teardownRef.current = null;
       const audio = audioElementRef.current;
@@ -641,6 +646,7 @@ export function ComposedVoiceGenerationRoom() {
               text,
               armed ? (quietRef.current?.armedText() ?? "") : null,
             );
+            if (finalized || nextText !== partialRef.current) clearFallback();
             partialRef.current = nextText;
             draftFinalRef.current = finalized;
             setCandidateCaption(nextText);
@@ -675,6 +681,7 @@ export function ComposedVoiceGenerationRoom() {
             } else if (data.type === "transcript" && data.text) {
               applyDraft(data.text, true);
             } else if (data.type === "final") {
+              clearFallback();
               const revision = data.revision ?? -1;
               if (data.decisive === true) {
                 // Commit only for the utterance this decision evaluated, and
@@ -885,21 +892,29 @@ export function ComposedVoiceGenerationRoom() {
    * decisive server event all funnel through here so one utterance can never
    * be submitted twice; a late provider draft is ignored until speech resumes.
    */
-  function submitSpoken(raw: string, allowPartial = false) {
+  function clearFallback() {
+    if (fallbackTimerRef.current) {
+      clearTimeout(fallbackTimerRef.current);
+      fallbackTimerRef.current = null;
+    }
+  }
+
+  function submitSpoken(raw: string, allowPartial = false): boolean {
     const id = idRef.current;
     const text = raw.trim();
-    if (!id || completedRef.current || !text) return;
+    if (!id || completedRef.current || !text) return false;
     // Two guards against the same utterance being committed by a different
     // path: the VAD/quiet timer may only submit provider-final text, and an
     // identical answer is not submitted again within the same reply window.
-    if (!allowPartial && !draftFinalRef.current) return;
+    if (!allowPartial && !draftFinalRef.current) return false;
     const now = Date.now();
     const key = text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
     const last = lastSpokenRef.current;
     if (last && last.key === key && now - last.at < 10_000) {
       partialRef.current = "";
       setCandidateCaption("");
-      return;
+      clearFallback();
+      return true;
     }
     lastSpokenRef.current = { key, at: now };
     draftFinalRef.current = false;
@@ -914,18 +929,34 @@ export function ComposedVoiceGenerationRoom() {
     acceptDraftsRef.current = false;
     partialRef.current = "";
     setCandidateCaption("");
+    clearFallback();
     quietRef.current?.commitNow(text, id);
+    return true;
   }
 
-  /** Manual commit when the microphone is switched off; the quiet timer owns the rest. */
-  function commitSpoken() {
-    submitSpoken(quietRef.current?.armedText() || partialRef.current);
+  /**
+   * VAD/quiet commit. If the provider has not finalized the transcript yet,
+   * wait briefly for stable text and commit it rather than requiring the
+   * candidate to mute the microphone.
+   */
+  function commitSpoken(): boolean {
+    const text = quietRef.current?.armedText() || partialRef.current;
+    const committed = submitSpoken(text);
+    if (committed) return true;
+    const stable = partialRef.current.trim();
+    if (!stable) return false;
+    clearFallback();
+    fallbackTimerRef.current = setTimeout(() => {
+      fallbackTimerRef.current = null;
+      if (partialRef.current.trim() === stable) submitSpoken(stable, true);
+    }, 1500);
+    return false;
   }
 
   function toggleMic() {
     unlockAudio();
     if (micOn) {
-      commitSpoken();
+      // Muting only stops capture; the VAD/quiet timer owns turn submission.
       stopMic();
       return;
     }
