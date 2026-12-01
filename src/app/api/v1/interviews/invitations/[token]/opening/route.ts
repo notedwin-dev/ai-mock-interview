@@ -20,6 +20,7 @@ export async function POST(
     const { token } = await ctx.params;
     return Response.json(
       await runOpeningTurn(token, {
+        deferTts: true,
         tts: {
           resolveRoute: async (userId: string): Promise<ProviderRoute | null> => {
             try {
@@ -30,6 +31,7 @@ export async function POST(
                 baseUrl: resolved.baseUrl,
                 modelId: resolved.modelId,
                 apiKey: resolved.apiKey,
+                voiceId: resolved.voiceId,
               };
             } catch {
               return null;

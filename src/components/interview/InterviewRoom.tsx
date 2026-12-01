@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { Loader2, MessageSquare, Mic, MicOff, Send, X } from "lucide-react";
 import { EndInterviewButton } from "@/components/interview/EndInterviewButton";
 import { VoiceRoomPanels } from "@/components/interview/VoiceRoomPanels";
+import { useStreamingAudio } from "@/components/interview/use-streaming-audio";
 import { useOverlayFocusTrap } from "@/components/interview/use-overlay-focus-trap";
 import { readDevicePreferences } from "@/lib/interview/device-preferences";
 import { acquisitionTrackEnabled } from "@/lib/interview/mute-intent";
@@ -151,7 +152,15 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   // used by an in-flight request may be older than the last applied turn.
   const messagesRef = useRef<TranscriptEntry[]>(messages);
   const [draft, setDraft] = useState("");
+  // Live ASR draft shown immediately while the final turn is still being
+  // persisted and answered. It is never a persisted message on its own.
+  const [liveCaption, setLiveCaption] = useState("");
   const [state, setState] = useState<"listening" | "thinking" | "speaking">("listening");
+  const {
+    unlock: unlockAudio,
+    playPcmStream,
+    stop: stopStreamingAudio,
+  } = useStreamingAudio();
   const [overlayOpen, setOverlayOpen] = useState(false);
   // Continuous speech recognition starts with the microphone off: the
   // candidate must explicitly turn it on before any audio is captured. The
@@ -422,10 +431,37 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     return { wait: () => prior, release };
   }
 
+  /** Streams the persisted interviewer message for providers that support it. */
+  async function playInterviewerAudio(sequenceNumber: number) {
+    const playbackToken = ++playbackTokenRef.current;
+    stopStreamingAudio();
+    try {
+      const response = await fetch(
+        `/api/v1/interviews/invitations/${encodeURIComponent(token)}/tts/stream`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sequenceNumber }),
+        },
+      );
+      const contentType = response.headers.get("content-type") ?? "";
+      if (!response.ok || !response.body || !contentType.startsWith("audio/L16")) return;
+      if (endedRef.current || playbackToken !== playbackTokenRef.current) return;
+      setState("speaking");
+      await playPcmStream(response.body);
+      if (!endedRef.current && playbackToken === playbackTokenRef.current) {
+        setState("listening");
+      }
+    } catch {
+      // Text remains visible; the voice is a per-turn enhancement.
+    }
+  }
+
   /** Applies a turn result to the transcript, playback and lifecycle.
    *  State transitions belong to the caller that owns the request. */
   function applyTurnResult(body: TurnBody): boolean {
     appliedTurnsRef.current += 1;
+    setLiveCaption("");
     messagesRef.current = body.messages ?? [];
     setMessages(body.messages ?? []);
     draftRevisionRef.current += 1;
@@ -452,6 +488,12 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
       } catch {
         // Autoplay blocked — the transcript reply is still visible.
       }
+    } else {
+      // Fish voice is deferred by the turn route so the text can land first.
+      const interviewer = [...(body.messages ?? [])]
+        .reverse()
+        .find((message) => message.speakerType === "interviewer");
+      if (interviewer) void playInterviewerAudio(interviewer.sequenceNumber);
     }
     if (body.endCall) {
       releaseRecording(true);
@@ -491,6 +533,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     event.preventDefault();
     const contentText = draft.trim();
     if (!contentText || state === "thinking") return;
+    unlockAudio();
     setError(null);
     typedRequestPendingRef.current = true;
     setState("thinking");
@@ -702,6 +745,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
       if (!response.ok || !body) {
         // Keep the recognised answer and its key: the server may have rolled
         // the candidate back, so replaying the same key is safe.
+        setLiveCaption("");
         keepLiveAnswerForRetry(
           contentText,
           idempotencyKey,
@@ -715,6 +759,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
       applyOrderedTurn(sequence, submittedTurnResult<TurnBody>(body));
     } catch {
       if (endedRef.current) { settleSubmitted(); return; }
+      setLiveCaption("");
       keepLiveAnswerForRetry(
         contentText,
         idempotencyKey,
@@ -799,7 +844,10 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
           clearTimeout(timer);
           // Keep the bridge open: it must keep delivering transcripts.
           resolve("opened");
+        } else if (data.type === "partial" && data.text) {
+          setLiveCaption(data.text);
         } else if (data.type === "transcript" && data.text) {
+          setLiveCaption(data.text);
           void submitLiveTranscript(data.text, generation);
         } else if (data.type === "error") {
           const message = data.message ?? "Live transcription failed.";
@@ -1185,6 +1233,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   }
 
   function toggleMic() {
+    unlockAudio();
     if (!muted) {
       // Explicit mic-off intent: the ref stays authoritative while the bridge
       // drains and the tracks are released asynchronously.
@@ -1246,10 +1295,15 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
         isAgentSpeaking={state === "speaking"}
         isUserSpeaking={false}
         muted={muted}
-        transcriptLines={messages.slice(-2).map((message) => ({
-          speaker: message.speakerType === "candidate" ? "You" : "Interviewer",
-          text: message.contentText,
-        }))}
+        transcriptLines={[
+          ...messages.map((message) => ({
+            speaker: message.speakerType === "candidate" ? "You" : "Interviewer",
+            text: message.contentText,
+          })),
+          ...(liveCaption.trim()
+            ? [{ speaker: "You", text: liveCaption.trim() }]
+            : []),
+        ].slice(-2)}
         onToggleMute={toggleMic}
         showMicControl={false}
         agentTitle="AI Interviewer"
@@ -1349,17 +1403,27 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
               <h2 id="conversation-heading" className="font-display text-lg font-semibold text-ink">Live transcription</h2>
               <button type="button" onClick={() => setOverlayOpen(false)} className="btn-ghost">Close</button>
             </div>
-            {messages.length === 0 ? (
+            {messages.length === 0 && !liveCaption.trim() ? (
               <p className="text-sm text-ink-muted">No turns yet. Introduce yourself to begin.</p>
             ) : (
-              messages.map((message) => (
-                <div key={message.sequenceNumber} className={`max-w-[90%] rounded-2xl px-4 py-2 text-sm ${message.speakerType === "candidate" ? "self-end bg-emerald-400/15 text-ink" : "self-start bg-raised text-ink-soft"}`}>
-                  <span className="mb-0.5 block text-[10px] uppercase tracking-wide text-ink-muted">
-                    {message.speakerType === "candidate" ? "You" : "AI"} · {messageKindLabel(message)}
-                  </span>
-                  {message.contentText}
-                </div>
-              ))
+              <>
+                {messages.map((message) => (
+                  <div key={message.sequenceNumber} className={`max-w-[90%] rounded-2xl px-4 py-2 text-sm ${message.speakerType === "candidate" ? "self-end bg-emerald-400/15 text-ink" : "self-start bg-raised text-ink-soft"}`}>
+                    <span className="mb-0.5 block text-[10px] uppercase tracking-wide text-ink-muted">
+                      {message.speakerType === "candidate" ? "You" : "AI"} · {messageKindLabel(message)}
+                    </span>
+                    {message.contentText}
+                  </div>
+                ))}
+                {liveCaption.trim() ? (
+                  <div className="max-w-[90%] self-end rounded-2xl bg-emerald-400/10 px-4 py-2 text-sm text-ink-soft">
+                    <span className="mb-0.5 block text-[10px] uppercase tracking-wide text-ink-muted">
+                      You · live
+                    </span>
+                    {liveCaption.trim()}
+                  </div>
+                ) : null}
+              </>
             )}
           </div>
         </div>

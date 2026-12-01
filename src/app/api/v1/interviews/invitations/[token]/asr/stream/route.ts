@@ -212,6 +212,7 @@ export async function GET(
             // Ready is only announced after Gemini's setupComplete, so the
             // first PCM window is never sent into an unready socket.
             onReady: () => push(`data: ${JSON.stringify({ type: "ready", streamId: id })}\n\n`),
+            onPartial: (text) => push(`data: ${JSON.stringify({ type: "partial", text })}\n\n`),
             onTranscript: (text) => push(`data: ${JSON.stringify({ type: "transcript", text })}\n\n`),
             // `turnComplete` is not a teardown signal: the provider can emit it
             // before the last transcript segment is delivered. Keep the bridge

@@ -1,5 +1,5 @@
 import { generateStructured, type StructuredOptions } from "@/lib/ai/llm";
-import { assertTtsWireSupported, TtsError, type SynthesizedSpeech } from "@/lib/ai/tts";
+import { assertTtsWireSupported, isFishAudio, TtsError, type SynthesizedSpeech } from "@/lib/ai/tts";
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
 import { UnitConflictError } from "@/lib/interview/unit-conflict";
 import { resolveForOutboundCall } from "@/lib/providers/config";
@@ -169,6 +169,12 @@ export interface RoomDeps {
     options: StructuredOptions<RoomLlmOutput>,
   ) => Promise<RoomLlmOutput>;
   tts?: RoomTtsDeps;
+  /**
+   * Fish Audio only: return the persisted text without waiting for synthesis.
+   * The browser then calls the token-scoped TTS stream and plays PCM while the
+   * turn text is already visible. Non-Fish providers keep the unary path.
+   */
+  deferTts?: boolean;
 }
 
 export const MAX_PRIMARY_QUESTIONS = 6;
@@ -627,7 +633,8 @@ async function completeTurn(
   // propagated unchanged when audio is produced.
   let audioBase64: string | null = null;
   let audioMimeType: string | null = null;
-  if (deps.tts && ttsRoute) {
+  const deferFishTts = deps.deferTts === true && ttsRoute !== null && isFishAudio(ttsRoute);
+  if (deps.tts && ttsRoute && !deferFishTts) {
     try {
       const audio = await deps.tts.synthesize(ttsRoute, output.interviewerText);
       audioBase64 = Buffer.from(audio.bytes).toString("base64");
