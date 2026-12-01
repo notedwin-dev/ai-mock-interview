@@ -1,73 +1,67 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { after } from "next/server";
 import { requireAccount } from "@/lib/auth/guard";
-import { db } from "@/lib/db";
+import { FeedbackReport } from "@/components/evaluation/FeedbackReport";
+import {
+  EvaluationError,
+  getEvaluationState,
+  runEvaluation,
+} from "@/lib/evaluation/service";
 
 export const instant = false;
 
-/** Feedback report for a completed interview. */
+/** Feedback report for a completed interview, with live status polling. */
 export default async function FeedbackPage(
   props: PageProps<"/dashboard/interview/[sessionId]/feedback">,
 ) {
   const { sessionId } = await props.params;
   const { account } = await requireAccount({ role: "candidate" });
-  const session = await db.interviewSession.findFirst({
-    where: { sessionId, userId: account.userId },
-    select: {
-      sessionId: true,
-      jobRole: true,
-      categoryNameSnapshot: true,
-      evaluationMode: true,
-      status: true,
-      createdAt: true,
-      completedAt: true,
-    },
-  });
-  if (!session) notFound();
 
-  const evaluation = await db.interviewEvaluation.findUnique({
-    where: { sessionId },
-    select: {
-      evaluationStatus: true,
-      interviewSummary: true,
-      overallScore: true,
-      strengthsJson: true,
-      improvementAreasJson: true,
-    },
-  });
+  let state;
+  try {
+    state = await getEvaluationState(account.userId, sessionId);
+  } catch (error) {
+    if (error instanceof EvaluationError && error.code === "not_found") notFound();
+    throw error;
+  }
+
+  if (state.status === "queued") {
+    // The page itself schedules the first worker pass; the client polls the
+    // persisted row and survives a navigation away from this page.
+    after(() => runEvaluation(sessionId));
+  }
 
   return (
-    <main className="mx-auto w-full max-w-3xl flex-1 px-6 py-8 lg:py-12">
-      <Link href="/dashboard" className="text-sm text-ink-soft hover:text-ink">← Back to dashboard</Link>
-      <h1 className="mt-4 font-display text-2xl font-semibold text-ink">Interview feedback</h1>
-      <p className="mt-2 text-sm text-ink-muted">
-        {session.jobRole} · {session.categoryNameSnapshot} · {session.evaluationMode} evaluation
-      </p>
-
-      <div className="mt-6 rounded-2xl border border-line bg-surface p-6">
-        {evaluation?.evaluationStatus === "completed" && evaluation.interviewSummary ? (
-          <>
-            {evaluation.overallScore ? (
-              <p className="text-sm text-ink-muted">
-                Overall score: <strong className="text-ink">{String(evaluation.overallScore)}/5</strong>
-              </p>
-            ) : null}
-            <p className="mt-3 text-sm leading-relaxed text-ink-soft">{evaluation.interviewSummary}</p>
-          </>
-        ) : (
-          <>
-            <p className="text-sm font-medium text-ink">Your interview is saved.</p>
-            <p className="mt-2 text-sm text-ink-muted">
-              Your report is being prepared. It will appear here as soon as it
-              is ready.
-            </p>
-          </>
-        )}
+    <main className="mx-auto w-full max-w-4xl flex-1 px-6 py-8 lg:py-12">
+      <Link href="/dashboard" className="text-sm text-ink-soft hover:text-ink">
+        ← Back to dashboard
+      </Link>
+      <div className="mt-4 flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="font-display text-2xl font-semibold text-ink">Interview feedback</h1>
+          <p className="mt-2 text-sm text-ink-muted">
+            A coaching report based on your saved transcript. It is not a hiring decision.
+          </p>
+        </div>
+        <Link
+          href={`/dashboard/interview/${sessionId}`}
+          className="rounded-full border border-line px-4 py-2 text-sm text-ink-soft hover:border-ink-muted"
+        >
+          View transcript
+        </Link>
       </div>
 
-      <div className="mt-6 flex gap-3">
-        <Link href="/dashboard/interview/generate" className="rounded-full border border-line px-5 py-2 text-sm text-ink-soft hover:border-ink-muted">
-          Retake interview
+      <div className="mt-6">
+        <FeedbackReport sessionId={sessionId} initial={state} />
+      </div>
+
+      <div className="mt-8 flex flex-wrap gap-3">
+        <Link
+          href="/dashboard/interview/generate"
+          className="rounded-full border border-line px-5 py-2 text-sm text-ink-soft hover:border-ink-muted"
+        >
+          Practise another interview
         </Link>
       </div>
     </main>

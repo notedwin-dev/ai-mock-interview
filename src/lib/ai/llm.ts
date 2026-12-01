@@ -316,6 +316,63 @@ export interface StructuredDeps {
  */
 export const GENERATION_TIMEOUT_MS = LLM_TIMEOUT_MS;
 
+/**
+ * JSON-mode generation for providers whose OpenAI-compatible bridge rejects a
+ * large JSON Schema. The provider returns text; the caller's Zod schema is the
+ * authority. Used by the evaluation scorer, whose five-criterion report schema
+ * exceeds the Google OpenAI-compatible schema limit.
+ */
+export async function generateJson<T>(
+  route: LlmRoute,
+  options: StructuredOptions<T>,
+  deps: StructuredDeps = {},
+): Promise<T> {
+  const model = (deps.createModel ?? createRouteModel)(route);
+  let text: string;
+  try {
+    const result = await generateText({
+      model,
+      instructions: `${options.instructions}\nReturn only a single JSON object. Do not wrap it in markdown fences or add commentary.`,
+      prompt: options.prompt,
+      maxRetries: 0,
+      timeout: GENERATION_TIMEOUT_MS,
+      telemetry: { isEnabled: false },
+    });
+    text = result.text;
+  } catch (error) {
+    if (error instanceof LlmError) throw error;
+    throw new LlmError(
+      "generation_failed",
+      "The configured provider could not generate a response.",
+    );
+  }
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start < 0 || end <= start) {
+    throw new LlmError(
+      "invalid_output",
+      "The configured model returned output that does not match the required structure.",
+    );
+  }
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(text.slice(start, end + 1));
+  } catch {
+    throw new LlmError(
+      "invalid_output",
+      "The configured model returned output that does not match the required structure.",
+    );
+  }
+  const parsed = options.schema.safeParse(parsedJson);
+  if (!parsed.success) {
+    throw new LlmError(
+      "invalid_output",
+      "The configured model returned output that does not match the required structure.",
+    );
+  }
+  return parsed.data;
+}
+
 export async function generateStructured<T>(
   route: LlmRoute,
   options: StructuredOptions<T>,
