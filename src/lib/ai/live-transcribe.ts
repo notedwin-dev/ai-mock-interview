@@ -132,9 +132,13 @@ export function openLiveTranscription(
   socket.addEventListener("message", (event: MessageEvent<unknown>) => {
     processing = processing.then(async () => {
       try {
+        // `close()` can land while an earlier frame is still decoding: nothing
+        // from a closed session may mark it ready or publish a transcript.
+        if (closed) return;
         let raw = event.data;
         if (raw instanceof Blob) raw = await raw.text();
         else if (raw instanceof ArrayBuffer) raw = new TextDecoder().decode(raw);
+        if (closed) return;
         const message = JSON.parse(typeof raw === "string" ? raw : "") as {
           setupComplete?: unknown;
           serverContent?: {

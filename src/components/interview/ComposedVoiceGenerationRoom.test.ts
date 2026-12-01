@@ -115,15 +115,33 @@ describe("composed stream quiet-commit grace", () => {
   it("combines a boundary continuation with the armed draft and refreshes the timer", async () => {
     const { committer, commits } = setup();
     committer.arm("First segment", "g1");
+    // The room captures the prefix ONCE at the boundary. Every later provider
+    // update is cumulative for the new segment and must not extend the prefix.
+    const boundaryPrefix = committer.armedText();
     await vi.advanceTimersByTimeAsync(1000);
-    // A new transcript after the provider boundary carries only the NEW text.
-    const combined = nextDraftText("Second segment", committer.armedText());
-    expect(combined).toBe("First segment Second segment");
-    committer.refresh(combined);
+
+    const firstUpdate = nextDraftText("Second", boundaryPrefix);
+    expect(firstUpdate).toBe("First segment Second");
+    committer.refresh(firstUpdate);
+    await vi.advanceTimersByTimeAsync(500);
+
+    const secondUpdate = nextDraftText("Second segment", boundaryPrefix);
+    expect(secondUpdate).toBe("First segment Second segment");
+    committer.refresh(secondUpdate);
     await vi.advanceTimersByTimeAsync(1000);
     expect(commits).toEqual([]); // grace re-armed, not left to expire
     await vi.advanceTimersByTimeAsync(500);
     expect(commits).toEqual([{ text: "First segment Second segment", id: "g1" }]);
+  });
+
+  it("does not repeat a segment when the provider keeps sending cumulative updates", () => {
+    // Feeding the combined draft back as the prefix is what duplicated text:
+    // "First Second" + cumulative "Second segment" became "First Second Second segment".
+    const boundaryPrefix = "First segment";
+    expect(nextDraftText("Second", boundaryPrefix)).toBe("First segment Second");
+    expect(nextDraftText("Second segment", boundaryPrefix)).toBe(
+      "First segment Second segment",
+    );
   });
 
   it("does not duplicate cumulative text and replaces normally with no timer", () => {

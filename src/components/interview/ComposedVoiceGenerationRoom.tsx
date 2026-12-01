@@ -9,6 +9,7 @@ import {
 } from "@/components/interview/GenerationConfirmation";
 import { VoiceRoomPanels, type TranscriptLine } from "@/components/interview/VoiceRoomPanels";
 import type { AgentConfig } from "@/lib/interview/agent";
+import { ASR_SETUP_REQUIRED } from "@/lib/interview/labels";
 
 /**
  * Composed-mode interview generation room. It uses only the caller's custom
@@ -38,9 +39,6 @@ type Mode = "stream" | "batch";
 // POSTs 13 messages. Completion retries reuse the saved config and spend no
 // extra turn, so no larger budget is needed.
 const OPENING = "Let's start planning my interview.";
-/** Custom mode requires ASR; the inline typed field stays available. */
-const ASR_SETUP_REQUIRED =
-  "Speech recognition is not configured for this interview. Set up speech recognition in AI configuration before using the microphone; you can still type your answer.";
 const PRIMARY_PILL =
   "inline-flex h-11 cursor-pointer items-center gap-2 rounded-full bg-emerald-400 px-6 text-sm font-semibold text-emerald-950 outline-none transition-all hover:bg-emerald-300 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:cursor-not-allowed disabled:opacity-60";
 
@@ -165,14 +163,19 @@ export function createFinalRevisionTracker(): FinalRevisionTracker {
  * append it instead of replacing the armed draft. A cumulative transcript that
  * already starts with the armed text is used as-is. With no timer armed this
  * is the normal same-turn cumulative replacement.
+ *
+ * `boundaryPrefix` must be the text captured AT the boundary and must not be
+ * replaced by the combined result: the provider keeps sending cumulative text
+ * for the new segment ("Second", "Second segment"), so feeding the combination
+ * back would repeat that segment ("First Second Second segment").
  */
-export function nextDraftText(incoming: string, armedText: string | null): string {
+export function nextDraftText(incoming: string, boundaryPrefix: string | null): string {
   const next = incoming.trim();
-  if (armedText === null) return next;
-  const armed = armedText.trim();
-  if (!armed || !next) return next || armed;
-  if (next === armed || next.startsWith(`${armed} `)) return next;
-  return `${armed} ${next}`;
+  if (boundaryPrefix === null) return next;
+  const prefix = boundaryPrefix.trim();
+  if (!prefix || !next) return next || prefix;
+  if (next === prefix || next.startsWith(`${prefix} `)) return next;
+  return `${prefix} ${next}`;
 }
 
 /** Any replacement answer (typed/queued/another path) disarms a pending grace. */
@@ -274,6 +277,10 @@ export function ComposedVoiceGenerationRoom() {
   const startedRef = useRef<Promise<string> | null>(null);
   const openingRef = useRef(false);
   const partialRef = useRef("");
+  // Text captured at the last provider boundary. It stays FIXED for the open
+  // turn: every later provider update is cumulative for the NEW segment only,
+  // so combining against the ever-growing draft would repeat the new segment.
+  const boundaryPrefixRef = useRef<string | null>(null);
   // A final utterance arriving while the LLM is thinking is queued, not lost.
   const pendingTurnsRef = useRef<string[]>([]);
   const teardownRef = useRef<(() => void) | null>(null);
@@ -287,6 +294,7 @@ export function ComposedVoiceGenerationRoom() {
     const committer = createQuietCommitter((text, id) => {
       if (id !== idRef.current || completedRef.current || !mountedRef.current) return;
       partialRef.current = "";
+      boundaryPrefixRef.current = null;
       setCandidateCaption("");
       void runTurnRef.current(text);
     });
@@ -310,6 +318,7 @@ export function ComposedVoiceGenerationRoom() {
     micStartupEpochRef.current += 1;
     micStartingRef.current = false;
     quietRef.current?.cancel();
+    boundaryPrefixRef.current = null;
     finalRevisionRef.current?.reset();
     teardownRef.current?.();
     teardownRef.current = null;
@@ -403,6 +412,7 @@ export function ComposedVoiceGenerationRoom() {
     setMessages(next);
     setCandidateCaption("");
     partialRef.current = "";
+    boundaryPrefixRef.current = null;
     busyRef.current = true;
     setBusy(true);
     setError(null);
@@ -545,12 +555,14 @@ export function ComposedVoiceGenerationRoom() {
         const es = new EventSource(
           `/api/v1/interviews/composed-generation/${encodeURIComponent(id)}/asr/stream`,
         );
-        // A preliminary teardown covers a failure between opening the bridge
-        // and acquiring the microphone; it is replaced once audio is flowing.
+        // The EventSource-only teardown must still release the microphone: until
+        // the full teardown is installed below, a readiness failure or a mic-off
+        // during the handshake would otherwise strand an open capture.
         teardownRef.current = () => {
           es.onmessage = null;
           es.onerror = null;
           es.close();
+          stream.getTracks().forEach((track) => track.stop());
         };
         let streamId: string | null = null;
         let relayStop: (() => void) | null = null;
@@ -562,23 +574,22 @@ export function ComposedVoiceGenerationRoom() {
             settled = true;
             clearTimeout(timer);
             quietRef.current?.cancel();
+            boundaryPrefixRef.current = null;
             finalRevisionRef.current?.reset();
-            es.close();
-            if (teardownRef.current) {
-              teardownRef.current = null;
-            }
+            // Close the bridge AND release the microphone through the single
+            // teardown path, then forget it: nothing owns those tracks anymore.
+            teardownRef.current?.();
+            teardownRef.current = null;
             setError(message);
             resolve(false);
           };
           const timer = setTimeout(() => fail("Live transcription did not start. Try again."), 12000);
           // A draft after a non-decisive boundary may carry only the newest
-          // segment, so append it to the armed text instead of losing it.
+          // segment, so append it to the boundary prefix instead of losing it.
           const applyDraft = (text: string) => {
             const armed = quietRef.current?.isArmed() ?? false;
-            const nextText = nextDraftText(
-              text,
-              armed ? (quietRef.current?.armedText() ?? "") : null,
-            );
+            // The prefix captured at the boundary, never the combined draft.
+            const nextText = nextDraftText(text, armed ? boundaryPrefixRef.current : null);
             partialRef.current = nextText;
             setCandidateCaption(nextText);
             if (armed) quietRef.current?.refresh(nextText);
@@ -615,6 +626,7 @@ export function ComposedVoiceGenerationRoom() {
                 tracker.markSubmitted(revision);
                 const spoken = partialRef.current.trim();
                 partialRef.current = "";
+                boundaryPrefixRef.current = null;
                 setCandidateCaption("");
                 quietRef.current?.commitNow(spoken, idRef.current ?? "");
               } else {
@@ -622,10 +634,16 @@ export function ComposedVoiceGenerationRoom() {
                 // now armed; a later decisive reply must match it to commit.
                 finalRevisionRef.current?.observe(revision);
                 const spoken = partialRef.current.trim();
-                if (spoken) quietRef.current?.arm(spoken, idRef.current ?? "");
+                if (spoken) {
+                  // Fix the prefix here, once. Later provider updates carry only
+                  // the new cumulative segment and must not extend the prefix.
+                  boundaryPrefixRef.current = spoken;
+                  quietRef.current?.arm(spoken, idRef.current ?? "");
+                }
               }
             } else if (data.type === "error") {
               quietRef.current?.cancel();
+              boundaryPrefixRef.current = null;
               finalRevisionRef.current?.reset();
               if (!settled) fail(data.message ?? "Live transcription failed.");
               else setError(data.message ?? "Live transcription failed.");

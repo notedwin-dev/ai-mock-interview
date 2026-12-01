@@ -187,11 +187,15 @@ async function handleFinal(id: string): Promise<void> {
     if (!decision) return;
     if (decision.complete) {
       entry.push(sse({ type: "final", decisive: true, revision }));
-    } else {
+    } else if (revision === entry.revision) {
       // Keep the turn open. Use any newer transcript that arrived while the
       // decision was in flight; the client re-arms its quiet timer from it.
       entry.push(sse({ type: "partial", text: entry.transcript.trim() || transcript }));
     }
+    // An incomplete decision for a superseded utterance publishes nothing: a
+    // newer final already cleared the buffer, so this text belongs to the turn
+    // the client has moved past. Re-emitting it would overwrite the newer draft
+    // with stale words (the client already has the newer transcript events).
   } finally {
     entry.decisionInFlight = false;
   }

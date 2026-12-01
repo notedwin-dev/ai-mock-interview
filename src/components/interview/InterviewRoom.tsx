@@ -7,7 +7,7 @@ import { useOverlayFocusTrap } from "@/components/interview/use-overlay-focus-tr
 import { readDevicePreferences } from "@/lib/interview/device-preferences";
 import { acquisitionTrackEnabled } from "@/lib/interview/mute-intent";
 import type { InvitationView } from "@/lib/interview/invitations";
-import { evaluationModeLabel } from "@/lib/interview/labels";
+import { evaluationModeLabel, ASR_SETUP_REQUIRED, ASR_UNAVAILABLE } from "@/lib/interview/labels";
 import type { TranscriptEntry } from "@/lib/interview/room";
 
 /**
@@ -18,16 +18,6 @@ import type { TranscriptEntry } from "@/lib/interview/room";
  * explicitly turned the microphone on; typed answers remain available
  * alongside it.
  */
-/**
- * Custom-mode microphone entry requires a speech-recognition provider. The
- * inline typed answer stays available; the notice must ask for setup rather
- * than offering voice as an optional extra.
- */
-const ASR_SETUP_REQUIRED =
-  "Speech recognition is not configured for this interview. Set up speech recognition in AI configuration before using the microphone; you can still type your answer.";
-const ASR_UNAVAILABLE =
-  "Speech recognition is not available for this interview. Configure a validated speech-recognition provider in AI configuration; you can still type your answer.";
-
 /** Candidate-facing wording; storage-level message kinds stay out of the UI. */
 function messageKindLabel(message: TranscriptEntry): string {
   if (message.speakerType === "candidate") return "Answer";
@@ -897,6 +887,10 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
           // never silently switch to batch transcription. The mic is released
           // and the failure is surfaced for an explicit retry.
           setVoiceNotice(bridgeErrorRef.current ?? "Live transcription could not start. You can type your answer instead.");
+          // The mode is prefetched on mount; a failed bridge means the owner's
+          // ASR configuration may have changed since. Force the next activation
+          // to re-read /asr/config instead of retrying a stale mode forever.
+          asrModeRef.current = null;
           stream.getTracks().forEach((track) => stopCaptureTrack(track));
           if (streamRef.current === stream) streamRef.current = null;
           setMuteIntent(true);
