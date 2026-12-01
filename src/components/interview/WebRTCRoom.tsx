@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Loader2, MessageSquare, X } from "lucide-react";
+import { Loader2, MessageSquare, Mic, MicOff, X } from "lucide-react";
 import { Room, RoomEvent, Track, type RemoteParticipant } from "livekit-client";
 import { EndInterviewButton } from "@/components/interview/EndInterviewButton";
 import { useOverlayFocusTrap } from "@/components/interview/use-overlay-focus-trap";
@@ -439,7 +439,7 @@ export function WebRTCRoom({
         <div className="flex flex-wrap items-center gap-2">
           <button type="button" onClick={() => setOverlayOpen((open) => !open)} className="btn-ghost">
             {overlayOpen ? <X className="h-4 w-4" aria-hidden /> : <MessageSquare className="h-4 w-4" aria-hidden />}
-            {overlayOpen ? "Hide conversation" : "Open conversation"}
+            {overlayOpen ? "Hide live transcription" : "View live transcription"}
           </button>
           {joined ? (
             <div className="flex flex-wrap items-center gap-2">
@@ -482,19 +482,35 @@ export function WebRTCRoom({
         agentCaption={agentCaption}
         candidateCaption={candidateCaption}
         onToggleMute={() => void toggleMute()}
+        showMicControl={false}
         agentState={aiState}
       />
+
+      <div className="flex items-center gap-2 rounded-2xl border border-line bg-surface p-2">
+        <button
+          type="button"
+          onClick={() => void toggleMute()}
+          aria-label={muted ? "Turn on microphone" : "Turn off microphone"}
+          aria-pressed={!muted}
+          className={`inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border outline-none transition-colors focus-visible:ring-2 focus-visible:ring-emerald-400 ${
+            muted
+              ? "border-line bg-raised text-ink-soft hover:border-ink-muted"
+              : "border-emerald-400/60 bg-emerald-400/15 text-emerald-300"
+          }`}>
+          {muted ? <Mic className="h-4 w-4" aria-hidden /> : <MicOff className="h-4 w-4" aria-hidden />}
+        </button>
+      </div>
 
       <div ref={audioRef} aria-hidden />
       {notice ? <p className="text-xs text-amber-300" role="status">{notice}</p> : null}
       {error ? <p className="text-sm text-red-400" role="alert">{error}</p> : null}
 
       {overlayOpen ? (
-        <div className="fixed inset-0 z-50 flex justify-end bg-black/60" role="dialog" aria-modal="true" aria-labelledby="conversation-heading">
-          <button type="button" aria-label="Close conversation" onClick={() => setOverlayOpen(false)} className="absolute inset-0 cursor-default" />
+        <div className="fixed inset-0 z-50 flex justify-end bg-black/60" role="dialog" aria-modal="true" aria-labelledby="conversation-heading" aria-label="Live transcription">
+          <button type="button" aria-label="Close live transcription" onClick={() => setOverlayOpen(false)} className="absolute inset-0 cursor-default" />
           <div ref={overlayRef} tabIndex={-1} className="relative z-10 flex h-full w-full max-w-md flex-col gap-3 overflow-y-auto border-l border-line bg-surface p-5 outline-none">
             <div className="flex items-center justify-between">
-              <h2 id="conversation-heading" className="font-display text-lg font-semibold text-ink">Conversation</h2>
+              <h2 id="conversation-heading" className="font-display text-lg font-semibold text-ink">Live transcription</h2>
               <button type="button" onClick={() => setOverlayOpen(false)} className="btn-ghost">Close</button>
             </div>
             {messages.length === 0 ? (

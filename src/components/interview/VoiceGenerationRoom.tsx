@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
-import { Loader2, PhoneOff, RotateCcw, Send } from "lucide-react";
+import { Loader2, Mic, MicOff, PhoneOff, RotateCcw, Send } from "lucide-react";
 import { Room, RoomEvent, Track } from "livekit-client";
 import { GenerationConfirmation, type ConfirmableConfig } from "@/components/interview/GenerationConfirmation";
 import { VoiceRoomPanels } from "@/components/interview/VoiceRoomPanels";
@@ -583,31 +583,47 @@ export function VoiceGenerationRoom() {
             muted={muted}
             caption={caption}
             onToggleMute={() => void toggleMute()}
+            showMicControl={false}
             agentTitle="AI Interviewer"
             agentState={isAgentSpeaking ? "Speaking" : status === "connected" ? "Listening" : "Not connected"}
           />
-          <div className="flex justify-center gap-2">
-            <button type="button" onClick={repeatLast} className="inline-flex h-10 items-center gap-2 rounded-full border border-line px-5 text-sm text-ink-soft">
+          <div className="flex items-center gap-2 rounded-2xl border border-line bg-surface p-2">
+            <button
+              type="button"
+              onClick={() => void toggleMute()}
+              aria-label={muted ? "Turn on microphone" : "Turn off microphone"}
+              aria-pressed={!muted}
+              className={`inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border outline-none transition-colors focus-visible:ring-2 focus-visible:ring-emerald-400 ${
+                muted
+                  ? "border-line bg-raised text-ink-soft hover:border-ink-muted"
+                  : "border-emerald-400/60 bg-emerald-400/15 text-emerald-300"
+              }`}>
+              {muted ? <Mic className="h-4 w-4" aria-hidden /> : <MicOff className="h-4 w-4" aria-hidden />}
+            </button>
+            <form onSubmit={sendTyped} className="flex min-w-0 flex-1 items-center gap-2">
+              <input
+                value={typedDraft}
+                onChange={(event) => setTypedDraft(event.target.value)}
+                maxLength={TYPED_TURN_MAX_CHARS}
+                aria-label="Type your answer to the AI interviewer"
+                placeholder="Or type your answer…"
+                className="h-11 min-w-0 flex-1 rounded-full border border-line bg-raised px-5 text-sm text-ink outline-none placeholder:text-ink-muted focus:border-emerald-400/70"
+              />
+              <button
+                type="submit"
+                disabled={!typedDraft.trim() || status === "completed" || callFinished}
+                className="inline-flex h-11 shrink-0 items-center gap-2 rounded-full border border-line px-5 text-sm text-ink-soft disabled:cursor-not-allowed disabled:opacity-60">
+                <Send className="h-4 w-4" aria-hidden /> Send
+              </button>
+            </form>
+            <button
+              type="button"
+              onClick={repeatLast}
+              aria-label="Repeat the last question"
+              className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-line text-ink-soft">
               {status === "starting" || status === "connecting" ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <RotateCcw className="h-4 w-4" aria-hidden />}
-              Repeat
             </button>
           </div>
-          <form onSubmit={sendTyped} className="flex flex-wrap items-center justify-center gap-2">
-            <input
-              value={typedDraft}
-              onChange={(event) => setTypedDraft(event.target.value)}
-              maxLength={TYPED_TURN_MAX_CHARS}
-              aria-label="Type your answer to the AI interviewer"
-              placeholder="Or type your answer…"
-              className="h-11 w-full max-w-xl rounded-full border border-line bg-raised px-5 text-sm text-ink outline-none placeholder:text-ink-muted focus:border-emerald-400/70"
-            />
-            <button
-              type="submit"
-              disabled={!typedDraft.trim() || status === "completed" || callFinished}
-              className="inline-flex h-11 items-center gap-2 rounded-full bg-emerald-400 px-6 text-sm font-semibold text-emerald-950 disabled:cursor-not-allowed disabled:opacity-60">
-              <Send className="h-4 w-4" aria-hidden /> Send
-            </button>
-          </form>
         </>
       )}
       <div ref={audioRef} aria-hidden />

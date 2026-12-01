@@ -43,20 +43,20 @@ describe("composed stream quiet-commit grace", () => {
   it("auto-extends the timer with the NEW text on every partial/transcript", async () => {
     const { committer, commits } = setup();
     committer.arm("A", "g1");
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(QUIET_COMMIT_MS - 200);
     committer.refresh("B"); // a newer interim/final draft restarts the grace
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(commits).toEqual([]); // 2000 ms elapsed, but only 1000 ms since B
-    await vi.advanceTimersByTimeAsync(500);
+    await vi.advanceTimersByTimeAsync(QUIET_COMMIT_MS - 100);
+    expect(commits).toEqual([]); // elapsed total is larger, but B's grace is live
+    await vi.advanceTimersByTimeAsync(100);
     expect(commits).toEqual([{ text: "B", id: "g1" }]);
   });
 
   it("never lets a stale timer submit a superseded draft twice", async () => {
     const { committer, commits } = setup();
     committer.arm("A", "g1");
-    await vi.advanceTimersByTimeAsync(1400);
+    await vi.advanceTimersByTimeAsync(QUIET_COMMIT_MS - 100);
     committer.refresh("B");
-    await vi.advanceTimersByTimeAsync(1400);
+    await vi.advanceTimersByTimeAsync(QUIET_COMMIT_MS - 100);
     committer.refresh("C");
     await vi.advanceTimersByTimeAsync(QUIET_COMMIT_MS);
     expect(commits).toEqual([{ text: "C", id: "g1" }]);
@@ -73,7 +73,7 @@ describe("composed stream quiet-commit grace", () => {
     expect(commits).toEqual([{ text: "Decisive answer", id: "g1" }]);
   });
 
-  it("manual Done speaking uses the armed text when the draft was cleared", async () => {
+  it("manual commit uses the armed text when the draft was cleared", async () => {
     const { committer, commits } = setup();
     committer.arm("A", "g1");
     // A non-decisive final keeps the text in the quiet timer, not the caption.
@@ -115,14 +115,14 @@ describe("composed stream quiet-commit grace", () => {
   it("combines a boundary continuation with the armed draft and refreshes the timer", async () => {
     const { committer, commits } = setup();
     committer.arm("First segment", "g1");
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(QUIET_COMMIT_MS - 100);
     // A new transcript after the provider boundary carries only the NEW text.
     const combined = nextDraftText("Second segment", committer.armedText());
     expect(combined).toBe("First segment Second segment");
     committer.refresh(combined);
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(QUIET_COMMIT_MS - 100);
     expect(commits).toEqual([]); // grace re-armed, not left to expire
-    await vi.advanceTimersByTimeAsync(500);
+    await vi.advanceTimersByTimeAsync(100);
     expect(commits).toEqual([{ text: "First segment Second segment", id: "g1" }]);
   });
 

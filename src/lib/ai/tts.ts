@@ -100,7 +100,7 @@ function hostOf(baseUrl: string): string {
  * named "ElevenLabs" would be validated on Gemini's native wire and then sent
  * an ElevenLabs-shaped request at synthesis time.
  */
-function isFishAudio(route: TtsRoute): boolean {
+export function isFishAudio(route: TtsRoute): boolean {
   const host = hostOf(route.baseUrl);
   return (
     (route.providerType === "preset" && route.providerName === "fish-audio") ||

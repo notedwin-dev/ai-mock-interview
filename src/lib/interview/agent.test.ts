@@ -57,13 +57,12 @@ describe("planner prompt and schema alignment", () => {
     expect(AGENT_FIELDS).toEqual(GENERATION_FIELDS.map((field) => field.name));
   });
 
-  it("explains the three feedback styles before asking for strictness", () => {
+  it("asks for strictness naturally and explains only when asked", () => {
     const instructions = buildInstructions();
-    expect(instructions).toContain("Before asking the strictness question, briefly explain");
-    expect(instructions).toContain("Supportive means encouraging feedback");
-    expect(instructions).toContain("Balanced means a fair mix");
-    expect(instructions).toContain("Rigorous means direct, high-standard critique");
-    expect(instructions).toContain("Do not wait to be asked before explaining the options");
+    expect(instructions).toContain("Ask about strictness naturally as one short question");
+    expect(instructions).toContain("supportive, balanced, or rigorous");
+    expect(instructions).toContain("Do not recite definitions unless the candidate asks");
+    expect(instructions).not.toContain("Do not wait to be asked before explaining the options");
   });
 
   it("accepts follow-up turns beyond the old 13-message cap", () => {

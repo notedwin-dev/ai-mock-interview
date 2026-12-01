@@ -2,13 +2,15 @@
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
-import { Loader2, PhoneOff, Send } from "lucide-react";
+import { MessageSquare, Mic, MicOff, PhoneOff, Send, X } from "lucide-react";
 import {
   GenerationConfirmation,
   type ConfirmableConfig,
 } from "@/components/interview/GenerationConfirmation";
 import { VoiceRoomPanels, type TranscriptLine } from "@/components/interview/VoiceRoomPanels";
+import { useStreamingAudio } from "@/components/interview/use-streaming-audio";
 import type { AgentConfig } from "@/lib/interview/agent";
+import { startSilenceDetector, type SilenceDetector } from "@/lib/interview/silence-detector";
 
 /**
  * Composed-mode interview generation room. It uses only the caller's custom
@@ -41,9 +43,6 @@ const OPENING = "Let's start planning my interview.";
 /** Custom mode requires ASR; the inline typed field stays available. */
 const ASR_SETUP_REQUIRED =
   "Speech recognition is not configured for this interview. Set up speech recognition in AI configuration before using the microphone; you can still type your answer.";
-const PRIMARY_PILL =
-  "inline-flex h-11 cursor-pointer items-center gap-2 rounded-full bg-emerald-400 px-6 text-sm font-semibold text-emerald-950 outline-none transition-all hover:bg-emerald-300 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:cursor-not-allowed disabled:opacity-60";
-
 type JsonResult<T> = { ok: true; data: T } | { ok: false; message: string; code?: string };
 
 async function postJson<T>(url: string, body: unknown): Promise<JsonResult<T>> {
@@ -108,7 +107,7 @@ function toBase64(buffer: ArrayBuffer): string {
  *
  * Exported so the timer/guard rules can be tested without a DOM renderer.
  */
-export const QUIET_COMMIT_MS = 1500;
+export const QUIET_COMMIT_MS = 1000;
 
 export interface QuietCommitter {
   /** Start (or replace) the grace window for one generation's draft. */
@@ -264,6 +263,12 @@ export function ComposedVoiceGenerationRoom() {
   // A failed completion keeps its ready result here so the candidate can retry
   // the same idempotent save directly, even at the message cap.
   const [completionRetry, setCompletionRetry] = useState<AgentResult | null>(null);
+  const [transcriptOpen, setTranscriptOpen] = useState(false);
+  const {
+    unlock: unlockAudio,
+    playPcmStream,
+    stop: stopStreamingAudio,
+  } = useStreamingAudio();
 
   const mountedRef = useRef(false);
   const idRef = useRef<string | null>(null);
@@ -283,6 +288,7 @@ export function ComposedVoiceGenerationRoom() {
   const runTurnRef = useRef<(text: string) => Promise<boolean>>(async () => false);
   const quietRef = useRef<QuietCommitter | null>(null);
   const finalRevisionRef = useRef<FinalRevisionTracker | null>(null);
+  const silenceRef = useRef<SilenceDetector | null>(null);
   useEffect(() => {
     const committer = createQuietCommitter((text, id) => {
       if (id !== idRef.current || completedRef.current || !mountedRef.current) return;
@@ -311,6 +317,8 @@ export function ComposedVoiceGenerationRoom() {
     micStartingRef.current = false;
     quietRef.current?.cancel();
     finalRevisionRef.current?.reset();
+    silenceRef.current?.stop();
+    silenceRef.current = null;
     teardownRef.current?.();
     teardownRef.current = null;
     setMicOn(false);
@@ -321,14 +329,33 @@ export function ComposedVoiceGenerationRoom() {
   /** TTS is a per-turn enhancement: a failure never blocks the planning flow. */
   const speak = useCallback(async (id: string, text: string) => {
     const token = ++playbackTokenRef.current;
+    stopStreamingAudio();
+    const streamUrl = `/api/v1/interviews/composed-generation/${encodeURIComponent(id)}/tts/stream`;
     try {
-      const response = await fetch(`/api/v1/interviews/composed-generation/${encodeURIComponent(id)}/tts`, {
+      const response = await fetch(streamUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text }),
       });
-      if (!response.ok) return;
-      const blob = await response.blob();
+      const contentType = response.headers.get("content-type") ?? "";
+      if (response.ok && response.body && contentType.startsWith("audio/L16")) {
+        setIsAgentSpeaking(true);
+        await playPcmStream(response.body);
+        if (mountedRef.current && token === playbackTokenRef.current) setIsAgentSpeaking(false);
+        return;
+      }
+
+      // Non-Fish providers keep the unary blob wire. A failed stream request
+      // (for example a provider without a live socket) also lands here.
+      const fallback = response.ok
+        ? response
+        : await fetch(`/api/v1/interviews/composed-generation/${encodeURIComponent(id)}/tts`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ text }),
+          });
+      if (!fallback.ok) return;
+      const blob = await fallback.blob();
       if (!mountedRef.current || token !== playbackTokenRef.current) return;
       // Stop the previous turn before replacing it: an old `onended` must not
       // later mark a newer utterance as finished.
@@ -359,7 +386,7 @@ export function ComposedVoiceGenerationRoom() {
     } catch {
       // The planner text remains visible; only the voice is lost.
     }
-  }, []);
+  }, [playPcmStream, stopStreamingAudio]);
 
   const complete = useCallback(async (id: string, result: AgentResult) => {
     if (completedRef.current || !result.ready || !result.config) return;
@@ -414,10 +441,17 @@ export function ComposedVoiceGenerationRoom() {
     setBusy(false);
     if (!mountedRef.current) return false;
     if (!response.ok) {
-      // Roll back the submit so the candidate can retry the same answer.
+      // Roll back the submit so the candidate can retry the same answer. A
+      // spoken answer that failed after the caption was cleared is restored
+      // into the typed field so it is never lost to a transient provider error.
       messagesRef.current = messagesRef.current.slice(0, -1);
       setMessages(messagesRef.current);
-      setError(response.message);
+      setError(
+        response.code === "provider_failed" || response.code === "provider_invalid_output"
+          ? "The interviewer could not respond. Your answer was kept — try again or edit it."
+          : response.message,
+      );
+      setTypedDraft((current) => (current === "" ? text : current));
       const queued = pendingTurnsRef.current.shift();
       if (queued) queueMicrotask(() => void runTurnRef.current(queued));
       return false;
@@ -657,6 +691,8 @@ export function ComposedVoiceGenerationRoom() {
           es.onerror = null;
           es.close();
           relayStop?.();
+          silenceRef.current?.stop();
+          silenceRef.current = null;
           const activeId = streamId;
           void pcmChain.then(() => {
             if (activeId) {
@@ -668,6 +704,7 @@ export function ComposedVoiceGenerationRoom() {
           });
           stream.getTracks().forEach((track) => track.stop());
         };
+        silenceRef.current = startSilenceDetector(stream, { onSilence: commitSpoken });
         setMicOn(true);
         return;
       }
@@ -717,6 +754,8 @@ export function ComposedVoiceGenerationRoom() {
         }
       };
       const schedule = () => {
+        // Hard ceiling only; the silence detector closes the window at a normal
+        // turn boundary (~1 s after speech), so a long monologue still flushes.
         timer = setTimeout(() => {
           timer = null;
           if (recorder.state === "recording") {
@@ -726,7 +765,7 @@ export function ComposedVoiceGenerationRoom() {
               /* already stopped by teardown */
             }
           }
-        }, 4000);
+        }, 12_000);
       };
       recorder.ondataavailable = (event) => {
         if (event.data.size > 0) pending.push(event.data);
@@ -736,6 +775,8 @@ export function ComposedVoiceGenerationRoom() {
           clearTimeout(timer);
           timer = null;
         }
+        silenceRef.current?.stop();
+        silenceRef.current = null;
         void submitWindow();
         if (stopped) {
           stream.getTracks().forEach((track) => track.stop());
@@ -743,6 +784,17 @@ export function ComposedVoiceGenerationRoom() {
         }
         try {
           recorder.start();
+          silenceRef.current = startSilenceDetector(stream, {
+            onSilence: () => {
+              if (recorder.state === "recording") {
+                try {
+                  recorder.stop();
+                } catch {
+                  /* already stopped by teardown */
+                }
+              }
+            },
+          });
           schedule();
         } catch {
           setError("Microphone capture stopped unexpectedly.");
@@ -750,6 +802,8 @@ export function ComposedVoiceGenerationRoom() {
       };
       teardownRef.current = () => {
         stopped = true;
+        silenceRef.current?.stop();
+        silenceRef.current = null;
         if (timer) clearTimeout(timer);
         if (recorder.state !== "inactive") {
           try {
@@ -762,6 +816,17 @@ export function ComposedVoiceGenerationRoom() {
         }
       };
       recorder.start();
+      silenceRef.current = startSilenceDetector(stream, {
+        onSilence: () => {
+          if (recorder.state === "recording") {
+            try {
+              recorder.stop();
+            } catch {
+              /* already stopped by teardown */
+            }
+          }
+        },
+      });
       schedule();
       setMicOn(true);
     } catch {
@@ -774,17 +839,25 @@ export function ComposedVoiceGenerationRoom() {
     }
   }
 
-  function toggleMic() {
-    if (micOn) stopMic();
-    else void startMic();
+  /** Manual commit when the microphone is switched off; the quiet timer owns the rest. */
+  function commitSpoken() {
+    const id = idRef.current;
+    if (!id || completedRef.current) return;
+    const text = quietRef.current?.armedText() || partialRef.current.trim();
+    if (!text) return;
+    partialRef.current = "";
+    setCandidateCaption("");
+    quietRef.current?.commitNow(text, id);
   }
 
-  /** Manual commit: never wait for the timer, and never submit the same text twice. */
-  function doneSpeaking() {
-    const id = idRef.current;
-    if (!id || busy || completedRef.current) return;
-    const text = quietRef.current?.armedText() || partialRef.current.trim();
-    quietRef.current?.commitNow(text, id);
+  function toggleMic() {
+    unlockAudio();
+    if (micOn) {
+      commitSpoken();
+      stopMic();
+      return;
+    }
+    void startMic();
   }
 
   /** A typed answer takes the same idempotent completion path as a spoken one. */
@@ -792,6 +865,7 @@ export function ComposedVoiceGenerationRoom() {
     event.preventDefault();
     const text = typedDraft.trim();
     if (!text || busy || !generationId || finalConfig) return;
+    unlockAudio();
     setTypedDraft("");
     // The clear is display-only: a failed turn rolls its answer back, so keep
     // that text unless the candidate typed something newer in the meantime.
@@ -842,12 +916,17 @@ export function ComposedVoiceGenerationRoom() {
                   : "Connecting your AI interviewer…"}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={leave}
-          className="inline-flex h-10 items-center gap-2 rounded-full bg-red-500 px-5 text-sm font-semibold text-white">
-          <PhoneOff className="h-4 w-4" aria-hidden /> Leave
-        </button>
+        <div className="flex items-center gap-2">
+          <button type="button" onClick={() => setTranscriptOpen(true)} className="btn-ghost">
+            <MessageSquare className="h-4 w-4" aria-hidden /> View live transcription
+          </button>
+          <button
+            type="button"
+            onClick={leave}
+            className="inline-flex h-10 items-center gap-2 rounded-full bg-red-500 px-5 text-sm font-semibold text-white">
+            <PhoneOff className="h-4 w-4" aria-hidden /> Leave
+          </button>
+        </div>
       </section>
 
       {finalConfig ? (
@@ -860,39 +939,25 @@ export function ComposedVoiceGenerationRoom() {
             muted={!micOn}
             transcriptLines={transcriptLines}
             onToggleMute={toggleMic}
+            showMicControl={false}
             agentTitle="AI Interviewer"
             agentState={isAgentSpeaking ? "Speaking" : busy ? "Thinking" : "Listening"}
-            userState={
-              mode === "stream"
-                ? micOn
-                  ? "Microphone streaming live"
-                  : "Turn on the microphone to answer"
-                : mode === "batch"
-                  ? micOn
-                    ? "Recording answer windows"
-                    : "Turn on the microphone to answer"
-                  : "Voice input needs setup in AI configuration"
-            }
           />
-          <div className="flex flex-wrap items-center justify-center gap-3">
+          <div className="flex items-center gap-2 rounded-2xl border border-line bg-surface p-2">
             <button
               type="button"
-              onClick={() => void startMic()}
-              disabled={micOn || mode === null || busy || !generationId}
-              className={PRIMARY_PILL}>
-              {busy ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : null}
-              {micOn ? "Microphone on" : "Turn on microphone"}
+              onClick={toggleMic}
+              aria-label={micOn ? "Turn off microphone" : "Turn on microphone"}
+              aria-pressed={micOn}
+              disabled={!micOn && (mode === null || busy || !generationId)}
+              className={`inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border outline-none transition-colors focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:cursor-not-allowed disabled:opacity-50 ${
+                micOn
+                  ? "border-emerald-400/60 bg-emerald-400/15 text-emerald-300"
+                  : "border-line bg-raised text-ink-soft hover:border-ink-muted"
+              }`}>
+              {micOn ? <Mic className="h-4 w-4" aria-hidden /> : <MicOff className="h-4 w-4" aria-hidden />}
             </button>
-            {mode === "stream" && micOn ? (
-              <button
-                type="button"
-                onClick={doneSpeaking}
-                disabled={busy}
-                className="inline-flex h-11 items-center gap-2 rounded-full border border-line px-5 text-sm text-ink-soft hover:bg-surface disabled:cursor-not-allowed disabled:opacity-60">
-                Done speaking
-              </button>
-            ) : null}
-            <form onSubmit={submitTyped} className="flex w-full max-w-xl items-center gap-2">
+            <form onSubmit={submitTyped} className="flex min-w-0 flex-1 items-center gap-2">
               <input
                 value={typedDraft}
                 onChange={(event) => setTypedDraft(event.target.value)}
@@ -930,6 +995,35 @@ export function ComposedVoiceGenerationRoom() {
           className="inline-flex h-10 items-center justify-center rounded-full border border-line px-5 text-sm text-ink-soft hover:bg-surface disabled:cursor-not-allowed disabled:opacity-60">
           Retry finishing setup
         </button>
+      ) : null}
+      {transcriptOpen ? (
+        <div className="fixed inset-0 z-50 flex justify-end bg-black/60" role="dialog" aria-modal="true" aria-labelledby="live-transcript-heading">
+          <button type="button" aria-label="Close live transcription" onClick={() => setTranscriptOpen(false)} className="absolute inset-0 cursor-default" />
+          <aside className="relative z-10 flex h-full w-full max-w-md flex-col gap-3 overflow-y-auto border-l border-line bg-surface p-5">
+            <div className="flex items-center justify-between">
+              <h2 id="live-transcript-heading" className="font-display text-lg font-semibold text-ink">Live transcription</h2>
+              <button type="button" onClick={() => setTranscriptOpen(false)} className="btn-ghost" aria-label="Close live transcription">
+                <X className="h-4 w-4" aria-hidden />
+              </button>
+            </div>
+            {conversationLines.length === 0 ? (
+              <p className="text-sm text-ink-muted">The conversation will appear here as it happens.</p>
+            ) : (
+              <div className="flex flex-col gap-2">
+                {conversationLines.map((line, index) => (
+                  <div
+                    key={`${line.speaker}-${index}`}
+                    className={`max-w-[90%] rounded-2xl px-4 py-2 text-sm ${
+                      line.speaker === "You" ? "self-end bg-emerald-400/15 text-ink" : "self-start bg-raised text-ink-soft"
+                    }`}>
+                    <span className="mb-0.5 block text-[10px] uppercase tracking-wide text-ink-muted">{line.speaker}</span>
+                    {line.text}
+                  </div>
+                ))}
+              </div>
+            )}
+          </aside>
+        </div>
       ) : null}
     </div>
   );

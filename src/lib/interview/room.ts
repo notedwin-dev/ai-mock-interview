@@ -212,6 +212,9 @@ function roomInstructions(context: RoomContext, primaryCount: number): string {
     "You are the AIMIS AI interviewer in a live mock interview.",
     `Target role: ${context.jobRole}. Job description: ${context.jobDescription ?? "not supplied"}. Experience level: ${context.experienceLevel ?? "not supplied"}. Topics: ${context.techStack.join(", ") || "not supplied"}. Target question count: ${context.questionCount ?? "not specified"}. Evaluation mode: ${context.evaluationMode}.`,
     "Ask short, focused questions and never invent facts about the candidate.",
+    primaryCount === 0
+      ? "This is the first turn. Greet the candidate in one short sentence, mention the evaluation mode, then ask the first interview question. Do not wait for the candidate to speak first."
+      : "Continue from the transcript below.",
     "Use primary_question only for a new assessment area; use follow_up_question to probe the candidate's last answer. A brief closing remark may be a transition (stored as an acknowledgement, never independently evaluated).",
     primaryCount >= primaryQuestionLimit(context)
       ? "The interview is complete: reply with a brief follow_up_question that closes the conversation (for example, thanking the candidate) and set endCall=true."
@@ -275,6 +278,32 @@ async function replayStoredReply(
     audioBase64: null,
     audioMimeType: null,
   };
+}
+
+/**
+ * Resolves the custom-mode voice route and validates its wire before any new
+ * write. Shared by candidate turns and the interviewer's opening turn.
+ */
+async function resolveRoomTtsRoute(
+  context: RoomContext,
+  deps: RoomDeps,
+): Promise<ProviderRoute | null> {
+  const voiceRequired = context.runtimeMode === "custom";
+  const TTS_REQUIRED_MESSAGE =
+    "Speech output is not configured for this interview. Set up a validated voice-output provider in AI configuration before answering.";
+  if (voiceRequired && !deps.tts) throw new RoomError("tts_unavailable", TTS_REQUIRED_MESSAGE);
+  if (!deps.tts) return null;
+  const route = await deps.tts.resolveRoute(context.userId);
+  if (!route && voiceRequired) throw new RoomError("tts_unavailable", TTS_REQUIRED_MESSAGE);
+  if (route) {
+    try {
+      assertTtsWireSupported(route);
+    } catch (error) {
+      if (error instanceof TtsError) throw new RoomError("tts_unavailable", error.message);
+      throw error;
+    }
+  }
+  return route;
 }
 
 /** Runs one candidate turn and the interviewer's response, atomically in order. */
@@ -360,32 +389,7 @@ export async function runRoomTurn(
     // Non-custom sessions keep the legacy optional-voice behaviour; their
     // voice is the native realtime agent's, not this typed route. Resolution
     // inside the claim scope lets a rejection release the claim immediately.
-    const voiceRequired = context.runtimeMode === "custom";
-    const TTS_REQUIRED_MESSAGE =
-      "Speech output is not configured for this interview. Set up a validated voice-output provider in AI configuration before answering.";
-    let ttsRoute: ProviderRoute | null = null;
-
-    if (voiceRequired && !deps.tts) {
-      throw new RoomError("tts_unavailable", TTS_REQUIRED_MESSAGE);
-    }
-    if (deps.tts) {
-      ttsRoute = await deps.tts.resolveRoute(context.userId);
-      if (!ttsRoute && voiceRequired) {
-        throw new RoomError("tts_unavailable", TTS_REQUIRED_MESSAGE);
-      }
-      if (ttsRoute) {
-        try {
-          assertTtsWireSupported(ttsRoute);
-        } catch (error) {
-          // The wire check's messages are credential-free; surface them as a
-          // typed envelope instead of a 500 (no key or URL is echoed).
-          if (error instanceof TtsError) {
-            throw new RoomError("tts_unavailable", error.message);
-          }
-          throw error;
-        }
-      }
-    }
+    const ttsRoute = await resolveRoomTtsRoute(context, deps);
 
     // Atomic admission BEFORE the candidate row is inserted: a concurrent
     // completion must win (no candidate row), and an already-active interview
@@ -443,6 +447,83 @@ export async function runRoomTurn(
     if (parsed.idempotencyKey && claim !== null) {
       releaseTurnClaim(context.sessionId, parsed.idempotencyKey, claim);
     }
+  }
+}
+
+/** Single-process guard against duplicate opening turns for one session. */
+const openingClaims = new Set<string>();
+
+/**
+ * Generates the interviewer's opening question for a token-scoped room so the
+ * candidate never has to type first. Idempotent: if a primary question already
+ * exists, the stored transcript is returned and no model call is made.
+ *
+ * The multi-instance claim is in-process for now (the same limitation as room
+ * turn claims); a shared lease belongs to the FYP-23 hardening work.
+ */
+export async function runOpeningTurn(
+  token: string,
+  deps: RoomDeps = {},
+): Promise<RoomTurnResult> {
+  const store = deps.store ?? createDefaultRoomStore();
+  const context = await store.context(token);
+  if (!context) throw new RoomError("invitation_not_found", "This interview link is not available.");
+
+  const history = await store.messages(context.sessionId);
+  const hasOpening = history.some(
+    (message) => message.speakerType === "interviewer" && message.messageKind === "primary_question",
+  );
+  if (hasOpening) {
+    return {
+      messages: history,
+      endCall: false,
+      created: false,
+      audioBase64: null,
+      audioMimeType: null,
+    };
+  }
+  if (context.status !== "scheduled" && context.status !== "active") {
+    throw new RoomError("invalid_state", "This interview is not accepting turns.");
+  }
+  if (openingClaims.has(context.sessionId)) {
+    throw new RoomError("turn_pending", "The interview is already starting. Try again in a moment.");
+  }
+  openingClaims.add(context.sessionId);
+  try {
+    const ttsRoute = await resolveRoomTtsRoute(context, deps);
+    const admitted = await store.activate(context.sessionId);
+    if (admitted === "rejected") {
+      throw new RoomError("invalid_state", "This interview is not accepting turns.");
+    }
+    // Re-check under the claim: a previous opening may have persisted while
+    // this request was resolving voice/activation.
+    const current = await store.messages(context.sessionId);
+    if (
+      current.some(
+        (message) =>
+          message.speakerType === "interviewer" && message.messageKind === "primary_question",
+      )
+    ) {
+      return {
+        messages: current,
+        endCall: false,
+        created: false,
+        audioBase64: null,
+        audioMimeType: null,
+      };
+    }
+    return await completeTurn(context, {
+      store,
+      deps,
+      // No candidate row exists for the opening; completeTurn only uses the
+      // idempotency key for rollback on a failed primary-question write.
+      parsed: { contentText: "", idempotencyKey: undefined },
+      activeUnitId: null,
+      created: false,
+      ttsRoute,
+    });
+  } finally {
+    openingClaims.delete(context.sessionId);
   }
 }
 

@@ -62,7 +62,7 @@ describe("turn ending patience (owner decision 2026-11-30)", () => {
       },
     });
     expect(helpers.TURN_HANDLING).toEqual({
-      endpointing: { mode: "fixed", minDelay: 800, maxDelay: 4000 },
+      endpointing: { mode: "fixed", minDelay: 800, maxDelay: 1200 },
     });
   });
 });

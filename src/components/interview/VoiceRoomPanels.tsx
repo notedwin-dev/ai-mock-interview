@@ -18,6 +18,7 @@ export function VoiceRoomPanels({
   candidateCaption,
   transcriptLines,
   onToggleMute,
+  showMicControl = true,
   agentTitle = "AI Interviewer",
   agentState,
   userState,
@@ -33,6 +34,8 @@ export function VoiceRoomPanels({
   /** Only the two latest lines are rendered; the last one is active. */
   transcriptLines?: readonly TranscriptLine[];
   onToggleMute: () => void;
+  /** Hide the in-panel mic button when the parent renders a bottom control bar. */
+  showMicControl?: boolean;
   agentTitle?: string;
   agentState?: string;
   userState?: string;
@@ -72,15 +75,17 @@ export function VoiceRoomPanels({
           <p className="mt-1 text-xs text-ink-muted" role="status" aria-live="polite">
             {userState ?? (muted ? "Microphone muted" : isUserSpeaking ? "Speaking" : "Microphone ready")}
           </p>
-          <button
-            type="button"
-            onClick={onToggleMute}
-            aria-label="Microphone"
-            aria-pressed={muted}
-            className="mt-4 inline-flex h-10 items-center gap-2 rounded-full border border-line px-4 text-sm text-ink-soft outline-none transition-colors hover:border-ink-muted focus-visible:ring-2 focus-visible:ring-emerald-400">
-            {muted ? <MicOff className="h-4 w-4" aria-hidden /> : <Mic className="h-4 w-4" aria-hidden />}
-            {muted ? "Unmute" : "Mute"}
-          </button>
+          {showMicControl ? (
+            <button
+              type="button"
+              onClick={onToggleMute}
+              aria-label="Microphone"
+              aria-pressed={muted}
+              className="mt-4 inline-flex h-10 items-center gap-2 rounded-full border border-line px-4 text-sm text-ink-soft outline-none transition-colors hover:border-ink-muted focus-visible:ring-2 focus-visible:ring-emerald-400">
+              {muted ? <MicOff className="h-4 w-4" aria-hidden /> : <Mic className="h-4 w-4" aria-hidden />}
+              {muted ? "Unmute" : "Mute"}
+            </button>
+          ) : null}
         </section>
       </div>
 
