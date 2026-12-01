@@ -77,7 +77,8 @@ export function buildInstructions(userName) {
     "Your ONLY job is to collect six details and generate an interview. You are NOT conducting the interview itself. Do not ask interview questions, do not test the candidate, and do not give feedback.",
     "Ask the following six questions IN ORDER, exactly one question at a time. Wait for the candidate's answer before asking the next one. Never skip a question, never reorder them, and never ask extra questions.",
     questions,
-    "For the type, accept technical, behavioral or mixed. For the amount, accept a number.",
+    "For the type, accept technical, behavioral or mixed. For the amount, accept a digit or a number word such as five.",
+    "If an answer is missing, ambiguous or outside the accepted range, ask for that field again before moving on. Never reply with only an acknowledgement while a field is still outstanding.",
     "For strictness, accept exactly one of Supportive, Balanced or Rigorous.",
     "Before asking for the strictness field, explain the three feedback modes once in one short, natural turn. Use this wording as your model: \"I can give feedback three ways: Supportive, if you want encouragement and gentle corrections; Balanced, for a realistic mix of strengths and improvements; or Rigorous, for a demanding, evidence-focused critique. Which would you like?\" Keep it conversational, do not read it as a bulleted list, and do not repeat the definitions after the candidate answers. If they ask for more detail, clarify briefly and then ask them to pick one.",
     "Briefly acknowledge each answer, then ask the next question on the list.",
@@ -95,6 +96,42 @@ const CATEGORY_BY_TYPE = {
   mixed: "general",
 };
 
+const NUMBER_WORDS = {
+  one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9,
+  ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15,
+  sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19, twenty: 20,
+  thirty: 30, forty: 40, fifty: 50,
+};
+
+/** Accepts "5", "5 questions", "five", "twenty five" and similar answers. */
+export function parseQuestionAmount(value) {
+  const text = String(value ?? "").trim().toLowerCase();
+  const digits = text.match(/\d+/);
+  if (digits) {
+    const count = Number.parseInt(digits[0], 10);
+    return Number.isInteger(count) && count > 0 ? count : Number.NaN;
+  }
+  const words = text.replace(/[^a-z\s-]/g, " ").split(/[\s-]+/).filter(Boolean);
+  let total = 0;
+  for (const word of words) {
+    if (NUMBER_WORDS[word] !== undefined) total += NUMBER_WORDS[word];
+  }
+  return total > 0 ? total : Number.NaN;
+}
+
+const FIELD_QUESTIONS = {
+  role: "What role would you like to train for?",
+  type: "Are you aiming for a technical, behavioral or mixed interview?",
+  level: "What job experience level are you targeting?",
+  techstack: "Which technologies or topics should the interview cover?",
+  amount: "How many questions would you like? Please give a number between 1 and 50.",
+  strictness: "Which feedback mode would you prefer: Supportive, Balanced or Rigorous?",
+};
+
+export function questionForField(field) {
+  return FIELD_QUESTIONS[field] ?? "Could you clarify that answer?";
+}
+
 /** Turns the six submitted answers into the existing approved agent config. */
 export function mapAnswersToConfig(answers) {
   const role = String(answers.role ?? "").trim();
@@ -103,10 +140,12 @@ export function mapAnswersToConfig(answers) {
   const techstack = String(answers.techstack ?? "").trim();
   const amount = String(answers.amount ?? "").trim();
   const requestedStrictness = String(answers.strictness ?? "").trim().toLowerCase();
-  const strictness = ["supportive", "balanced", "rigorous"].includes(requestedStrictness)
-    ? requestedStrictness
-    : "balanced";
-  const count = Number.parseInt(amount, 10);
+  const strictness = requestedStrictness.includes("supportive")
+    ? "supportive"
+    : requestedStrictness.includes("rigorous")
+      ? "rigorous"
+      : "balanced";
+  const count = parseQuestionAmount(amount);
   return {
     purpose: `Prepare a ${type || "mixed"} interview for ${role}.`,
     jobRole: role,

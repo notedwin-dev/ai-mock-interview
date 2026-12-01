@@ -4,6 +4,8 @@ import { resolveForOutboundCall } from "@/lib/providers/config";
 import {
   buildInstructions as buildPlannerInstructions,
   mapAnswersToConfig,
+  parseQuestionAmount,
+  questionForField,
 } from "@/lib/interview/generation-contract.mjs";
 import { z } from "zod";
 // Both sides combined: creation idempotency replay from our review fixes plus
@@ -179,7 +181,7 @@ export async function runAgentTurn(
   // `mapAnswersToConfig` silently drops 0 / non-numeric amounts, and a value
   // above the schema maximum fails with no field named in the result. Either
   // case must keep the plan unready and ask for the amount again.
-  const questionCount = Number.parseInt(answers.amount, 10);
+  const questionCount = parseQuestionAmount(answers.amount);
   const amountValid =
     Number.isInteger(questionCount) &&
     questionCount >= MIN_QUESTION_COUNT &&
@@ -196,8 +198,14 @@ export async function runAgentTurn(
     ? agentConfigSchema.safeParse(mapAnswersToConfig(answers))
     : null;
   const config = mapped?.success ? mapped.data : null;
+  // A model may acknowledge an answer without asking for the field that is
+  // still missing (the classic "Got it!" dead end). Append a deterministic
+  // question for the first outstanding field unless the reply already asks one.
+  const needsQuestion = missingFields.length > 0 && !output.reply.includes("?");
   return {
-    reply: output.reply,
+    reply: needsQuestion
+      ? `${output.reply.trim()} ${questionForField(missingFields[0]!)}`
+      : output.reply,
     missingFields,
     config,
     ready: config !== null,

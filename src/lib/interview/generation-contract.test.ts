@@ -5,6 +5,7 @@ import {
   GENERATION_FIELDS,
   greeting,
   mapAnswersToConfig,
+  parseQuestionAmount,
   TOOL_PARAMETERS,
 } from "./generation-contract.mjs";
 
@@ -31,6 +32,15 @@ describe("voice generation contract", () => {
     expect(TOOL_PARAMETERS.required).toEqual(GENERATION_FIELDS.map((field) => field.name));
   });
 
+  it("accepts digit and word question counts", () => {
+    expect(parseQuestionAmount("5")).toBe(5);
+    expect(parseQuestionAmount("5 questions")).toBe(5);
+    expect(parseQuestionAmount("five")).toBe(5);
+    expect(parseQuestionAmount("twenty five")).toBe(25);
+    expect(Number.isNaN(parseQuestionAmount("many"))).toBe(true);
+    expect(Number.isNaN(parseQuestionAmount("0"))).toBe(true);
+  });
+
   it("maps the six submitted answers onto the approved agent config", () => {
     expect(
       mapAnswersToConfig({
@@ -51,6 +61,19 @@ describe("voice generation contract", () => {
       strictness: "rigorous",
       category: "general",
     });
+  });
+
+  it("recognises a natural strictness answer and a word count", () => {
+    const mapped = mapAnswersToConfig({
+      role: "Frontend Engineer",
+      type: "mixed",
+      level: "Junior",
+      techstack: "HTML, CSS, JavaScript",
+      amount: "five",
+      strictness: "Is still supportive.",
+    });
+    expect(mapped.strictness).toBe("supportive");
+    expect(mapped.questionCount).toBe(5);
   });
 
   it("closes with the approved line", () => {

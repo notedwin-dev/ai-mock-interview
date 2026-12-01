@@ -125,6 +125,7 @@ describe("runAgentTurn", () => {
     { amount: "51", ready: false },
     { amount: "not-a-number", ready: false },
     { amount: "5", ready: true },
+    { amount: "five", ready: true },
   ])("validates the question budget $amount before declaring ready", async ({ amount, ready }) => {
     const generate = vi.fn(async () => ({
       reply: "Your plan is ready.",
@@ -146,6 +147,23 @@ describe("runAgentTurn", () => {
       expect(result.missingFields).toContain("amount");
       expect(result.config).toBeNull();
     }
+  });
+
+  it("re-asks the first outstanding field when the model only acknowledges it", async () => {
+    const generate = vi.fn(async () => ({
+      reply: "Got it!",
+      missingFields: [],
+      ...fullAnswers,
+      amount: "not-a-number",
+    }));
+    const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "five" }] }, {
+      resolveRoute: async () => route,
+      generate: generate as never,
+    });
+
+    expect(result.ready).toBe(false);
+    expect(result.missingFields).toContain("amount");
+    expect(result.reply).toContain("How many questions");
   });
 
   it("counts empty answers as missing even when the model reports none", async () => {
