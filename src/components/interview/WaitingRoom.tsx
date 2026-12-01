@@ -221,11 +221,11 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
               <button
                 type="button"
                 onClick={toggleMute}
-                disabled={micPermissionPending}
                 title={muted ? "Unmute" : "Mute"}
                 aria-label="Microphone"
                 aria-pressed={muted}
-                className={`flex h-11 w-11 items-center justify-center rounded-full transition-colors disabled:opacity-60 ${
+                aria-busy={micPermissionPending}
+                className={`flex h-11 w-11 items-center justify-center rounded-full transition-colors ${
                   muted ? "bg-rose-200 text-rose-900" : "bg-white/90 text-neutral-900 hover:bg-white"
                 }`}>
                 {micPermissionPending ? (

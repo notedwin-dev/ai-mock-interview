@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { Loader2, MessageSquare, Mic, MicOff, Send, X } from "lucide-react";
 import { EndInterviewButton } from "@/components/interview/EndInterviewButton";
 import { useOverlayFocusTrap } from "@/components/interview/use-overlay-focus-trap";
-import { readDevicePreferences } from "@/lib/interview/device-preferences";
+import { readStoredDevicePreferences } from "@/lib/interview/device-preferences";
 import { acquisitionTrackEnabled } from "@/lib/interview/mute-intent";
 import type { InvitationView } from "@/lib/interview/invitations";
 import { evaluationModeLabel, ASR_SETUP_REQUIRED, ASR_UNAVAILABLE } from "@/lib/interview/labels";
@@ -142,23 +142,12 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   const [draft, setDraft] = useState("");
   const [state, setState] = useState<"listening" | "thinking" | "speaking">("listening");
   const [overlayOpen, setOverlayOpen] = useState(false);
-  // Continuous speech recognition starts with the microphone off: the
-  // candidate must explicitly turn it on before any audio is captured. The
-  // saved device preference is applied after mount, and the ref stays
-  // authoritative for mute clicks made while getUserMedia is pending.
+  // The microphone starts off unless the candidate chose otherwise in the
+  // waiting room; the ref stays authoritative for mute clicks made while
+  // getUserMedia is pending.
   const [muted, setMuted] = useState(true);
   const mutedRef = useRef(muted);
   const [error, setError] = useState<string | null>(null);
-
-  // Apply the waiting-room microphone choice after mount (sessionStorage is
-  // browser-only, so reading it during render would break SSR hydration). The
-  // stored mute preference is NOT auto-applied: it must not start capture
-  // without the candidate's explicit click in this room.
-  useEffect(() => {
-    const preferences = readDevicePreferences();
-    micIdRef.current = preferences.micId;
-    mutedRef.current = true;
-  }, []);
 
   useEffect(() => {
     let active = true;
@@ -1080,6 +1069,25 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
       acquisitionPendingRef.current = false;
     }
   }
+
+  // Apply the waiting-room choice after mount (sessionStorage is browser-only,
+  // so reading it during render would break SSR hydration). A stored "mic on"
+  // is the candidate's join decision and starts capture; the LiveKit room
+  // already honours the same preference. A direct room link has no stored
+  // choice, so it keeps the microphone off until the candidate turns it on.
+  // Declared after startMic so the callback never reads an early binding.
+  useEffect(() => {
+    const preferences = readStoredDevicePreferences();
+    micIdRef.current = preferences?.micId ?? null;
+    if (!preferences || preferences.muted) return;
+    // Deferred one task: starting the microphone settles UI state, and the
+    // timer also lets the cleanup cancel a start whose room already unmounted.
+    const timer = setTimeout(() => { void startMic(); }, 0);
+    return () => clearTimeout(timer);
+    // Mount-only: a dependency on startMic would re-run this on every render
+    // and open a second capture for the same session.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   /**
    * Mic-off on the live bridge: stop capture, but keep SSE open while DELETE
