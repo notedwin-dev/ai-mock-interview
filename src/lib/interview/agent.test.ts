@@ -124,8 +124,8 @@ describe("runAgentTurn", () => {
     { amount: "0", ready: false },
     { amount: "51", ready: false },
     { amount: "not-a-number", ready: false },
+    { amount: "five", ready: false },
     { amount: "5", ready: true },
-    { amount: "five", ready: true },
   ])("validates the question budget $amount before declaring ready", async ({ amount, ready }) => {
     const generate = vi.fn(async () => ({
       reply: "Your plan is ready.",
@@ -164,6 +164,23 @@ describe("runAgentTurn", () => {
     expect(result.ready).toBe(false);
     expect(result.missingFields).toContain("amount");
     expect(result.reply).toContain("How many questions");
+  });
+
+  it("treats an unnormalized strictness answer as missing and asks again", async () => {
+    const generate = vi.fn(async () => ({
+      reply: "Got it!",
+      missingFields: [],
+      ...fullAnswers,
+      strictness: "Is still supportive.",
+    }));
+    const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "supportive" }] }, {
+      resolveRoute: async () => route,
+      generate: generate as never,
+    });
+
+    expect(result.ready).toBe(false);
+    expect(result.missingFields).toContain("strictness");
+    expect(result.reply).toContain("feedback mode");
   });
 
   it("counts empty answers as missing even when the model reports none", async () => {

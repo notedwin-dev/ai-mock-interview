@@ -4,7 +4,6 @@ import { resolveForOutboundCall } from "@/lib/providers/config";
 import {
   buildInstructions as buildPlannerInstructions,
   mapAnswersToConfig,
-  parseQuestionAmount,
   questionForField,
 } from "@/lib/interview/generation-contract.mjs";
 import { z } from "zod";
@@ -181,16 +180,27 @@ export async function runAgentTurn(
   // `mapAnswersToConfig` silently drops 0 / non-numeric amounts, and a value
   // above the schema maximum fails with no field named in the result. Either
   // case must keep the plan unready and ask for the amount again.
-  const questionCount = parseQuestionAmount(answers.amount);
+  const normalizedAmount = answers.amount.trim();
+  const questionCount = /^\d{1,2}$/.test(normalizedAmount)
+    ? Number.parseInt(normalizedAmount, 10)
+    : Number.NaN;
   const amountValid =
     Number.isInteger(questionCount) &&
     questionCount >= MIN_QUESTION_COUNT &&
     questionCount <= MAX_QUESTION_COUNT;
+  const typeValid = ["technical", "behavioral", "mixed"].includes(answers.type.trim().toLowerCase());
+  const strictnessValid = ["supportive", "balanced", "rigorous"].includes(
+    answers.strictness.trim().toLowerCase(),
+  );
   const missingFields = [
     ...new Set<AgentField>([
       ...output.missingFields,
       ...AGENT_FIELDS.filter(
-        (field) => answers[field].length === 0 || (field === "amount" && !amountValid),
+        (field) =>
+          answers[field].length === 0 ||
+          (field === "amount" && !amountValid) ||
+          (field === "type" && !typeValid) ||
+          (field === "strictness" && !strictnessValid),
       ),
     ]),
   ];
