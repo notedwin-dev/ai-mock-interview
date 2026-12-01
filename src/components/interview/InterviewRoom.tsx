@@ -1416,9 +1416,9 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
                   </div>
                 ))}
                 {liveCaption.trim() ? (
-                  <div className="max-w-[90%] self-end rounded-2xl bg-emerald-400/10 px-4 py-2 text-sm text-ink-soft">
+                  <div className="max-w-[90%] self-end rounded-2xl bg-emerald-400/15 px-4 py-2 text-sm text-ink">
                     <span className="mb-0.5 block text-[10px] uppercase tracking-wide text-ink-muted">
-                      You · live
+                      You
                     </span>
                     {liveCaption.trim()}
                   </div>
