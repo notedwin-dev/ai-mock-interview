@@ -16,6 +16,10 @@ import {
   mapAnswersToConfig,
   type MappedGenerationConfig,
 } from "./generation-contract.mjs";
+import {
+  generateQuestionPlanForUser,
+  replaceQuestionPlan,
+} from "./question-plan";
 
 /**
  * Voice-driven interview generation. The browser talks to a LiveKit room
@@ -360,6 +364,37 @@ export async function confirmGeneration(
   if (!category) {
     throw new GenerationError("invalid_state", "The selected interview category is not available.");
   }
+  const session = await db.interviewSession.findUnique({
+    where: { sessionId },
+    select: { runtimeMode: true },
+  });
+  if (!session) {
+    throw new GenerationError("invalid_state", "This generation has no interview to confirm.");
+  }
+  // Generate the fixed primary-question set from the FINAL reviewed config,
+  // before the confirmation claim. A custom runtime must not open a room
+  // without it; a realtime runtime keeps its own agent and may have no text
+  // LLM route, so a missing plan is tolerated there.
+  let plannedQuestions: string[] | null = null;
+  try {
+    plannedQuestions = await generateQuestionPlanForUser(userId, {
+      jobRole: config.jobRole,
+      jobDescription: config.jobDescription,
+      experienceLevel: config.experienceLevel,
+      techStack: config.techStack,
+      questionCount: config.questionCount,
+      evaluationMode: config.strictness,
+      category: config.category,
+      categoryName: category.categoryName,
+    });
+  } catch {
+    if (session.runtimeMode === "custom") {
+      throw new GenerationError(
+        "not_configured",
+        "The interview questions could not be generated. Check your AI configuration and try again.",
+      );
+    }
+  }
   const replay = await db.$transaction(async (tx) => {
     // Claim the transition under the same transaction as the session write:
     // only one request can move completed -> confirmed, so a concurrent retry
@@ -410,6 +445,9 @@ export async function confirmGeneration(
         categoryNameSnapshot: category.categoryName,
       },
     });
+    if (plannedQuestions) {
+      await replaceQuestionPlan(tx, sessionId, plannedQuestions);
+    }
     return null;
   });
   return replay ?? { invitationPath: record.invitationPath!, sessionId: record.sessionId! };

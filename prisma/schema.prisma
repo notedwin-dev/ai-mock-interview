@@ -223,10 +223,11 @@ model InterviewSession {
   category         InterviewCategory          @relation(fields: [categoryId], references: [categoryId], onDelete: Restrict)
   questionTemplate InterviewQuestionTemplate? @relation(fields: [questionTemplateId], references: [templateId], onDelete: Restrict)
 
-  messages  ConversationMessage[]
-  units     InterviewAssessmentUnit[]
-  evaluation InterviewEvaluation?
-  recordings MediaRecording[]
+  messages         ConversationMessage[]
+  units            InterviewAssessmentUnit[]
+  plannedQuestions InterviewPlannedQuestion[]
+  evaluation       InterviewEvaluation?
+  recordings       MediaRecording[]
 
   @@index([userId, createdAt(sort: Desc)])
   @@index([userId, scheduledAt])
@@ -291,6 +292,22 @@ model InterviewAssessmentUnit {
 
   @@unique([sessionId, unitNumber])
   @@map("interview_assessment_unit")
+}
+
+/// Primary questions generated when the candidate confirms the interview
+/// details. The room asks these in order and never invents a replacement
+/// primary question on demand (FR-INTERVIEW-002/007).
+model InterviewPlannedQuestion {
+  plannedQuestionId String   @id @default(dbgenerated("gen_random_uuid()")) @map("planned_question_id") @db.Uuid
+  sessionId         String   @map("session_id") @db.Uuid
+  questionNumber    Int      @map("question_number")
+  questionText      String   @map("question_text")
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  session InterviewSession @relation(fields: [sessionId], references: [sessionId], onDelete: Cascade)
+
+  @@unique([sessionId, questionNumber])
+  @@map("interview_planned_question")
 }
 
 model InterviewEvaluation {

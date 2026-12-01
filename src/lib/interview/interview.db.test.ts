@@ -1,10 +1,11 @@
 import { randomBytes } from "node:crypto";
 import { PrismaPg } from "@prisma/adapter-pg";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { PrismaClient } from "@/generated/prisma/client";
 import { createProviderConfiguration } from "@/lib/providers/config";
 import { hashInvitationToken } from "./invitation-token";
 import { resolveInvitation } from "./invitations";
+import { editInterviewDetails } from "./scheduling";
 import {
   createInterviewSession,
   createRoomStore,
@@ -17,6 +18,19 @@ import {
   submitTypedTurn,
 } from "./service";
 import { UnitConflictError } from "./unit-conflict";
+
+const planMock = vi.hoisted(() =>
+  vi.fn(async (_userId: string, input: { questionCount?: number | null }) =>
+    Array.from(
+      { length: input.questionCount ?? 6 },
+      (_, index) => `Planned ${index + 1}?`,
+    ),
+  ),
+);
+vi.mock("./question-plan", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./question-plan")>();
+  return { ...actual, generateQuestionPlanForUser: planMock };
+});
 
 /**
  * Integration tests for the typed vertical slice (backlog slice 7) against
@@ -176,6 +190,63 @@ d("interview session service (integration)", () => {
 
     const row = await db.interviewSession.findUnique({ where: { sessionId: session.sessionId } });
     expect(row?.providerRouteSnapshot).toBeTruthy();
+  });
+
+  it("creates the manual setup's fixed question plan when requested", async () => {
+    const userId = await createUser();
+    await createLlmConfig(userId);
+    const categoryId = await createCategory();
+
+    const session = await createInterviewSession(
+      userId,
+      { ...setupInput(categoryId), questionCount: 4 },
+      "manual-plan-key",
+      { withQuestionPlan: true },
+    );
+    const plan = await db.interviewPlannedQuestion.findMany({
+      where: { sessionId: session.sessionId },
+      orderBy: { questionNumber: "asc" },
+      select: { questionNumber: true, questionText: true },
+    });
+    expect(plan).toEqual([
+      { questionNumber: 1, questionText: "Planned 1?" },
+      { questionNumber: 2, questionText: "Planned 2?" },
+      { questionNumber: 3, questionText: "Planned 3?" },
+      { questionNumber: 4, questionText: "Planned 4?" },
+    ]);
+  });
+
+  it("regenerates the fixed plan when the editable details change", async () => {
+    const userId = await createUser();
+    await createLlmConfig(userId);
+    const categoryId = await createCategory();
+    const session = await createInterviewSession(
+      userId,
+      { ...setupInput(categoryId), questionCount: 4 },
+      "edit-plan-key",
+      { withQuestionPlan: true },
+    );
+
+    await editInterviewDetails(userId, session.sessionId, {
+      jobRole: "Platform Engineer",
+      jobDescription: "Operate reliable services.",
+      experienceLevel: "Senior",
+      techStack: ["Go"],
+      questionCount: 2,
+      evaluationMode: "rigorous",
+      category: "general",
+    });
+    const plan = await db.interviewPlannedQuestion.findMany({
+      where: { sessionId: session.sessionId },
+      orderBy: { questionNumber: "asc" },
+      select: { questionText: true },
+    });
+    expect(plan.map((row) => row.questionText)).toEqual(["Planned 1?", "Planned 2?"]);
+    const stored = await db.interviewSession.findUniqueOrThrow({
+      where: { sessionId: session.sessionId },
+    });
+    expect(stored.jobRole).toBe("Platform Engineer");
+    expect(stored.questionCount).toBe(2);
   });
 
   // Kept from the runtime batch: realtime-only sessions are still supported.

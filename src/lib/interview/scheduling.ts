@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { InterviewError, loadOwnedSession } from "./service";
+import { generateQuestionPlanForUser, replaceQuestionPlan } from "./question-plan";
 
 /**
  * User-owned interview scheduling (owner decision 2026-11-22).
@@ -162,20 +163,53 @@ export async function editInterviewDetails(
   if (!category) {
     throw new InterviewError("invalid_input", "The selected interview category is not available.");
   }
-  const updated = await db.interviewSession.updateMany({
-    where: editableWriteWhere(session.sessionId),
-    data: {
+  // The edit form changes the same inputs the fixed question set was built
+  // from, so regenerate it before the write. A custom runtime must not keep a
+  // stale plan; a realtime runtime may have no text LLM route and can fall
+  // back to its own agent (in which case the stale plan is removed).
+  let plannedQuestions: string[] | null = null;
+  try {
+    plannedQuestions = await generateQuestionPlanForUser(userId, {
       jobRole: details.jobRole,
-      jobDescription: details.jobDescription || null,
-      experienceLevel: details.experienceLevel ?? null,
-      techStack: details.techStack ? (details.techStack as unknown as never) : undefined,
-      questionCount: details.questionCount ?? null,
+      jobDescription: details.jobDescription,
+      experienceLevel: details.experienceLevel,
+      techStack: details.techStack,
+      questionCount: details.questionCount,
       evaluationMode: details.evaluationMode,
-      categoryId: category.categoryId,
-      categoryCodeSnapshot: details.category,
-      categoryNameSnapshot: category.categoryName,
-    },
+      category: details.category,
+      categoryName: category.categoryName,
+    });
+  } catch {
+    if (session.runtimeMode === "custom") {
+      throw new InterviewError(
+        "provider_route_missing",
+        "The interview questions could not be regenerated. Check your AI configuration and try again.",
+      );
+    }
+  }
+  const updated = await db.$transaction(async (tx) => {
+    const result = await tx.interviewSession.updateMany({
+      where: editableWriteWhere(session.sessionId),
+      data: {
+        jobRole: details.jobRole,
+        jobDescription: details.jobDescription || null,
+        experienceLevel: details.experienceLevel ?? null,
+        techStack: details.techStack ? (details.techStack as unknown as never) : undefined,
+        questionCount: details.questionCount ?? null,
+        evaluationMode: details.evaluationMode,
+        categoryId: category.categoryId,
+        categoryCodeSnapshot: details.category,
+        categoryNameSnapshot: category.categoryName,
+      },
+    });
+    if (result.count === 0) return 0;
+    if (plannedQuestions) {
+      await replaceQuestionPlan(tx, session.sessionId, plannedQuestions);
+    } else {
+      await tx.interviewPlannedQuestion.deleteMany({ where: { sessionId: session.sessionId } });
+    }
+    return result.count;
   });
-  assertEditableWrite(updated.count);
+  assertEditableWrite(updated);
   return { sessionId: session.sessionId, ...details };
 }

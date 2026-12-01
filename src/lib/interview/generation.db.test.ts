@@ -18,6 +18,13 @@ vi.mock("@/lib/interview/livekit-dispatch", () => ({
   dispatchGeneratorAgent: dispatchMock,
   AIMIS_AGENT_NAME: "aimis-agent",
 }));
+const planMock = vi.hoisted(() =>
+  vi.fn(async () => ["Planned one?", "Planned two?", "Planned three?", "Planned four?", "Planned five?"]),
+);
+vi.mock("@/lib/interview/question-plan", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/interview/question-plan")>();
+  return { ...actual, generateQuestionPlanForUser: planMock };
+});
 
 import { createProviderConfiguration, setActiveRuntimeMode } from "@/lib/providers/config";
 import {
@@ -149,6 +156,19 @@ d("voice interview generation (integration)", () => {
     const afterConfirm = await getGeneration(userId, started.id);
     expect(afterConfirm.status).toBe("confirmed");
     expect(afterConfirm.config?.strictness).toBe("rigorous");
+    // The confirmed setup persists its fixed primary-question set in order.
+    const planned = await db.interviewPlannedQuestion.findMany({
+      where: { sessionId: confirmed.sessionId },
+      orderBy: { questionNumber: "asc" },
+      select: { questionNumber: true, questionText: true },
+    });
+    expect(planned).toEqual([
+      { questionNumber: 1, questionText: "Planned one?" },
+      { questionNumber: 2, questionText: "Planned two?" },
+      { questionNumber: 3, questionText: "Planned three?" },
+      { questionNumber: 4, questionText: "Planned four?" },
+      { questionNumber: 5, questionText: "Planned five?" },
+    ]);
 
     await db.userAccount.delete({ where: { userId } });
   });

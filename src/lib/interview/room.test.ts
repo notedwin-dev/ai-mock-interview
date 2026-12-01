@@ -308,7 +308,7 @@ describe("runRoomTurn", () => {
     expect(state().status).toBe("completed");
   });
 
-  it("rejects a non-closing seventh primary question and rolls the answer back", async () => {
+  it("closes gracefully when the model tries a seventh primary question", async () => {
     const { store, messages } = fakeStore();
     let call = 0;
     const generate = async () => {
@@ -329,12 +329,69 @@ describe("runRoomTurn", () => {
       );
     }
 
-    await expect(
-      runRoomTurn(TOKEN, { contentText: "answer 6", idempotencyKey: "turn-6" }, deps),
-    ).rejects.toMatchObject({ code: "invalid_state" });
-    // The rejected answer is not left dangling in the transcript.
-    expect(messages.filter((m) => m.speakerType === "candidate")).toHaveLength(6);
+    const closing = await runRoomTurn(
+      TOKEN,
+      { contentText: "answer 6", idempotencyKey: "turn-6" },
+      deps,
+    );
+    expect(closing.endCall).toBe(true);
+    // The candidate's answer is valid, so it stays in the transcript; the
+    // extra primary is replaced by a closing acknowledgement and no unit.
+    expect(messages.filter((m) => m.speakerType === "candidate")).toHaveLength(7);
     expect(messages.filter((m) => m.messageKind === "primary_question")).toHaveLength(6);
+    expect(messages.at(-1)?.messageKind).toBe("acknowledgement");
+    expect(messages.at(-1)?.contentText).toContain("concludes the interview");
+    expect(closing.messages.at(-1)?.assessmentUnitId).toBeNull();
+  });
+
+  it("asks the confirmed plan in order and never uses the model's primary text", async () => {
+    const { store, messages } = fakeStore({
+      ...context,
+      plannedQuestions: ["Planned one?", "Planned two?"],
+    });
+    let call = 0;
+    const generate = vi.fn(
+      async (_route: unknown, options: { instructions: string }) => {
+        call += 1;
+        expect(options.instructions).toContain("primary questions are fixed");
+        if (call === 1) {
+          expect(options.instructions).toContain("Planned one?");
+          return {
+            interviewerText: "Model invented one?",
+            messageKind: "primary_question" as const,
+            endCall: false,
+          };
+        }
+        if (call === 2) {
+          return {
+            interviewerText: "Tell me more.",
+            messageKind: "follow_up_question" as const,
+            endCall: false,
+          };
+        }
+        expect(options.instructions).toContain("Planned two?");
+        return {
+          interviewerText: "Model invented two?",
+          messageKind: "primary_question" as const,
+          endCall: false,
+        };
+      },
+    );
+    const deps = { store, resolveRoute: async () => llmRoute, generate };
+
+    await runRoomTurn(TOKEN, { contentText: "answer 1", idempotencyKey: "turn-1" }, deps);
+    expect(messages.filter((m) => m.messageKind === "primary_question")).toHaveLength(1);
+    expect(messages.find((m) => m.messageKind === "primary_question")?.contentText).toBe(
+      "Planned one?",
+    );
+
+    await runRoomTurn(TOKEN, { contentText: "answer 2", idempotencyKey: "turn-2" }, deps);
+    expect(messages.filter((m) => m.messageKind === "primary_question")).toHaveLength(1);
+    expect(messages.at(-1)?.contentText).toBe("Tell me more.");
+
+    await runRoomTurn(TOKEN, { contentText: "answer 3", idempotencyKey: "turn-3" }, deps);
+    expect(messages.filter((m) => m.messageKind === "primary_question")).toHaveLength(2);
+    expect(messages.at(-1)?.contentText).toBe("Planned two?");
   });
 
   it("resumes a pending turn after the reply fails and removes its orphaned unit", async () => {

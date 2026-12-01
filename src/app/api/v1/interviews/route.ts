@@ -26,6 +26,9 @@ export async function POST(request: Request): Promise<Response> {
       account.account.userId,
       setup,
       typeof idempotencyKey === "string" ? idempotencyKey : undefined,
+      // The setup form is the confirmation step: prepare the fixed primary
+      // questions before the room can open (FR-INTERVIEW-002).
+      { withQuestionPlan: true },
     );
     return Response.json({ session }, { status: 201 });
   } catch (error) {

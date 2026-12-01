@@ -67,8 +67,12 @@ export function GenerationConfirmation({
     setError(null);
     try {
       await onConfirm(finalConfig);
-    } catch {
-      setError("Could not save the changes. Please try again.");
+    } catch (cause) {
+      setError(
+        cause instanceof Error && cause.message
+          ? cause.message
+          : "Could not save the changes. Please try again.",
+      );
       setPending(false);
     }
   }

@@ -25,6 +25,7 @@ import type {
   TranscriptEntry,
 } from "./room";
 import { findActiveSessionByToken, issueInvitation, type IssuedInvitation } from "./invitations";
+import { generateQuestionPlanForUser, replaceQuestionPlan } from "./question-plan";
 // Runtime-batch utterance classification: a realtime acknowledgement is never
 // stored as an assessable question (FR-TRANSCRIPT-004).
 import { classifyInterviewerUtterance } from "./realtime-transcript";
@@ -314,6 +315,7 @@ export async function createInterviewSession(
   userId: string,
   input: unknown,
   idempotencyKey?: string,
+  options: { withQuestionPlan?: boolean } = {},
 ): Promise<CreatedInterview> {
   if (!/^[0-9a-f-]{36}$/i.test(userId)) {
     throw new InterviewError("invalid_input", "Invalid user id.");
@@ -350,31 +352,64 @@ export async function createInterviewSession(
   // the generation fields from both sides are preserved.
   const { snapshot: providerRouteSnapshot, runtimeMode } = await selectRouteSnapshot(userId);
 
+  // The manual setup form is also a confirmation form: generate its fixed
+  // primary-question set before the session row exists, so a provider failure
+  // never leaves a half-created interview. The planner flow opts out here and
+  // generates from the FINAL reviewed config in confirmGeneration().
+  let plannedQuestions: string[] | null = null;
+  if (options.withQuestionPlan) {
+    try {
+      plannedQuestions = await generateQuestionPlanForUser(userId, {
+        jobRole: parsed.jobRole,
+        jobDescription: parsed.jobDescription,
+        experienceLevel: parsed.experienceLevel,
+        techStack: parsed.techStack,
+        questionCount: parsed.questionCount,
+        evaluationMode: parsed.evaluationMode,
+        category: category.categoryCode,
+        categoryName: category.categoryName,
+      });
+    } catch {
+      if (runtimeMode === "custom") {
+        throw new InterviewError(
+          "provider_route_missing",
+          "The interview questions could not be generated. Check your AI configuration and try again.",
+        );
+      }
+    }
+  }
+
   // FR-SETUP-007/008: the interview is born scheduled/ready, with a
   // revocable link whose raw capability is never stored (only its hash).
   const invitationToken = createInvitationToken();
   let session: InterviewSession;
   try {
-    session = await db.interviewSession.create({
-      data: {
-        userId,
-        jobRole: parsed.jobRole,
-        jobDescription: parsed.jobDescription ?? null,
-        experienceLevel: parsed.experienceLevel ?? null,
-        techStack: parsed.techStack ? (parsed.techStack as unknown as Prisma.InputJsonValue) : undefined,
-        questionCount: parsed.questionCount ?? null,
-        categoryId: category.categoryId,
-        categoryCodeSnapshot: category.categoryCode,
-        categoryNameSnapshot: category.categoryName,
-        evaluationMode: parsed.evaluationMode,
-        runtimeMode,
-        providerRouteSnapshot:
-          providerRouteSnapshot as unknown as Prisma.InputJsonValue,
-        interviewerPromptVersion: INTERVIEWER_PROMPT_VERSION,
-        status: "scheduled",
-        invitationTokenHash: hashInvitationToken(invitationToken),
-        creationIdempotencyKey: key,
-      },
+    session = await db.$transaction(async (tx) => {
+      const created = await tx.interviewSession.create({
+        data: {
+          userId,
+          jobRole: parsed.jobRole,
+          jobDescription: parsed.jobDescription ?? null,
+          experienceLevel: parsed.experienceLevel ?? null,
+          techStack: parsed.techStack ? (parsed.techStack as unknown as Prisma.InputJsonValue) : undefined,
+          questionCount: parsed.questionCount ?? null,
+          categoryId: category.categoryId,
+          categoryCodeSnapshot: category.categoryCode,
+          categoryNameSnapshot: category.categoryName,
+          evaluationMode: parsed.evaluationMode,
+          runtimeMode,
+          providerRouteSnapshot:
+            providerRouteSnapshot as unknown as Prisma.InputJsonValue,
+          interviewerPromptVersion: INTERVIEWER_PROMPT_VERSION,
+          status: "scheduled",
+          invitationTokenHash: hashInvitationToken(invitationToken),
+          creationIdempotencyKey: key,
+        },
+      });
+      if (plannedQuestions) {
+        await replaceQuestionPlan(tx, created.sessionId, plannedQuestions);
+      }
+      return created;
     });
   } catch (error) {
     // A concurrent request with the same key won the partial unique index:
@@ -647,6 +682,7 @@ export function createRoomStore(): RoomStore {
         evaluationMode: session.evaluationMode,
         runtimeMode: session.runtimeMode,
         status: session.status,
+        plannedQuestions: session.plannedQuestions.map((question) => question.questionText),
       };
     },
 

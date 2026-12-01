@@ -5,6 +5,7 @@ import { UnitConflictError } from "@/lib/interview/unit-conflict";
 import { resolveForOutboundCall } from "@/lib/providers/config";
 import type { ProviderRoute } from "@/lib/providers/provider-route";
 import { InterviewError } from "./service";
+import { DEFAULT_PRIMARY_QUESTIONS } from "./question-plan";
 import { IDEMPOTENCY_KEY_PATTERN } from "@/lib/utils/constants";
 import { z } from "zod";
 
@@ -29,6 +30,8 @@ export interface RoomContext {
   /** Runtime chosen when the interview was created, used for mode-conflict errors. */
   runtimeMode?: string;
   status: string;
+  /** Fixed primary questions generated at confirmation, in ask order. */
+  plannedQuestions?: string[];
 }
 
 export interface TranscriptEntry {
@@ -177,7 +180,7 @@ export interface RoomDeps {
   deferTts?: boolean;
 }
 
-export const MAX_PRIMARY_QUESTIONS = 6;
+export const MAX_PRIMARY_QUESTIONS = DEFAULT_PRIMARY_QUESTIONS;
 
 /**
  * In-process claim for a (session, idempotency key) turn currently generating.
@@ -208,22 +211,35 @@ function releaseTurnClaim(sessionId: string, idempotencyKey: string, token: numb
   if (turnClaims.get(key)?.token === token) turnClaims.delete(key);
 }
 
-/** The candidate's configured count wins; legacy sessions keep the fixed cap. */
+/**
+ * The candidate's configured count wins, but a generated plan can only ever
+ * ask the questions it contains. Legacy sessions without a plan keep the
+ * fixed cap.
+ */
 function primaryQuestionLimit(context: RoomContext): number {
-  return context.questionCount ?? MAX_PRIMARY_QUESTIONS;
+  const configured = context.questionCount ?? MAX_PRIMARY_QUESTIONS;
+  const planned = context.plannedQuestions?.length ?? 0;
+  return planned > 0 ? Math.min(configured, planned) : configured;
 }
 
 function roomInstructions(context: RoomContext, primaryCount: number): string {
+  const planned = context.plannedQuestions ?? [];
+  const limit = primaryQuestionLimit(context);
+  const nextPlanned = primaryCount < planned.length ? planned[primaryCount] : null;
   return [
     "You are the AIMIS AI interviewer in a live mock interview.",
-    `Target role: ${context.jobRole}. Job description: ${context.jobDescription ?? "not supplied"}. Experience level: ${context.experienceLevel ?? "not supplied"}. Topics: ${context.techStack.join(", ") || "not supplied"}. Target question count: ${context.questionCount ?? "not specified"}. Evaluation mode: ${context.evaluationMode}.`,
+    `Target role: ${context.jobRole}. Job description: ${context.jobDescription ?? "not supplied"}. Experience level: ${context.experienceLevel ?? "not supplied"}. Topics: ${context.techStack.join(", ") || "not supplied"}. Target question count: ${limit}. Evaluation mode: ${context.evaluationMode}.`,
     "Ask short, focused questions and never invent facts about the candidate.",
     primaryCount === 0
       ? "This is the first turn. Greet the candidate in one short sentence, mention the evaluation mode, then ask the first interview question. Do not wait for the candidate to speak first."
-      : "Continue from the transcript below.",
-    "Use primary_question only for a new assessment area; use follow_up_question to probe the candidate's last answer. A brief closing remark may be a transition (stored as an acknowledgement, never independently evaluated).",
-    primaryCount >= primaryQuestionLimit(context)
-      ? "The interview is complete: reply with a brief follow_up_question that closes the conversation (for example, thanking the candidate) and set endCall=true."
+      : `You have asked ${primaryCount} of ${limit} primary questions. Continue from the transcript below.`,
+    planned.length > 0
+      ? `The primary questions are fixed and pre-approved. Ask them in order. ${nextPlanned ? `The next planned primary question is: "${nextPlanned}".` : "There are no planned primary questions left."} When you are ready to move to the next primary question, set messageKind to primary_question; the server will use the exact planned question. Never invent, rewrite or repeat a primary question.`
+      : "Use primary_question only for a new assessment area; use follow_up_question to probe the candidate's last answer. Never repeat a question or topic already in the transcript; if the candidate asks to continue an earlier answer, use a follow_up_question in that unit.",
+    "Use follow_up_question only to clarify or probe the candidate's last answer; never use a follow-up to introduce a new topic or a new primary question.",
+    "Use transition only for a brief closing remark; it is stored as an acknowledgement and never independently evaluated.",
+    primaryCount >= limit
+      ? "The primary-question budget is exhausted. Do NOT ask another primary_question. Reply with a brief closing follow_up_question (for example, thanking the candidate) and set endCall=true."
       : "Set endCall=true only after the interview is genuinely complete. Choose at most one follow-up per answer.",
   ].join(" ");
 }
@@ -240,12 +256,15 @@ function roomInstructions(context: RoomContext, primaryCount: number): string {
  * deliberately absent here.
  */
 export function buildLiveInterviewInstructions(context: RoomContext): string {
+  const planned = context.plannedQuestions ?? [];
   return [
     "You are the AIMIS AI interviewer conducting a live voice mock interview.",
     `Target role: ${context.jobRole}. Job description: ${context.jobDescription ?? "not supplied"}. Experience level: ${context.experienceLevel ?? "not supplied"}. Topics: ${context.techStack.join(", ") || "not supplied"}. Evaluation mode: ${context.evaluationMode}.`,
     "This is a mock interview: interview the candidate about the target role, not a real hiring decision.",
     "Ask short, focused questions one at a time and never invent facts about the candidate.",
-    `Ask at most ${primaryQuestionLimit(context)} main questions in total. Close the interview briefly once you have asked them.`,
+    planned.length > 0
+      ? `Ask exactly these ${planned.length} primary questions in order, one at a time, without inventing or replacing them: ${planned.map((question, index) => `${index + 1}. ${question}`).join(" ")} Use follow-up questions only to clarify the candidate's last answer. Close the interview briefly once you have asked them all.`
+      : `Ask at most ${primaryQuestionLimit(context)} main questions in total. Close the interview briefly once you have asked them.`,
   ].join(" ");
 }
 
@@ -518,6 +537,7 @@ export async function runOpeningTurn(
         audioMimeType: null,
       };
     }
+    const firstPlanned = context.plannedQuestions?.[0];
     return await completeTurn(context, {
       store,
       deps,
@@ -527,6 +547,11 @@ export async function runOpeningTurn(
       activeUnitId: null,
       created: false,
       ttsRoute,
+      // The fixed first question needs no model call: greet deterministically
+      // and ask the exact confirmed question.
+      plannedPrimaryText: firstPlanned
+        ? `Welcome to your ${context.jobRole} mock interview. We'll use ${context.evaluationMode} evaluation mode. ${firstPlanned}`
+        : undefined,
     });
   } finally {
     openingClaims.delete(context.sessionId);
@@ -548,31 +573,45 @@ async function completeTurn(
     activeUnitId: string | null;
     created: boolean;
     ttsRoute: ProviderRoute | null;
+    /** Exact opening text; when set, no model call is made. */
+    plannedPrimaryText?: string;
   },
 ): Promise<RoomTurnResult> {
   const { store, deps, parsed, activeUnitId, created, ttsRoute } = parts;
   const history = await store.messages(context.sessionId);
   const primaryCount = history.filter((message) => message.messageKind === "primary_question").length;
-  const route = await (deps.resolveRoute ?? (async (userId: string) => {
-    const resolved = await resolveForOutboundCall(userId, "llm");
-    return {
-      providerName: resolved.providerName,
-      providerType: resolved.providerType,
-      baseUrl: resolved.baseUrl,
-      modelId: resolved.modelId,
-      apiKey: resolved.apiKey,
-    } satisfies ProviderRoute;
-  }))(context.userId);
-  const generate = deps.generate ?? generateStructured;
-  const output = roomLlmOutputSchema.parse(
-    await generate(route, {
-      schema: roomLlmOutputSchema,
-      instructions: roomInstructions(context, primaryCount),
-      prompt: history
-        .map((message) => `${message.speakerType}(${message.messageKind}): ${message.contentText}`)
-        .join("\n"),
-    }),
-  );
+  const planned = context.plannedQuestions ?? [];
+  const nextPlanned = primaryCount < planned.length ? planned[primaryCount] : null;
+
+  let output: RoomLlmOutput;
+  if (parts.plannedPrimaryText) {
+    output = {
+      interviewerText: parts.plannedPrimaryText,
+      messageKind: "primary_question",
+      endCall: false,
+    };
+  } else {
+    const route = await (deps.resolveRoute ?? (async (userId: string) => {
+      const resolved = await resolveForOutboundCall(userId, "llm");
+      return {
+        providerName: resolved.providerName,
+        providerType: resolved.providerType,
+        baseUrl: resolved.baseUrl,
+        modelId: resolved.modelId,
+        apiKey: resolved.apiKey,
+      } satisfies ProviderRoute;
+    }))(context.userId);
+    const generate = deps.generate ?? generateStructured;
+    output = roomLlmOutputSchema.parse(
+      await generate(route, {
+        schema: roomLlmOutputSchema,
+        instructions: roomInstructions(context, primaryCount),
+        prompt: history
+          .map((message) => `${message.speakerType}(${message.messageKind}): ${message.contentText}`)
+          .join("\n"),
+      }),
+    );
+  }
 
   let unitId = activeUnitId;
   // Runtime-batch kind mapping plus our rollback guarantees, combined.
@@ -581,24 +620,40 @@ async function completeTurn(
   // A follow-up needs an active unit to join; without one the question opens a
   // unit so no question ends up unassessable.
   if (persistedKind === "follow_up_question" && !unitId) persistedKind = "primary_question";
-  if (persistedKind === "primary_question") {
-    // A completed interview must not gain a seventh primary question: the sixth
-    // is askable and answerable, and the NEXT primary closes the interview.
-    if (primaryCount >= primaryQuestionLimit(context) && !output.endCall) {
-      if (parsed.idempotencyKey) {
-        await store.rollbackCandidate(context.sessionId, parsed.idempotencyKey);
-      }
-      throw new RoomError(
-        "invalid_state",
-        "The interviewer produced an unexpected primary question after the final question.",
-      );
+  const primaryLimit = primaryQuestionLimit(context);
+  let interviewerText = output.interviewerText;
+  let overBudgetPrimary = false;
+
+  if (!parts.plannedPrimaryText && persistedKind === "primary_question") {
+    if (nextPlanned) {
+      // Keep a short transition from the model, but never its question text:
+      // the confirmed plan is the only source of primary questions.
+      const transition = output.interviewerText.trim();
+      interviewerText =
+        transition.length > 0 && transition.length <= 160 && !transition.includes("?")
+          ? `${transition} ${nextPlanned}`
+          : nextPlanned;
+    } else if (planned.length > 0) {
+      // The plan is exhausted: close gracefully instead of inventing a new
+      // primary question or surfacing an internal room error.
+      overBudgetPrimary = true;
+      interviewerText = "Thank you for your time. That concludes the interview.";
+      persistedKind = "acknowledgement";
     }
+  }
+  if (persistedKind === "primary_question" && primaryCount >= primaryLimit && !output.endCall) {
+    overBudgetPrimary = true;
+    interviewerText = "Thank you for your time. That concludes the interview.";
+    persistedKind = "acknowledgement";
+  }
+
+  if (persistedKind === "primary_question") {
     // One locked write (appendInterviewerWithNewUnit): a concurrent realtime
     // line cannot close the unit between opening it and attaching the question.
     try {
       const entry = await store.appendInterviewerWithNewUnit(
         context.sessionId,
-        output.interviewerText,
+        interviewerText,
       );
       unitId = entry.assessmentUnitId;
     } catch (error) {
@@ -621,7 +676,7 @@ async function completeTurn(
     if (persistedKind === "acknowledgement") unitId = null;
     await store.appendInterviewer(
       context.sessionId,
-      output.interviewerText,
+      interviewerText,
       persistedKind,
       unitId,
     );
@@ -636,7 +691,7 @@ async function completeTurn(
   const deferFishTts = deps.deferTts === true && ttsRoute !== null && isFishAudio(ttsRoute);
   if (deps.tts && ttsRoute && !deferFishTts) {
     try {
-      const audio = await deps.tts.synthesize(ttsRoute, output.interviewerText);
+      const audio = await deps.tts.synthesize(ttsRoute, interviewerText);
       audioBase64 = Buffer.from(audio.bytes).toString("base64");
       audioMimeType = audio.mimeType;
     } catch (error) {
@@ -646,10 +701,10 @@ async function completeTurn(
     }
   }
 
-  // The sixth question completes the interview once ANSWERED: when the model
-  // asks primary #6 and endCall arrives with that answer's turn, both the
-  // reply and the completion land atomically here.
-  const endCall = output.endCall || primaryCount + 1 > primaryQuestionLimit(context);
+  // The final planned question completes the interview once ANSWERED: when
+  // the model asks the last primary and endCall arrives with that answer's
+  // turn, both the reply and the completion land atomically here.
+  const endCall = overBudgetPrimary || output.endCall || primaryCount + 1 > primaryLimit;
   if (endCall) await store.complete(context.sessionId);
   return {
     messages: await store.messages(context.sessionId),
