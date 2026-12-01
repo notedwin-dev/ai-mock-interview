@@ -289,6 +289,15 @@ export function ComposedVoiceGenerationRoom() {
   const quietRef = useRef<QuietCommitter | null>(null);
   const finalRevisionRef = useRef<FinalRevisionTracker | null>(null);
   const silenceRef = useRef<SilenceDetector | null>(null);
+  // A turn can be committed by the quiet timer, the VAD or the decisive server
+  // event; all three must agree on a single utterance. Drafts arriving after a
+  // commit are ignored until the next speech onset.
+  const acceptDraftsRef = useRef(true);
+  const pendingRevisionRef = useRef<number | null>(null);
+  const lastSpokenRef = useRef<{ key: string; at: number } | null>(null);
+  // True only after the provider marks the current draft as final. The VAD
+  // must never submit an interim transcript ("Let's get") as a whole answer.
+  const draftFinalRef = useRef(false);
   useEffect(() => {
     const committer = createQuietCommitter((text, id) => {
       if (id !== idRef.current || completedRef.current || !mountedRef.current) return;
@@ -319,6 +328,10 @@ export function ComposedVoiceGenerationRoom() {
     finalRevisionRef.current?.reset();
     silenceRef.current?.stop();
     silenceRef.current = null;
+    acceptDraftsRef.current = true;
+    pendingRevisionRef.current = null;
+    lastSpokenRef.current = null;
+    draftFinalRef.current = false;
     teardownRef.current?.();
     teardownRef.current = null;
     setMicOn(false);
@@ -618,15 +631,26 @@ export function ComposedVoiceGenerationRoom() {
           const timer = setTimeout(() => fail("Live transcription did not start. Try again."), 12000);
           // A draft after a non-decisive boundary may carry only the newest
           // segment, so append it to the armed text instead of losing it.
-          const applyDraft = (text: string) => {
+          const applyDraft = (text: string, finalized: boolean) => {
+            // A provider can emit a late transcript after the client already
+            // committed the utterance. Ignore it until the next speech onset,
+            // otherwise the VAD/mic-off path submits the same answer again.
+            if (!acceptDraftsRef.current) return;
             const armed = quietRef.current?.isArmed() ?? false;
             const nextText = nextDraftText(
               text,
               armed ? (quietRef.current?.armedText() ?? "") : null,
             );
             partialRef.current = nextText;
+            draftFinalRef.current = finalized;
             setCandidateCaption(nextText);
-            if (armed) quietRef.current?.refresh(nextText);
+            if (armed) {
+              quietRef.current?.refresh(nextText);
+            } else if (finalized && pendingRevisionRef.current !== null) {
+              // A provider boundary arrived before the transcript was final.
+              // Now that it is final, arm the fallback grace.
+              quietRef.current?.arm(nextText, idRef.current ?? "");
+            }
           };
           es.onmessage = (event) => {
             const data = JSON.parse(event.data) as {
@@ -647,9 +671,9 @@ export function ComposedVoiceGenerationRoom() {
                 resolve(true);
               }
             } else if (data.type === "partial" && data.text) {
-              applyDraft(data.text);
+              applyDraft(data.text, false);
             } else if (data.type === "transcript" && data.text) {
-              applyDraft(data.text);
+              applyDraft(data.text, true);
             } else if (data.type === "final") {
               const revision = data.revision ?? -1;
               if (data.decisive === true) {
@@ -658,16 +682,16 @@ export function ComposedVoiceGenerationRoom() {
                 const tracker = finalRevisionRef.current;
                 if (!tracker || !tracker.canCommit(revision)) return;
                 tracker.markSubmitted(revision);
-                const spoken = partialRef.current.trim();
-                partialRef.current = "";
-                setCandidateCaption("");
-                quietRef.current?.commitNow(spoken, idRef.current ?? "");
+                submitSpoken(partialRef.current, true);
               } else {
                 // Provider boundary only. Record the revision whose grace is
                 // now armed; a later decisive reply must match it to commit.
                 finalRevisionRef.current?.observe(revision);
+                pendingRevisionRef.current = revision;
                 const spoken = partialRef.current.trim();
-                if (spoken) quietRef.current?.arm(spoken, idRef.current ?? "");
+                if (spoken && draftFinalRef.current) {
+                  quietRef.current?.arm(spoken, idRef.current ?? "");
+                }
               }
             } else if (data.type === "error") {
               quietRef.current?.cancel();
@@ -715,7 +739,13 @@ export function ComposedVoiceGenerationRoom() {
           });
           stream.getTracks().forEach((track) => track.stop());
         };
-        silenceRef.current = startSilenceDetector(stream, { onSilence: commitSpoken });
+        silenceRef.current = startSilenceDetector(stream, {
+          onSilence: commitSpoken,
+          onSpeechStart: () => {
+            acceptDraftsRef.current = true;
+            draftFinalRef.current = false;
+          },
+        });
         setMicOn(true);
         return;
       }
@@ -850,15 +880,46 @@ export function ComposedVoiceGenerationRoom() {
     }
   }
 
-  /** Manual commit when the microphone is switched off; the quiet timer owns the rest. */
-  function commitSpoken() {
+  /**
+   * The single spoken-answer commit path. The quiet timer, the VAD and a
+   * decisive server event all funnel through here so one utterance can never
+   * be submitted twice; a late provider draft is ignored until speech resumes.
+   */
+  function submitSpoken(raw: string, allowPartial = false) {
     const id = idRef.current;
-    if (!id || completedRef.current) return;
-    const text = quietRef.current?.armedText() || partialRef.current.trim();
-    if (!text) return;
+    const text = raw.trim();
+    if (!id || completedRef.current || !text) return;
+    // Two guards against the same utterance being committed by a different
+    // path: the VAD/quiet timer may only submit provider-final text, and an
+    // identical answer is not submitted again within the same reply window.
+    if (!allowPartial && !draftFinalRef.current) return;
+    const now = Date.now();
+    const key = text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+    const last = lastSpokenRef.current;
+    if (last && last.key === key && now - last.at < 10_000) {
+      partialRef.current = "";
+      setCandidateCaption("");
+      return;
+    }
+    lastSpokenRef.current = { key, at: now };
+    draftFinalRef.current = false;
+    const pendingRevision = pendingRevisionRef.current;
+    if (pendingRevision !== null) {
+      // A quiet/VAD commit can beat the server's decisive reply. Marking this
+      // revision submitted prevents the later decisive event from committing
+      // the same utterance again.
+      finalRevisionRef.current?.markSubmitted(pendingRevision);
+      pendingRevisionRef.current = null;
+    }
+    acceptDraftsRef.current = false;
     partialRef.current = "";
     setCandidateCaption("");
     quietRef.current?.commitNow(text, id);
+  }
+
+  /** Manual commit when the microphone is switched off; the quiet timer owns the rest. */
+  function commitSpoken() {
+    submitSpoken(quietRef.current?.armedText() || partialRef.current);
   }
 
   function toggleMic() {

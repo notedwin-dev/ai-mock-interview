@@ -20,6 +20,8 @@ export interface SilenceDetectorOptions {
   /** Ignore silence until speech has lasted this long. Default 200 ms. */
   minSpeechMs?: number;
   onSilence: () => void;
+  /** Called when a new speech run starts, before it ends. */
+  onSpeechStart?: () => void;
 }
 
 export interface SilenceDetector {
@@ -83,7 +85,10 @@ export function startSilenceDetector(
     const rms = Math.sqrt(sum / samples.length);
     const now = Date.now();
     if (rms >= threshold) {
-      if (speechStartedAt === null) speechStartedAt = now;
+      if (speechStartedAt === null) {
+        speechStartedAt = now;
+        options.onSpeechStart?.();
+      }
       lastVoiceAt = now;
       return;
     }
