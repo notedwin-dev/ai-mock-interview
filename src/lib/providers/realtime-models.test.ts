@@ -12,7 +12,7 @@ describe("admin-fixed realtime models", () => {
 
   it("keeps the ElevenLabs entry pinned to the shared admin constant", () => {
     // Sourcing the entry from the shared constant keeps the catalogue, the
-    // token minter and the wire in lockstep (owner decision 2026-11-25).
+    // token minter and the wire in lockstep.
     expect(realtimeModelFor("elevenlabs")).toBe(AIMIS_ELEVENLABS_REALTIME_MODEL_ID);
   });
 

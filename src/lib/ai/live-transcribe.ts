@@ -22,6 +22,8 @@ export interface LiveTranscriptionSession {
 }
 
 interface LiveCallbacks {
+  /** Cumulative interim hypothesis while the candidate is still speaking. */
+  onPartial?(text: string): void;
   onTranscript(text: string): void;
   onError(message: string): void;
   onClose(): void;
@@ -31,8 +33,25 @@ interface LiveCallbacks {
   onFinal?(): void;
 }
 
+// Must match the probe's endpoint exactly. The service and method are joined
+// by a DOT, not a slash — a slash 404s the handshake and leaves the candidate
+// with no live ASR. See https://ai.google.dev/gemini-api/docs/live-api/get-started-websocket
 const LIVE_ENDPOINT =
-  "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService/BidiGenerateContent";
+  "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+
+/**
+ * Slightly more patient than the provider default before treating a spoken
+ * answer as complete. END_SENSITIVITY_LOW ends speech less often and
+ * silenceDurationMs gives Chinese/Malay/English speakers room to pause. This
+ * is the composed/custom ASR path's equivalent of the agent's turn patience —
+ * no language is pinned; the provider still auto-detects.
+ */
+const LIVE_REALTIME_INPUT_CONFIG = {
+  automaticActivityDetection: {
+    endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
+    silenceDurationMs: 800,
+  },
+};
 
 /** True when the configured ASR model is a Gemini Live transcription model. */
 export function isLiveTranscribeModel(modelId: string): boolean {
@@ -98,30 +117,51 @@ export function openLiveTranscription(
       setup: {
         model: modelName(route.modelId),
         generationConfig: { responseModalities: ["TEXT"] },
+        realtimeInputConfig: LIVE_REALTIME_INPUT_CONFIG,
         inputAudioTranscription: {},
       },
     });
   });
 
-  socket.addEventListener("message", (event: MessageEvent<string>) => {
-    try {
-      const message = JSON.parse(typeof event.data === "string" ? event.data : "") as {
-        setupComplete?: unknown;
-        serverContent?: {
-          inputTranscription?: { text?: string };
-          turnComplete?: boolean;
+  // Node 22's built-in WebSocket delivers text frames as Blob/ArrayBuffer,
+  // not strings. Parsing only strings silently dropped `setupComplete`, so the
+  // bridge never announced readiness and the room timed out waiting for it.
+  // Frames are processed through an ordered promise chain so an async Blob
+  // read cannot reorder transcription frames.
+  let processing: Promise<void> = Promise.resolve();
+  socket.addEventListener("message", (event: MessageEvent<unknown>) => {
+    processing = processing.then(async () => {
+      try {
+        // `close()` can land while an earlier frame is still decoding: nothing
+        // from a closed session may mark it ready or publish a transcript.
+        if (closed) return;
+        let raw = event.data;
+        if (raw instanceof Blob) raw = await raw.text();
+        else if (raw instanceof ArrayBuffer) raw = new TextDecoder().decode(raw);
+        if (closed) return;
+        const message = JSON.parse(typeof raw === "string" ? raw : "") as {
+          setupComplete?: unknown;
+          serverContent?: {
+            inputTranscription?: { text?: string };
+            interimInputTranscription?: { text?: string };
+            turnComplete?: boolean;
+          };
         };
-      };
-      if (!ready && message.setupComplete !== undefined) {
-        ready = true;
-        callbacks.onReady?.();
+        if (!ready && message.setupComplete !== undefined) {
+          ready = true;
+          callbacks.onReady?.();
+        }
+        // Interim hypotheses are cumulative for the current turn — publish
+        // them as a live draft that replaces the previous one, not as lines.
+        const partial = message.serverContent?.interimInputTranscription?.text;
+        if (partial?.trim()) callbacks.onPartial?.(partial.trim());
+        const text = message.serverContent?.inputTranscription?.text;
+        if (text?.trim()) callbacks.onTranscript(text.trim());
+        if (message.serverContent?.turnComplete) callbacks.onFinal?.();
+      } catch {
+        // Ignore malformed provider frames; the session stays usable.
       }
-      const text = message.serverContent?.inputTranscription?.text;
-      if (text?.trim()) callbacks.onTranscript(text.trim());
-      if (message.serverContent?.turnComplete) callbacks.onFinal?.();
-    } catch {
-      // Ignore malformed provider frames; the session stays usable.
-    }
+    });
   });
 
   socket.addEventListener("error", () => {

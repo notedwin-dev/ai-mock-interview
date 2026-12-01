@@ -27,11 +27,11 @@ describe("voice generation contract", () => {
     expect(instructions).toContain("Never repeat the candidate's answer back to them");
   });
 
-  it("exposes all five tool fields as required", () => {
+  it("exposes all six tool fields as required", () => {
     expect(TOOL_PARAMETERS.required).toEqual(GENERATION_FIELDS.map((field) => field.name));
   });
 
-  it("maps the five submitted answers onto the approved agent config", () => {
+  it("maps the six submitted answers onto the approved agent config", () => {
     expect(
       mapAnswersToConfig({
         role: "Frontend Engineer",
@@ -55,5 +55,21 @@ describe("voice generation contract", () => {
 
   it("closes with the approved line", () => {
     expect(closingLine()).toBe("Your interview has been generated. Thank you for the call.");
+  });
+
+  it("lets code own the closing line and permits explaining failures", () => {
+    const instructions = buildInstructions("Adrian");
+    expect(instructions).toContain("If the save fails, wait for the candidate to confirm the details");
+    expect(instructions).toContain("After a successful save, never call it again");
+    expect(instructions).toContain("after a SUCCESSFUL save stay silent");
+    expect(instructions).not.toContain("after any tool result stay silent");
+    // Silence applies only to a successful save; a failure may be explained.
+    expect(instructions).toContain("you may explain the failure when the candidate asks");
+    expect(instructions).toContain("asks to end the call before all six answers are collected");
+    expect(instructions).toContain("never claim it has");
+    expect(instructions).toContain("Never refuse to discuss an error");
+    // The model must NOT also speak the closing line — the tool does that,
+    // otherwise the candidate hears it twice and the call can stall.
+    expect(instructions).not.toContain(closingLine());
   });
 });

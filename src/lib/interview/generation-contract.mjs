@@ -7,8 +7,15 @@
  * the exact prompt/tool contract it uses to do so.
  */
 
-/** LiveKit room data topic for instant captions during generation. */
-export const CAPTION_TOPIC = "aimis-caption";
+import { CAPTION_TOPIC } from "../utils/constants.mjs";
+
+/**
+ * LiveKit room data topic for instant captions during generation.
+ * Re-exported from the shared constants module (all shared constants live in
+ * `lib/utils/constants.*`); this module keeps exporting
+ * it so existing consumers — including the standalone agent — are unchanged.
+ */
+export { CAPTION_TOPIC };
 
 export const GENERATION_FIELDS = [
   { name: "role", description: "What role would you like to train for?", required: true },
@@ -72,9 +79,12 @@ export function buildInstructions(userName) {
     questions,
     "For the type, accept technical, behavioral or mixed. For the amount, accept a number.",
     "For strictness, accept exactly one of Supportive, Balanced or Rigorous.",
+    "Before asking the strictness question, briefly explain the three choices in plain language: Supportive means encouraging feedback that leads with strengths and softens corrections; Balanced means a fair mix of strengths and specific improvement points; Rigorous means direct, high-standard critique with precise expectations. Then ask which one they want. If the candidate asks what a choice means at any point, give that short explanation first, then ask them to pick one. Do not wait to be asked before explaining the options.",
     "Briefly acknowledge each answer, then ask the next question on the list.",
-    "When all six answers are known, call the submit_interview_config tool with the values you collected. Do not ask anything else.",
-    `After the tool succeeds, say exactly: ${closingLine()}`,
+    "When all six answers are known, call the submit_interview_config tool with the values you collected. If the save fails, wait for the candidate to confirm the details, then call the tool again. After a successful save, never call it again and do not ask anything else.",
+    "The system owns the outcome message: never say the closing line yourself, and after a SUCCESSFUL save stay silent. Do not invent a closing line and do not narrate what you are doing. The call ends automatically only after the submit tool succeeds.",
+    "If the candidate asks to end the call before all six answers are collected, tell them briefly which answers are still missing and continue. The interview has NOT been generated until the submit tool succeeds, so never claim it has.",
+    "If a save fails you may explain the failure when the candidate asks: if the candidate asks why generation failed, explain plainly that the interview could not be saved and ask them to confirm the details again. Never refuse to discuss an error or say it is outside your task.",
     "Keep every response short and natural for voice. Never repeat the candidate's answer back to them.",
   ].join(" ");
 }

@@ -6,9 +6,9 @@ import { signOutAction } from "@/lib/auth/actions";
 import { BrandMark } from "@/components/BrandMark";
 
 /**
- * Dashboard shell navigation (round 4, reference-design-adapted): a sticky top bar —
- * wordmark left, section pills beside it, account block right. Marks the
- * active section from the live pathname; a client component for that reason.
+ * Dashboard shell navigation: a sticky top bar with the wordmark, section
+ * pills and account block. Marks the active section from the live pathname;
+ * a client component for that reason.
  */
 
 const NAV_ITEMS = [
@@ -38,35 +38,39 @@ export function TopBar({ email }: TopBarProps) {
 
   return (
     <header className="sticky top-0 z-20 border-b border-line bg-app/80 backdrop-blur">
-      <div className="mx-auto flex h-16 w-full max-w-[80rem] items-center justify-between gap-4 px-6 lg:px-10">
-        <div className="flex min-w-0 items-center gap-6">
+      <div className="mx-auto flex w-full max-w-[80rem] flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3 md:h-16 md:flex-nowrap md:px-6 md:py-0 lg:px-10">
+        <div className="order-1 flex min-w-0 items-center">
           <BrandMark href="/dashboard" />
-          <nav aria-label="Primary" className="flex items-center gap-1">
-            {NAV_ITEMS.map((item) => {
-              const active = item.isActive(pathname);
-              return (
-                <Link
-                  key={item.href}
-                  href={item.href}
-                  // Provider state changes on every save/probe/mode switch;
-                  // a prefetched RSC payload would show deleted rows and hide
-                  // fresh probe results after navigating back here.
-                  prefetch={false}
-                  aria-current={active ? "page" : undefined}
-                  className={`shrink-0 rounded-full px-3.5 py-1.5 text-sm font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-emerald-400 ${
-                    active
-                      ? "bg-raised text-ink"
-                      : "text-ink-soft hover:bg-raised/60 hover:text-ink"
-                  }`}
-                >
-                  {item.label}
-                </Link>
-              );
-            })}
-          </nav>
         </div>
 
-        <div className="flex shrink-0 items-center gap-3">
+        <nav
+          aria-label="Primary"
+          className="order-3 flex w-full min-w-0 items-center gap-1 overflow-x-auto whitespace-nowrap md:order-2 md:w-auto md:flex-1"
+        >
+          {NAV_ITEMS.map((item) => {
+            const active = item.isActive(pathname);
+            return (
+              <Link
+                key={item.href}
+                href={item.href}
+                // Provider state changes on every save/probe/mode switch;
+                // a prefetched RSC payload would show deleted rows and hide
+                // fresh probe results after navigating back here.
+                prefetch={false}
+                aria-current={active ? "page" : undefined}
+                className={`shrink-0 rounded-full px-3.5 py-1.5 text-sm font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-emerald-400 ${
+                  active
+                    ? "bg-raised text-ink"
+                    : "text-ink-soft hover:bg-raised/60 hover:text-ink"
+                }`}
+              >
+                {item.label}
+              </Link>
+            );
+          })}
+        </nav>
+
+        <div className="order-2 ml-auto flex shrink-0 items-center gap-2 md:order-3 md:ml-0 md:gap-3">
           <span className="hidden max-w-52 truncate text-sm text-ink-muted md:block">
             {email}
           </span>

@@ -2,6 +2,7 @@ import "dotenv/config";
 import { fileURLToPath } from "node:url";
 import { cli, defineAgent, tool, voice, WorkerOptions } from "@livekit/agents";
 import * as google from "@livekit/agents-plugin-google";
+import { RoomEvent } from "@livekit/rtc-node";
 import {
   buildInstructions as buildPlannerInstructions,
   CAPTION_TOPIC,
@@ -9,7 +10,11 @@ import {
   greeting,
   TOOL_PARAMETERS,
 } from "../src/lib/interview/generation-contract.mjs";
-import { AIMIS_REALTIME_MODEL_ID } from "../src/lib/utils/constants.mjs";
+import {
+  AIMIS_REALTIME_MODEL_ID,
+  AIMIS_WORKER_TOKEN_HEADER,
+  TYPED_TURN_TOPIC,
+} from "../src/lib/utils/constants.mjs";
 
 /**
  * AIMIS single LiveKit agent (Gemini Live). One deployment serves both roles:
@@ -22,6 +27,25 @@ export const AGENT_NAME = "aimis-agent";
 // The agent's exact model ID is admin-fixed and shared with the app through the
 // constants module — never hardcoded here (owner decision 2026-11-23).
 export const REALTIME_MODEL = AIMIS_REALTIME_MODEL_ID;
+
+// Owner decision 2026-11-30: be slightly more patient before interpreting the
+// end of a turn, so candidates speaking Chinese/Malay/English are not cut off.
+// The realtime model's server-side activity detection uses LOW sensitivity and
+// a longer silence window; no language is pinned (auto-detection stays in play).
+export const REALTIME_INPUT_CONFIG = {
+  automaticActivityDetection: {
+    endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
+    silenceDurationMs: 800,
+  },
+};
+
+// The custom/non-realtime path has no server-side detection from the realtime
+// model, so AgentSession's own endpointing must carry the same patience.
+// Both settings are needed: LiveKit uses the model's detection when active.
+export const TURN_HANDLING = {
+  endpointing: { mode: "fixed", minDelay: 800, maxDelay: 4000 },
+};
+
 const API_BASE = process.env.APP_URL || "http://localhost:3000";
 
 /* ------------------------------ shared helpers ------------------------------ */
@@ -47,6 +71,8 @@ export function buildInstructions(meta) {
   return [
     "You are the AIMIS AI interviewer conducting a professional mock interview.",
     `Target role: ${role}. Experience level: ${level}. Topics: ${topics}. Planned question count: ${count}. Evaluation mode: ${meta.evaluationMode || "balanced"}. Job description context: ${jd}.`,
+    // No hard-coded language: candidates may answer in Chinese, Malay or any
+    // other language. Let the provider auto-detect (owner decision 2026-11-29).
     "Ask one short question at a time, then listen. Use natural follow-ups to probe missing evidence.",
     "Never invent facts about the candidate, the role or the company. Do not discuss protected traits.",
     "Greet the candidate, explain the evaluation mode briefly, then ask the first question.",
@@ -64,28 +90,78 @@ function sessionFor(instructions) {
       model: REALTIME_MODEL,
       apiKey: process.env.GOOGLE_GENERATIVE_AI_API_KEY,
       instructions,
+      // Do not pin `language`: candidates may speak Chinese/Malay and the
+      // provider auto-detects per turn (owner decision 2026-11-29).
       inputAudioTranscription: {},
       outputAudioTranscription: {},
+      realtimeInputConfig: REALTIME_INPUT_CONFIG,
       ...thinkingOptions,
     }),
+    turnHandling: TURN_HANDLING,
   });
 }
 
+/**
+ * Publishes caption frames on the data channel. Every frame carries a stable
+ * `itemId` so the client can replace a draft with its correction/final without
+ * stacking duplicate lines. Partials are unreliable (a later frame supersedes
+ * them); finals are reliable and are the only frames persisted server-side.
+ */
 function captionPublisher(ctx) {
   const encoder = new TextEncoder();
-  let lastText = "";
-  let lastAt = 0;
-  function publish(speaker, text, isFinal) {
-    if (!text) return;
-    const now = Date.now();
-    if (!isFinal && (text === lastText || now - lastAt < 100)) return;
-    lastText = text;
-    lastAt = now;
+  const lastByItem = new Map();
+  let draftCounter = 0;
+
+  function publish(speaker, text, isFinal, itemId) {
+    if (!text) return itemId;
+    const id = itemId || `${speaker}-unknown`;
+    const previous = lastByItem.get(id);
+    // Throttle only redundant partials: identical text is never republished,
+    // and a same/shorter draft inside the grace window is superseded by the
+    // next partial. Longer corrections and every final always go through.
+    if (
+      !isFinal &&
+      previous &&
+      (previous.text === text ||
+        (Date.now() - previous.at < 80 && text.length <= previous.text.length))
+    ) {
+      return id;
+    }
+    // Revision is content order for this item (distinct from transport arrival
+    // order): the client rejects an older revision, including a shorter draft
+    // that arrived after a longer one.
+    const revision = previous ? previous.revision + 1 : 0;
+    lastByItem.set(id, { text, at: Date.now(), revision });
     void ctx.room.localParticipant.publishData(
-      encoder.encode(JSON.stringify({ speaker, text: text.slice(0, 1000), isFinal })),
+      encoder.encode(
+        JSON.stringify({ speaker, itemId: id, text: text.slice(0, 1000), isFinal, revision }),
+      ),
       { topic: CAPTION_TOPIC, reliable: isFinal },
     );
+    return id;
   }
+
+  /** Client-visible identity for a draft whose provider item is not known yet. */
+  publish.draftId = function draftId(speaker) {
+    draftCounter += 1;
+    return `${speaker}-draft-${draftCounter}`;
+  };
+
+  /**
+   * Clear a draft that was abandoned before its words were played. The client
+   * replaces the same itemId, and an empty final text makes it render nothing.
+   */
+  publish.retract = function retract(speaker, itemId) {
+    if (!itemId) return;
+    const previous = lastByItem.get(itemId);
+    const revision = previous ? previous.revision + 1 : 0;
+    lastByItem.set(itemId, { text: "", at: Date.now(), revision });
+    void ctx.room.localParticipant.publishData(
+      encoder.encode(JSON.stringify({ speaker, itemId, text: "", isFinal: true, revision })),
+      { topic: CAPTION_TOPIC, reliable: true },
+    );
+  };
+
   publish.done = function done() {
     void ctx.room.localParticipant.publishData(
       encoder.encode(JSON.stringify({ done: true })),
@@ -93,6 +169,72 @@ function captionPublisher(ctx) {
     );
   };
   return publish;
+}
+
+/**
+ * Stable candidate caption id across partial -> final frames. The SDK exposes
+ * `event.itemId` (may be null); when it is absent we synthesise one per turn
+ * and roll it over only after a final, so every partial of a turn shares an id.
+ */
+function candidateIdResolver() {
+  let counter = 0;
+  let active = null;
+  let finalSeen = false;
+  return (event) => {
+    if (typeof event.itemId === "string" && event.itemId.length > 0) {
+      active = `candidate-${event.itemId}`;
+      finalSeen = Boolean(event.isFinal);
+      return active;
+    }
+    if (!active || finalSeen) {
+      active = `candidate-${++counter}`;
+      finalSeen = false;
+    }
+    if (event.isFinal) finalSeen = true;
+    return active;
+  };
+}
+
+/** Guards a `say()` draft against being paired with an unrelated assistant item. */
+function relatedText(a, b) {
+  return a === b || a.includes(b) || b.includes(a);
+}
+
+/* --------------------------- typed turns (FR-SETUP-006) ---------------------- */
+
+/** Bounds a typed planner answer on both wires (browser input and worker parse). */
+export const TYPED_TURN_MAX_CHARS = 2000;
+const TYPED_TURN_MAX_BYTES = 8192;
+const CANDIDATE_IDENTITY_PREFIX = "candidate-";
+
+/**
+ * Validates one typed-turn data packet. A typed answer is only accepted from a
+ * minted candidate participant already present in this room: the DataReceived
+ * identity must carry the candidate prefix, must be a remote participant (not
+ * this agent) and must be known to the room. The payload must be a small JSON
+ * object with a non-empty string `text`. Every invalid packet returns null, so
+ * a malformed frame can never turn into a planner reply or bypass the room's
+ * participant authorisation.
+ */
+export function parseTypedTurn(payload, participant, room = null) {
+  const identity = participant?.identity;
+  if (typeof identity !== "string" || !identity.startsWith(CANDIDATE_IDENTITY_PREFIX)) return null;
+  if (room?.localParticipant?.identity === identity) return null;
+  if (room?.remoteParticipants && !room.remoteParticipants.has(identity)) return null;
+  if (!(payload instanceof Uint8Array) || payload.length === 0 || payload.length > TYPED_TURN_MAX_BYTES) {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(payload));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  if (typeof parsed.text !== "string") return null;
+  const text = parsed.text.trim();
+  if (!text || text.length > TYPED_TURN_MAX_CHARS) return null;
+  return text;
 }
 
 /* ----------------------------- generator role ------------------------------- */
@@ -103,20 +245,57 @@ export async function runGeneratorJob(ctx, meta) {
     console.error("generator role missing generation capability");
     return;
   }
-  const headers = { "content-type": "application/json", "x-aimis-worker-token": workerToken };
+  const headers = { "content-type": "application/json", [AIMIS_WORKER_TOKEN_HEADER]: workerToken };
   const publish = captionPublisher(ctx);
+  const resolveCandidateId = candidateIdResolver();
   let speaking = false;
+  // A draft whose final (ConversationItemAdded) has not arrived yet. There is
+  // at most one in flight because say() awaits playout.
+  let pendingSay = null;
+  // Completion is owned by code, not by the model. The planner may call the
+  // submit tool several times; only the first successful save may speak the
+  // closing line, signal done and shut the session down.
+  let completion = null;
+  let inFlight = null;
+  // Stable ids for typed candidate captions (no provider item id exists).
+  let typedTurnCounter = 0;
 
   const say = async (text) => {
     if (!text) return;
     speaking = true;
-    publish("agent", text, true);
+    // We already know the exact words, so stream them immediately as a draft.
+    // The matching ConversationItemAdded below promotes the same itemId to
+    // final; the fallback in `finally` covers providers that do not emit one.
+    const id = publish.draftId("agent");
+    pendingSay = { id, text };
+    publish("agent", text, false, id);
+    let handle;
     try {
-      await session.generateReply({
+      handle = session.generateReply({
         instructions: `Speak exactly these words to the candidate: "${text}". Do not answer, paraphrase, add anything, or repeat an earlier user message.`,
-      }).waitForPlayout();
+      });
+      await handle.waitForPlayout();
     } finally {
       speaking = false;
+      if (pendingSay?.id === id) {
+        pendingSay = null;
+        // waitForPlayout() also resolves for interrupted or failed speech. Only
+        // promote the draft to the full text when playout actually succeeded
+        // and no matching assistant conversation item arrived; otherwise the
+        // words were never delivered, so clear the draft instead.
+        let abandoned = true;
+        if (handle) {
+          try {
+            abandoned = Boolean(handle.interrupted || handle.exception());
+          } catch {
+            // exception() throws until the handle is done; an unfinished
+            // handle cannot establish successful playout.
+            abandoned = true;
+          }
+        }
+        if (abandoned) publish.retract("agent", id);
+        else publish("agent", text, true, id);
+      }
     }
   };
 
@@ -125,30 +304,49 @@ export async function runGeneratorJob(ctx, meta) {
     description: "Submit all six gathered values once all questions have been answered. Call exactly once.",
     parameters: TOOL_PARAMETERS,
     execute: async (answers) => {
-      // Only a successful completion response ends the job. A failed save
-      // leaves the session running so the candidate can retry in this call.
-      let completed = false;
-      try {
-        const response = await fetch(
-          `${API_BASE}/api/v1/interviews/generation/${encodeURIComponent(generationId)}/worker/complete`,
-          { method: "POST", headers, body: JSON.stringify(answers) },
-        );
-        const body = await response.json().catch(() => null);
-        if (!response.ok) throw new Error(body?.error?.message ?? "generation failed");
-        completed = true;
-        // say() waits for playout; only then tell the client the call is over.
-        await say(closingLine());
+      // Idempotent: a second tool call (the model sometimes repeats it) gets
+      // the cached result and never re-announces the closing line or shuts
+      // down twice. Concurrent calls share the same in-flight save.
+      if (completion?.ok) return completion;
+      if (inFlight) return inFlight;
+
+      inFlight = (async () => {
+        try {
+          const response = await fetch(
+            `${API_BASE}/api/v1/interviews/generation/${encodeURIComponent(generationId)}/worker/complete`,
+            { method: "POST", headers, body: JSON.stringify(answers) },
+          );
+          const body = await response.json().catch(() => null);
+          if (!response.ok) throw new Error(body?.error?.message ?? "generation failed");
+        } catch (error) {
+          console.error("generation failed", error instanceof Error ? error.message : "unknown");
+          // A failed save keeps the session alive so the candidate can retry.
+          await say("I could not save your interview. Please try again.").catch(() => undefined);
+          completion = { ok: false };
+          return completion;
+        }
+
+        completion = { ok: true };
+        try {
+          // say() awaits playout, so the line is heard before we signal done.
+          await say(closingLine());
+        } catch (error) {
+          // A TTS/network failure after a successful save must not strand the
+          // call in silence — the interview already exists.
+          console.error("closing line failed", error instanceof Error ? error.message : "unknown");
+        }
         publish.done();
-      } catch (error) {
-        console.error("generation failed", error instanceof Error ? error.message : "unknown");
-        if (!completed) await say("I could not save your interview. Please try again.");
-        // Do not signal completion on a failed save: the room would disconnect
-        // before the candidate can retry. Only the success path publishes done.
+        // No extra wait: a delay here gives the model room to generate another
+        // line ("I am double checking...") after the tool result.
+        ctx.shutdown("generation finished");
+        return completion;
+      })();
+
+      try {
+        return await inFlight;
+      } finally {
+        inFlight = null;
       }
-      if (!completed) return { ok: false };
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-      ctx.shutdown("generation finished");
-      return { ok: true };
     },
   });
 
@@ -156,7 +354,9 @@ export async function runGeneratorJob(ctx, meta) {
   session.on(voice.AgentSessionEventTypes.UserInputTranscribed, (event) => {
     const text = String(event.transcript ?? "").trim();
     if (!text) return;
-    publish("candidate", text, event.isFinal);
+    // Publish partials (isFinal:false) as well as finals — both share one id
+    // so the client replaces the draft text instead of stacking lines.
+    publish("candidate", text, Boolean(event.isFinal), resolveCandidateId(event));
     if (event.isFinal) {
       void fetch(
         `${API_BASE}/api/v1/interviews/generation/${encodeURIComponent(generationId)}/worker/caption`,
@@ -165,8 +365,21 @@ export async function runGeneratorJob(ctx, meta) {
     }
   });
   session.on(voice.AgentSessionEventTypes.ConversationItemAdded, (event) => {
-    if (event.item?.role === "assistant" && !speaking) {
-      publish("agent", itemText(event.item.content), true);
+    if (event.item?.role !== "assistant") return;
+    const text = itemText(event.item.content);
+    if (!text) return;
+    if (pendingSay && relatedText(text, pendingSay.text)) {
+      // The final for the say() draft — reuse its id so the client replaces
+      // the draft in place, and never publish a second final for this turn.
+      const { id } = pendingSay;
+      pendingSay = null;
+      publish("agent", text, true, id);
+      return;
+    }
+    // An assistant item not produced by say() (e.g. a tool reply): only
+    // publish when no scripted speech is in flight, to avoid duplicates.
+    if (!speaking) {
+      publish("agent", text, true, String(event.item?.id ?? publish.draftId("agent")));
     }
   });
 
@@ -174,6 +387,26 @@ export async function runGeneratorJob(ctx, meta) {
     agent: new voice.Agent({ instructions: buildPlannerInstructions(userName), tools: [submitInterviewConfig] }),
     room: ctx.room,
   });
+
+  // Typed planning runs through the same session as speech. After a successful
+  // save there is nothing left to plan, and a save already in flight owns the
+  // turn, so both cases ignore late typed packets.
+  ctx.room.on(RoomEvent.DataReceived, (payload, participant, _kind, topic) => {
+    if (topic !== TYPED_TURN_TOPIC || completion?.ok || inFlight) return;
+    const text = parseTypedTurn(payload, participant, ctx.room);
+    if (!text) return;
+    const id = `candidate-typed-${++typedTurnCounter}`;
+    // Use the candidate caption wire of the spoken path so the client panel
+    // and the persisted generation transcript see the same final line.
+    publish("candidate", text, true, id);
+    void fetch(
+      `${API_BASE}/api/v1/interviews/generation/${encodeURIComponent(generationId)}/worker/caption`,
+      { method: "POST", headers, body: JSON.stringify({ speaker: "candidate", text: text.slice(0, 1000) }) },
+    ).catch(() => undefined);
+    // Public SDK API: treat the typed text as this turn's user input.
+    session.generateReply({ userInput: text });
+  });
+
   await say(greeting(userName));
 }
 
@@ -181,6 +414,7 @@ export async function runGeneratorJob(ctx, meta) {
 
 export async function runInterviewerJob(ctx, meta) {
   const publish = captionPublisher(ctx);
+  const resolveCandidateId = candidateIdResolver();
   const session = sessionFor(buildInstructions(meta));
   let queue = Promise.resolve();
   let lineCounter = 0;
@@ -213,13 +447,18 @@ export async function runInterviewerJob(ctx, meta) {
   session.on(voice.AgentSessionEventTypes.UserInputTranscribed, (event) => {
     const text = String(event.transcript ?? "").trim();
     if (!text) return;
-    publish("candidate", text, event.isFinal);
+    // Stream partials now; only the final is persisted to the transcript.
+    publish("candidate", text, Boolean(event.isFinal), resolveCandidateId(event));
     if (event.isFinal) persist("candidate", text);
   });
   session.on(voice.AgentSessionEventTypes.ConversationItemAdded, (event) => {
     if (event.item?.role !== "assistant") return;
     const text = itemText(event.item.content);
-    publish("agent", text, true);
+    if (!text) return;
+    // The interviewer's words are model-generated, so the first public point
+    // at which we know them is the final item. The SDK's incremental output
+    // transcription is only exposed through internal APIs, which we do not use.
+    publish("agent", text, true, String(event.item?.id ?? publish.draftId("agent")));
     persist("interviewer", text, event.createdAt);
   });
 

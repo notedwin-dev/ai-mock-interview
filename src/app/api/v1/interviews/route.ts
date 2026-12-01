@@ -3,9 +3,9 @@ import { errorResponse, jsonError, parseJsonBody } from "@/lib/api/respond";
 import { createInterviewSession } from "@/lib/interview/service";
 
 /**
- * POST /api/v1/interviews — create a session from the candidate's setup
- * (FR-SETUP-001..005, FR-INTERVIEW-001). The provider route is resolved and
- * snapshotted here; the interviewer runtime itself starts in M2.
+ * POST /api/v1/interviews — create a session from the candidate's setup. The
+ * provider route is resolved and snapshotted here; the interviewer runtime
+ * starts when the candidate opens the room.
  */
 export async function POST(request: Request): Promise<Response> {
   const account = await requireApiAccount({ role: "candidate" });

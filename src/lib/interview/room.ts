@@ -1,10 +1,11 @@
 import { generateStructured, type StructuredOptions } from "@/lib/ai/llm";
-import { assertTtsWireSupported, TtsError } from "@/lib/ai/tts";
+import { assertTtsWireSupported, TtsError, type SynthesizedSpeech } from "@/lib/ai/tts";
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
 import { UnitConflictError } from "@/lib/interview/unit-conflict";
 import { resolveForOutboundCall } from "@/lib/providers/config";
 import type { ProviderRoute } from "@/lib/providers/provider-route";
 import { InterviewError } from "./service";
+import { IDEMPOTENCY_KEY_PATTERN } from "@/lib/utils/constants";
 import { z } from "zod";
 
 /**
@@ -115,15 +116,18 @@ export interface RoomTurnResult {
   messages: TranscriptEntry[];
   endCall: boolean;
   created: boolean;
-  /** MP3 bytes of the interviewer turn, base64 — null when no voice is configured. */
+  /** Bytes of the interviewer turn, base64 — null when no voice is configured. */
   audioBase64: string | null;
+  /** Format of `audioBase64` (Gemini WAV, other wires MP3); null with no audio. */
+  audioMimeType: string | null;
 }
 
 export type RoomErrorCode =
   | "invitation_not_found"
   | "invalid_state"
   | "invalid_input"
-  | "turn_pending";
+  | "turn_pending"
+  | "tts_unavailable";
 
 export class RoomError extends Error {
   readonly code: RoomErrorCode;
@@ -147,10 +151,14 @@ export const roomLlmOutputSchema = z
   .strict();
 export type RoomLlmOutput = z.infer<typeof roomLlmOutputSchema>;
 
-/** Voice is opt-in at the route boundary: no TTS config means no audio, not a failure. */
+/**
+ * TTS resolution at the route boundary. In custom mode speech output is
+ * required: a null route or an unsupported wire fails the turn. The typed
+ * route keeps this optional only for non-custom (legacy/realtime) sessions.
+ */
 export interface RoomTtsDeps {
   resolveRoute: (userId: string) => Promise<ProviderRoute | null>;
-  synthesize: (route: ProviderRoute, text: string) => Promise<Uint8Array>;
+  synthesize: (route: ProviderRoute, text: string) => Promise<SynthesizedSpeech>;
 }
 
 export interface RoomDeps {
@@ -232,6 +240,43 @@ export function buildLiveInterviewInstructions(context: RoomContext): string {
   ].join(" ");
 }
 
+/**
+ * Recovers a turn whose candidate message AND interviewer reply already
+ * persisted but whose response was lost (e.g. a network drop at completion).
+ * Returns null when the reply is not stored yet and generation is still due.
+ * Completion is re-asserted here because it may have failed after the reply
+ * landed; the write is conditional and idempotent.
+ */
+async function replayStoredReply(
+  context: RoomContext,
+  store: RoomStore,
+  candidate: TranscriptEntry,
+): Promise<RoomTurnResult | null> {
+  const history = await store.messages(context.sessionId);
+  const index = history.findIndex((m) => m.sequenceNumber === candidate.sequenceNumber);
+  const next = index >= 0 ? history[index + 1] : undefined;
+  if (!next || next.speakerType !== "interviewer") return null;
+
+  // Use the original turn's completion decision, not the total question count:
+  // a retry that only asked the final question stays open, while a retry of a
+  // turn that finished the interview stays completed even if the completion
+  // write failed after the closing reply persisted.
+  const primaryCount = history.filter(
+    (message) => message.messageKind === "primary_question",
+  ).length;
+  const closing =
+    context.status === "completed" ||
+    (primaryCount >= primaryQuestionLimit(context) && next.messageKind === "follow_up_question");
+  if (closing) await store.complete(context.sessionId);
+  return {
+    messages: await store.messages(context.sessionId),
+    endCall: closing,
+    created: false,
+    audioBase64: null,
+    audioMimeType: null,
+  };
+}
+
 /** Runs one candidate turn and the interviewer's response, atomically in order. */
 export async function runRoomTurn(
   token: string,
@@ -245,7 +290,7 @@ export async function runRoomTurn(
         contentText: z.string().trim().min(1).max(5000),
         idempotencyKey: z
           .string()
-          .regex(/^[A-Za-z0-9._:-]{1,100}$/)
+          .regex(IDEMPOTENCY_KEY_PATTERN)
           .optional(),
       })
       .strict()
@@ -274,6 +319,7 @@ export async function runRoomTurn(
         endCall: true,
         created: false,
         audioBase64: null,
+        audioMimeType: null,
       };
     }
     throw new RoomError("invalid_state", "This interview is not accepting turns.");
@@ -295,20 +341,50 @@ export async function runRoomTurn(
     );
   }
 
-  // Voice resolution and wire pre-flight happen BEFORE any write
-  // (fail closed, FR-PROVIDER-006): when the configured voice provider has
-  // no implemented wire, the turn is rejected with a typed error — nothing
-  // is persisted, so the candidate loses nothing. A MISSING tts
-  // configuration is not an error: the turn runs text-only (FR-INTERVIEW-003
-  // — audio is an enhancement, never a blocker). Resolved inside the claim
-  // scope so a rejection still releases the turn claim instead of making the
-  // retry wait for the lease to expire.
-  let ttsRoute: ProviderRoute | null = null;
-
   try {
+    // A prior attempt may have persisted both the candidate message and the
+    // interviewer reply before the response was lost. Recover that stored
+    // transcript BEFORE the TTS pre-flight: in custom mode TTS is required for
+    // NEW turns, but an already-generated reply must stay replayable even if
+    // the TTS configuration was removed before the retry.
+    if (existing) {
+      const replayed = await replayStoredReply(context, store, existing);
+      if (replayed) return replayed;
+    }
+
+    // Voice resolution and wire pre-flight happen BEFORE any NEW write
+    // (fail closed, FR-PROVIDER-006); the replay above is read/completion
+    // repair only. In custom mode TTS is REQUIRED: a missing route or an
+    // unsupported wire rejects the turn with a typed, privacy-safe error and
+    // persists no text-only reply.
+    // Non-custom sessions keep the legacy optional-voice behaviour; their
+    // voice is the native realtime agent's, not this typed route. Resolution
+    // inside the claim scope lets a rejection release the claim immediately.
+    const voiceRequired = context.runtimeMode === "custom";
+    const TTS_REQUIRED_MESSAGE =
+      "Speech output is not configured for this interview. Set up a validated voice-output provider in AI configuration before answering.";
+    let ttsRoute: ProviderRoute | null = null;
+
+    if (voiceRequired && !deps.tts) {
+      throw new RoomError("tts_unavailable", TTS_REQUIRED_MESSAGE);
+    }
     if (deps.tts) {
       ttsRoute = await deps.tts.resolveRoute(context.userId);
-      if (ttsRoute) assertTtsWireSupported(ttsRoute);
+      if (!ttsRoute && voiceRequired) {
+        throw new RoomError("tts_unavailable", TTS_REQUIRED_MESSAGE);
+      }
+      if (ttsRoute) {
+        try {
+          assertTtsWireSupported(ttsRoute);
+        } catch (error) {
+          // The wire check's messages are credential-free; surface them as a
+          // typed envelope instead of a 500 (no key or URL is echoed).
+          if (error instanceof TtsError) {
+            throw new RoomError("tts_unavailable", error.message);
+          }
+          throw error;
+        }
+      }
     }
 
     // Atomic admission BEFORE the candidate row is inserted: a concurrent
@@ -323,6 +399,7 @@ export async function runRoomTurn(
         endCall: true,
         created: false,
         audioBase64: null,
+        audioMimeType: null,
       };
         }
         throw new RoomError("invalid_state", "This interview is not accepting turns.");
@@ -346,36 +423,12 @@ export async function runRoomTurn(
         throw error;
       });
     if (!candidate.created) {
-      // Replay of an already-submitted key. If the interviewer reply for this
-      // candidate message already exists, the turn is finalized: return the
-      // stored transcript unchanged. Otherwise the previous attempt failed
-      // during generation — resume it so no candidate message is dangling.
-      const history = await store.messages(context.sessionId);
-      const index = history.findIndex((m) => m.sequenceNumber === candidate.entry.sequenceNumber);
-      const next = index >= 0 ? history[index + 1] : undefined;
-      if (next && next.speakerType === "interviewer") {
-        // The reply landed. Re-assert the completion write in case it failed
-        // after the reply persisted: completion is conditional and idempotent,
-        // and a closing turn must not replay as an open one.
-        // Use the original turn's completion decision, not the total question
-        // count: a retry that only asked the final question stays open, while
-        // a retry of a turn that finished the interview (completion write may
-        // have failed after the closing reply) stays completed.
-        const primaryCount = history.filter(
-          (message) => message.messageKind === "primary_question",
-        ).length;
-        const closing =
-          context.status === "completed" ||
-          (primaryCount >= primaryQuestionLimit(context) &&
-            next.messageKind === "follow_up_question");
-        if (closing) await store.complete(context.sessionId);
-        return {
-          messages: await store.messages(context.sessionId),
-          endCall: closing,
-          created: false,
-          audioBase64: null,
-        };
-      }
+      // A concurrent completion may have won the append race (the key was not
+      // in the pre-claim snapshot). Reuse the same stored-reply recovery; when
+      // no reply exists the previous attempt failed during generation, so
+      // resume it and leave no candidate message dangling.
+      const replayed = await replayStoredReply(context, store, candidate.entry);
+      if (replayed) return replayed;
     }
 
     return await completeTurn(context, {
@@ -487,17 +540,21 @@ async function completeTurn(
     );
   }
 
-  // Voice is an enhancement on top of the persisted transcript: a failing
-  // TTS call never blocks the conversation (FR-INTERVIEW-003). The provider
-  // wire was pre-checked above; only a transport/provider failure is caught.
+  // The wire was pre-checked above (and is mandatory in custom mode). Once a
+  // valid route exists, a transport/provider failure at synthesis time still
+  // does not block the persisted transcript; the exact wire MIME type is
+  // propagated unchanged when audio is produced.
   let audioBase64: string | null = null;
+  let audioMimeType: string | null = null;
   if (deps.tts && ttsRoute) {
     try {
       const audio = await deps.tts.synthesize(ttsRoute, output.interviewerText);
-      audioBase64 = Buffer.from(audio).toString("base64");
+      audioBase64 = Buffer.from(audio.bytes).toString("base64");
+      audioMimeType = audio.mimeType;
     } catch (error) {
       if (error instanceof TtsError && error.code === "unsupported_provider") throw error;
       audioBase64 = null;
+      audioMimeType = null;
     }
   }
 
@@ -506,5 +563,11 @@ async function completeTurn(
   // reply and the completion land atomically here.
   const endCall = output.endCall || primaryCount + 1 > primaryQuestionLimit(context);
   if (endCall) await store.complete(context.sessionId);
-  return { messages: await store.messages(context.sessionId), endCall, created, audioBase64 };
+  return {
+    messages: await store.messages(context.sessionId),
+    endCall,
+    created,
+    audioBase64,
+    audioMimeType,
+  };
 }

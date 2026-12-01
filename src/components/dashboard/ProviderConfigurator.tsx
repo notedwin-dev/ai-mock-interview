@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   AudioLines,
   Brain,
@@ -17,68 +17,67 @@ import type { Capability, ModelSuggestion } from "@/lib/providers/registry";
 import { REALTIME_PROVIDERS, realtimeModelFor } from "@/lib/providers/realtime-models";
 import { PRESET_ADAPTERS, PRESET_MODEL_SUGGESTIONS } from "@/lib/providers/registry";
 import type { ProviderConfigSummary, RuntimeMode } from "@/lib/providers/config";
+import { scopeModelsToCapability } from "@/lib/providers/model-capability";
+import { VOICE_LANGUAGES, type VoiceLanguage } from "@/lib/providers/voice-catalog";
 import type {
   CapabilityProbeResult,
   ConfigurationProbeResult,
   DiscoveryResult,
 } from "@/lib/providers/probe";
+import type { VoiceListResult } from "@/lib/providers/voice-catalog";
 
 /**
- * AI configuration experience (FR-PROVIDER-001..009; ADR-028/029/030; owner
- * mockup + directive, 2026-11-16). The page mirrors the approved runtime
- * architecture (ADR-006) with two mutually exclusive interview runtime
- * options:
+ * AI configuration experience. The page supports two mutually exclusive
+ * interview runtime options:
  *
- *  - Option 1 — Pre-configured Realtime Agents ("Native integrations"):
- *    Gemini Live / OpenAI Realtime run the whole interview as one native
- *    realtime session; users don't configure separate ASR, LLM and TTS
- *    models in this mode. One row per provider: when a row for the provider
- *    already exists, adding realtime PATCHes the capability onto it.
- *  - Option 2 — Custom Configuration ("Composable pipeline"): ASR/STT, LLM,
- *    TTS and the evaluation scorer, each with pre-configured provider chips
- *    and its own Custom OpenAI-compatible option (own Base URL, API key and
- *    exact model_id). Nothing is inherited or substituted across
- *    capabilities; the scorer is configured independently of the
- *    interviewer LLM (FR-PROVIDER-003).
+ *  - Pre-configured Realtime Agents: Gemini Live / OpenAI Realtime run the
+ *    whole interview as one native realtime session; users don't configure
+ *    separate speech-recognition, interviewer and speech-output models in
+ *    this mode. One row per provider: when a row for the provider already
+ *    exists, adding realtime PATCHes the capability onto it.
+ *  - Custom Configuration: speech recognition, interviewer, speech output
+ *    and the evaluation scorer, each with pre-configured provider chips and
+ *    its own Custom OpenAI-compatible option (own Base URL, API key and exact
+ *    model_id). Nothing is inherited or substituted across capabilities; the
+ *    scorer is configured independently of the interviewer model.
  *
  * Which option runs an interview is chosen at interview creation, not here.
  *
- * Model setup is list-driven (owner directive 2026-11-16): every form waits
- * for the API key, then loads the provider's model list and the user picks
- * an exact ID — no manual typing by default. Pre-create forms use transient
- * discovery (POST /api/v1/providers/discover-models, key used once, never
- * stored); stored rows use the per-row endpoint with the stored key. When a
- * provider exposes no list endpoint, the approved catalogue offers the
- * choices; only a custom endpoint with neither falls back to manual entry.
+ * Model setup is list-driven: every form waits for the API key, then loads
+ * the provider's model list and the user picks an exact ID — no manual typing
+ * by default. Pre-create forms use transient discovery
+ * (POST /api/v1/providers/discover-models, key used once, never stored);
+ * stored rows use the per-row endpoint with the stored key. When a provider
+ * exposes no list endpoint, the approved catalogue offers the choices; only a
+ * custom endpoint with neither falls back to manual entry.
  *
- * Wire-only invariants preserved here: credentials are write-only (sent to
- * the API, never displayed or stored in client state beyond a password
- * field), model IDs are always the exact provider strings, and a failed test
- * is reported honestly — never smoothed over.
+ * Credentials are write-only (sent to the API, never displayed or stored in
+ * client state beyond a password field), model IDs are always the exact
+ * provider strings, and a failed test is reported honestly.
  */
 
 const CAPABILITY_SECTIONS = [
   {
     capability: "asr",
-    title: "ASR / STT",
+    title: "Speech recognition",
     role: "Speech recognition provider and model.",
     Icon: Mic,
   },
   {
     capability: "llm",
-    title: "LLM",
+    title: "AI interviewer",
     role: "Interview conversation, question generation and follow-ups.",
     Icon: Brain,
   },
   {
     capability: "tts",
-    title: "TTS",
+    title: "Voice output",
     role: "Interviewer speech synthesis provider and model.",
     Icon: AudioLines,
   },
   {
     capability: "scorer",
-    title: "Scorer",
+    title: "Feedback scorer",
     role: "Scores completed interviews separately from the interviewer model.",
     Icon: ClipboardCheck,
   },
@@ -90,10 +89,10 @@ const CAPABILITY_SECTIONS = [
 }>;
 
 const CAPABILITY_LABELS: Record<Capability, string> = {
-  asr: "ASR",
-  llm: "LLM",
-  tts: "TTS",
-  scorer: "Scorer",
+  asr: "Speech recognition",
+  llm: "AI interviewer",
+  tts: "Voice output",
+  scorer: "Feedback scorer",
   realtime: "Realtime",
 };
 
@@ -167,11 +166,10 @@ interface RowModelList {
 }
 
 /**
- * Picker state resolved from a discovery outcome (owner directive
- * 2026-11-16: model setup waits for the API key, then lists the provider's
- * models and the user picks — typing an ID is the honest last resort, never
- * the default). Priority: live discovery → approved catalogue fallback →
- * manual entry when neither exists.
+ * Picker state resolved from a discovery outcome: model setup waits for the
+ * API key, then lists the provider's models and the user picks. Typing an ID
+ * is the last resort, never the default. Priority: live discovery, approved
+ * catalogue fallback, then manual entry when neither exists.
  */
 interface ModelListState {
   state: "idle" | "loading" | "ready" | "failed";
@@ -183,9 +181,25 @@ interface ModelListState {
 
 const IDLE_MODEL_LIST: ModelListState = { state: "idle", models: [], source: null };
 
+/**
+ * Voice picker state. Loaded only for the speech-output capability, after a
+ * model is chosen; the empty value always means "Provider default" and is
+ * omitted from the saved capability settings.
+ */
+interface VoiceListState {
+  state: "idle" | "loading" | "ready" | "failed";
+  voices: Array<{ id: string; label: string }>;
+  source: "provider" | "catalogue" | null;
+  note?: string;
+}
+
+const IDLE_VOICE_LIST: VoiceListState = { state: "idle", voices: [], source: null };
+
 function resolveModelList(
   raw: RowModelList,
   catalogue: readonly ModelSuggestion[],
+  capability: Capability,
+  providerType: "preset" | "custom",
 ): ModelListState {
   if (raw.state === "loading") return { state: "loading", models: [], source: null };
   const result = raw.result;
@@ -193,7 +207,24 @@ function resolveModelList(
   const catalogueIds = catalogue.map((s) => s.modelId);
   if (result.ok) {
     if (result.models && result.models.length > 0) {
-      return { state: "ready", models: result.models, source: "discovery" };
+      // A model-list endpoint returns every model the key can see, so scope
+      // it to this capability's curated catalogue before offering it in the
+      // picker.
+      const scoped = scopeModelsToCapability(
+        result.models,
+        catalogue,
+        capability,
+        providerType,
+      );
+      if (scoped.models.length === 0) {
+        return { state: "failed", models: [], source: null, note: scoped.note };
+      }
+      return {
+        state: "ready",
+        models: scoped.models,
+        source: scoped.source,
+        note: scoped.note,
+      };
     }
     if (catalogueIds.length > 0) {
       return {
@@ -243,6 +274,23 @@ function rowQuery(row: ProviderConfigSummary): string {
   return `?configId=${encodeURIComponent(row.userProviderConfigurationId)}`;
 }
 
+const VOICE_LANGUAGE_LABELS: Record<VoiceLanguage, string> = {
+  en: "English",
+  zh: "Chinese",
+  ms: "Malay",
+};
+
+/** Matches the server's Fish wire selector so the language picker only shows there. */
+function isFishVoiceTarget(providerName: string, baseUrl?: string | null): boolean {
+  let host = "";
+  try {
+    host = new URL(baseUrl ?? "").hostname.toLowerCase();
+  } catch {
+    /* no usable base URL */
+  }
+  return providerName === "fish-audio" || host === "fish.audio" || host.endsWith(".fish.audio");
+}
+
 interface ProviderConfiguratorProps {
   initialConfigurations: ProviderConfigSummary[];
   initialActiveMode: RuntimeMode | null;
@@ -253,6 +301,9 @@ export function ProviderConfigurator({
   initialActiveMode,
 }: ProviderConfiguratorProps) {
   const [rows, setRows] = useState<ProviderConfigSummary[]>(initialConfigurations);
+  // One identity counter per row so a slow voice list from an earlier model
+  // cannot overwrite the options of the model currently selected (PR #14).
+  const voiceRequestRef = useRef<Record<string, number>>({});
   // The saved choice wins; legacy accounts with no explicit choice infer it
   // from the rows on first visit. Modes stay switchable — no deletion needed.
   const [mode, setMode] = useState<"realtime" | "custom" | null>(() => {
@@ -267,6 +318,7 @@ export function ProviderConfigurator({
   });
   const [switching, setSwitching] = useState(false);
   const [modelsByRow, setModelsByRow] = useState<Record<string, RowModelList>>({});
+  const [voicesByRow, setVoicesByRow] = useState<Record<string, VoiceListState>>({});
   const [probeByRow, setProbeByRow] = useState<Record<string, ConfigurationProbeResult>>({});
   const [pending, setPending] = useState<string | null>(null);
   const [actionError, setActionError] = useState<Record<string, ApiError>>({});
@@ -343,12 +395,19 @@ export function ProviderConfigurator({
   }
 
   function clearRowState(rowId: string) {
+    // Invalidate in-flight voice requests for a deleted/replaced row.
+    voiceRequestRef.current[rowId] = (voiceRequestRef.current[rowId] ?? 0) + 1;
     setProbeByRow((current) => {
       const next = { ...current };
       delete next[rowId];
       return next;
     });
     setModelsByRow((current) => {
+      const next = { ...current };
+      delete next[rowId];
+      return next;
+    });
+    setVoicesByRow((current) => {
       const next = { ...current };
       delete next[rowId];
       return next;
@@ -381,6 +440,36 @@ export function ProviderConfigurator({
       }));
       return null;
     });
+  }
+
+  /** TTS-only voice listing with the stored key; the key never reaches the UI. */
+  async function loadVoices(
+    row: ProviderConfigSummary,
+    modelId?: string,
+    language: VoiceLanguage = "en",
+  ): Promise<VoiceListState> {
+    const rowId = row.userProviderConfigurationId;
+    // Every new request for this row supersedes the previous one; only the
+    // latest may write picker state (PR #14).
+    const requestId = (voiceRequestRef.current[rowId] ?? 0) + 1;
+    voiceRequestRef.current[rowId] = requestId;
+    const suffix = `${modelId ? `&modelId=${encodeURIComponent(modelId)}` : ""}&language=${encodeURIComponent(language)}`;
+    setVoicesByRow((current) => ({ ...current, [rowId]: { state: "loading", voices: [], source: null } }));
+    const response = await callApi<VoiceListResult>(
+      `/api/v1/providers/configurations/${encodeURIComponent(row.providerName)}/voices${rowQuery(row)}${suffix}`,
+      { cache: "no-store" },
+    );
+    const resolved: VoiceListState = response.ok
+      ? {
+          state: "ready",
+          voices: response.data.voices,
+          source: response.data.source,
+          ...(response.data.note ? { note: response.data.note } : {}),
+        }
+      : { state: "failed", voices: [], source: null, note: response.error.message };
+    if (voiceRequestRef.current[rowId] !== requestId) return resolved;
+    setVoicesByRow((current) => ({ ...current, [rowId]: resolved }));
+    return resolved;
   }
 
   async function runProbe(row: ProviderConfigSummary) {
@@ -487,7 +576,7 @@ export function ProviderConfigurator({
     if (error === null) await refresh();
   }
 
-  /** Owner decision 2026-11-24: pick which saved config is ACTIVE per capability. */
+  /** Pick which saved configuration is active for each capability. */
   async function setActive(row: ProviderConfigSummary, capability: Capability) {
     // A new attempt supersedes every failed activation for this capability,
     // including ones keyed to a previously selected provider; errors for
@@ -663,6 +752,8 @@ export function ProviderConfigurator({
                   setCollapsed((c) => ({ ...c, [section.capability]: !c[section.capability] }))
                 }
                 modelsByRow={modelsByRow}
+                voicesByRow={voicesByRow}
+                onLoadVoices={loadVoices}
                 probeByRow={probeByRow}
                 pending={pending}
                 actionError={actionError}
@@ -1132,6 +1223,12 @@ interface CapabilitySectionProps {
   collapsed: boolean;
   onToggle: () => void;
   modelsByRow: Record<string, RowModelList>;
+  voicesByRow: Record<string, VoiceListState>;
+  onLoadVoices: (
+    row: ProviderConfigSummary,
+    modelId?: string,
+    language?: VoiceLanguage,
+  ) => Promise<VoiceListState>;
   probeByRow: Record<string, ConfigurationProbeResult>;
   pending: string | null;
   actionError: Record<string, ApiError>;
@@ -1234,6 +1331,8 @@ function CapabilitySection(props: CapabilitySectionProps) {
                 row={row}
                 capability={section.capability}
                 modelsByRow={props.modelsByRow}
+                voicesByRow={props.voicesByRow}
+                onLoadVoices={props.onLoadVoices}
                 probeByRow={props.probeByRow}
                 pending={props.pending}
                 actionError={props.actionError}
@@ -1266,6 +1365,8 @@ function ConfigurationRowCard({
   row,
   capability,
   modelsByRow,
+  voicesByRow,
+  onLoadVoices,
   probeByRow,
   pending,
   actionError,
@@ -1278,6 +1379,8 @@ function ConfigurationRowCard({
   const servingCapability = row.capabilities[capability];
   const [editingModel, setEditingModel] = useState(false);
   const [modelDraft, setModelDraft] = useState(servingCapability?.modelId ?? "");
+  const [voiceDraft, setVoiceDraft] = useState(servingCapability?.voiceId ?? "");
+  const [voiceLanguage, setVoiceLanguage] = useState<VoiceLanguage>("en");
   const [editingKey, setEditingKey] = useState(false);
   const [keyDraft, setKeyDraft] = useState("");
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
@@ -1287,7 +1390,7 @@ function ConfigurationRowCard({
   // The editor always opens with a fresh list load ("Change" triggers
   // discovery), so an absent entry renders as loading until it lands.
   const rawList = modelsByRow[rowId] ?? { state: "loading" as const, result: null };
-  const list = resolveModelList(rawList, suggestions);
+  const list = resolveModelList(rawList, suggestions, capability, row.providerType);
   const probe = probeByRow[rowId];
   const probeForCapability = probe?.capabilities.find((r) => r.capability === capability);
   const noteById = new Map(suggestions.map((s) => [s.modelId, s.note] as const));
@@ -1296,6 +1399,9 @@ function ConfigurationRowCard({
   // the two, so they never ask the user to type an ID.
   const allowManual = row.providerType === "custom" && list.state === "failed";
   const savedModelId = servingCapability?.modelId ?? "";
+  const savedVoiceId = servingCapability?.voiceId ?? "";
+  const isTts = capability === "tts";
+  const voiceState = voicesByRow[rowId] ?? IDLE_VOICE_LIST;
 
   const modelBusy = pending === `${rowId}:model` || rawList.state === "loading";
 
@@ -1329,12 +1435,19 @@ function ConfigurationRowCard({
             <code className="rounded-full bg-surface px-3 py-1.5 text-sm text-ink">
               {savedModelId}
             </code>
+            {isTts ? (
+              <span className="rounded-full bg-surface px-2.5 py-1.5 text-xs text-ink-muted">
+                Voice: {savedVoiceId || "Provider default"}
+              </span>
+            ) : null}
             <button
               type="button"
               onClick={() => {
                 setModelDraft(savedModelId);
+                setVoiceDraft(savedVoiceId);
                 setEditingModel(true);
                 onFindModels(row);
+                if (isTts) void onLoadVoices(row, savedModelId, voiceLanguage);
               }}
               disabled={pending !== null}
               className={GHOST_PILL}
@@ -1348,7 +1461,15 @@ function ConfigurationRowCard({
             onSubmit={async (event) => {
               event.preventDefault();
               if (!modelDraft.trim()) return;
-              const nextCapabilities = { ...row.capabilities, [capability]: { modelId: modelDraft.trim() } };
+              // A voice is capability-scoped: omit it when the provider
+              // default is chosen so no stale id survives.
+              const nextCapabilities = {
+                ...row.capabilities,
+                [capability]: {
+                  modelId: modelDraft.trim(),
+                  ...(isTts && voiceDraft ? { voiceId: voiceDraft } : {}),
+                },
+              };
               const ok = await onPatch(row, { capabilities: nextCapabilities }, `${rowId}:model`);
               if (ok) setEditingModel(false);
             }}
@@ -1357,7 +1478,14 @@ function ConfigurationRowCard({
               {list.state === "ready" ? (
                 <select
                   value={modelDraft}
-                  onChange={(event) => setModelDraft(event.target.value)}
+                  onChange={(event) => {
+                    const next = event.target.value;
+                    setModelDraft(next);
+                    // Voices belong to a model: reset to default and reload
+                    // the catalogue for the newly selected model.
+                    setVoiceDraft("");
+                    if (isTts && next) void onLoadVoices(row, next, voiceLanguage);
+                  }}
                   className={FIELD_CLASS}
                   aria-label={`Model for ${CAPABILITY_LABELS[capability]}`}
                 >
@@ -1376,7 +1504,14 @@ function ConfigurationRowCard({
               ) : allowManual ? (
                 <input
                   value={modelDraft}
-                  onChange={(event) => setModelDraft(event.target.value)}
+                  onChange={(event) => {
+                    setModelDraft(event.target.value);
+                    setVoiceDraft("");
+                  }}
+                  onBlur={() => {
+                    if (isTts && modelDraft.trim())
+                      void onLoadVoices(row, modelDraft.trim(), voiceLanguage);
+                  }}
                   className={FIELD_CLASS}
                   placeholder="Exact provider model ID"
                   aria-label={`Model ID for ${CAPABILITY_LABELS[capability]}`}
@@ -1408,6 +1543,59 @@ function ConfigurationRowCard({
                 </button>
               </div>
             </div>
+            {isTts && isFishVoiceTarget(row.providerName, row.baseUrl) ? (
+              <label className="flex flex-col gap-1">
+                <span className={LABEL_CLASS}>Voice language</span>
+                <select
+                  value={voiceLanguage}
+                  onChange={(event) => {
+                    const next = event.target.value as VoiceLanguage;
+                    setVoiceLanguage(next);
+                    setVoiceDraft("");
+                    void onLoadVoices(row, savedModelId || modelDraft, next);
+                  }}
+                  className={FIELD_CLASS}
+                  aria-label="Voice language"
+                >
+                  {VOICE_LANGUAGES.map((code) => (
+                    <option key={code} value={code}>
+                      {VOICE_LANGUAGE_LABELS[code]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+            {isTts ? (
+              <label className="flex flex-col gap-1">
+                <span className={LABEL_CLASS}>Voice</span>
+                {voiceState.state === "ready" ? (
+                  <select
+                    value={voiceDraft}
+                    onChange={(event) => setVoiceDraft(event.target.value)}
+                    className={FIELD_CLASS}
+                    aria-label="Voice"
+                  >
+                    <option value="">Provider default</option>
+                    {voiceDraft && !voiceState.voices.some((voice) => voice.id === voiceDraft) ? (
+                      <option value={voiceDraft}>{voiceDraft} (currently saved)</option>
+                    ) : null}
+                    {voiceState.voices.map((voice) => (
+                      <option key={voice.id} value={voice.id}>{voice.label}</option>
+                    ))}
+                  </select>
+                ) : voiceState.state === "loading" ? (
+                  <div className="flex h-11 items-center gap-2 rounded-full bg-raised px-5 text-sm text-ink-muted">
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                    Loading voices…
+                  </div>
+                ) : (
+                  <div className="flex h-11 items-center rounded-full bg-raised px-5 text-sm text-ink-muted">
+                    Voice list unavailable — the saved voice or provider default will be used.
+                  </div>
+                )}
+                {voiceState.note ? <span className="text-xs text-amber-300">{voiceState.note}</span> : null}
+              </label>
+            ) : null}
             {list.state === "ready" && list.source === "discovery" ? (
               <p className="text-xs text-ink-muted">
                 {list.models.length} models loaded from the provider&apos;s list.
@@ -1534,7 +1722,8 @@ function ConfigurationRowCard({
         <p className="mt-2 text-xs text-red-400">{actionError[`${rowId}:probe`]!.message}</p>
       ) : null}
       <p className="mt-3 text-xs text-ink-muted">
-        Configuration v{row.configurationVersion} · updated {row.updatedAt.slice(0, 10)} · {row.isEnabled ? "enabled" : "disabled"}
+        Updated {row.updatedAt.slice(0, 10)} ·{" "}
+        {row.isEnabled ? "Enabled" : "Disabled"}
       </p>
     </article>
   );
@@ -1602,6 +1791,12 @@ function AddProviderArea({
   const [apiKey, setApiKey] = useState("");
   const [modelId, setModelId] = useState("");
   const [list, setList] = useState<ModelListState>(IDLE_MODEL_LIST);
+  const [voiceId, setVoiceId] = useState("");
+  const [voices, setVoices] = useState<VoiceListState>(IDLE_VOICE_LIST);
+  const [voiceLanguage, setVoiceLanguage] = useState<VoiceLanguage>("en");
+  // Add-form voice requests are keyed to this form's target; a response from
+  // a previous target/model must never overwrite the current options (PR #14).
+  const voiceRequestRef = useRef(0);
   const [pendingCreate, setPendingCreate] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
 
@@ -1623,8 +1818,14 @@ function AddProviderArea({
   const catalogue =
     mode === "preset" && chosenPreset ? suggestionsFor(capability, chosenPreset.providerName) : [];
   const noteById = new Map(catalogue.map((s) => [s.modelId, s.note] as const));
+  const fishVoices =
+    capability === "tts" &&
+    (mode === "preset" && chosenPreset
+      ? isFishVoiceTarget(chosenPreset.providerName, null)
+      : isFishVoiceTarget(name.trim(), baseUrl.trim()));
 
   function reset() {
+    voiceRequestRef.current += 1;
     setMode("idle");
     setPresetName(null);
     setName("");
@@ -1632,19 +1833,26 @@ function AddProviderArea({
     setApiKey("");
     setModelId("");
     setList(IDLE_MODEL_LIST);
+    setVoiceId("");
+    setVoices(IDLE_VOICE_LIST);
+    setVoiceLanguage("en");
     setError(null);
   }
 
   /** Any target change invalidates the loaded list — it belongs to the key. */
   function invalidateList() {
+    voiceRequestRef.current += 1;
     setList(IDLE_MODEL_LIST);
+    setVoiceId("");
+    setVoices(IDLE_VOICE_LIST);
+    setVoiceLanguage("en");
   }
 
   /**
-   * Owner directive 2026-11-16: once the API key is keyed in, the provider's
-   * model list loads via the transient discovery endpoint and the user picks
-   * from it. Manual entry is only offered for custom endpoints whose gateway
-   * exposes no list and has no catalogue (the honest last resort).
+   * Once the API key is entered, the provider's model list loads through the
+   * transient discovery endpoint and the user picks from it. Manual entry is
+   * only offered for custom endpoints whose gateway exposes no list and has
+   * no catalogue.
    */
   async function loadList(): Promise<ModelListState> {
     const trimmedKey = apiKey.trim();
@@ -1668,9 +1876,50 @@ function AddProviderArea({
         ? response.data
         : { ok: false, errorCode: "provider_error", detail: response.error.message },
     };
-    const resolved = resolveModelList(raw, catalogue);
+    const resolved = resolveModelList(
+      raw,
+      catalogue,
+      capability,
+      isPreset ? "preset" : "custom",
+    );
     setList(resolved);
     return resolved;
+  }
+
+  /** TTS-only: once a model is chosen, list its voices with the pending key. */
+  async function loadVoices(model: string, language: VoiceLanguage = voiceLanguage) {
+    if (capability !== "tts" || !model.trim()) return;
+    const trimmedKey = apiKey.trim();
+    const isPreset = mode === "preset" && chosenPreset !== null;
+    if (!trimmedKey || (!isPreset && (!name.trim() || !baseUrl.trim()))) return;
+    const requestId = ++voiceRequestRef.current;
+    setVoices({ state: "loading", voices: [], source: null });
+    const response = await callApi<VoiceListResult>("/api/v1/providers/discover-voices", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        providerType: isPreset ? "preset" : "custom",
+        providerName: isPreset ? chosenPreset!.providerName : name.trim(),
+        ...(isPreset ? {} : { baseUrl: baseUrl.trim() }),
+        apiKey: trimmedKey,
+        modelId: model.trim(),
+        language,
+      }),
+    });
+    const resolved: VoiceListState = response.ok
+      ? {
+          state: "ready",
+          voices: response.data.voices,
+          source: response.data.source,
+          ...(response.data.note ? { note: response.data.note } : {}),
+        }
+      : { state: "failed", voices: [], source: null, note: response.error.message };
+    if (requestId !== voiceRequestRef.current) return;
+    setVoices(resolved);
+    // A voice from the previous model cannot be reused for a different model.
+    if (resolved.state === "ready" && voiceId && !resolved.voices.some((voice) => voice.id === voiceId)) {
+      setVoiceId("");
+    }
   }
 
   async function submit() {
@@ -1703,7 +1952,12 @@ function AddProviderArea({
       providerName: mode === "preset" ? chosenPreset!.providerName : name.trim(),
       ...(mode === "custom" ? { baseUrl: baseUrl.trim() } : {}),
       apiKey: apiKey.trim(),
-      capabilities: { [capability]: { modelId: modelId.trim() } },
+      capabilities: {
+        [capability]: {
+          modelId: modelId.trim(),
+          ...(capability === "tts" && voiceId ? { voiceId } : {}),
+        },
+      },
     };
     const result = await callApi<{ configuration: ProviderConfigSummary }>(
       "/api/v1/providers/configurations",
@@ -1809,7 +2063,11 @@ function AddProviderArea({
           {list.state === "ready" ? (
             <select
               value={modelId}
-              onChange={(e) => setModelId(e.target.value)}
+              onChange={(e) => {
+                setModelId(e.target.value);
+                setVoiceId("");
+                void loadVoices(e.target.value);
+              }}
               className={FIELD_CLASS}
               aria-label={`Model for ${CAPABILITY_LABELS[capability]}`}
             >
@@ -1825,7 +2083,8 @@ function AddProviderArea({
           ) : allowManual ? (
             <input
               value={modelId}
-              onChange={(e) => setModelId(e.target.value)}
+              onChange={(e) => { setModelId(e.target.value); setVoiceId(""); }}
+              onBlur={() => void loadVoices(modelId)}
               className={FIELD_CLASS}
               placeholder="Exact provider model ID"
               maxLength={200}
@@ -1866,6 +2125,60 @@ function AddProviderArea({
             </span>
           ) : null}
         </div>
+        {capability === "tts" ? (
+          <div className="flex flex-col gap-1.5">
+            {fishVoices ? (
+              <label className="flex flex-col gap-1">
+                <span className={LABEL_CLASS}>Voice language</span>
+                <select
+                  value={voiceLanguage}
+                  onChange={(event) => {
+                    const next = event.target.value as VoiceLanguage;
+                    setVoiceLanguage(next);
+                    setVoiceId("");
+                    if (modelId.trim()) void loadVoices(modelId.trim(), next);
+                  }}
+                  className={FIELD_CLASS}
+                  aria-label="Voice language"
+                >
+                  {VOICE_LANGUAGES.map((code) => (
+                    <option key={code} value={code}>
+                      {VOICE_LANGUAGE_LABELS[code]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+            <span className={LABEL_CLASS}>Voice</span>
+            {!modelId ? (
+              <div className="flex h-11 items-center rounded-full bg-raised px-5 text-sm text-ink-muted">
+                Choose a model to see its voices.
+              </div>
+            ) : voices.state === "ready" ? (
+              <select
+                value={voiceId}
+                onChange={(e) => setVoiceId(e.target.value)}
+                className={FIELD_CLASS}
+                aria-label="Voice"
+              >
+                <option value="">Provider default</option>
+                {voices.voices.map((voice) => (
+                  <option key={voice.id} value={voice.id}>{voice.label}</option>
+                ))}
+              </select>
+            ) : voices.state === "loading" ? (
+              <div className="flex h-11 items-center gap-2 rounded-full bg-raised px-5 text-sm text-ink-muted">
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                Loading voices…
+              </div>
+            ) : (
+              <div className="flex h-11 items-center rounded-full bg-raised px-5 text-sm text-ink-muted">
+                Voice list unavailable — Provider default will be used.
+              </div>
+            )}
+            {voices.note ? <span className="text-xs text-amber-300">{voices.note}</span> : null}
+          </div>
+        ) : null}
         {error ? <p className="text-xs text-red-400">{error.message}</p> : null}
         <div className="flex gap-2">
           <button type="button" onClick={submit} disabled={pendingCreate} className={PRIMARY_PILL}>

@@ -3,7 +3,7 @@ import { db } from "@/lib/db";
 import { InterviewError, loadOwnedSession } from "./service";
 
 /**
- * User-owned interview scheduling (owner decision 2026-11-22).
+ * User-owned interview scheduling.
  *
  * The voice generator only produces interview details. The candidate then
  * chooses to start now, schedule for later, or leave and set it later.

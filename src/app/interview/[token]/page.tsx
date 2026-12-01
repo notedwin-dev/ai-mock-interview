@@ -6,7 +6,7 @@ import { resolveInvitation } from "@/lib/interview/invitations";
 
 export const instant = false;
 
-/** Invitation confirmation at the project route (FR-SETUP-008). */
+/** Invitation confirmation at the project route. */
 export default async function InterviewInvitationPage(
   props: PageProps<"/interview/[token]">,
 ) {

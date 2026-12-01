@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { experimental_useRealtime } from "@ai-sdk/react";
 import { google } from "@ai-sdk/google";
 import { isOutputBoundaryFrame } from "@/lib/interview/live-output-boundary";
@@ -45,8 +45,8 @@ function hasTextlessFinishedMarker(raw: unknown): boolean {
 }
 
 /**
- * Native Gemini Live realtime session for the token-scoped room (ADR-006
- * Option A). WebSocket transport is provided by the AI SDK; the ephemeral
+ * Native Gemini Live realtime session for the token-scoped room. WebSocket
+ * transport is provided by the AI SDK; the ephemeral
  * client secret is minted by our server route, so the provider key never
  * reaches the browser. Finalized transcript events are persisted to the same
  * chronological transcript as typed turns.
@@ -75,10 +75,15 @@ export function LiveVoice({
   const [lines, setLines] = useState<LiveLine[]>([]);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [captureFailed, setCaptureFailed] = useState(false);
+  const [captureReady, setCaptureReady] = useState(false);
   // Live lines are accepted only for an active interview. Activate through the
   // invitation before connecting, and keep Start unavailable until that
   // succeeds so no socket can be opened while transcript saving would 404.
   const [activation, setActivation] = useState<"checking" | "ready" | "failed">("checking");
+  // Identifies the current live connection. A microphone permission prompt can
+  // outlive the session that asked for it, so a resolved capture request may
+  // only touch the UI when its own connection is still current.
+  const connectionRef = useRef(0);
 
   // Restores failed lines on mount and keeps every mounted instance in sync
   // with a drain that was started (and may exhaust) in a previous instance.
@@ -228,31 +233,34 @@ export function LiveVoice({
   const { connect: connectSession, close: closeSession, resumeAudioCapture } = realtime;
 
   const requestCapture = useCallback(async () => {
+    const connection = connectionRef.current;
     try {
       // The installed Google model is turn-based over a client-secret socket,
       // so the SDK does NOT acquire the microphone automatically. Start it
       // only now that the socket is ready.
       await resumeAudioCapture();
+      if (connection !== connectionRef.current) return;
       setCaptureFailed(false);
+      setCaptureReady(true);
       setSessionNotice(null);
     } catch {
+      if (connection !== connectionRef.current) return;
       setCaptureFailed(true);
       setSessionNotice("Microphone access is required. Allow it and retry, or end the live session.");
     }
   }, [resumeAudioCapture]);
 
-  useEffect(() => {
-    if (status !== "connected") return;
-    // Defer off the effect body: capture may synchronously resolve its state
-    // update, which an effect must not trigger directly.
-    const timer = setTimeout(() => { void requestCapture(); }, 0);
-    return () => clearTimeout(timer);
-  }, [status, requestCapture]);
-
+  // Capture must be started from the candidate's click, not an effect: mobile
+  // Safari drops the user gesture across the connection handshake and will
+  // otherwise suppress the microphone permission prompt entirely.
   const endSession = useCallback(() => {
+    // Invalidate an in-flight capture request: its permission prompt belongs to
+    // the connection that is ending.
+    connectionRef.current += 1;
     const closed = flushPendingLiveLines(token);
     if (closed.length > 0) setLines((current) => [...current, ...closed]);
     setCaptureFailed(false);
+    setCaptureReady(false);
     void closeSession();
   }, [token, closeSession]);
 
@@ -274,7 +282,7 @@ export function LiveVoice({
                 ? "Connecting…"
                 : status === "error"
                   ? "Disconnected — reconnect to try again"
-                  : "Real-time WebSocket session, not started"}
+                  : "Voice session not started"}
           </p>
         </div>
         {connected ? (
@@ -289,7 +297,11 @@ export function LiveVoice({
           <button
             type="button"
             onClick={() => {
-              if (activation === "ready") void connectSession();
+              if (activation === "ready") {
+                connectionRef.current += 1;
+                setCaptureReady(false);
+                void connectSession();
+              }
             }}
             disabled={busy || activation !== "ready"}
             className="inline-flex h-10 items-center rounded-full bg-emerald-400 px-5 text-sm font-semibold text-emerald-950 disabled:opacity-50"
@@ -309,6 +321,15 @@ export function LiveVoice({
           onClick={() => void activateInterview()}
         >
           Retry activation
+        </button>
+      ) : null}
+      {connected && !captureReady ? (
+        <button
+          type="button"
+          onClick={() => void requestCapture()}
+          className="inline-flex h-10 self-start items-center rounded-full bg-emerald-400 px-5 text-sm font-semibold text-emerald-950"
+        >
+          Turn on microphone
         </button>
       ) : null}
       {connected && captureFailed ? (

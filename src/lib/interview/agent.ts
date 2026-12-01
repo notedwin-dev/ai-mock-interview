@@ -1,6 +1,10 @@
 import { generateStructured, type LlmRoute, type StructuredOptions } from "@/lib/ai/llm";
 import { db } from "@/lib/db";
 import { resolveForOutboundCall } from "@/lib/providers/config";
+import {
+  buildInstructions as buildPlannerInstructions,
+  mapAnswersToConfig,
+} from "@/lib/interview/generation-contract.mjs";
 import { z } from "zod";
 // Both sides combined: creation idempotency replay from our review fixes plus
 // the generation fields/created-interview shape from the runtime batch.
@@ -12,20 +16,26 @@ import {
 import type { InterviewSetupInput } from "./validation";
 
 /**
- * AI Interview Agent (FR-SETUP-006; backlog slice 25). It gathers the
- * interview purpose, target role, job description context and evaluation
- * strictness conversationally, then produces a structured configuration that
- * the UI shows BEFORE auto-creating the interview. No manual setup form sits
- * between generation and creation.
+ * Planner turn service (FR-SETUP-006; backlog slice 25). It gathers the six
+ * approved planning fields conversationally, using the SAME prompt as the
+ * Gemini Live planner, then maps the answers onto a structured configuration
+ * that the UI shows BEFORE auto-creating the interview. No manual setup form
+ * sits between generation and creation.
  *
  * The agent is a pure turn service: it never writes to the database. Session
  * creation stays in the existing interview service so its provider-route
  * snapshot and fail-closed rules remain the single source of truth.
  */
 
-export const AGENT_FIELDS = ["purpose", "jobRole", "jobDescription", "strictness"] as const;
+/** The six fields of the shared Gemini Live planner contract. */
+export const AGENT_FIELDS = ["role", "type", "level", "techstack", "amount", "strictness"] as const;
+export type AgentField = (typeof AGENT_FIELDS)[number];
 export const AGENT_CATEGORIES = ["general", "technical", "behavioral"] as const;
 export const AGENT_STRICTNESS = ["supportive", "balanced", "rigorous"] as const;
+
+/** Supported question budget, shared by the config schema and answer validation. */
+export const MIN_QUESTION_COUNT = 1;
+export const MAX_QUESTION_COUNT = 50;
 
 export const agentConfigSchema = z
   .object({
@@ -34,21 +44,48 @@ export const agentConfigSchema = z
     jobDescription: z.string().trim().max(8000).default(""),
     experienceLevel: z.string().trim().max(120).optional(),
     techStack: z.array(z.string().trim().min(1).max(80)).max(40).optional(),
-    questionCount: z.number().int().min(1).max(50).optional(),
+    questionCount: z
+      .number()
+      .int()
+      .min(MIN_QUESTION_COUNT)
+      .max(MAX_QUESTION_COUNT)
+      .optional(),
     strictness: z.enum(AGENT_STRICTNESS),
     category: z.enum(AGENT_CATEGORIES),
   })
   .strict();
 export type AgentConfig = z.infer<typeof agentConfigSchema>;
 
+/**
+ * The model returns a conversational reply, the fields it still needs and the
+ * six answers gathered so far. A config is NEVER accepted from the model: it
+ * is derived from complete answers through the shared `mapAnswersToConfig`.
+ */
 export const agentLlmOutputSchema = z
   .object({
     reply: z.string().trim().min(1).max(2000),
     missingFields: z.array(z.enum(AGENT_FIELDS)),
-    config: agentConfigSchema.nullable(),
+    role: z.string().trim().max(150).optional(),
+    type: z.string().trim().max(40).optional(),
+    level: z.string().trim().max(120).optional(),
+    techstack: z.string().trim().max(500).optional(),
+    amount: z.string().trim().max(20).optional(),
+    strictness: z.string().trim().max(40).optional(),
   })
   .strict();
 export type AgentLlmOutput = z.infer<typeof agentLlmOutputSchema>;
+
+/** Empty answers count as missing even if the model omits them from its list. */
+function collectedAnswers(output: AgentLlmOutput): Record<AgentField, string> {
+  return {
+    role: output.role ?? "",
+    type: output.type ?? "",
+    level: output.level ?? "",
+    techstack: output.techstack ?? "",
+    amount: output.amount ?? "",
+    strictness: output.strictness ?? "",
+  };
+}
 
 export const agentTurnInputSchema = z
   .object({
@@ -61,8 +98,7 @@ export const agentTurnInputSchema = z
           })
           .strict(),
       )
-      .min(1)
-      .max(12),
+      .min(1),
   })
   .strict();
 export type AgentTurnInput = z.infer<typeof agentTurnInputSchema>;
@@ -109,18 +145,6 @@ async function defaultResolveRoute(userId: string): Promise<LlmRoute> {
   };
 }
 
-/** Instructions encode only approved requirements — never invented fields. */
-const AGENT_INSTRUCTIONS = [
-  "You are the AIMIS AI Interview Agent. Gather interview requirements conversationally.",
-  "Ask for the interview purpose, the target job role, the job description context, and the evaluation strictness.",
-  "Evaluation strictness must be exactly one of Supportive, Balanced or Rigorous (return lowercase: supportive, balanced, rigorous).",
-  "When the candidate is unsure, explain: Supportive = gentle, encouraging feedback that builds confidence; Balanced = a fair mix of strengths and actionable improvements; Rigorous = direct, demanding critique against a high bar. Do not pick one on their behalf.",
-  "Choose the interview category from general, technical or behavioral based on the purpose and role.",
-  "Set missingFields to every requirement not yet supplied by the candidate; reply with one short natural question or confirmation.",
-  "Set config to null unless all four requirements are present. Resolve empty values by asking, never by inventing them.",
-  "Always return a structured response matching the required schema.",
-].join(" ");
-
 export async function runAgentTurn(
   userId: string,
   input: unknown,
@@ -138,7 +162,9 @@ export async function runAgentTurn(
 
   const options: StructuredOptions<AgentLlmOutput> = {
     schema: agentLlmOutputSchema,
-    instructions: AGENT_INSTRUCTIONS,
+    // One prompt for both runtimes: the composed planner uses exactly the same
+    // six-field instructions as the Gemini Live planner in the worker.
+    instructions: buildPlannerInstructions(),
     prompt: parsed.messages
       .map((message) => `${message.role}: ${message.content}`)
       .join("\n"),
@@ -147,14 +173,34 @@ export async function runAgentTurn(
   const generate = deps.generate ?? generateStructured;
   const output = agentLlmOutputSchema.parse(await generate(route, options));
 
-  // The model cannot bypass the gather phase: a config is only usable when
-  // it explicitly reports that every required field has been supplied.
-  const complete = output.missingFields.length === 0;
+  // The model cannot bypass the gather phase: the config is derived from the
+  // six answers only when none is outstanding, through the shared mapping.
+  const answers = collectedAnswers(output);
+  // `mapAnswersToConfig` silently drops 0 / non-numeric amounts, and a value
+  // above the schema maximum fails with no field named in the result. Either
+  // case must keep the plan unready and ask for the amount again.
+  const questionCount = Number.parseInt(answers.amount, 10);
+  const amountValid =
+    Number.isInteger(questionCount) &&
+    questionCount >= MIN_QUESTION_COUNT &&
+    questionCount <= MAX_QUESTION_COUNT;
+  const missingFields = [
+    ...new Set<AgentField>([
+      ...output.missingFields,
+      ...AGENT_FIELDS.filter(
+        (field) => answers[field].length === 0 || (field === "amount" && !amountValid),
+      ),
+    ]),
+  ];
+  const mapped = missingFields.length === 0
+    ? agentConfigSchema.safeParse(mapAnswersToConfig(answers))
+    : null;
+  const config = mapped?.success ? mapped.data : null;
   return {
     reply: output.reply,
-    missingFields: output.missingFields,
-    config: complete ? output.config : null,
-    ready: complete && output.config !== null,
+    missingFields,
+    config,
+    ready: config !== null,
   };
 }
 

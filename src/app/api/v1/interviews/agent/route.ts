@@ -29,7 +29,8 @@ const requestSchema = z.discriminatedUnion("action", [
           .strict(),
       )
       .min(1)
-      .max(12),
+      // Six-field planning needs the opening answer plus six answers.
+      .max(13),
   }),
   z.object({
     action: z.literal("create"),

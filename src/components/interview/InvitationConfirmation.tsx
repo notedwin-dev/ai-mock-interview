@@ -1,7 +1,7 @@
 import Link from "next/link";
 import type { InvitationView } from "@/lib/interview/invitations";
 
-/** Review-and-confirm step shown before the waiting room (FR-SETUP-007/008). */
+/** Review-and-confirm step shown before the waiting room. */
 export function InvitationConfirmation({
   token,
   interview,

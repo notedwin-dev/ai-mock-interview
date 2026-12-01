@@ -2,12 +2,21 @@
 
 import { Mic, MicOff } from "lucide-react";
 
+/** One spoken line in the rolling transcript. The last entry is active. */
+export interface TranscriptLine {
+  speaker: string;
+  text: string;
+}
+
 /** Shared two-panel voice layout for planning and live interview rooms. */
 export function VoiceRoomPanels({
   isAgentSpeaking,
   isUserSpeaking,
   muted,
   caption,
+  agentCaption,
+  candidateCaption,
+  transcriptLines,
   onToggleMute,
   agentTitle = "AI Interviewer",
   agentState,
@@ -16,12 +25,22 @@ export function VoiceRoomPanels({
   isAgentSpeaking: boolean;
   isUserSpeaking: boolean;
   muted: boolean;
-  caption: string;
+  /** Legacy single-line caption (used by the planning room). */
+  caption?: string;
+  /** Per-speaker live captions (used by the live interview room). */
+  agentCaption?: string;
+  candidateCaption?: string;
+  /** Only the two latest lines are rendered; the last one is active. */
+  transcriptLines?: readonly TranscriptLine[];
   onToggleMute: () => void;
   agentTitle?: string;
   agentState?: string;
   userState?: string;
 }) {
+  const perSpeaker = agentCaption !== undefined || candidateCaption !== undefined;
+  // Enforce the documented contract here, not only at the call sites: even if
+  // a caller supplies a longer history, only the two latest lines render.
+  const visibleLines = transcriptLines?.slice(-2);
   const speakingRing = "absolute inset-0 animate-ping rounded-full border-2 border-emerald-400/70";
   const baseAvatar =
     "relative flex h-20 w-20 items-center justify-center rounded-full border text-2xl font-bold transition-colors";
@@ -66,7 +85,38 @@ export function VoiceRoomPanels({
       </div>
 
       <div className="rounded-2xl border border-line bg-surface px-5 py-4 text-center text-sm text-ink-soft" aria-live="polite">
-        {caption}
+        {visibleLines ? (
+          <div className="flex flex-col gap-1 text-left">
+            {visibleLines.length === 0 ? (
+              <p className="text-ink-muted">The AI interviewer is starting…</p>
+            ) : (
+              visibleLines.map((line, index) => {
+                const active = index === visibleLines.length - 1;
+                return (
+                  <p
+                    key={`${line.speaker}-${index}`}
+                    className={active ? "text-ink" : "text-ink-muted opacity-60"}
+                    aria-current={active ? "true" : undefined}>
+                    <span className="mr-1 font-semibold">{line.speaker}:</span>
+                    {line.text}
+                  </p>
+                );
+              })
+            )}
+          </div>
+        ) : perSpeaker ? (
+          <div className="flex flex-col gap-1 text-left">
+            <p>
+              <span className="mr-1 font-semibold text-ink">AI interviewer:</span>
+              {agentCaption || "The interviewer will speak shortly."}
+            </p>
+            {candidateCaption ? (
+              <p><span className="mr-1 font-semibold text-ink">You:</span>{candidateCaption}</p>
+            ) : null}
+          </div>
+        ) : (
+          caption
+        )}
       </div>
     </>
   );

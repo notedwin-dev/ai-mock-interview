@@ -1,6 +1,10 @@
 import { createGoogle } from "@ai-sdk/google";
-import { AIMIS_ELEVENLABS_REALTIME_MODEL_ID } from "@/lib/utils/constants";
+import {
+  AIMIS_ELEVENLABS_REALTIME_MODEL_ID,
+  XI_API_KEY_HEADER,
+} from "@/lib/utils/constants";
 import type { ProviderRoute } from "@/lib/providers/provider-route";
+import { GOOGLE_API_HOST } from "@/lib/providers/google-tts";
 import type { Experimental_RealtimeSessionConfig } from "ai";
 
 /**
@@ -9,7 +13,7 @@ import type { Experimental_RealtimeSessionConfig } from "ai";
  * server; only the ephemeral per-connection credential (Google auth session
  * token / ElevenLabs client secret) is returned to the browser.
  *
- * Provider routing (owner decision 2026-11-25):
+ * Provider routing:
  * - Google keeps the `@ai-sdk/google` `experimental_realtime.getToken` wire.
  *   The server builds the session config (instructions = role/JD/question
  *   budget, FR-INTERVIEW-003) and bakes it into the client secret; a caller
@@ -99,10 +103,10 @@ interface RealtimeProvider {
 }
 
 /**
- * Admin-fixed model ID for the ElevenLabs realtime entry (owner decision
- * 2026-11-25, verified against the official docs). The value lives in the
- * shared constants so the minter, admin catalogue and agent consumer stay in
- * lockstep; this alias keeps the minter's own import surface stable.
+ * Admin-fixed model ID for the ElevenLabs realtime entry, verified against the
+ * official docs. The value lives in the shared constants so the minter, admin
+ * catalogue and agent consumer stay in lockstep; this alias keeps the minter's
+ * own import surface stable.
  */
 export const ELEVENLABS_REALTIME_MODEL_ID = AIMIS_ELEVENLABS_REALTIME_MODEL_ID;
 /** OpenAI-compatible Realtime wire — the only URL the browser is given. */
@@ -111,12 +115,46 @@ export const ELEVENLABS_REALTIME_WS_URL = "wss://api.elevenlabs.io/v1/convai/rea
 export const ELEVENLABS_REALTIME_API_BASE = "https://api.elevenlabs.io";
 /**
  * Short-lived client secret endpoint (xi-api-key header). Verified live
- * 2026-11-25: POST /v1/convai/realtime/client_secrets with a snake_case OpenAI
- * Realtime `session` and `expires_after` body returns `{ value, expires_at, session }`.
+ * 2026-11-25: POST /v1/convai/realtime/client_secrets with a snake_case
+ * OpenAI-Realtime-compatible `session` and an `expires_after` body returns
+ * `{ value, expires_at, session }`.
  */
 const ELEVENLABS_CLIENT_SECRET_PATH = "/v1/convai/realtime/client_secrets";
 /** Assumed client-secret TTL; the value is documented, not silently substituted. */
 const CLIENT_SECRET_TTL_SECONDS = 600;
+
+/** Host portion of a custom row's Base URL; empty when absent or malformed. */
+function hostOf(baseUrl: string): string {
+  try {
+    return new URL(baseUrl).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+export type RealtimeWire = "google" | "elevenlabs" | null;
+
+/**
+ * The ONE realtime identity used by probe admission, minting and socket
+ * classification (PR #14 review). Presets keep their label-based wires; a
+ * custom row is identified by its canonical host, never by its free-form
+ * label — so `my-google-relay` pointing at Google's host takes the Google
+ * wire end to end. Everything else is `null` and fails closed: no invented
+ * model, no silent provider substitution (FR-PROVIDER-006).
+ */
+export function realtimeWireFor(
+  route: Pick<ProviderRoute, "providerType" | "providerName" | "baseUrl">,
+): RealtimeWire {
+  if (route.providerType === "preset") {
+    if (route.providerName === "google") return "google";
+    if (route.providerName === "elevenlabs") return "elevenlabs";
+    return null;
+  }
+  const host = hostOf(route.baseUrl);
+  if (host === GOOGLE_API_HOST) return "google";
+  if (host === new URL(ELEVENLABS_REALTIME_API_BASE).hostname) return "elevenlabs";
+  return null;
+}
 
 export type RealtimeTokenErrorCode =
   /** No verified wire for this provider (openai paid-only / fish-audio / unknown). */
@@ -175,7 +213,7 @@ async function mintElevenLabsClientSecret(
       {
         method: "POST",
         headers: {
-          "xi-api-key": route.apiKey,
+          [XI_API_KEY_HEADER]: route.apiKey,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
@@ -246,7 +284,7 @@ async function mintElevenLabsClientSecret(
   }
 
   // The live endpoint returns `{ value, expires_at, session }` (verified
-  // 2026-11-25); accept that shape only — no silent fallback.
+  // 2026-11-25); accept the documented shape only — no silent fallback.
   const clientSecret = payload.value;
   if (typeof clientSecret !== "string" || clientSecret.length === 0) {
     throw new RealtimeTokenError(
@@ -299,16 +337,22 @@ export async function createRealtimeToken(
 
   if (deps.getTokenFor) return deps.getTokenFor(route);
 
-  switch (route.providerName) {
+  // Select the mint wire from the same canonical identity the probe admitted
+  // the row with. A custom row on Google's host with a non-preset label is a
+  // Google row here too; preset labels keep their documented paths.
+  switch (realtimeWireFor(route)) {
     case "elevenlabs":
-      // ElevenLabs preset rows speak the documented native wire; the model is
-      // admin-fixed upstream (realtime-models.ts), never user-substituted.
+      // ElevenLabs rows speak the documented native wire; the model is
+      // admin-fixed upstream for presets and never user-substituted here.
       return mintElevenLabsClientSecret(route, deps);
     case "google": {
       const provider = (
         deps.createProvider ??
         // Pass the resolved key explicitly: the provider must never fall back
-        // to the process-wide GOOGLE_GENERATIVE_AI_API_KEY (ADR-0005).
+        // to the process-wide GOOGLE_GENERATIVE_AI_API_KEY (ADR-0005). This
+        // supersedes the header-based factory: `apiKey` is the SDK's own
+        // explicit-key option, so no x-goog-api-key constant or cast is needed
+        // here (the constant stays on the shared/probe wire surface).
         ((r: ProviderRoute) => createGoogle({ apiKey: r.apiKey }))
       )(route);
       const result = await provider.experimental_realtime.getToken({

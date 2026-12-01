@@ -2,15 +2,47 @@ import type { UserProviderConfiguration } from "@/generated/prisma/client";
 import { db } from "@/lib/db";
 // Reintroduced from the runtime batch: the realtime capability probe uses a
 // short-lived native session token (never interview content) to prove the key.
+// The WS URL is the verified target used by the final streaming-slice probe;
+// typed token failures are classified by RealtimeTokenError below.
 import {
   createRealtimeToken,
+  ELEVENLABS_REALTIME_WS_URL,
+  realtimeWireFor,
   RealtimeTokenError,
   type LiveSessionConfig,
 } from "@/lib/interview/realtime-token";
 import { capabilitiesJsonSchema, ProviderConfigError, validateProviderTarget } from "./config";
 import { ProviderCryptoError, decryptApiKey } from "./encryption";
-import { getPresetAdapter, PRESET_MODEL_LIST_WIRES, type Capability } from "./registry";
+import {
+  getPresetAdapter,
+  PRESET_MODEL_LIST_WIRES,
+  type Capability,
+} from "./registry";
+import { isGoogleWireTarget, usesGoogleTtsWire } from "./google-tts";
+import { withDeadline } from "@/lib/utils/deadline";
+import {
+  GOOGLE_TTS_DEFAULT_VOICE,
+  GOOGLE_TTS_SPEECH_STYLE,
+  googleAudioBytesFrom,
+} from "@/lib/ai/tts";
 import { evaluateBaseUrl } from "./ssrf";
+import {
+  decodeMsgpack,
+  encodeMsgpack,
+  probeWebSocketSession,
+  type ProbeSocketFactory,
+  type ServerFrameVerdict,
+} from "./stream-probe";
+import {
+  ANTHROPIC_API_VERSION,
+  ANTHROPIC_VERSION_HEADER_NAME,
+  GOOGLE_INTERACTIONS_PATH,
+  GOOGLE_OPENAI_COMPAT_PATH,
+  OPENAI_COMPAT_DEFAULT_VOICE,
+  X_API_KEY_HEADER,
+  X_GOOG_API_KEY_HEADER,
+  XI_API_KEY_HEADER,
+} from "@/lib/utils/constants";
 
 /**
  * Capability probe service (FR-PROVIDER-006): independently verifies, per
@@ -40,21 +72,34 @@ import { evaluateBaseUrl } from "./ssrf";
  *   `POST /v1/messages` with `x-api-key` + `anthropic-version`; it has no
  *   model-list endpoint (404/405 there is "when supported", not a failure).
  * - `elevenlabs` speaks its native wire: TTS is
- *   `POST /v1/text-to-speech/{voice_id}` (model ID in the `model_id` body)
- *   and ASR is `POST
- *   /v1/speech-to-text`, both with `xi-api-key`; it has no model-list
- *   endpoint.
+ *   `POST /v1/text-to-speech/{voice_id}` (exact model ID in the `model_id`
+ *   body) and ASR is `POST /v1/speech-to-text`, both with `xi-api-key`;
+ *   models are listed at `GET /v1/models` with the same header.
  *
- * Native realtime sessions (the `realtime` capability: Gemini Live, OpenAI
- * Realtime) negotiate the provider's own protocol and are verified through
- * the realtime session-token path above — a non-Gemini realtime
- * configuration is reported skipped until its native runtime lands. Model-list
- * discovery (FR-PROVIDER-009) lives in the same module and shares the wire
- * handling: presets without an override use `GET {base}/models` (Bearer);
- * registry overrides (Google: `GET /v1beta/models` with `x-goog-api-key`)
- * are honoured by both stored-row and candidate discovery. DNS-rebinding/redirect
- * pinning at connect time lands with the M2 adapter transport (see ssrf.ts
- * notes).
+ * Streaming-capable operations (owner directive 2026-11-26) are verified over
+ * their native WebSocket wire and the socket is always closed when the probe
+ * finishes (see stream-probe.ts):
+ * - `realtime`: the minted short-lived session is opened over WSS before the
+ *   capability is reported validated — a token alone proves only the HTTP
+ *   setup call.
+ * - Fish Audio live TTS: `wss://api.fish.audio/v1/tts/live` with the exact
+ *   `model` connection header and a MessagePack `start` frame.
+ * - Fish Audio realtime ASR: `wss://api.fish.audio/v1/asr/realtime` with a
+ *   MessagePack `config` frame; success is the `session_started` frame.
+ * For both Fish capabilities WebSocket is the default; if the socket path
+ * fails, the probe falls back to the documented native HTTP wire and says so
+ * in the result detail (never a silent transport switch).
+ * - Gemini Live transcription (`*-transcribe-live`): the BidiGenerateContent
+ *   WSS endpoint, with a JSON `setup` frame carrying the exact model.
+ * Batch TTS/ASR operations with no documented WebSocket wire keep their HTTP
+ * probe; inventing an endpoint would verify nothing (ADR-029).
+ *
+ * Model-list discovery (FR-PROVIDER-009) lives in the same module and shares
+ * the wire handling: presets without an override use `GET {base}/models`
+ * (Bearer); registry overrides (Google: `GET /v1beta/models` with
+ * `x-goog-api-key`) are honoured by both stored-row and candidate discovery.
+ * DNS-rebinding/redirect pinning at connect time lands with the M2 adapter
+ * transport (see ssrf.ts notes).
  *
  * Network access and row loading are injectable so tests stay hermetic; the
  * default implementation is the database + global fetch.
@@ -99,6 +144,8 @@ export interface ProbeDeps {
   ) => Promise<UserProviderConfiguration | null>;
   fetchImpl?: typeof fetch;
   /** Native realtime session setup (injectable so probes stay hermetic). */
+  // Optional session supersedes the one-arg probe seam: one-arg stubs still
+  // work, while the interview-shaped session can be injected when needed.
   realtimeToken?: (
     route: {
       providerName: string;
@@ -109,6 +156,8 @@ export interface ProbeDeps {
     },
     session?: LiveSessionConfig,
   ) => Promise<{ token: string; url: string }>;
+  /** Injectable WebSocket constructor for streaming probes (hermetic tests). */
+  socketFactory?: ProbeSocketFactory;
   /**
    * Persists the post-probe credential status (default: the database).
    * `configurationVersion` is the version read when the probe started: the
@@ -195,10 +244,165 @@ async function classifyProbeFailure(
   if (error instanceof ProbeHttpError) {
     return classifyHttpFailure(error.status, error.stage, error.bodyText);
   }
+  if (error instanceof ProbeTimeoutError) {
+    // Fixed, privacy-safe copy: aborted fetches can carry provider text on
+    // some runtimes, and none of it is safe to echo into a probe result.
+    return {
+      errorCode: "network_unreachable",
+      detail: "The provider did not respond in time.",
+      endpointReachable: false,
+      credentialValid: false,
+    };
+  }
   if (error instanceof Error) {
     return { errorCode: "network_unreachable", detail: `The endpoint could not be reached. (${error.message})`, endpointReachable: false, credentialValid: false };
   }
   return { errorCode: "provider_error", detail: "The probe failed.", endpointReachable: false, credentialValid: false };
+}
+
+/**
+ * ElevenLabs Scribe streaming speaks JSON frames whose event discriminator is
+ * `message_type` (not `type`). Only `session_started` proves the session was
+ * accepted; error frames (`auth_error`, `quota_exceeded`, generic `error`)
+ * must fail the probe instead of being counted as success. Everything else is
+ * informational and keeps the probe waiting (the overall timeout bounds it).
+ * Rejection messages are fixed and taxonomy-safe — raw provider text is never
+ * echoed because it may carry a credential. A generic setup error uses neutral
+ * wording so it maps to `provider_error`, not `authentication_failed`: only an
+ * auth-specific error may mark the credential invalid. The conversational
+ * realtime wire is classified separately (see elevenLabsRealtimeFrameVerdict).
+ */
+export function elevenLabsFrameVerdict(frame: string | null): ServerFrameVerdict {
+  if (!frame) return { kind: "ignored" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(frame);
+  } catch {
+    return { kind: "ignored" };
+  }
+  if (!parsed || typeof parsed !== "object") return { kind: "ignored" };
+  const object = parsed as { message_type?: unknown; error?: unknown };
+  const type =
+    typeof object.message_type === "string" ? object.message_type.toLowerCase() : "";
+  const error =
+    object.error && typeof object.error === "object"
+      ? (object.error as { type?: unknown; code?: unknown })
+      : null;
+  const errorType = String(error?.type ?? error?.code ?? "").toLowerCase();
+  const signal = `${type} ${errorType}`;
+  if (/quota_exceeded|quota|rate[ _-]?limit|resource_exhausted|\b429\b/.test(signal)) {
+    return { kind: "rejected", message: "The provider rate-limited the streaming session." };
+  }
+  if (/auth_error|unauthor|permission_denied|invalid.?api.?key/.test(signal)) {
+    return {
+      kind: "rejected",
+      message: "The provider rejected the streaming session credential.",
+    };
+  }
+  if (type === "error") {
+    // Neutral wording maps to provider_error in probeWebSocketSession; the
+    // "rejected" wording belongs only to the auth branch above.
+    return { kind: "rejected", message: "The streaming session setup did not succeed." };
+  }
+  if (type === "session_started") return { kind: "accepted" };
+  return { kind: "ignored" };
+}
+
+/**
+ * ElevenLabs conversational realtime uses a different wire from Scribe: setup
+ * is acknowledged by `session.created` / `session.updated` frames carrying a
+ * `type` discriminator. This classifier is deliberately separate from
+ * `elevenLabsFrameVerdict` so neither wire's field name changes the other.
+ * Explicit auth/quota/error events still fail the probe; a generic setup error
+ * stays neutral so a server-side failure cannot invalidate a valid credential.
+ */
+export function elevenLabsRealtimeFrameVerdict(frame: string | null): ServerFrameVerdict {
+  if (!frame) return { kind: "ignored" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(frame);
+  } catch {
+    return { kind: "ignored" };
+  }
+  if (!parsed || typeof parsed !== "object") return { kind: "ignored" };
+  const object = parsed as { type?: unknown; error?: unknown };
+  const type = typeof object.type === "string" ? object.type.toLowerCase() : "";
+  const error =
+    object.error && typeof object.error === "object"
+      ? (object.error as { type?: unknown; code?: unknown })
+      : null;
+  const errorType = String(error?.type ?? error?.code ?? "").toLowerCase();
+  const signal = `${type} ${errorType}`;
+  if (/quota_exceeded|quota|rate[ _-]?limit|resource_exhausted|\b429\b/.test(signal)) {
+    return { kind: "rejected", message: "The provider rate-limited the streaming session." };
+  }
+  if (/auth_error|unauthor|permission_denied|invalid.?api.?key/.test(signal)) {
+    return {
+      kind: "rejected",
+      message: "The provider rejected the streaming session credential.",
+    };
+  }
+  if (type === "error" || /error/.test(errorType)) {
+    return { kind: "rejected", message: "The streaming session setup did not succeed." };
+  }
+  if (type === "session.created" || type === "session.updated") return { kind: "accepted" };
+  return { kind: "ignored" };
+}
+
+/**
+ * Fish Audio's WebSocket frames are MessagePack maps (Context7-verified), so
+ * the first server frame must be decoded before any field is read. A generic
+ * "any frame" success check would accept a `finish` with `reason: "error"`
+ * (documented: `stop` = success, `error` = failure) and skip the HTTP fallback.
+ * Rejection text is fixed/neutral so it maps to provider_error, never to an
+ * authentication verdict inferred from provider text.
+ */
+const FISH_STREAM_REJECTION = "The Fish Audio streaming session setup did not succeed.";
+
+function fishFrame(raw: Uint8Array | null | undefined): Record<string, unknown> | null {
+  if (!raw || raw.byteLength === 0) return null;
+  try {
+    return decodeMsgpack(raw);
+  } catch {
+    // An unreadable frame carries no proof; the probe timeout bounds the wait.
+    return null;
+  }
+}
+
+/** Live TTS: only synthesis output or a successful `finish` proves the model. */
+export function fishTtsFrameVerdict(
+  _frame: string | null,
+  raw?: Uint8Array | null,
+): ServerFrameVerdict {
+  const payload = fishFrame(raw);
+  if (!payload) return { kind: "ignored" };
+  const event = typeof payload.event === "string" ? payload.event.toLowerCase() : "";
+  if (event === "error") return { kind: "rejected", message: FISH_STREAM_REJECTION };
+  if (event === "finish") {
+    const reason = typeof payload.reason === "string" ? payload.reason.toLowerCase() : "";
+    if (reason === "error") return { kind: "rejected", message: FISH_STREAM_REJECTION };
+    // Documented successful completion is `stop`; anything else is not proof.
+    return reason === "stop" ? { kind: "accepted" } : { kind: "ignored" };
+  }
+  if (event === "audio") return { kind: "accepted" };
+  // `start`/unknown events are informational; keep waiting for a decisive one.
+  return { kind: "ignored" };
+}
+
+/** Realtime ASR: only `session_started` acknowledges the exact configured model. */
+export function fishAsrFrameVerdict(
+  _frame: string | null,
+  raw?: Uint8Array | null,
+): ServerFrameVerdict {
+  const payload = fishFrame(raw);
+  if (!payload) return { kind: "ignored" };
+  const type = typeof payload.type === "string" ? payload.type.toLowerCase() : "";
+  // Documented ASR errors carry `type: "error"` and an `error_type`; either
+  // signal is an explicit failure, never a session acknowledgement.
+  if (type === "error" || (typeof payload.error_type === "string" && payload.error_type.length > 0)) {
+    return { kind: "rejected", message: FISH_STREAM_REJECTION };
+  }
+  return type === "session_started" ? { kind: "accepted" } : { kind: "ignored" };
 }
 
 /**
@@ -300,6 +504,21 @@ export class ProbeHttpError extends Error {
 }
 
 /**
+ * A capability ping that exhausted its HTTP deadline (headers or body). The
+ * deadline covers both phases, so a provider that sends headers promptly and
+ * then stalls cannot leave the capability test pending forever.
+ */
+class ProbeTimeoutError extends Error {
+  constructor() {
+    super("Provider probe request timed out");
+    this.name = "ProbeTimeoutError";
+  }
+}
+
+/** Covers the whole capability ping: connect, headers AND body consumption. */
+const HTTP_PROBE_TIMEOUT_MS = 30_000;
+
+/**
  * Presets the probe can verify natively: every approved preset has a
  * documented wire the probe speaks (see the capability ping below) — the
  * OpenAI-compatible shape for `openai`/`deepseek`/`zai-glm`/`qwen`, the
@@ -329,6 +548,18 @@ const PROBEABLE_PRESETS = new Set<string>([
 const FISH_AUDIO_URL_RE = /^https?:\/\/(?:[^/]*\.)?fish\.audio(?:[/:]|$)/i;
 
 /**
+ * Verified native streaming endpoints (owner directive 2026-11-26: probe
+ * streaming-capable models over WebSocket, then close the socket).
+ * - Fish Audio live TTS: official API reference `/api-reference/endpoint/
+ *   websocket/tts-live` (fetched 2026-11-26).
+ * - Google Gemini Live: the exact BidiGenerateContent endpoint the app's
+ *   streaming ASR adapter uses (`src/lib/ai/live-transcribe.ts`).
+ * - ElevenLabs Realtime: `ELEVENLABS_REALTIME_WS_URL` from the token minter.
+ * Batch TTS/ASR operations that have no documented WebSocket wire keep their
+ * HTTP probe — an invented endpoint would verify nothing (ADR-029).
+ */
+
+/**
  * Canonical provider hosts used by the runtime adapters (llm.ts, tts.ts,
  * asr.ts): a custom row whose Base URL points at one of these hosts speaks the
  * provider's native wire, whatever the row is named. Other custom hosts keep
@@ -347,12 +578,32 @@ function hostOf(url: string | null): string {
 }
 
 /**
+ * Native Gemini resources live at the provider ORIGIN. A custom row may carry
+ * a compatibility path in its Base URL; appending `/v1beta/interactions` to
+ * that path would probe an endpoint that does not exist (PR #14 review).
+ * Generic OpenAI-compatible gateways keep their configured paths verbatim.
+ */
+function googleNativeUrl(baseUrl: string, path: string): string {
+  return `${new URL(baseUrl).origin}${path}`;
+}
+
+/**
  * The ElevenLabs TTS URL path segment is a VOICE id, not a model id — the
  * exact configured model id stays in the `model_id` body field. This is the
  * premade voice from the documented text-to-speech example: a catalogue
  * constant, not a user-selected voice or a model substitution.
  */
 const ELEVENLABS_PROBE_VOICE_ID = "JBFqnCBsd6RMkjVDRZzb";
+/** Fixed prebuilt Gemini voice for the probe — a catalogue constant, never user data. */
+const GOOGLE_PROBE_VOICE_ID = GOOGLE_TTS_DEFAULT_VOICE;
+const FISH_AUDIO_WS_TTS_PATH = "/v1/tts/live";
+const FISH_AUDIO_WS_ASR_PATH = "/v1/asr/realtime";
+// Google's documented Live API endpoint uses a DOT between the service and
+// method names: `...GenerativeService.BidiGenerateContent`. A slash there
+// returns HTTP 404 during the WebSocket handshake. Verified against
+// https://ai.google.dev/gemini-api/docs/live-api/get-started-websocket
+const GOOGLE_LIVE_WS_URL =
+  "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 /**
  * Runs the probe for one configuration and returns per-capability results.
@@ -366,6 +617,7 @@ export async function probeProviderConfiguration(
 ): Promise<ConfigurationProbeResult> {
   const load = deps.load ?? loadStoredRow;
   const fetchImpl = deps.fetchImpl ?? fetch;
+  const socketFactory = deps.socketFactory;
   const save = deps.save ?? saveStoredStatus;
 
   const row = await load(userId, configurationId);
@@ -390,20 +642,34 @@ export async function probeProviderConfiguration(
     (row.providerType === "preset" && row.providerName === "fish-audio") ||
     (customBaseUrl !== null && FISH_AUDIO_URL_RE.test(customBaseUrl));
   // Native-wire selection matches the runtime adapters: preset name OR the
-  // canonical host on a custom row (which may be named something else).
+  // canonical host on a custom row (which may be named something else). The
+  // streaming probes below share these selectors so a custom canonical-host
+  // row gets the same native WS treatment as its preset counterpart.
   const isElevenLabsWire =
     (row.providerType === "preset" && row.providerName === "elevenlabs") ||
     (row.providerType === "custom" && hostOf(customBaseUrl) === ELEVENLABS_API_HOST);
   const isAnthropicWire =
     (row.providerType === "preset" && row.providerName === "anthropic") ||
     (row.providerType === "custom" && hostOf(customBaseUrl) === ANTHROPIC_API_HOST);
+  // Custom rows that point at Google's canonical host must speak Google's
+  // native wires, exactly like the runtime ASR adapter does; otherwise the
+  // OpenAI-shaped ping would be rejected as an unsupported model. The shared
+  // selector (also used by the runtime TTS adapter and voice discovery) keeps
+  // the probe and the synthesis wire identical for a saved row.
+  const isGoogleWire = isGoogleWireTarget(row);
 
   for (const capability of Object.keys(capabilities) as Capability[]) {
     const settings = capabilities[capability]!;
-    // A Google preset TTS row cannot be served by the interview runtime; fail
-    // closed here too instead of validating a configuration that would error
-    // on every answer. Existing saved rows are therefore reported as failed.
-    if (capability === "tts" && row.providerType === "preset" && row.providerName === "google") {
+    const usesGoogleTts = usesGoogleTtsWire({
+      providerType: row.providerType,
+      providerName: row.providerName,
+      baseUrl: row.baseUrl,
+      modelId: settings.modelId,
+    });
+    // Google TTS now has a verified native wire, but only for the two approved
+    // Gemini TTS models. Fail closed BEFORE any network call for every other
+    // model so an unsupported configuration can never be marked valid.
+    if (capability === "tts" && isGoogleWire && !usesGoogleTts) {
       results.push({
         capability,
         status: "failed",
@@ -412,7 +678,7 @@ export async function probeProviderConfiguration(
         modelsDiscovered: null,
         selectedModelAccepted: null,
         errorCode: "model_unsupported",
-        detail: "Google TTS is not supported by the interview runtime.",
+        detail: "This Google TTS model is not supported. Choose an approved Gemini TTS model.",
       });
       continue;
     }
@@ -433,14 +699,16 @@ export async function probeProviderConfiguration(
       const realtimeBase = presetBase ?? row.baseUrl ?? "";
       // Gemini Live and ElevenLabs Realtime both mint server-side short-lived
       // session secrets over their own native wire; both can be validated here.
-      const isElevenLabsRealtime =
-        row.providerName === "elevenlabs" &&
-        (row.providerType === "preset" || realtimeBase.includes("api.elevenlabs.io"));
-      const isNativeRealtime =
-        Boolean(deps.realtimeToken) ||
-        row.providerName === "google" ||
-        isElevenLabsRealtime ||
-        realtimeBase.includes("generativelanguage.googleapis.com");
+      // Admission, minting and socket classification share ONE identity: preset
+      // labels keep their wires, custom rows use their canonical host whatever
+      // the label says. An injected minter stays admissible for hermetic tests.
+      // Other targets stay status-neutral (skipped).
+      const realtimeWire = realtimeWireFor({
+        providerType: row.providerType as "custom" | "preset",
+        providerName: row.providerName,
+        baseUrl: realtimeBase,
+      });
+      const isNativeRealtime = Boolean(deps.realtimeToken) || realtimeWire !== null;
       if (!isNativeRealtime) {
         results.push({
           capability,
@@ -482,6 +750,70 @@ export async function probeProviderConfiguration(
               { fetchImpl },
             );
         if (!session.token || !session.url) throw new Error("empty realtime session");
+
+        // A minted token alone proves only the HTTP setup call. Probe the
+        // actual streaming wire with the short-lived secret, then CLOSE the
+        // socket (owner directive 2026-11-26). No interview audio is sent.
+        // Same identity as admission/minting, with the minted URL as a fallback
+        // for injected test sessions that do not carry a canonical host.
+        const isGoogleSession =
+          realtimeWire === "google" ||
+          session.url.includes("generativelanguage.googleapis.com");
+        const isElevenLabsSession =
+          realtimeWire === "elevenlabs" ||
+          session.url.startsWith(ELEVENLABS_REALTIME_WS_URL);
+        // Google's minter returns the bare WSS URL plus a short-lived token;
+        // the SDK itself authenticates by appending `access_token` to that URL.
+        // ElevenLabs keeps the token in an Authorization header instead.
+        const socketUrl = isGoogleSession
+          ? `${session.url}${session.url.includes("?") ? "&" : "?"}access_token=${encodeURIComponent(session.token)}`
+          : session.url;
+        const openFrame = isGoogleSession
+          ? JSON.stringify({
+              setup: {
+                model: settings.modelId.startsWith("models/")
+                  ? settings.modelId
+                  : `models/${settings.modelId}`,
+                generationConfig: { responseModalities: ["AUDIO"] },
+              },
+            })
+          : isElevenLabsSession
+            ? JSON.stringify({
+                type: "session.update",
+                session: { model: settings.modelId, modalities: ["audio"] },
+              })
+            : undefined;
+        const stream = await probeWebSocketSession({
+          url: socketUrl,
+          ...(isElevenLabsSession
+            ? {
+                headers: { authorization: `Bearer ${session.token}` },
+                // Conversational realtime acknowledges setup with session.created /
+                // session.updated (type discriminator), not Scribe's message_type.
+                classifyFrame: elevenLabsRealtimeFrameVerdict,
+              }
+            : {}),
+          ...(openFrame ? { openFrame } : {}),
+          awaitServerFrame: true,
+          factory: socketFactory,
+        });
+        if (!stream.ok) {
+          results.push({
+            capability,
+            status: "failed",
+            endpointReachable: stream.endpointReachable,
+            // A quota/provider rejection happened after authentication, so
+            // the credential itself is still proven valid.
+            credentialValid:
+              stream.errorCode === "rate_limited" ||
+              stream.errorCode === "provider_error",
+            modelsDiscovered: null,
+            selectedModelAccepted: null,
+            errorCode: stream.errorCode,
+            detail: stream.detail,
+          });
+          continue;
+        }
         results.push({
           capability,
           status: "validated",
@@ -489,7 +821,7 @@ export async function probeProviderConfiguration(
           credentialValid: true,
           modelsDiscovered: null,
           selectedModelAccepted: null,
-          detail: "Realtime session token accepted; no interview audio was sent.",
+          detail: `${stream.detail} The realtime session token was accepted.`,
         });
       } catch (error) {
         const reason = describeRealtimeError(error);
@@ -542,6 +874,10 @@ export async function probeProviderConfiguration(
       continue;
     }
 
+    // Set only when a streaming probe was attempted but its socket failed;
+    // the documented native HTTP wire is then used and the detail says so.
+    // Declared outside the try so the failure path can describe the fallback.
+    let streamingFallback: string | null = null;
     try {
       const apiKey = decryptApiKey(new TextDecoder().decode(row.encryptedApiKey!));
       const headers = { authorization: `Bearer ${apiKey}` };
@@ -550,14 +886,20 @@ export async function probeProviderConfiguration(
       // same wire as model discovery (FR-PROVIDER-009). Auth and rate-limit
       // rejections are real verification failures; a missing list endpoint
       // (404/405) returns null and is not a capability failure. Fish-shaped
-      // rows (`GET /model` lists community voices, not TTS models) and
-      // ElevenLabs have no such endpoint, so nothing is requested for them.
+      // rows (`GET /model` lists community voices, not TTS models) have no such
+      // endpoint, so nothing is requested; ElevenLabs uses GET /v1/models.
       let modelsDiscovered: string[] | null = null;
-      if (!isFishAudioPreset && !isElevenLabsWire) {
+      if (!isFishAudioPreset) {
         modelsDiscovered = await fetchModelList(
           urlDecision.normalizedUrl,
           apiKey,
-          row.providerType === "preset" ? row.providerName : null,
+          isGoogleWire
+            ? "google"
+            : isElevenLabsWire
+              ? "elevenlabs"
+              : row.providerType === "preset"
+                ? row.providerName
+                : null,
           fetchImpl,
         );
       }
@@ -568,7 +910,43 @@ export async function probeProviderConfiguration(
       // configuration through an endpoint the runtime would not hit. The
       // LLM-shaped ping (chat/completions) serves llm and scorer.
       const root = stripTrailingSlash(urlDecision.normalizedUrl);
-      const isGooglePreset = row.providerType === "preset" && row.providerName === "google";
+      const wsRoot = root
+        .replace(/^http:\/\//i, "ws://")
+        .replace(/^https:\/\//i, "wss://");
+      // Fish Audio's low-latency TTS is a WebSocket wire (MessagePack frames,
+      // model selected by the connection header). WebSocket is the default;
+      // only if the socket fails do we fall through to the native HTTP POST.
+      // An unknown model silently falls back at the provider, so the exact
+      // model is always sent on the connection rather than guessed.
+      if (capability === "tts" && isFishAudioPreset) {
+        const stream = await probeWebSocketSession({
+          url: `${wsRoot}${FISH_AUDIO_WS_TTS_PATH}`,
+          headers: { authorization: `Bearer ${apiKey}`, model: settings.modelId },
+          openFrame: encodeMsgpack({
+            event: "start",
+            request: { text: "ping", format: "mp3", latency: "balanced" },
+          }),
+          // Decode the MessagePack reply: a `finish` with reason "error" (or an
+          // error event) must fail this wire, not count as a successful ping.
+          classifyFrame: fishTtsFrameVerdict,
+          awaitServerFrame: true,
+          factory: socketFactory,
+        });
+        if (stream.ok) {
+          results.push({
+            capability,
+            status: "validated",
+            endpointReachable: true,
+            credentialValid: true,
+            modelsDiscovered: null,
+            selectedModelAccepted: null,
+            detail: stream.detail,
+          });
+          continue;
+        }
+        streamingFallback = stream.detail;
+      }
+
       let pingUrl: string;
       let pingRequest: RequestInit;
       if (capability === "tts") {
@@ -582,32 +960,45 @@ export async function probeProviderConfiguration(
             headers: { ...headers, "content-type": "application/json", model: settings.modelId },
             body: JSON.stringify({ text: "ping", format: "mp3" }),
           };
-        } else if (isGooglePreset) {
-          // Native Gemini TTS: the Interactions API with the audio output
-          // format (POST /v1beta/interactions, x-goog-api-key). The exact
-          // configured model id is preserved; the prebuilt voice is the
-          // probe's only styling choice (the registry's TTS models are
-          // text-in/audio-out and accept `speech_config`).
-          pingUrl = `${root}/v1beta/interactions`;
+        } else if (usesGoogleTts) {
+          // Native Gemini TTS on the exact configured model. The fixed
+          // prebuilt voice and style are catalogue constants (never the
+          // candidate's saved voice), so the probe never sends interview
+          // content or user-chosen styling. This is the same wire selector
+          // the runtime synthesis adapter uses.
+          pingUrl = googleNativeUrl(root, GOOGLE_INTERACTIONS_PATH);
           pingRequest = {
             method: "POST",
-            headers: { "x-goog-api-key": apiKey, "content-type": "application/json" },
+            headers: { [X_GOOG_API_KEY_HEADER]: apiKey, "content-type": "application/json" },
             body: JSON.stringify({
               model: settings.modelId,
-              input: [{ type: "user_input", content: [{ type: "text", text: "ping" }] }],
+              input: [
+                {
+                  type: "user_input",
+                  content: [
+                    {
+                      type: "text",
+                      text: "ping",
+                      annotations: [
+                        { type: "speech_metadata", style: GOOGLE_TTS_SPEECH_STYLE },
+                      ],
+                    },
+                  ],
+                },
+              ],
               response_format: { type: "audio" },
-              generation_config: { speech_config: [{ voice: "Kore" }] },
+              generation_config: { speech_config: [{ voice: GOOGLE_PROBE_VOICE_ID }] },
             }),
           };
         } else if (isElevenLabsWire) {
           // Native ElevenLabs TTS: the documented URL path segment is the
-          // voice ID (a premade catalogue voice), while the exact configured
+          // VOICE id (a premade catalogue voice), while the exact configured
           // model ID travels in `model_id` in the body — never substituted.
           // Audio bytes in the 2xx response prove the model can synthesise.
           pingUrl = `${root}/v1/text-to-speech/${encodeURIComponent(ELEVENLABS_PROBE_VOICE_ID)}`;
           pingRequest = {
             method: "POST",
-            headers: { "xi-api-key": apiKey, "content-type": "application/json" },
+            headers: { [XI_API_KEY_HEADER]: apiKey, "content-type": "application/json" },
             body: JSON.stringify({
               text: "ping",
               model_id: settings.modelId,
@@ -624,22 +1015,145 @@ export async function probeProviderConfiguration(
             body: JSON.stringify({
               model: settings.modelId,
               input: "ping",
-              voice: "alloy",
+              voice: OPENAI_COMPAT_DEFAULT_VOICE,
               response_format: "mp3",
             }),
           };
         }
       } else if (capability === "asr") {
-        if (isGooglePreset) {
+        // Fish Audio realtime transcription (Context7-verified): a MessagePack
+        // `config` frame must be acknowledged with `session_started`. WSS is
+        // the default; the native HTTP /v1/asr wire below is the fallback.
+        if (isFishAudioPreset) {
+          const stream = await probeWebSocketSession({
+            url: `${wsRoot}${FISH_AUDIO_WS_ASR_PATH}`,
+            headers: { authorization: `Bearer ${apiKey}`, model: settings.modelId },
+            openFrame: encodeMsgpack({
+              type: "config",
+              audio: { format: "pcm_s16le", sample_rate: 16000, channels: 1 },
+              turn_detection: { mode: "auto", eager: true },
+              results: { drafts: true },
+            }),
+            // Decode the MessagePack reply: only `session_started` proves the
+            // exact configured model was accepted; an error frame must fail.
+            classifyFrame: fishAsrFrameVerdict,
+            awaitServerFrame: true,
+            factory: socketFactory,
+          });
+          if (stream.ok) {
+            results.push({
+              capability,
+              status: "validated",
+              endpointReachable: true,
+              credentialValid: true,
+              modelsDiscovered: null,
+              selectedModelAccepted: null,
+              detail: stream.detail,
+            });
+            continue;
+          }
+          streamingFallback = stream.detail;
+        }
+
+        // ElevenLabs realtime Scribe streams over its own WSS wire (Context7-
+        // verified): `xi-api-key` + exact `model_id` query, and the server
+        // sends `session_started` once the session is accepted. Batch Scribe
+        // models keep the HTTP /v1/speech-to-text wire below as fallback.
+        if (isElevenLabsWire && /realtime|scribe_v3_live/i.test(settings.modelId)) {
+          const stream = await probeWebSocketSession({
+            url: `${wsRoot}/v1/speech-to-text/realtime?model_id=${encodeURIComponent(settings.modelId)}`,
+            headers: { [XI_API_KEY_HEADER]: apiKey },
+            // Error frames must not be mistaken for `session_started`.
+            classifyFrame: elevenLabsFrameVerdict,
+            awaitServerFrame: true,
+            factory: socketFactory,
+          });
+          if (stream.ok) {
+            results.push({
+              capability,
+              status: "validated",
+              endpointReachable: true,
+              credentialValid: true,
+              modelsDiscovered: null,
+              selectedModelAccepted: null,
+              detail: stream.detail,
+            });
+            continue;
+          }
+          streamingFallback = stream.detail;
+        }
+
+        // Gemini Live transcription models speak WebSocket, not the batch
+        // Interactions wire. Open one session with the exact model, then
+        // close it — never leave a live socket running after the probe.
+        if (isGoogleWire && settings.modelId.includes("transcribe-live")) {
+          const stream = await probeWebSocketSession({
+            url: `${GOOGLE_LIVE_WS_URL}?key=${encodeURIComponent(apiKey)}`,
+            openFrame: JSON.stringify({
+              setup: {
+                model: settings.modelId.startsWith("models/")
+                  ? settings.modelId
+                  : `models/${settings.modelId}`,
+                generationConfig: { responseModalities: ["TEXT"] },
+                inputAudioTranscription: {},
+              },
+            }),
+            awaitServerFrame: true,
+            factory: socketFactory,
+          });
+          if (!stream.ok) {
+            results.push({
+              capability,
+              status: "failed",
+              endpointReachable: stream.endpointReachable,
+              // A quota/provider rejection happened after authentication, so
+              // the credential itself is still proven valid.
+              credentialValid:
+                stream.errorCode === "rate_limited" ||
+                stream.errorCode === "provider_error",
+              modelsDiscovered: null,
+              selectedModelAccepted: null,
+              errorCode: stream.errorCode,
+              detail: stream.detail,
+            });
+            continue;
+          }
+          results.push({
+            capability,
+            status: "validated",
+            endpointReachable: true,
+            credentialValid: true,
+            modelsDiscovered,
+            selectedModelAccepted: modelsDiscovered?.includes(settings.modelId) ?? null,
+          });
+          continue;
+        }
+        if (isFishAudioPreset) {
+          // Fallback only: the documented native Fish ASR wire (POST /v1/asr,
+          // Bearer key + exact `model` header, multipart `audio`). Reached
+          // only when the realtime WebSocket probe did not work.
+          pingUrl = `${root}/v1/asr`;
+          const form = new FormData();
+          form.append(
+            "audio",
+            new Blob([synthesisedProbeWav()], { type: "audio/wav" }),
+            "probe.wav",
+          );
+          pingRequest = {
+            method: "POST",
+            headers: { ...headers, model: settings.modelId },
+            body: form,
+          };
+        } else if (isGoogleWire) {
           // Native Gemini ASR: the Interactions API with inline audio — the
           // exact wire (and `models/<id>` resource shape) the runtime ASR
           // adapter uses. The synthesised probe WAV never comes from a real
           // interview or microphone.
           const wavBytes = new Uint8Array(synthesisedProbeWav());
-          pingUrl = `${root}/v1beta/interactions`;
+          pingUrl = googleNativeUrl(root, GOOGLE_INTERACTIONS_PATH);
           pingRequest = {
             method: "POST",
-            headers: { "x-goog-api-key": apiKey, "content-type": "application/json" },
+            headers: { [X_GOOG_API_KEY_HEADER]: apiKey, "content-type": "application/json" },
             body: JSON.stringify({
               model: settings.modelId.startsWith("models/")
                 ? settings.modelId
@@ -662,7 +1176,7 @@ export async function probeProviderConfiguration(
             new Blob([synthesisedProbeWav()], { type: "audio/wav" }),
             "probe.wav",
           );
-          pingRequest = { method: "POST", headers: { "xi-api-key": apiKey }, body: form };
+          pingRequest = { method: "POST", headers: { [XI_API_KEY_HEADER]: apiKey }, body: form };
         } else {
           pingUrl = `${root}/audio/transcriptions`;
           const form = new FormData();
@@ -671,7 +1185,7 @@ export async function probeProviderConfiguration(
           pingRequest = { method: "POST", headers, body: form };
         }
       } else if (isAnthropicWire) {
-        // Native Anthropic Messages wire: `x-api-key` + the fixed API
+        // Native Anthropic Messages wire (preset or canonical custom host): `x-api-key` + the fixed API
         // version; model, max_tokens and messages match the documented
         // request shape. It has no model-list endpoint — step 1 ran against
         // `GET {base}/models` and a 404/405 there is "when supported".
@@ -679,8 +1193,8 @@ export async function probeProviderConfiguration(
         pingRequest = {
           method: "POST",
           headers: {
-            "x-api-key": apiKey,
-            "anthropic-version": "2023-06-01",
+            [X_API_KEY_HEADER]: apiKey,
+            [ANTHROPIC_VERSION_HEADER_NAME]: ANTHROPIC_API_VERSION,
             "content-type": "application/json",
           },
           body: JSON.stringify({
@@ -693,7 +1207,14 @@ export async function probeProviderConfiguration(
         // LLM/scorer ping. Google resolves to its OpenAI-compatible surface
         // (`/v1beta/openai/...`) — the documented base for OpenAI-shaped
         // calls, where Bearer auth is the documented credential form.
-        const openAiRoot = isGooglePreset ? `${root}/v1beta/openai` : root;
+        // Custom rows on Google's canonical host use the same compatibility
+        // surface as the Google preset (shared constant, wire-based selector).
+        // A custom Google row may already carry the compatibility path in its
+        // Base URL; append it only once (mirrors the runtime LLM adapter).
+        const openAiRoot =
+          isGoogleWire && !root.includes(GOOGLE_OPENAI_COMPAT_PATH)
+            ? `${root}${GOOGLE_OPENAI_COMPAT_PATH}`
+            : root;
         pingUrl = `${openAiRoot}/chat/completions`;
         pingRequest = {
           method: "POST",
@@ -706,12 +1227,45 @@ export async function probeProviderConfiguration(
           }),
         };
       }
-      const pingResponse = await fetchImpl(pingUrl, pingRequest);
+      // One deadline spans the request AND the body read: a provider can
+      // return headers promptly and then stall mid-body (PR #14 review).
+      const deadline = AbortSignal.timeout(HTTP_PROBE_TIMEOUT_MS);
+      let pingResponse: Response;
+      try {
+        pingResponse = await withDeadline(
+          fetchImpl(pingUrl, { ...pingRequest, signal: deadline }),
+          deadline,
+        );
+      } catch (error) {
+        if (deadline.aborted) throw new ProbeTimeoutError();
+        throw error;
+      }
       if (!pingResponse.ok) {
-        throw new ProbeHttpError(pingResponse.status, "capability", (await pingResponse.text().catch(() => undefined))?.slice(0, 500));
+        let bodyText: string | undefined;
+        try {
+          bodyText = (await withDeadline(pingResponse.text(), deadline)).slice(0, 500);
+        } catch {
+          // A stalled error body must not stall the probe either; the fixed
+          // status classification below is enough.
+        }
+        throw new ProbeHttpError(pingResponse.status, "capability", bodyText);
+      }
+      // A 2xx with no audio step proves nothing about TTS. Require real audio
+      // bytes on the native Gemini wire before reporting the model as valid.
+      if (capability === "tts" && usesGoogleTts) {
+        let payload: unknown;
+        try {
+          payload = await withDeadline(pingResponse.json(), deadline);
+        } catch {
+          if (deadline.aborted) throw new ProbeTimeoutError();
+          throw new ProbeHttpError(502, "capability", "The provider returned no audio for the selected voice.");
+        }
+        if (!googleAudioBytesFrom(payload)) {
+          throw new ProbeHttpError(502, "capability", "The provider returned no audio for the selected voice.");
+        }
       }
 
-      // For fish-shaped rows and ElevenLabs, modelsDiscovered stays null:
+      // For fish-shaped rows, modelsDiscovered stays null:
       // with no model list the ping cannot independently certify the exact
       // model beyond the wire itself, so selectedModelAccepted stays null
       // rather than overclaiming.
@@ -722,6 +1276,13 @@ export async function probeProviderConfiguration(
         credentialValid: true,
         modelsDiscovered,
         selectedModelAccepted: modelsDiscovered?.includes(settings.modelId) ?? null,
+        // An HTTP fallback is only used after the WS probe failed; make the
+        // transport switch explicit in the result so it is never silent.
+        ...(streamingFallback
+          ? {
+              detail: `WebSocket probe unavailable (${streamingFallback}); validated over the native HTTP fallback.`,
+            }
+          : {}),
       });
     } catch (error) {
       let failure = await classifyProbeFailure(error);
@@ -750,7 +1311,9 @@ export async function probeProviderConfiguration(
         modelsDiscovered: null,
         selectedModelAccepted: null,
         errorCode: failure.errorCode,
-        detail: failure.detail,
+        detail: streamingFallback
+          ? `WebSocket probe unavailable (${streamingFallback}); HTTP fallback: ${failure.detail}`
+          : failure.detail,
       });
     }
   }
@@ -877,8 +1440,57 @@ async function fetchModelList(
 ): Promise<string[] | null> {
   const root = stripTrailingSlash(normalizedBaseUrl);
   const wire = presetName ? PRESET_MODEL_LIST_WIRES[presetName] : undefined;
+  // One deadline spans headers AND body for the whole discovery (all pages):
+  // discovery runs before the capability ping, so a provider that sends
+  // headers promptly and then stalls on JSON must not hang the probe.
+  const deadline = AbortSignal.timeout(HTTP_PROBE_TIMEOUT_MS);
+  const listFetch = async (url: string, init: RequestInit): Promise<Response> => {
+    try {
+      return await withDeadline(fetchImpl(url, { ...init, signal: deadline }), deadline);
+    } catch (error) {
+      if (deadline.aborted) throw new ProbeTimeoutError();
+      throw error;
+    }
+  };
+  const readBody = async <T>(response: Response): Promise<T> => {
+    try {
+      return await withDeadline(response.json() as Promise<T>, deadline);
+    } catch (error) {
+      if (deadline.aborted) throw new ProbeTimeoutError();
+      throw error;
+    }
+  };
+  // Error bodies are advisory: the HTTP status alone drives the taxonomy, so
+  // a stalled error body must not replace the classification with a timeout.
+  const readErrorText = (response: Response): Promise<string | undefined> =>
+    withDeadline(response.text(), deadline).catch(() => undefined);
+
+  if (wire && wire.format === "elevenlabs") {
+    // ElevenLabs lists models at GET /v1/models with xi-api-key; the response
+    // is a bare array of objects carrying `model_id` (documented API).
+    const response = await listFetch(`${root}${wire.path}`, {
+      headers: { "xi-api-key": apiKey },
+    });
+    if (!response.ok) {
+      if (response.status === 404 || response.status === 405) return null;
+      throw new ProbeHttpError(
+        response.status,
+        "models",
+        (await readErrorText(response))?.slice(0, 500),
+      );
+    }
+    const body = await readBody<Array<{ model_id?: string }>>(response);
+    return Array.isArray(body)
+      ? body.map((entry) => String(entry.model_id ?? "")).filter((id) => id.length > 0)
+      : null;
+  }
 
   if (wire && wire.format === "google-v1beta") {
+    // A custom row may already point at the OpenAI-compatible base; the native
+    // `/v1beta/models` wire must not be appended underneath that path.
+    const listRoot = root.endsWith(GOOGLE_OPENAI_COMPAT_PATH)
+      ? root.slice(0, -GOOGLE_OPENAI_COMPAT_PATH.length)
+      : root;
     // Google Generative Language API: resource names arrive as
     // "models/{model_id}" and are stripped to the bare model_id the
     // catalogue stores. nextPageToken is followed, bounded defensively.
@@ -886,21 +1498,23 @@ async function fetchModelList(
     let pageToken: string | undefined;
     for (let page = 0; page < 5; page += 1) {
       const pageUrl = pageToken
-        ? `${root}${wire.path}?pageToken=${encodeURIComponent(pageToken)}`
-        : `${root}${wire.path}`;
-      const response = await fetchImpl(pageUrl, { headers: { "x-goog-api-key": apiKey } });
+        ? `${listRoot}${wire.path}?pageToken=${encodeURIComponent(pageToken)}`
+        : `${listRoot}${wire.path}`;
+      const response = await listFetch(pageUrl, {
+        headers: { [X_GOOG_API_KEY_HEADER]: apiKey },
+      });
       if (!response.ok) {
         if (response.status === 404 || response.status === 405) return null;
         throw new ProbeHttpError(
           response.status,
           "models",
-          (await response.text().catch(() => undefined))?.slice(0, 500),
+          (await readErrorText(response))?.slice(0, 500),
         );
       }
-      const body = (await response.json()) as {
+      const body = await readBody<{
         models?: Array<{ name?: string }>;
         nextPageToken?: string;
-      };
+      }>(response);
       for (const entry of Array.isArray(body.models) ? body.models : []) {
         const modelId = String(entry.name ?? "").replace(/^models\//, "");
         if (modelId.length > 0) collected.push(modelId);
@@ -911,11 +1525,11 @@ async function fetchModelList(
     return collected;
   }
 
-  const response = await fetchImpl(`${root}/models`, {
+  const response = await listFetch(`${root}/models`, {
     headers: { authorization: `Bearer ${apiKey}` },
   });
   if (response.ok) {
-    const body = (await response.json()) as { data?: Array<{ id?: string }> };
+    const body = await readBody<{ data?: Array<{ id?: string }> }>(response);
     return Array.isArray(body.data)
       ? body.data.map((entry) => String(entry.id ?? "")).filter((id) => id.length > 0)
       : null;
@@ -927,7 +1541,7 @@ async function fetchModelList(
   throw new ProbeHttpError(
     response.status,
     "models",
-    (await response.text().catch(() => undefined))?.slice(0, 500),
+    (await readErrorText(response))?.slice(0, 500),
   );
 }
 

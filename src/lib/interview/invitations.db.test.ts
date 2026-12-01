@@ -308,10 +308,19 @@ d("invitation links (TT-21)", () => {
           messageKind: "primary_question",
           endCall: false,
         }),
+        // Custom mode requires a working TTS route; audio is part of the turn.
+        tts: {
+          resolveRoute: async () => ({
+            providerName: "fish-audio", providerType: "preset", baseUrl: "https://api.fish.audio",
+            modelId: "s2.1-pro-free", apiKey: "k",
+          }),
+          synthesize: async () => ({ bytes: new Uint8Array([1, 2, 3]), mimeType: "audio/mpeg" as const }),
+        },
       },
     );
 
     expect(result.created).toBe(true);
+    expect(result.audioMimeType).toBe("audio/mpeg");
     expect(result.messages.map((m) => m.speakerType)).toEqual(["candidate", "interviewer"]);
     expect(await db.conversationMessage.count({ where: { sessionId: session.sessionId } })).toBe(2);
     expect(await db.interviewAssessmentUnit.count({ where: { sessionId: session.sessionId } })).toBe(1);

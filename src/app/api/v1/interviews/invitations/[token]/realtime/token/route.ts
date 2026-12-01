@@ -1,5 +1,10 @@
 import { jsonError } from "@/lib/api/respond";
-import { RealtimeError, RealtimeTokenError, createRealtimeToken } from "@/lib/interview/realtime-token";
+import {
+  RealtimeError,
+  RealtimeTokenError,
+  createRealtimeToken,
+  realtimeWireFor,
+} from "@/lib/interview/realtime-token";
 import { buildLiveInterviewInstructions } from "@/lib/interview/room";
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
 import { getActiveRuntimeMode, resolveForOutboundCall } from "@/lib/providers/config";
@@ -63,11 +68,13 @@ export async function POST(
 
     try {
       // Google requires the full session config at token creation, so the
-      // server-owned instructions are baked into its client secret. The
+      // server-owned instructions are baked into its client secret. Use the
+      // SAME wire identity as the minter: a custom row pointing at Google's
+      // canonical host also needs those instructions in its secret. The
       // ElevenLabs native mint has no session payload — the browser supplies
       // instructions over the Realtime WebSocket instead.
       const session =
-        resolved.providerName === "google"
+        realtimeWireFor(resolved) === "google"
           ? await createRealtimeToken(resolved, {
               instructions,
               sessionConfig: {

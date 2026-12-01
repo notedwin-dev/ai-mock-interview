@@ -139,4 +139,33 @@ describe("createStreamOrder", () => {
     expect(laterStarted).toBe(true);
     await later.release();
   });
+
+  it("lets an unkeyed rank block only inclusive waiters in its own generation", async () => {
+    const order = createStreamOrder();
+    // A body-only upload for generation A stalls before it learns its key.
+    order.open(1, null, "gen-a");
+    const inA = order.reserve("stream-a", 2, true, "gen-a");
+    const inB = order.reserve("stream-b", 3, true, "gen-b");
+
+    let bStarted = false;
+    const observeB = inB.previous.then(() => {
+      bStarted = true;
+    });
+    await observeB;
+    await flush();
+    expect(bStarted).toBe(true); // unrelated generation is never held up
+
+    let aStarted = false;
+    const observeA = inA.previous.then(() => {
+      aStarted = true;
+    });
+    await flush();
+    expect(aStarted).toBe(false); // same generation preserves upload order
+
+    order.abandon(1);
+    await observeA;
+    expect(aStarted).toBe(true);
+    await inA.release();
+    await inB.release();
+  });
 });

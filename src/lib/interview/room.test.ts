@@ -491,9 +491,13 @@ describe("runRoomTurn", () => {
 
     const withAudio = await runRoomTurn(TOKEN, { contentText: "my answer" }, {
       ...base,
-      tts: { resolveRoute: async () => ttsRoute, synthesize: async () => new Uint8Array([1, 2, 3]) },
+      tts: {
+        resolveRoute: async () => ttsRoute,
+        synthesize: async () => ({ bytes: new Uint8Array([1, 2, 3]), mimeType: "audio/mpeg" as const }),
+      },
     });
     expect(withAudio.audioBase64).toBe(Buffer.from([1, 2, 3]).toString("base64"));
+    expect(withAudio.audioMimeType).toBe("audio/mpeg");
     expect(withAudio.messages).toHaveLength(2);
 
     const failedVoice = await runRoomTurn(TOKEN, { contentText: "another answer" }, {
@@ -501,7 +505,154 @@ describe("runRoomTurn", () => {
       tts: { resolveRoute: async () => ttsRoute, synthesize: async () => { throw new Error("voice down"); } },
     });
     expect(failedVoice.audioBase64).toBeNull();
+    expect(failedVoice.audioMimeType).toBeNull();
     expect(failedVoice.messages).toHaveLength(4); // turn text still persisted
+  });
+
+  it("rejects a custom-mode turn with no TTS deps before persisting anything", async () => {
+    const { store, messages } = fakeStore({ ...context, runtimeMode: "custom" });
+    const generate = vi.fn(async () => ({
+      interviewerText: "Q1?", messageKind: "primary_question" as const, endCall: false,
+    }));
+
+    await expect(
+      runRoomTurn(
+        TOKEN,
+        { contentText: "hello", idempotencyKey: "turn-1" },
+        { store, resolveRoute: async () => llmRoute, generate },
+      ),
+    ).rejects.toMatchObject({
+      code: "tts_unavailable",
+      message: expect.stringContaining("Speech output is not configured"),
+    });
+    expect(messages).toHaveLength(0);
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it("rejects a custom-mode turn when TTS resolution returns null", async () => {
+    const { store, messages } = fakeStore({ ...context, runtimeMode: "custom" });
+    const generate = vi.fn(async () => ({
+      interviewerText: "Q1?", messageKind: "primary_question" as const, endCall: false,
+    }));
+
+    await expect(
+      runRoomTurn(TOKEN, { contentText: "hello", idempotencyKey: "turn-1" }, {
+        store,
+        resolveRoute: async () => llmRoute,
+        generate,
+        tts: {
+          resolveRoute: async () => null,
+          synthesize: async () => { throw new Error("must not synthesize"); },
+        },
+      }),
+    ).rejects.toMatchObject({ code: "tts_unavailable" });
+    expect(messages).toHaveLength(0);
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it("rejects a custom-mode turn on an unsupported TTS wire", async () => {
+    const { store, messages } = fakeStore({ ...context, runtimeMode: "custom" });
+    const unsupported: ProviderRoute = {
+      providerName: "no-voice", providerType: "preset", baseUrl: "https://x/v1", modelId: "m", apiKey: "k",
+    };
+    await expect(
+      runRoomTurn(TOKEN, { contentText: "hello" }, {
+        store,
+        resolveRoute: async () => llmRoute,
+        generate: async () => ({ interviewerText: "Q1?", messageKind: "primary_question" as const, endCall: false }),
+        tts: { resolveRoute: async () => unsupported, synthesize: async () => { throw new Error("must not synthesize"); } },
+      }),
+    ).rejects.toMatchObject({ code: "tts_unavailable" });
+    expect(messages).toHaveLength(0);
+  });
+
+  it("replays a stored custom-mode reply after TTS configuration is removed before the retry", async () => {
+    const { store, messages } = fakeStore({ ...context, runtimeMode: "custom" });
+    const ttsRoute: ProviderRoute = {
+      providerName: "fish-audio", providerType: "preset", baseUrl: "https://api.fish.audio", modelId: "s2.1-pro-free", apiKey: "k",
+    };
+    const generate = vi.fn(async () => ({
+      interviewerText: "Stored question?", messageKind: "primary_question" as const, endCall: false,
+    }));
+    const first = await runRoomTurn(
+      TOKEN,
+      { contentText: "hello", idempotencyKey: "stored-turn" },
+      {
+        store,
+        resolveRoute: async () => llmRoute,
+        generate,
+        tts: {
+          resolveRoute: async () => ttsRoute,
+          synthesize: async () => ({ bytes: new Uint8Array([1]), mimeType: "audio/mpeg" as const }),
+        },
+      },
+    );
+    expect(first.created).toBe(true);
+    expect(messages).toHaveLength(2);
+
+    // Simulate TTS config being removed before the retry: no tts deps at all.
+    // The stored reply must still be replayed, not rejected as tts_unavailable.
+    const replayGenerate = vi.fn(async () => {
+      throw new Error("must not generate on replay");
+    });
+    const replay = await runRoomTurn(
+      TOKEN,
+      { contentText: "hello", idempotencyKey: "stored-turn" },
+      {
+        store,
+        resolveRoute: async () => { throw new Error("must not resolve LLM on replay"); },
+        generate: replayGenerate,
+      },
+    );
+    expect(replay).toMatchObject({
+      created: false,
+      endCall: false,
+      audioBase64: null,
+      audioMimeType: null,
+    });
+    expect(replay.messages.map((m) => m.contentText)).toEqual(["hello", "Stored question?"]);
+    expect(messages).toHaveLength(2);
+    expect(replayGenerate).not.toHaveBeenCalled();
+
+    // A genuinely new turn still fails closed for TTS before any write.
+    await expect(
+      runRoomTurn(
+        TOKEN,
+        { contentText: "new answer", idempotencyKey: "new-turn" },
+        { store, resolveRoute: async () => llmRoute, generate: replayGenerate },
+      ),
+    ).rejects.toMatchObject({ code: "tts_unavailable" });
+    expect(messages).toHaveLength(2);
+  });
+
+  it("keeps the exact wire MIME type for an audio-bearing custom-mode turn", async () => {
+    const { store } = fakeStore({ ...context, runtimeMode: "custom" });
+    const ttsRoute: ProviderRoute = {
+      providerName: "fish-audio", providerType: "preset", baseUrl: "https://api.fish.audio", modelId: "s2.1-pro-free", apiKey: "k",
+    };
+    const result = await runRoomTurn(TOKEN, { contentText: "my answer" }, {
+      store,
+      resolveRoute: async () => llmRoute,
+      generate: async () => ({ interviewerText: "Tell me more.", messageKind: "follow_up_question" as const, endCall: false }),
+      tts: {
+        resolveRoute: async () => ttsRoute,
+        synthesize: async () => ({ bytes: new Uint8Array([4, 5]), mimeType: "audio/wav" as const }),
+      },
+    });
+    expect(result.audioBase64).toBe(Buffer.from([4, 5]).toString("base64"));
+    expect(result.audioMimeType).toBe("audio/wav");
+  });
+
+  it("keeps legacy text-only turns for non-custom sessions", async () => {
+    const { store, messages } = fakeStore({ ...context, runtimeMode: "preset_realtime" });
+    const result = await runRoomTurn(TOKEN, { contentText: "my answer" }, {
+      store,
+      resolveRoute: async () => llmRoute,
+      generate: async () => ({ interviewerText: "Tell me more.", messageKind: "follow_up_question" as const, endCall: false }),
+    });
+    expect(result.audioBase64).toBeNull();
+    expect(result.audioMimeType).toBeNull();
+    expect(messages).toHaveLength(2);
   });
 
   it("stores a closing transition as an acknowledgement with no assessment unit", async () => {

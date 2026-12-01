@@ -91,6 +91,17 @@ Do not rebuild existing functionality without first inspecting it.
 - Interview history and reports remain available until the owner deletes them.
 - Account deletion follows the approved seven-day grace period.
 - Do not use camera or recording media as AI input unless the approved scope changes.
+- **Never run plain `lk agent deploy` from the repository root.** It builds the Next.js
+  app image instead of the agent image and puts the production agent in `CrashLoop`
+  (`/etc/run/run.sh: no such file or directory`). Use `pnpm agent:deploy` (needs local
+  Docker) or the no-Docker worktree procedure in `agents/DEPLOY.md`, and
+  verify the build log, worker registration and `APP_URL` secret after every deploy.
+- **Prisma migrations are append-only.** Change `prisma/schema.prisma` first, then let
+  `prisma migrate dev` generate the SQL. Never hand-edit a migration file that is
+  committed or has been applied — Prisma records a checksum per applied migration, so
+  editing it makes `migrate dev`/`migrate status` report it as modified and forces a
+  reset. If a database already diverged, add a new forward migration instead of
+  rewriting history.
 
 Refer to Notion for complete implementation requirements.
 
@@ -104,6 +115,7 @@ Local engineering docs (Notion stays authoritative for requirements/decisions):
 - `docs/DEVELOPMENT.md` — scripts, task lifecycle, definition of done, review gates.
 - `docs/TESTING.md` — what must be tested and how verification evidence is reported.
 - `docs/ENVIRONMENT.md` — environment variables and secret-handling rules.
+- `agents/DEPLOY.md` — agent image vs app image; safe deploy, verification and recovery procedure.
 - `docs/REQUIREMENTS-TRACEABILITY.md` — FR/NFR → module → task dependency map + open decisions.
 - `docs/BACKLOG.md` — milestone plan mapped to the Notion Task Tracker.
 - `docs/RISKS.md` — risk and unresolved-decision register (incl. proposed policy values).

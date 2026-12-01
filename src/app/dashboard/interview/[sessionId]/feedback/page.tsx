@@ -5,7 +5,7 @@ import { db } from "@/lib/db";
 
 export const instant = false;
 
-/** Feedback entry for a completed interview (M3 evaluation surface). */
+/** Feedback report for a completed interview. */
 export default async function FeedbackPage(
   props: PageProps<"/dashboard/interview/[sessionId]/feedback">,
 ) {
@@ -58,8 +58,8 @@ export default async function FeedbackPage(
           <>
             <p className="text-sm font-medium text-ink">Your interview is saved.</p>
             <p className="mt-2 text-sm text-ink-muted">
-              Structured feedback is generated after the interview completes. It will appear
-              here when the evaluation is ready.
+              Your report is being prepared. It will appear here as soon as it
+              is ready.
             </p>
           </>
         )}

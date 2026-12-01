@@ -220,7 +220,7 @@ async function selectRouteSnapshot(
       "provider_route_missing",
       runtime.mode === "realtime"
         ? "The realtime agent configuration is not usable yet."
-        : "Configure a realtime agent or an LLM provider before starting an interview.",
+        : "Configure and validate all three interview capabilities (ASR, LLM and TTS) before starting an interview.",
     );
   }
   const row = runtime.row;

@@ -6,6 +6,7 @@ const validRegistration = {
   password: "password1",
   displayName: "  Jamie Doe  ",
   role: "candidate",
+  audioConsent: "on",
 };
 
 describe("registrationSchema", () => {
@@ -16,11 +17,18 @@ describe("registrationSchema", () => {
     expect(parsed.role).toBe("candidate");
   });
 
-  it("accepts a recruiter account (FR-AUTH-004: exactly one role per account)", () => {
-    expect(
-      registrationSchema.parse({ ...validRegistration, role: "recruiter" })
-        .role,
-    ).toBe("recruiter");
+  it("accepts a recruiter account without audio consent (candidates only)", () => {
+    const registration = { ...validRegistration, role: "recruiter" };
+    delete (registration as { audioConsent?: string }).audioConsent;
+    expect(registrationSchema.parse(registration).role).toBe("recruiter");
+  });
+
+  it("requires audio consent for candidates", () => {
+    const registration = { ...validRegistration };
+    delete (registration as { audioConsent?: string }).audioConsent;
+    expect(() => registrationSchema.parse(registration)).toThrow(
+      /acknowledge the audio processing notice/,
+    );
   });
 
   it("rejects administrator self-registration", () => {

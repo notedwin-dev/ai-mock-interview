@@ -14,12 +14,11 @@ import type { InterviewCategorySummary } from "@/lib/interview/service";
 import type { ProviderConfigSummary } from "@/lib/providers/config";
 
 /**
- * Interview setup form (FR-SETUP-001..005, FR-INTERVIEW-001), reference-design-
- * adapted: one screen, question-style labels, pill/select controls, client-
- * side validation against the shared zod contract (the same object the
- * server validates), then POST /api/v1/interviews; a 201 redirects into the
- * meeting room. Runtime mode renders as stacked, mutually exclusive cards
- * (FR-SETUP-005 acceptance wording).
+ * Interview setup form: one screen, question-style labels, pill/select
+ * controls, client-side validation against the shared zod contract (the same
+ * object the server validates), then POST /api/v1/interviews; a 201 redirects
+ * into the meeting room. Runtime mode renders as stacked, mutually exclusive
+ * cards.
  */
 
 const LABEL_CLASS = "text-sm font-medium text-ink";
@@ -32,8 +31,8 @@ const EVALUATION_MODE_DESCRIPTIONS: Record<EvaluationMode, string> = {
 };
 
 const RUNTIME_MODE_DESCRIPTIONS: Record<RuntimeMode, string> = {
-  preset_realtime: "Run on a pre-configured realtime agent runtime.",
-  custom: "Run on your own configured ASR, LLM and TTS pipeline.",
+  preset_realtime: "Use a ready-made realtime AI interviewer.",
+  custom: "Use your own speech recognition, interviewer and voice providers.",
 };
 
 /** Capabilities surfaced as readiness hints inside the custom-runtime card. */
@@ -41,9 +40,9 @@ const CAPABILITY_HINTS = ["asr", "llm", "tts"] as const;
 type HintCapability = (typeof CAPABILITY_HINTS)[number];
 
 const CAPABILITY_HINT_LABELS: Record<HintCapability, string> = {
-  asr: "Speech recognition (ASR)",
-  llm: "Interviewer (LLM)",
-  tts: "Voice output (TTS)",
+  asr: "Speech recognition",
+  llm: "AI interviewer",
+  tts: "Voice output",
 };
 
 /** Plain-language wording for credential states in readiness hints. */
@@ -272,7 +271,7 @@ export function SetupForm({ categories, configurations }: SetupFormProps) {
         {runtimeMode === "custom" ? (
           <div className="rounded-2xl border border-line bg-raised px-4 py-3">
             <p className="text-xs font-medium text-ink-soft">
-              Pipeline readiness
+              Setup readiness
             </p>
             <ul className="mt-2 flex flex-col gap-1">
               {CAPABILITY_HINTS.map((capability) => {
@@ -323,7 +322,7 @@ export function SetupForm({ categories, configurations }: SetupFormProps) {
                 href="/dashboard/configuration"
                 className="font-medium underline"
               >
-                Configure a provider
+                Configure AI capabilities
               </Link>
             </>
           ) : null}

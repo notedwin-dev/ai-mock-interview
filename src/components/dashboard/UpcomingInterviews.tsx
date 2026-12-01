@@ -6,9 +6,9 @@ import { useRouter } from "next/navigation";
 import { CalendarClock, Loader2, Play } from "lucide-react";
 
 /**
- * Candidate-owned interviews that have not started yet (FR-SETUP-007/008).
- * Details remain editable and the planned time can be set or changed until
- * the candidate joins; the time is informational and never starts the call.
+ * Candidate-owned interviews that have not started yet. Details remain
+ * editable and the planned time can be set or changed until the candidate
+ * joins; the time is informational and never starts the call.
  */
 export interface UpcomingSession {
   sessionId: string;

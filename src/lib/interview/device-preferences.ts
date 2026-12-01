@@ -65,6 +65,35 @@ export function readDevicePreferences(
   }
 }
 
+/**
+ * The choice the candidate actually made, or null when this session has none.
+ *
+ * A room must not treat "no stored choice" as consent to start the microphone:
+ * a direct room link, a cleared session or a blob without a boolean `muted`
+ * flag all mean "no decision yet". Defaults stay available through
+ * `readDevicePreferences` for callers that only need a starting value.
+ */
+export function readStoredDevicePreferences(
+  storage: PreferenceStorage | undefined = browserStorage(),
+): DevicePreferences | null {
+  if (!storage) return null;
+  let raw: string | null;
+  try {
+    raw = storage.getItem(DEVICE_PREFERENCES_KEY);
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    if (typeof (parsed as Record<string, unknown>)["muted"] !== "boolean") return null;
+    return parseDevicePreferences(raw);
+  } catch {
+    return null;
+  }
+}
+
 export function saveDevicePreferences(
   preferences: DevicePreferences,
   storage: PreferenceStorage | undefined = browserStorage(),

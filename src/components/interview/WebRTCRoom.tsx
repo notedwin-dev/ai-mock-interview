@@ -7,46 +7,52 @@ import { EndInterviewButton } from "@/components/interview/EndInterviewButton";
 import { useOverlayFocusTrap } from "@/components/interview/use-overlay-focus-trap";
 import { VoiceRoomPanels } from "@/components/interview/VoiceRoomPanels";
 import { readDevicePreferences, saveDevicePreferences } from "@/lib/interview/device-preferences";
+import { setBrowserMicEnabled } from "@/lib/interview/livekit-mic";
 import { applyLatestMuteIntent } from "@/lib/interview/mute-intent";
 import { CAPTION_TOPIC } from "@/lib/interview/generation-contract.mjs";
 import type { TranscriptEntry } from "@/lib/interview/room";
 
 /**
- * LiveKit WebRTC interview room (owner direction 2026-11-20). The invitation
- * token is exchanged server-side for a room-scoped participant credential;
- * only the microphone is published — the camera is never an AI input.
+ * LiveKit WebRTC interview room. The invitation token is exchanged server-side
+ * for a room-scoped participant credential; only the microphone is published —
+ * the camera is never an AI input.
  *
- * The call transport is LiveKit; this component is the candidate's ONE room UI:
+ * The call transport is LiveKit; this component is the candidate's one room UI:
  * two participant panels, AI states and an independently openable live
- * conversation overlay backed by the token-scoped transcript (ADR-006).
+ * conversation overlay backed by the token-scoped transcript.
  */
 type RoomStatus = "idle" | "connecting" | "connected" | "reconnecting";
+type CaptionSpeaker = "agent" | "candidate";
+
+/** One caption frame, keyed by its stable provider item id. */
+type CaptionFrame = {
+  speaker: CaptionSpeaker;
+  itemId: string;
+  text: string;
+  isFinal: boolean;
+  /** Producer-supplied content order for this item (not arrival order). */
+  revision?: number;
+  /** Monotonic arrival order, used to pick the newest line per speaker. */
+  sequence: number;
+};
 
 /** Bound the whole transcript request, including the body read. */
 const TRANSCRIPT_POLL_TIMEOUT_MS = 10_000;
 
-/**
- * MDN: MediaStreamTrack.enabled is the actual mute switch — setting it to
- * false makes the track emit silence. LiveKit's setMicrophoneEnabled controls
- * publishing; we also set the browser track so "mute" is real user media.
- */
-type LocalMicPublication = { audioTrack?: { mediaStreamTrack?: MediaStreamTrack } };
+// PR #13's local track helper and GHOST class are superseded: PR #14 moved the
+// helper to `@/lib/interview/livekit-mic` (setBrowserMicEnabled, imported above)
+// and the class to the shared `btn-ghost`. The transcript deadline above stays.
 
-function setBrowserMicEnabled(room: Room | null, enabled: boolean) {
-  const publication = room?.localParticipant.getTrackPublication(Track.Source.Microphone) as
-    | LocalMicPublication
-    | undefined;
-  const track = publication?.audioTrack?.mediaStreamTrack;
-  if (track) track.enabled = enabled;
-}
 
 export function WebRTCRoom({
   token,
   sessionId,
+  jobRole,
   autoJoin = false,
 }: {
   token: string;
   sessionId: string;
+  jobRole: string;
   autoJoin?: boolean;
 }) {
   const roomRef = useRef<Room | null>(null);
@@ -75,7 +81,10 @@ export function WebRTCRoom({
   const [notice, setNotice] = useState<string | null>(null);
   const [messages, setMessages] = useState<TranscriptEntry[]>([]);
   const [overlayOpen, setOverlayOpen] = useState(false);
-  const [caption, setCaption] = useState("The interviewer will speak shortly.");
+  // Per-item draft state: a newer frame for the same id replaces the old text
+  // (auto-correction), so partials stream without stacking duplicate lines.
+  const [captions, setCaptions] = useState<Record<string, CaptionFrame>>({});
+  const captionSequenceRef = useRef(0);
   const [isAgentSpeaking, setIsAgentSpeaking] = useState(false);
   const [isUserSpeaking, setIsUserSpeaking] = useState(false);
 
@@ -124,6 +133,9 @@ export function WebRTCRoom({
   }, [loadTranscript]);
 
   /** Overlay dialog: focus in, Escape to close, focus back to the opener. */
+  // PR #14's shared hook owns the dialog behaviour; PR #13's refinement (focus
+  // a real control rather than the panel so Shift+Tab stays trapped) is folded
+  // into that hook for both interview rooms.
   useOverlayFocusTrap(overlayOpen, overlayRef, () => setOverlayOpen(false));
 
   const refreshParticipants = useCallback((room: Room) => {
@@ -133,6 +145,53 @@ export function WebRTCRoom({
   function clearAudio() {
     audioRef.current?.replaceChildren();
   }
+
+  /**
+   * Apply a caption frame: same id replaces old text; stale drafts lose.
+   * `sequence` is arrival order only — the producer's per-item `revision` is
+   * the sole ordering signal for competing drafts of the same item.
+   */
+  const applyCaptionFrame = useCallback(
+    (frame: {
+      speaker: CaptionSpeaker;
+      itemId: string;
+      text: string;
+      isFinal: boolean;
+      revision?: number;
+    }) => {
+      const sequence = ++captionSequenceRef.current;
+      setCaptions((current) => {
+        const previous = current[frame.itemId];
+        // A late draft must never overwrite a final for the same item.
+        if (previous?.isFinal && !frame.isFinal) return current;
+        if (previous) {
+          // Reject older content: arrival sequence is not content order.
+          if (
+            frame.revision !== undefined &&
+            previous.revision !== undefined &&
+            frame.revision < previous.revision
+          ) {
+            return current;
+          }
+          // A shorter non-final frame is only a valid auto-correction when the
+          // producer's revision proves it is newer than the held draft.
+          if (
+            !frame.isFinal &&
+            frame.text.length < previous.text.length &&
+            !(
+              frame.revision !== undefined &&
+              previous.revision !== undefined &&
+              frame.revision > previous.revision
+            )
+          ) {
+            return current;
+          }
+        }
+        return { ...current, [frame.itemId]: { ...frame, sequence } };
+      });
+    },
+    [],
+  );
 
   const join = useCallback(async () => {
     setError(null);
@@ -190,8 +249,38 @@ export function WebRTCRoom({
       room.on(RoomEvent.DataReceived, (payload, _participant, _kind, topic) => {
         if (topic !== CAPTION_TOPIC) return;
         try {
-          const parsed = JSON.parse(new TextDecoder().decode(payload)) as { text?: unknown };
-          if (typeof parsed.text === "string") setCaption(parsed.text);
+          const parsed = JSON.parse(new TextDecoder().decode(payload)) as {
+            speaker?: unknown;
+            itemId?: unknown;
+            text?: unknown;
+            isFinal?: unknown;
+            revision?: unknown;
+          };
+          // A missing/invalid revision is treated as "no ordering signal":
+          // safer than trusting arrival order for same-item corrections.
+          const revision =
+            typeof parsed.revision === "number" &&
+            Number.isSafeInteger(parsed.revision) &&
+            parsed.revision >= 0
+              ? parsed.revision
+              : undefined;
+          // Ignore malformed or incomplete packets; never let them clear or
+          // corrupt a live caption line.
+          if (
+            (parsed.speaker === "agent" || parsed.speaker === "candidate") &&
+            typeof parsed.itemId === "string" &&
+            parsed.itemId.length > 0 &&
+            typeof parsed.text === "string" &&
+            typeof parsed.isFinal === "boolean"
+          ) {
+            applyCaptionFrame({
+              speaker: parsed.speaker,
+              itemId: parsed.itemId,
+              text: parsed.text,
+              isFinal: parsed.isFinal,
+              revision,
+            });
+          }
         } catch {
           // Ignore malformed caption packets.
         }
@@ -247,7 +336,7 @@ export function WebRTCRoom({
       setError("The live room could not be reached. Check the server configuration.");
       setStatus("idle");
     }
-  }, [token, loadTranscript, refreshParticipants]);
+  }, [token, loadTranscript, refreshParticipants, applyCaptionFrame]);
 
   // "Join now" in the waiting room is the single join action: connect
   // immediately on arrival, without asking the candidate to click again.
@@ -304,6 +393,19 @@ export function WebRTCRoom({
     saveDevicePreferences({ ...current, muted: nextMuted });
   }
 
+  /** Newest frame for a speaker across all turns (finals and drafts alike). */
+  function latestCaption(speaker: CaptionSpeaker): string {
+    let newest: CaptionFrame | null = null;
+    for (const frame of Object.values(captions)) {
+      if (frame.speaker !== speaker) continue;
+      if (!newest || frame.sequence > newest.sequence) newest = frame;
+    }
+    return newest?.text ?? "";
+  }
+
+  const agentCaption = latestCaption("agent");
+  const candidateCaption = latestCaption("candidate");
+
   const aiState =
     status === "connected" || status === "reconnecting"
       ? participants.length > 0
@@ -323,7 +425,7 @@ export function WebRTCRoom({
     <div className="flex min-h-[calc(100vh-2rem)] flex-col gap-4">
       <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-surface px-5 py-3">
         <div>
-          <h1 className="font-display text-lg font-semibold text-ink">Live interview room</h1>
+          <h1 className="font-display text-lg font-semibold text-ink">Mock Interview for {jobRole}</h1>
           <p className="mt-1 text-xs text-ink-muted">
             {status === "connected"
               ? `Connected · ${participants.length} other participant(s)`
@@ -331,7 +433,7 @@ export function WebRTCRoom({
                 ? "Connecting…"
                 : status === "reconnecting"
                   ? "Reconnecting…"
-                  : "LiveKit audio session, not joined"}
+                  : "Voice session not joined"}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -377,7 +479,8 @@ export function WebRTCRoom({
         isAgentSpeaking={isAgentSpeaking}
         isUserSpeaking={isUserSpeaking}
         muted={muted}
-        caption={caption}
+        agentCaption={agentCaption}
+        candidateCaption={candidateCaption}
         onToggleMute={() => void toggleMute()}
         agentState={aiState}
       />

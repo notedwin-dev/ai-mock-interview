@@ -4,7 +4,13 @@ import { db } from "@/lib/db";
 import { decryptApiKey, encryptApiKey } from "./encryption";
 // Admin-fixed realtime model IDs are enforced on create and on PATCH (runtime batch).
 import { applyRealtimeModelRules } from "./realtime-models";
-import { CAPABILITIES, getPresetAdapter, type Capability } from "./registry";
+import {
+  CAPABILITIES,
+  getPresetAdapter,
+  GOOGLE_TTS_MODEL_IDS,
+  PRESET_ADAPTERS,
+  type Capability,
+} from "./registry";
 import type { ProviderRoute } from "./provider-route";
 import { evaluateBaseUrl } from "./ssrf";
 
@@ -27,6 +33,7 @@ import { evaluateBaseUrl } from "./ssrf";
 const PROVIDER_NAME_MAX = 120; // user_provider_configuration.provider_name VARCHAR(120)
 const BASE_URL_MAX = 2048; // user_provider_configuration.base_url VARCHAR(2048)
 const MODEL_ID_MAX = 200;
+const VOICE_ID_MAX = 200;
 const API_KEY_MAX = 4096;
 
 export const PROVIDER_TYPES = ["preset", "custom"] as const;
@@ -43,6 +50,17 @@ export const capabilitySettingsSchema = z.object({
     .trim()
     .min(1, "model_id is required.")
     .max(MODEL_ID_MAX, `model_id must be at most ${MODEL_ID_MAX} characters.`),
+  /**
+   * Optional provider voice id (FR-PROVIDER-004). Stored WITH the capability
+   * it belongs to; omitting it means "provider default" and keeps every
+   * existing row valid. Never a display name and never substituted.
+   */
+  voiceId: z
+    .string()
+    .trim()
+    .min(1)
+    .max(VOICE_ID_MAX, `voice_id must be at most ${VOICE_ID_MAX} characters.`)
+    .optional(),
 });
 
 /** Capability → settings map; at least one capability must be configured. */
@@ -160,8 +178,14 @@ export function validateProviderTarget(
     return { normalizedBaseUrl: null };
   }
 
-  // Custom OpenAI-compatible endpoint.
-  if (getPresetAdapter(input.providerName)) {
+  // Custom OpenAI-compatible endpoint. A user label is case-insensitively
+  // reserved: "ElevenLabs" must not shadow the preset just because the exact
+  // key is lowercase (runtime dispatch would otherwise treat it as a preset).
+  if (
+    PRESET_ADAPTERS.some(
+      (preset) => preset.providerName.toLowerCase() === input.providerName.trim().toLowerCase(),
+    )
+  ) {
     throw new ProviderConfigError(
       "reserved_preset_name",
       "This name is reserved by a preset provider; choose a different name for a custom endpoint.",
@@ -194,14 +218,20 @@ export function validateProviderRules(
   if (input.providerType === "preset") {
     const preset = getPresetAdapter(input.providerName)!;
     for (const capability of Object.keys(input.capabilities)) {
-      // The interview runtime has no Google TTS wire (SUPPORTED_TTS_PRESETS
-      // omits it). Reject the setting here rather than saving a configuration
-      // the room would reject on every answer.
-      const googleTtsUnsupported = input.providerName === "google" && capability === "tts";
+      // Google TTS speaks the native Interactions wire, but only for the two
+      // approved Gemini TTS models. Reject any other id here rather than save
+      // a configuration the runtime and probe would reject on every answer.
+      const settings = input.capabilities[capability as Capability]!;
+      const googleTtsUnsupported =
+        input.providerName === "google" &&
+        capability === "tts" &&
+        !GOOGLE_TTS_MODEL_IDS.has(settings.modelId);
       if (googleTtsUnsupported || !preset.capabilities.includes(capability as Capability)) {
         throw new ProviderConfigError(
           "capability_not_supported",
-          `Preset "${preset.displayName}" does not support the ${capability} capability.`,
+          googleTtsUnsupported
+            ? "This Google TTS model is not supported. Choose an approved Gemini TTS model."
+            : `Preset "${preset.displayName}" does not support the ${capability} capability.`,
         );
       }
     }
@@ -680,9 +710,14 @@ export async function updateProviderConfiguration(
  * Shared selection rule for the outbound route and the credential-free UI
  * indicator. `rows` must already be enabled and ordered newest first. A row
  * dedicated to just this capability takes precedence, but only when it is
- * usable: realtime is valid-only, so a dedicated row with a failed or never
- * validated credential must not hide a working mixed row. Within the pool a
- * validated row wins, then (for non-realtime capabilities) the newest row.
+ * usable: realtime is valid-only, and custom mode requires a VALID credential
+ * for every interview capability, so a dedicated row with a failed or never
+ * validated credential must not hide a working mixed row. Both rules filter
+ * BEFORE the dedicated pool is built, which keeps outbound routing, readiness
+ * and the indicator in agreement. Scorer gates
+ * reports rather than an interview call, so it keeps its mode-independent
+ * resolution. Within the pool a validated row wins, then (where the pool is
+ * not valid-only) the newest row.
  */
 export type SelectionCandidate = {
   userProviderConfigurationId: string;
@@ -711,13 +746,15 @@ export function pickServingRow<T extends SelectionCandidate>(
     }
     return true;
   });
-  // Owner decision: realtime never falls back to an unvalidated credential.
   // Filter the invalid/unvalidated rows BEFORE the dedicated pool is built so
-  // a broken dedicated row cannot shadow a validated mixed row.
-  const usable =
-    capability === "realtime"
-      ? serving.filter((candidate) => candidate.credentialStatus === "valid")
-      : serving;
+  // a broken dedicated row cannot shadow a validated mixed row. Realtime is
+  // always valid-only; custom mode applies the same rule to every interview
+  // capability because no custom route may run on an unproven credential.
+  const validOnly =
+    capability === "realtime" || (activeMode === "custom" && capability !== "scorer");
+  const usable = validOnly
+    ? serving.filter((candidate) => candidate.credentialStatus === "valid")
+    : serving;
   const dedicated = usable.filter((candidate) => {
     const caps = capabilitiesJsonSchema.parse(candidate.capabilitiesJson);
     // Scorer gates reports rather than a runtime call, so it does not make a
@@ -732,7 +769,7 @@ export function pickServingRow<T extends SelectionCandidate>(
   const pool = dedicated.length > 0 ? dedicated : usable;
   return (
     pool.find((candidate) => candidate.credentialStatus === "valid") ??
-    (capability === "realtime" ? undefined : pool[0]) ??
+    (validOnly ? undefined : pool[0]) ??
     null
   );
 }
@@ -819,9 +856,10 @@ export async function resolveForOutboundCall(
   }
 
   // Selection is shared verbatim with the credential-free UI indicator so
-  // the dropdown shows the row the runtime will actually use. Realtime rows
-  // with a failed/unvalidated credential are filtered before the dedicated
-  // pool is built; see pickServingRow().
+  // the dropdown shows the row the runtime will actually use. Rows with a
+  // failed/unvalidated credential are filtered before the dedicated pool is
+  // built (always for realtime, and for every interview capability in custom
+  // mode); see pickServingRow().
   const activeMode = await getActiveRuntimeMode(parsedUser);
   const rows = await db.userProviderConfiguration.findMany({
     where: { userId: parsedUser, isEnabled: true },
@@ -877,6 +915,9 @@ export async function resolveForOutboundCall(
     providerType: row.providerType as ProviderType,
     baseUrl,
     modelId,
+    // Capability-scoped voice choice (FR-PROVIDER-004); absent means the
+    // provider's own default voice at synthesis time.
+    voiceId: capabilities[capability]?.voiceId,
     // Prisma 7 driver adapters deliver Bytes as Uint8Array (no Buffer
     // toString encodings); decode explicitly to the envelope string.
     apiKey: decryptApiKey(new TextDecoder().decode(envelopeBytes)),

@@ -5,6 +5,7 @@ import {
   ELEVENLABS_REALTIME_MODEL_ID,
   ELEVENLABS_REALTIME_WS_URL,
   createRealtimeToken,
+  realtimeWireFor,
   RealtimeTokenError,
   type LiveSessionConfig,
   type RealtimeTokenResult,
@@ -134,6 +135,77 @@ describe("createRealtimeToken — google (existing wire, unchanged)", () => {
     const result = await createRealtimeToken(googleRoute, { getTokenFor });
     expect(result.token).toBe("injected");
     expect(getTokenFor).toHaveBeenCalledTimes(1);
+  });
+});
+
+/** PR #14 review: a custom row's label is not its wire — its host is. */
+describe("createRealtimeToken — custom rows mint on their canonical host's wire", () => {
+  const customGoogleRoute: ProviderRoute = {
+    providerName: "my-google-relay",
+    providerType: "custom",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    modelId: "gemini-3.1-flash-live-preview",
+    apiKey: "secret-key",
+  };
+
+  it("mints on Google's wire for a custom Google-host row with a non-preset label", async () => {
+    let seenModel: string | null = null;
+    const getToken = vi.fn(async (options: { model: string }) => {
+      seenModel = options.model;
+      return {
+        token: "relay-secret",
+        url: "wss://generativelanguage.googleapis.com/ws/BidiGenerateContent",
+        expiresAt: 1,
+      };
+    });
+
+    // The same identity the probe uses for admission must select this mint.
+    expect(realtimeWireFor(customGoogleRoute)).toBe("google");
+    const result = await createRealtimeToken(customGoogleRoute, session, {
+      createProvider: () => ({ experimental_realtime: { getToken } }),
+    });
+
+    expect(result.token).toBe("relay-secret");
+    expect(getToken).toHaveBeenCalledTimes(1);
+    // The exact stored model is preserved; no preset model is substituted.
+    expect(seenModel).toBe(customGoogleRoute.modelId);
+    expect(JSON.stringify(result)).not.toContain("secret-key");
+  });
+
+  it("mints on ElevenLabs' wire for a custom canonical-host row with a non-preset label", async () => {
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const route: ProviderRoute = {
+      ...customGoogleRoute,
+      providerName: "my-eleven-relay",
+      baseUrl: "https://api.elevenlabs.io/v1",
+      modelId: "custom-realtime-model",
+    };
+    expect(realtimeWireFor(route)).toBe("elevenlabs");
+
+    const result = await createRealtimeToken(route, {
+      fetchImpl: mockFetch(jsonResponse(200, { value: "relay-secret" }), calls),
+    });
+
+    expect(result).toMatchObject({ token: "relay-secret", url: ELEVENLABS_REALTIME_WS_URL });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.url).toBe(
+      `${ELEVENLABS_REALTIME_API_BASE}/v1/convai/realtime/client_secrets`,
+    );
+    expect(JSON.parse(String(calls[0]?.init.body))).toMatchObject({
+      session: { model: "custom-realtime-model", output_modalities: ["audio"] },
+    });
+  });
+
+  it("fails closed for an unknown custom host even with a provider-like label", async () => {
+    const route: ProviderRoute = {
+      ...customGoogleRoute,
+      providerName: "google-relay",
+      baseUrl: "https://relay.example.com/v1",
+    };
+    expect(realtimeWireFor(route)).toBeNull();
+    const error = await createRealtimeToken(route, session).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(RealtimeTokenError);
+    expect((error as RealtimeTokenError).errorCode).toBe("unsupported_provider");
   });
 });
 

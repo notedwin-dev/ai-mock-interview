@@ -13,12 +13,10 @@ import { SetupForm } from "@/components/interview/SetupForm";
 export const instant = false;
 
 /**
- * Interview setup (FR-SETUP-001..005, FR-INTERVIEW-001), reference-design-adapted:
- * one centred card, plain question-style labels, select controls where a
- * dropdown reads simpler and stacked mutually exclusive cards where the FR
- * pins them (runtime mode, FR-SETUP-005 acceptance wording). Categories come
- * from the database (never hardcoded); provider summaries drive the
- * custom-runtime readiness hints and carry no key material (ADR-0005).
+ * Interview setup: one centred card with plain question-style labels, select
+ * controls where a dropdown reads simpler, and mutually exclusive runtime
+ * cards. Categories come from the database; provider summaries drive the
+ * custom-runtime readiness hints and carry no key material.
  */
 export default async function Page() {
   const { account } = await requireAccount({ role: "candidate" });

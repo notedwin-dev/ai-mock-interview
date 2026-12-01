@@ -4,7 +4,7 @@ import { useEffect, useRef, type RefObject } from "react";
 
 /**
  * Overlay/dialog focus behaviour shared by the interview room and the WebRTC
- * room (TT-8 review fix — the two components duplicated this verbatim).
+ * room.
  *
  * When `open` becomes true: move focus into the panel, trap Tab/Shift+Tab
  * inside it, close on Escape, and on close return focus to the element that
@@ -29,8 +29,9 @@ export function useOverlayFocusTrap(
     if (!open) return;
     const previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    // Focus a real control, not the panel: Shift+Tab from the panel would land
-    // on the backdrop before the dialog and escape the focus trap.
+    // Focus a real control, not just the panel: Shift+Tab from the panel would
+    // otherwise land on the backdrop button before the dialog and escape the
+    // focus trap.
     const firstControl = panelRef.current?.querySelector<HTMLElement>(
       'button, a[href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
     );

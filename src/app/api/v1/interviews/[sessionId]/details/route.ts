@@ -4,8 +4,8 @@ import { editInterviewDetails } from "@/lib/interview/scheduling";
 
 /**
  * PATCH /api/v1/interviews/[sessionId]/details — amend generated interview
- * details while the session has not started or completed (owner decision
- * 2026-11-22). Ownership and lifecycle are enforced server-side.
+ * details while the session has not started or completed. Ownership and
+ * lifecycle are enforced server-side.
  */
 export async function PATCH(
   request: Request,

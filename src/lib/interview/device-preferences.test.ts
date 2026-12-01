@@ -4,6 +4,7 @@ import {
   DEVICE_PREFERENCES_KEY,
   parseDevicePreferences,
   readDevicePreferences,
+  readStoredDevicePreferences,
   saveDevicePreferences,
   type PreferenceStorage,
 } from "./device-preferences";
@@ -49,5 +50,34 @@ describe("device preferences", () => {
     expect(readDevicePreferences(blocked)).toEqual(DEFAULT_DEVICE_PREFERENCES);
     expect(() => saveDevicePreferences(DEFAULT_DEVICE_PREFERENCES, blocked)).not.toThrow();
     expect(readDevicePreferences(undefined)).toEqual(DEFAULT_DEVICE_PREFERENCES);
+  });
+
+  it("reports a stored choice only when the candidate actually made one", () => {
+    const quiet = fakeStorage();
+    saveDevicePreferences({ micId: "mic-1", speakerId: null, muted: false }, quiet);
+    expect(readStoredDevicePreferences(quiet)).toEqual({
+      micId: "mic-1",
+      speakerId: null,
+      muted: false,
+    });
+
+    // Nothing stored (direct room link, cleared session) is not a choice.
+    expect(readStoredDevicePreferences(fakeStorage())).toBeNull();
+    expect(readStoredDevicePreferences(undefined)).toBeNull();
+
+    // Corrupt or partial blobs must never read as "start the microphone".
+    expect(readStoredDevicePreferences(fakeStorage({ [DEVICE_PREFERENCES_KEY]: "{not json" }))).toBeNull();
+    expect(readStoredDevicePreferences(fakeStorage({ [DEVICE_PREFERENCES_KEY]: "null" }))).toBeNull();
+    expect(
+      readStoredDevicePreferences(
+        fakeStorage({ [DEVICE_PREFERENCES_KEY]: JSON.stringify({ micId: "mic-1" }) }),
+      ),
+    ).toBeNull();
+
+    const blocked: PreferenceStorage = {
+      getItem: () => { throw new Error("blocked"); },
+      setItem: () => { throw new Error("blocked"); },
+    };
+    expect(readStoredDevicePreferences(blocked)).toBeNull();
   });
 });

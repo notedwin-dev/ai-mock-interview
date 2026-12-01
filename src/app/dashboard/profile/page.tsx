@@ -11,12 +11,9 @@ import { requireAccount } from "@/lib/auth/guard";
 export const instant = false;
 
 /**
- * Profile page (round 5): identity now, with provider management moved to the
- * dedicated AI configuration experience (/dashboard/configuration) — the
- * capability-first configurator owns provider rows, keys, models, tests and
- * readiness. Resume and visibility management arrive with the profile slice.
- * The dynamic account access sits inside a Suspense boundary (same pattern
- * as the dashboard and configuration pages).
+ * Profile page: account identity, with provider management on the dedicated
+ * AI configuration page. The dynamic account access sits inside a Suspense
+ * boundary (same pattern as the dashboard and configuration pages).
  */
 
 const LINK_PILL =
@@ -47,9 +44,6 @@ async function ProfileContent() {
         </div>
       </section>
 
-      <p className="mt-4 text-xs text-ink-muted">
-        Resume and visibility management arrive with the profile slice.
-      </p>
     </>
   );
 }

@@ -66,6 +66,14 @@ d("provider configuration service (integration)", () => {
     return account.userId;
   }
 
+  /** Simulate a passed capability probe: custom-mode outbound routes are valid-only. */
+  async function markValid(userId: string, providerName: string): Promise<void> {
+    await db.userProviderConfiguration.updateMany({
+      where: { userId, providerName },
+      data: { credentialStatus: "valid" },
+    });
+  }
+
   const customInput = {
     providerType: "custom",
     providerName: "my-endpoint",
@@ -168,7 +176,7 @@ d("provider configuration service (integration)", () => {
     ]);
   });
 
-  it("accepts the openai TTS preset (OWNER-020) and still rejects undeclared capabilities", async () => {
+  it("accepts the openai TTS preset and still rejects undeclared capabilities", async () => {
     const userId = await createUser();
     // Adding tts to OpenAI is now an approved preset capability: it must be
     // accepted without inventing a new provider row.
@@ -191,7 +199,7 @@ d("provider configuration service (integration)", () => {
     ).rejects.toMatchObject({ code: "capability_not_supported" });
   });
 
-  it("reuses the stored credential when a TTS capability is added to an existing preset row (OWNER-021)", async () => {
+  it("reuses the stored credential when a TTS capability is added to an existing preset row", async () => {
     const userId = await createUser();
     await createProviderConfiguration(userId, {
       providerType: "preset",
@@ -222,10 +230,36 @@ d("provider configuration service (integration)", () => {
     expect(Buffer.from(after!.encryptedApiKey!).toString("base64")).toBe(bytesBefore);
     expect(after!.encryptionKeyVersion).toBe("vtest");
 
-    // The reused credential still resolves for outbound TTS calls.
+    // The reused credential still resolves for outbound TTS calls (after the
+    // probe has validated the material change in custom mode).
+    await markValid(userId, "openai");
     const resolved = await resolveForOutboundCall(userId, "tts");
     expect(resolved.modelId).toBe("gpt-4o-mini-tts");
     expect(resolved.apiKey).toBe("sk-openai-stored-key");
+  });
+
+  it("stores the TTS voice with its capability and resolves it for outbound calls", async () => {
+    const userId = await createUser();
+    await createProviderConfiguration(userId, {
+      providerType: "preset",
+      providerName: "openai",
+      apiKey: "sk-openai-voice",
+      capabilities: { tts: { modelId: "gpt-4o-mini-tts", voiceId: "nova" } },
+    });
+
+    const listed = await listProviderConfigurations(userId);
+    expect(listed[0]!.capabilities.tts?.voiceId).toBe("nova");
+    await markValid(userId, "openai");
+    const resolved = await resolveForOutboundCall(userId, "tts");
+    expect(resolved.voiceId).toBe("nova");
+
+    // Choosing "Provider default" omits voiceId, clearing the stored choice.
+    await updateProviderConfiguration(userId, "openai", {
+      capabilities: { tts: { modelId: "gpt-4o-mini-tts" } },
+    });
+    await markValid(userId, "openai");
+    const cleared = await resolveForOutboundCall(userId, "tts");
+    expect(cleared.voiceId).toBeUndefined();
   });
 
   it("rejects unknown presets, reserved custom names and missing credentials/URL", async () => {
@@ -358,6 +392,7 @@ d("provider configuration service (integration)", () => {
   it("resolves an enabled configuration for an outbound call and decrypts it", async () => {
     const userId = await createUser();
     await createProviderConfiguration(userId, customInput);
+    await markValid(userId, "my-endpoint");
 
     const resolved = await resolveForOutboundCall(userId, "llm");
     expect(resolved.providerName).toBe("my-endpoint");
@@ -381,7 +416,7 @@ d("provider configuration service (integration)", () => {
   });
 
   it("accepts the elevenlabs preset for realtime and locks its admin-fixed model", async () => {
-    // Owner decision 2026-11-25: ElevenLabs realtime is a declared preset
+    // ElevenLabs realtime is a declared preset
     // capability (OpenAI-compatible Realtime API), so configuration must go
     // through the same admin-fixed-model rule as google.
     const userId = await createUser();
@@ -424,6 +459,7 @@ d("provider configuration service (integration)", () => {
     // Explicitly choosing one mode does not delete or disable the other's row.
     await setActiveRuntimeMode(userId, "custom");
     expect(await getActiveRuntimeMode(userId)).toBe("custom");
+    await markValid(userId, custom.providerName);
     const llm = await resolveForOutboundCall(userId, "llm");
     expect(llm.providerName).toBe(custom.providerName);
     expect(llm.modelId).toBe("gpt-4o");
@@ -524,6 +560,7 @@ d("provider configuration service (integration)", () => {
   it("resolves preset Base URLs from the registry at call time", async () => {
     const userId = await createUser();
     await createProviderConfiguration(userId, presetInput);
+    await markValid(userId, "openai");
 
     const resolved = await resolveForOutboundCall(userId, "asr");
     expect(resolved.baseUrl).toBe("https://api.openai.com/v1");
@@ -598,6 +635,8 @@ d("provider configuration service (integration)", () => {
       ...customInput,
       providerName: "newer-endpoint",
     });
+    await markValid(userId, "my-endpoint");
+    await markValid(userId, "newer-endpoint");
 
     const resolved = await resolveForOutboundCall(userId, "llm");
     expect(resolved.providerName).toBe("newer-endpoint");

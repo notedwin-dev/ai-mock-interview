@@ -1,7 +1,7 @@
 // Privacy-safe LLM errors and the TT-8 boundary parser are both needed here.
 import { jsonError, llmErrorProviderResponse, parseJsonBody } from "@/lib/api/respond";
 import { LlmError } from "@/lib/ai/llm";
-import { synthesizeSpeech } from "@/lib/ai/tts";
+import { synthesizeSpeech, TtsError } from "@/lib/ai/tts";
 import type { ProviderRoute } from "@/lib/providers/provider-route";
 import { resolveForOutboundCall } from "@/lib/providers/config";
 import { resolveInvitation } from "@/lib/interview/invitations";
@@ -17,8 +17,16 @@ import { createDefaultRoomStore } from "@/lib/interview/room-store";
 function mapError(error: unknown): Response {
   if (error instanceof RoomError) {
     const status =
-      error.code === "invitation_not_found" ? 404 : error.code === "invalid_state" ? 409 : 400;
+      error.code === "invitation_not_found"
+        ? 404
+        : error.code === "invalid_state" || error.code === "tts_unavailable"
+          ? 409
+          : 400;
     return jsonError(status, error.code, error.message);
+  }
+  if (error instanceof TtsError) {
+    // Wire failures are already credential-free; keep the stable envelope.
+    return jsonError(409, "tts_unavailable", error.message);
   }
   if (error instanceof LlmError) {
     return llmErrorProviderResponse(error);
@@ -58,7 +66,9 @@ export async function POST(
     return Response.json(
       await runRoomTurn(token, body, {
         // The room engine receives the speaker route only here, at the server
-        // boundary. A missing TTS configuration simply means text-only turns.
+        // boundary. In custom mode a missing/unsupported TTS route fails the
+        // turn with a setup-required envelope; realtime rooms do not use
+        // this route at all.
         tts: {
           resolveRoute: async (userId: string): Promise<ProviderRoute | null> => {
             try {

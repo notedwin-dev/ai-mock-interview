@@ -7,6 +7,7 @@ import {
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
 import { createStreamOrder } from "@/lib/interview/stream-order";
 import { resolveForOutboundCall } from "@/lib/providers/config";
+import { ASR_STREAM_MAX_AGE_MS } from "@/lib/utils/constants";
 import { z } from "zod";
 
 /**
@@ -37,7 +38,8 @@ interface StreamSession {
 }
 
 const streams = new Map<string, StreamSession>();
-const MAX_AGE_MS = 10 * 60 * 1000;
+// PR #14's shared ASR_STREAM_MAX_AGE_MS is the single source of truth for the
+// stream age ceiling (same value as a local constant, no duplicate literal).
 /** Per-process bound; a stale stream may overlap one reconnect. */
 const MAX_STREAMS_PER_INTERVIEW = 2;
 const FINALIZE_TIMEOUT_MS = 2000;
@@ -100,7 +102,7 @@ function cleanup(id: string) {
 function reap() {
   const now = Date.now();
   for (const [id, entry] of streams) {
-    if (now - entry.createdAt > MAX_AGE_MS || entry.session.closed) cleanup(id);
+    if (now - entry.createdAt > ASR_STREAM_MAX_AGE_MS || entry.session.closed) cleanup(id);
   }
 }
 

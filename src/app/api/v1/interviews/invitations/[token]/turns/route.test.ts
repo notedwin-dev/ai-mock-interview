@@ -61,4 +61,21 @@ describe("token-scoped room turns API", () => {
     expect(provider.status).toBe(502);
     expect(JSON.stringify(await provider.json())).not.toContain("sk-secret");
   });
+
+  it("returns a clear setup envelope when custom-mode voice is unavailable", async () => {
+    mocks.runRoomTurn.mockRejectedValueOnce(
+      new RoomError(
+        "tts_unavailable",
+        "Speech output is not configured for this interview. Set up a validated voice-output provider in AI configuration before answering.",
+      ),
+    );
+    const response = await POST(request({ contentText: "hi" }), ctx);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      error: {
+        code: "tts_unavailable",
+        message: expect.stringContaining("Speech output is not configured"),
+      },
+    });
+  });
 });

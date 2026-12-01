@@ -54,6 +54,10 @@ model UserAccount {
   /// Explicitly selected interview runtime ("preset_realtime" | "custom").
   /// Null means legacy accounts, where the runtime is inferred from the saved rows.
   activeRuntimeMode   String?   @map("active_runtime_mode") @db.VarChar(20)
+  /// Candidate acknowledgement of audio processing, with the notice version
+  /// they accepted (owner decision 2026-11-30).
+  audioProcessingConsentAt     DateTime? @map("audio_processing_consent_at") @db.Timestamptz(6)
+  audioProcessingNoticeVersion String?   @map("audio_processing_notice_version") @db.VarChar(20)
   accountStatus       String    @default("active") @map("account_status") @db.VarChar(20)
   emailVerifiedAt     DateTime? @map("email_verified_at") @db.Timestamptz(6)
   deletionRequestedAt DateTime? @map("deletion_requested_at") @db.Timestamptz(6)

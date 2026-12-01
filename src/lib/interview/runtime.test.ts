@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ProviderConfigSummary } from "@/lib/providers/config";
+import { pickServingRow, type ProviderConfigSummary } from "@/lib/providers/config";
 import { buildRealtimeLaunchInput, selectRuntime } from "./runtime";
 
 function row(
@@ -20,6 +20,15 @@ function row(
     updatedAt: "2026-11-20T00:00:00.000Z",
     ...overrides,
   };
+}
+
+/** A fully ready custom account: all three capabilities validated. */
+function readyCustomRows(): ProviderConfigSummary[] {
+  return [
+    row("speech-input", { asr: { modelId: "asr-1" } }),
+    row("openrouter", { llm: { modelId: "baidu/ernie-5.5-flash-preview:free" } }),
+    row("fish-audio", { tts: { modelId: "s2.1-pro-free" } }),
+  ];
 }
 
 describe("selectRuntime (ADR-006 mutually exclusive runtimes)", () => {
@@ -44,25 +53,54 @@ describe("selectRuntime (ADR-006 mutually exclusive runtimes)", () => {
     expect(result.ready).toBe(true);
   });
 
-  it("uses the custom path only when no realtime row exists, gating on LLM", () => {
-    const result = selectRuntime([
-      row("openrouter", { llm: { modelId: "baidu/ernie-5.5-flash-preview:free" } }),
-      row("fish-audio", { tts: { modelId: "s2.1-pro-free" } }),
-    ]);
+  it("uses the custom path only when no realtime row exists and all three are valid", () => {
+    const result = selectRuntime(readyCustomRows());
     expect(result).toMatchObject({ mode: "custom", ready: true, servingProvider: "openrouter" });
+    expect(result.requiredCapabilities).toEqual([]);
   });
 
-  it("reports the missing LLM for a custom account with only TTS/scorer", () => {
+  it("reports every missing custom capability, not just the LLM", () => {
     const result = selectRuntime([
       row("fish", { tts: { modelId: "s2.1-pro-free" } }),
       row("scorer", { scorer: { modelId: "gpt" } }),
     ]);
+    expect(result).toMatchObject({ mode: "custom", ready: false });
+    expect(result.requiredCapabilities).toEqual(["asr", "llm"]);
+  });
+
+  it("is not ready when TTS is missing, even with ASR and LLM valid", () => {
+    const result = selectRuntime(readyCustomRows().filter((entry) => !entry.capabilities.tts));
+    expect(result).toMatchObject({ mode: "custom", ready: false });
+    expect(result.requiredCapabilities).toEqual(["tts"]);
+  });
+
+  it("is not ready when ASR is unvalidated", () => {
+    const result = selectRuntime(
+      readyCustomRows().map((entry) =>
+        entry.capabilities.asr
+          ? { ...entry, credentialStatus: "unvalidated" as const }
+          : entry,
+      ),
+    );
+    expect(result).toMatchObject({ mode: "custom", ready: false, servingProvider: "openrouter" });
+    expect(result.requiredCapabilities).toEqual(["asr"]);
+  });
+
+  it("is not ready when the LLM is unvalidated", () => {
+    const result = selectRuntime(
+      readyCustomRows().map((entry) =>
+        entry.capabilities.llm
+          ? { ...entry, credentialStatus: "unvalidated" as const }
+          : entry,
+      ),
+    );
     expect(result).toMatchObject({ mode: "custom", ready: false });
     expect(result.requiredCapabilities).toEqual(["llm"]);
   });
 
   it("prefers a validated provider over an older unvalidated one", () => {
     const result = selectRuntime([
+      ...readyCustomRows().filter((entry) => !entry.capabilities.llm),
       row("old-dummy", { llm: { modelId: "dummy" } }, { credentialStatus: "unvalidated" }),
       row("OpenRouter Free", { llm: { modelId: "free-model" } }, { credentialStatus: "valid" }),
     ]);
@@ -80,6 +118,7 @@ describe("selectRuntime (ADR-006 mutually exclusive runtimes)", () => {
     ];
     expect(selectRuntime(rows, "custom")).toMatchObject({
       mode: "custom",
+      ready: false, // LLM alone no longer launches custom mode
       servingProvider: "OpenRouter Free",
     });
     expect(selectRuntime(rows, "realtime")).toMatchObject({
@@ -100,6 +139,38 @@ describe("selectRuntime (ADR-006 mutually exclusive runtimes)", () => {
   it("reports no runtime when the active mode has no configuration", () => {
     const rows = [row("google", { realtime: { modelId: "gemini-3.8-live-extended-thinking" } })];
     expect(selectRuntime(rows, "custom")).toMatchObject({ mode: "none", ready: false });
+  });
+
+  it("agrees with outbound routing when an unvalidated dedicated TTS row shadows a validated mixed row", () => {
+    // A newer unvalidated dedicated row used to win outbound TTS while
+    // readiness selected the validated mixed row. Both must pick the same row.
+    const rows = [
+      row("newer-dedicated-tts", { tts: { modelId: "unvalidated-tts" } }, {
+        credentialStatus: "unvalidated",
+      }),
+      row("validated-mixed", {
+        realtime: { modelId: "gemini-live" },
+        asr: { modelId: "asr-1" },
+        llm: { modelId: "llm-1" },
+        tts: { modelId: "validated-tts" },
+      }),
+    ];
+    const selection = selectRuntime(rows, "custom");
+    expect(selection).toMatchObject({
+      mode: "custom",
+      ready: true,
+      requiredCapabilities: [],
+    });
+    const serving = pickServingRow(
+      rows.map((candidate) => ({
+        userProviderConfigurationId: candidate.userProviderConfigurationId,
+        capabilitiesJson: candidate.capabilities,
+        credentialStatus: candidate.credentialStatus,
+      })),
+      "tts",
+      "custom",
+    );
+    expect(serving?.userProviderConfigurationId).toBe("validated-mixed");
   });
 });
 

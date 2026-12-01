@@ -39,7 +39,7 @@ export function PastInterviews({ sessions }: SessionLogProps) {
   if (sessions.length === 0) {
     return (
       <div className="rounded-2xl border border-dashed border-line bg-surface/50 px-6 py-10 text-center">
-        <p className="text-sm text-ink-muted">No sessions yet — your first round is one click away.</p>
+        <p className="text-sm text-ink-muted">No interviews yet — start your first mock interview.</p>
       </div>
     );
   }

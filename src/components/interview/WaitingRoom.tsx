@@ -38,7 +38,7 @@ function useHydrated() {
 }
 
 /**
- * Pre-call waiting room (FR-SETUP-007). The camera is a LOCAL-ONLY preview:
+ * Pre-call waiting room. The camera is a local-only preview:
  * turning it on or off never touches the microphone or speaker. Mic and speaker
  * choices are preferences carried into the live room, where the mic is actually
  * captured. Nothing is sent to the AI until "Join now".
@@ -60,7 +60,13 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
   const [speakerId, setSpeakerId] = useState("");
   const [cameraId, setCameraId] = useState("");
   const [busy, setBusy] = useState(false);
+  const [micPermissionPending, setMicPermissionPending] = useState(false);
+  const micRequestRef = useRef(0);
+  const micRequestInFlightRef = useRef(false);
   const [notice, setNotice] = useState<string | null>(null);
+  // Microphone recovery is independent of the camera notice: a camera retry
+  // must not hide the only action that can re-request microphone permission.
+  const [micPermissionFailed, setMicPermissionFailed] = useState(false);
   const hydrated = useHydrated();
 
   const loadDevices = useCallback(() => {
@@ -77,9 +83,41 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
       .catch(() => undefined);
   }, []);
 
+  // Ask for the microphone as soon as this page loads, regardless of any
+  // device-pill or mute-button interaction. The stream is released immediately:
+  // this page only needs permission and real device labels, never audio.
+  // Only an in-flight attempt is skipped: a denied or dismissed prompt must
+  // still be retryable once the candidate changes the browser decision.
+  const requestMicPermission = useCallback(async () => {
+    if (!navigator.mediaDevices?.getUserMedia || micRequestInFlightRef.current) return;
+    const request = ++micRequestRef.current;
+    micRequestInFlightRef.current = true;
+    setMicPermissionPending(true);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream.getTracks().forEach((track) => track.stop());
+      if (request === micRequestRef.current && mountedRef.current) {
+        // Only a granted permission clears the recovery state.
+        setMicPermissionFailed(false);
+        loadDevices();
+      }
+    } catch {
+      if (request === micRequestRef.current && mountedRef.current) {
+        setMicPermissionFailed(true);
+      }
+    } finally {
+      micRequestInFlightRef.current = false;
+      if (request === micRequestRef.current && mountedRef.current) setMicPermissionPending(false);
+    }
+  }, [loadDevices]);
+
   useEffect(() => {
     loadDevices();
-  }, [loadDevices]);
+    // Deferred one task: the request settles this page's own pending flag, and
+    // the cleanup cancels a request whose page already unmounted.
+    const timer = setTimeout(() => { void requestMicPermission(); }, 0);
+    return () => clearTimeout(timer);
+  }, [loadDevices, requestMicPermission]);
 
   useEffect(() => {
     // StrictMode replays setup after cleanup: restore the mounted flag so a
@@ -133,8 +171,8 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
   }
 
   function toggleMute() {
-    // Mic state is a preference for the live room ΓÇö the waiting room never
-    // captures audio. It is independent of the camera preview.
+    // Mic state is only a preference for the live room. Permission is already
+    // requested on page load, so this button never fetches media itself.
     setMuted((current) => !current);
   }
 
@@ -163,7 +201,7 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
           Waiting room
         </h1>
         <p className="mt-2 text-sm text-ink-muted">
-          {interview.jobRole} ┬╖ {interview.categoryNameSnapshot} ┬╖{" "}
+          {interview.jobRole} · {interview.categoryNameSnapshot} ·{" "}
           {evaluationModeLabel(interview.evaluationMode)} mode
         </p>
         {interview.scheduledAt ? (
@@ -186,7 +224,7 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
               aria-label="Local camera preview"
             />
             <span className="absolute left-4 top-4 rounded-full bg-black/60 px-3 py-1 text-xs font-medium text-white">
-              You ┬╖ Preview
+              You · Preview
             </span>
             {!cameraOn ? (
               <p className="absolute inset-x-0 top-1/2 -translate-y-1/2 px-6 text-center text-base font-medium text-white">
@@ -200,10 +238,17 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
                 title={muted ? "Unmute" : "Mute"}
                 aria-label="Microphone"
                 aria-pressed={muted}
+                aria-busy={micPermissionPending}
                 className={`flex h-11 w-11 items-center justify-center rounded-full transition-colors ${
                   muted ? "bg-rose-200 text-rose-900" : "bg-white/90 text-neutral-900 hover:bg-white"
                 }`}>
-                {muted ? <MicOff className="h-5 w-5" aria-hidden /> : <Mic className="h-5 w-5" aria-hidden />}
+                {micPermissionPending ? (
+                  <Loader2 className="h-5 w-5 animate-spin" aria-hidden />
+                ) : muted ? (
+                  <MicOff className="h-5 w-5" aria-hidden />
+                ) : (
+                  <Mic className="h-5 w-5" aria-hidden />
+                )}
               </button>
               <button
                 type="button"
@@ -226,7 +271,7 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
             </div>
           </div>
 
-          {/* Device pills ΓÇö always available and independent of the camera. */}
+          {/* Device pills — always available and independent of the camera. */}
           <div className="flex flex-wrap gap-2">
             <label className="relative flex items-center">
               <Mic className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-ink-muted" aria-hidden />
@@ -282,6 +327,20 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
             Camera preview stays in this browser. Microphone and speaker choices
             apply when you join.
           </p>
+          {micPermissionFailed ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-xs text-amber-300" role="status">
+                Microphone access was not granted. You can still join and answer by typing.
+              </p>
+              <button
+                type="button"
+                onClick={() => void requestMicPermission()}
+                disabled={micPermissionPending}
+                className="text-xs text-amber-300 underline disabled:opacity-60">
+                Try again
+              </button>
+            </div>
+          ) : null}
           {notice ? <p className="text-xs text-amber-300" role="status">{notice}</p> : null}
         </div>
 

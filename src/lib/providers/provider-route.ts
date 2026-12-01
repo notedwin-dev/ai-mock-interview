@@ -13,4 +13,6 @@ export interface ProviderRoute {
   baseUrl: string;
   modelId: string;
   apiKey: string;
+  /** Capability-scoped voice id (FR-PROVIDER-004); absent = provider default. */
+  voiceId?: string;
 }

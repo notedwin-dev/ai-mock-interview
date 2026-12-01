@@ -1,10 +1,17 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { db } from "@/lib/db";
+import type { InterviewGeneration } from "@/generated/prisma/client";
 import { getLiveKitConfig } from "@/lib/livekit/env";
 import { mintParticipantToken } from "./livekit-token";
 import { dispatchGeneratorAgent } from "./livekit-dispatch";
-import { createInterviewFromAgentConfig } from "./agent";
+import {
+  agentConfigSchema,
+  agentCreationInputSchema,
+  createInterviewFromAgentConfig,
+  type AgentConfig,
+} from "./agent";
+import type { CreatedInterview } from "./service";
 import {
   mapAnswersToConfig,
   type MappedGenerationConfig,
@@ -24,6 +31,14 @@ export class GenerationError extends Error {
     super(message);
   }
 }
+
+/**
+ * A row left at `completing` by a process that stopped mid-completion is
+ * stranded forever unless a later attempt can take it over. `updatedAt` gives
+ * a takeover boundary without a schema change: only a claim older than this
+ * window may be reclaimed, so a fresh in-flight claim is never stolen.
+ */
+export const COMPLETION_CLAIM_EXPIRY_MS = 60_000;
 
 const captionSchema = z
   .object({
@@ -63,6 +78,8 @@ async function assertWorker(recordId: string, workerToken: string) {
   return record;
 }
 
+// The constant-time comparison stays imported from node:crypto (PR #14);
+// only the value-based JSON comparison below is needed from the replay fix.
 /** Value-based JSON comparison: object key order must not affect a replay. */
 function stableJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
@@ -73,6 +90,138 @@ function stableJson(value: unknown): string {
     ).join(",")}}`;
   }
   return JSON.stringify(value) ?? "null";
+}
+
+type CompletionRecord = Pick<
+  InterviewGeneration,
+  "id" | "userId" | "status" | "sessionId" | "invitationPath"
+>;
+
+/**
+ * The single owner of the one-interview-per-generation guarantee. Both the
+ * worker completion (realtime planner) and the composed, owner-authenticated
+ * completion claim the same row with one conditional write, so neither path can
+ * create a second interview on a retry or concurrent call. A claim stranded at
+ * `completing` by a stopped process is taken over after a bounded window using
+ * `updatedAt`; the creation idempotency key stays the stable generation id.
+ */
+async function claimAndComplete(
+  record: CompletionRecord,
+  create: () => Promise<{ config: AgentConfig; session: CreatedInterview }>,
+): Promise<{ invitationPath: string }> {
+  if (record.status === "completed" || record.status === "confirmed") {
+    if (!record.sessionId) {
+      throw new GenerationError("invalid_state", "This generation has no interview to return.");
+    }
+    return { invitationPath: record.invitationPath! };
+  }
+
+  // The conditional write is the only gate. A fresh `completing` row is left
+  // alone; a stale one (process stopped after claiming) may be taken over.
+  // PostgreSQL re-evaluates the predicate after a concurrent UPDATE, so two
+  // takeovers cannot both win: the loser sees a freshly bumped `updatedAt` and
+  // matches zero rows. Both worker and composed paths share this helper, and
+  // `create()` below keeps passing the stable generation id as the creation
+  // idempotency key, so a session made before the crash is replayed, never
+  // duplicated.
+  const staleBefore = new Date(Date.now() - COMPLETION_CLAIM_EXPIRY_MS);
+  const claim = await db.interviewGeneration.updateMany({
+    where: {
+      id: record.id,
+      OR: [
+        { status: "collecting" },
+        { status: "completing", updatedAt: { lt: staleBefore } },
+      ],
+    },
+    data: { status: "completing" },
+  });
+  if (claim.count === 0) {
+    const existing = await db.interviewGeneration.findUniqueOrThrow({ where: { id: record.id } });
+    if (!existing.sessionId) {
+      // Another caller holds a fresh claim; fail closed so it retries rather
+      // than racing a second session.
+      throw new GenerationError("invalid_state", "This generation is already completing; try again.");
+    }
+    return { invitationPath: existing.invitationPath! };
+  }
+
+  try {
+    // The generation id is stable across retries, so it is the creation
+    // idempotency key. Even if the claim is released after a partial failure,
+    // a retry replays the same session instead of creating a second one.
+    const { config, session } = await create();
+    await db.interviewGeneration.update({
+      where: { id: record.id },
+      data: {
+        status: "completed",
+        configJson: config as unknown as never,
+        sessionId: session.sessionId,
+        invitationPath: session.invitation.path,
+      },
+    });
+    return { invitationPath: session.invitation.path };
+  } catch (error) {
+    // Release the claim so a retry can complete; the failure still propagates.
+    await db.interviewGeneration.updateMany({
+      where: { id: record.id, status: "completing" },
+      data: { status: "collecting" },
+    });
+    throw error;
+  }
+}
+
+/**
+ * Start the composed (custom-mode) voice planner. It reuses the generation
+ * record but deliberately does NOT mint a LiveKit token or dispatch the
+ * realtime agent: ASR, LLM and TTS are driven by this server through the
+ * caller's configured custom-mode providers.
+ */
+export async function startComposedGeneration(userId: string): Promise<{ id: string }> {
+  const id = randomUUID();
+  // The column is non-null and worker routes must never accept this record.
+  // Store an inert hash; the composed path is owner-authenticated instead.
+  const inertWorkerToken = randomBytes(32).toString("base64url");
+  await db.interviewGeneration.create({
+    data: {
+      id,
+      userId,
+      roomName: `compose-${id}`,
+      workerTokenHash: hashWorkerToken(inertWorkerToken),
+    },
+  });
+  return { id };
+}
+
+/** Owner-scoped generation lookup shared by every composed voice route. */
+export async function assertComposedOwner(userId: string, id: string): Promise<InterviewGeneration> {
+  const record = await db.interviewGeneration.findFirst({ where: { id, userId } });
+  if (!record) throw new GenerationError("not_found", "Generation session not found.");
+  return record;
+}
+
+/**
+ * Composed completion: the owner submits the LLM-validated configuration.
+ * Ownership is checked at the server boundary and the one-session guarantee is
+ * shared verbatim with the worker path via claimAndComplete().
+ */
+export async function completeComposedGeneration(userId: string, id: string, input: unknown) {
+  const record = await assertComposedOwner(userId, id);
+  return claimAndComplete(record, async () => {
+    const candidate = input as { config?: unknown; missingFields?: unknown } | null;
+    const parsed = agentCreationInputSchema.parse({
+      config: candidate?.config,
+      missingFields: candidate?.missingFields,
+      idempotencyKey: id,
+    });
+    if (parsed.missingFields.length > 0) {
+      throw new GenerationError(
+        "invalid_input",
+        "Complete every interview detail before creating the session.",
+      );
+    }
+    const session = await createInterviewFromAgentConfig(userId, parsed);
+    return { config: parsed.config, session };
+  });
 }
 
 export async function startGeneration(userId: string) {
@@ -118,7 +267,7 @@ export async function startGeneration(userId: string) {
     // the candidate would wait in an idle room. Only a sanitized error crosses
     // this boundary; provider error text may contain URLs or credentials.
     console.error("generator dispatch failed");
-    throw new GenerationError("not_configured", "The interview planner could not be started. Try again.");
+    throw new GenerationError("not_configured", "Interview generation could not be started. Try again.");
   }
   return { id: record.id, ...session };
 }
@@ -156,63 +305,16 @@ export async function postCaption(id: string, workerToken: string, input: unknow
  */
 export async function completeGeneration(id: string, workerToken: string, input: unknown) {
   const record = await assertWorker(id, workerToken);
-  if (record.status === "completed" || record.status === "confirmed") {
-    if (!record.sessionId) {
-      throw new GenerationError("invalid_state", "This generation has no interview to return.");
-    }
-    return { invitationPath: record.invitationPath! };
-  }
-  const answers = generationAnswersSchema.parse(input);
-  const config = mapAnswersToConfig(answers);
-
-  // Conditional write: only a "collecting" row can be claimed. The winner
-  // flips it to "completing"; losers see count === 0 and return the existing
-  // interview instead of creating a second one.
-  const claim = await db.interviewGeneration.updateMany({
-    where: { id, status: "collecting" },
-    data: { status: "completing" },
-  });
-  if (claim.count === 0) {
-    const existing = await db.interviewGeneration.findUniqueOrThrow({ where: { id } });
-    if (!existing.sessionId) {
-      // Another call holds the claim and is creating the interview; fail
-      // closed so the worker retries, rather than racing a second session.
-      throw new GenerationError(
-        "invalid_state",
-        "This generation is already completing; try again.",
-      );
-    }
-    return { invitationPath: existing.invitationPath! };
-  }
-
-  try {
-    // The generation id is stable across retries, so pass it as the creation
-    // idempotency key. Even if the claim below is released after a partial
-    // failure, a retry replays the same session instead of creating a second
-    // one — the one-session guarantee is enforced at the service layer too.
+  return claimAndComplete(record, async () => {
+    const answers = generationAnswersSchema.parse(input);
+    const config = mapAnswersToConfig(answers);
     const session = await createInterviewFromAgentConfig(record.userId, {
       config,
       missingFields: [],
       idempotencyKey: id,
     });
-    await db.interviewGeneration.update({
-      where: { id },
-      data: {
-        status: "completed",
-        configJson: config as unknown as never,
-        sessionId: session.sessionId,
-        invitationPath: session.invitation.path,
-      },
-    });
-    return { invitationPath: session.invitation.path };
-  } catch (error) {
-    // Release the claim so a retry can complete; the failure still propagates.
-    await db.interviewGeneration.updateMany({
-      where: { id, status: "completing" },
-      data: { status: "collecting" },
-    });
-    throw error;
-  }
+    return { config, session };
+  });
 }
 
 /**
@@ -229,7 +331,7 @@ export async function confirmGeneration(
 ): Promise<{ invitationPath: string; sessionId: string }> {
   const record = await db.interviewGeneration.findFirst({ where: { id, userId } });
   if (!record) throw new GenerationError("not_found", "Generation session not found.");
-  const { agentConfigSchema } = await import("./agent");
+  // The schema is also statically imported at the top; no dynamic re-import.
   const parsed = agentConfigSchema.parse(input);
   // An omitted stack is an explicit empty stack: store it that way so a
   // replay with the same omissions compares equal and the session is stable.
@@ -250,6 +352,7 @@ export async function confirmGeneration(
     throw new GenerationError("invalid_state", "This generation is not ready to confirm.");
   }
   const sessionId = record.sessionId;
+  // Fail fast on an unavailable category before opening a transaction.
   const category = await db.interviewCategory.findFirst({
     where: { categoryCode: config.category, isActive: true },
     select: { categoryId: true, categoryName: true },
@@ -282,12 +385,23 @@ export async function confirmGeneration(
       }
       throw new GenerationError("invalid_state", "This generation is not ready to confirm.");
     }
+    // Re-read the category inside the claim (the pre-flight check above is
+    // only advisory) so a deactivation between the two cannot strand a
+    // confirmed transition with stale snapshots.
+    const category = await tx.interviewCategory.findFirst({
+      where: { categoryCode: config.category, isActive: true },
+      select: { categoryId: true, categoryName: true },
+    });
+    if (!category) {
+      throw new GenerationError("invalid_state", "The selected interview category is not available.");
+    }
     await tx.interviewSession.update({
       where: { sessionId },
       data: {
         jobRole: config.jobRole,
         jobDescription: config.jobDescription || null,
         experienceLevel: config.experienceLevel ?? null,
+        // PR #13 normalises an omitted stack to [] so replays compare equal.
         techStack: config.techStack as unknown as never,
         questionCount: config.questionCount ?? null,
         evaluationMode: config.strictness,

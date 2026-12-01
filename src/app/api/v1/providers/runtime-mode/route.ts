@@ -19,7 +19,7 @@ export async function GET(): Promise<Response> {
 /**
  * PATCH /api/v1/providers/runtime-mode — switch the active runtime without
  * deleting anything. Configurations of both modes remain stored; the runtime
- * resolver ignores the inactive mode's rows (owner decision 2026-11-20).
+ * resolver ignores the inactive mode's rows.
  */
 export async function PATCH(request: Request): Promise<Response> {
   const account = await requireApiAccount({ role: "candidate" });

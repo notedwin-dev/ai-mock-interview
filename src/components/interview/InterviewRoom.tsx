@@ -4,19 +4,19 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { Loader2, MessageSquare, Mic, MicOff, Send, X } from "lucide-react";
 import { EndInterviewButton } from "@/components/interview/EndInterviewButton";
 import { useOverlayFocusTrap } from "@/components/interview/use-overlay-focus-trap";
-import { readDevicePreferences } from "@/lib/interview/device-preferences";
+import { readStoredDevicePreferences } from "@/lib/interview/device-preferences";
 import { acquisitionTrackEnabled } from "@/lib/interview/mute-intent";
 import type { InvitationView } from "@/lib/interview/invitations";
-import { evaluationModeLabel } from "@/lib/interview/labels";
+import { evaluationModeLabel, ASR_SETUP_REQUIRED, ASR_UNAVAILABLE } from "@/lib/interview/labels";
 import type { TranscriptEntry } from "@/lib/interview/room";
 
 /**
- * Live interview room (FR-INTERVIEW-003/004, TT-8 re-layer): two participant
- * panels with AI states and a chronological transcript in an independently
- * openable OVERLAY (never a sidebar). All turns go through the token-scoped
- * API; the camera is never an AI input (ADR-005). Continuous ASR runs only
- * while the candidate has explicitly turned the microphone on (owner decision
- * 2026-11-25); typed answers remain available alongside it.
+ * Live interview room: two participant panels with AI states and a
+ * chronological transcript in an independently openable overlay (never a
+ * sidebar). All turns go through the token-scoped API; the camera is never an
+ * AI input. Continuous speech recognition runs only while the candidate has
+ * explicitly turned the microphone on; typed answers remain available
+ * alongside it.
  */
 /** Candidate-facing wording; storage-level message kinds stay out of the UI. */
 function messageKindLabel(message: TranscriptEntry): string {
@@ -32,6 +32,8 @@ type TurnBody = {
   error?: { message: string };
   endCall?: boolean;
   audioBase64?: string | null;
+  /** Format of audioBase64 from the server (Gemini WAV, other wires MP3). */
+  audioMimeType?: string | null;
 };
 
 /** A live answer whose delivery failed, kept with its own idempotency key. */
@@ -112,6 +114,26 @@ export function createTurnOrderQueue<T>(apply: (value: T | null) => void) {
   };
 }
 
+/** Handshake outcome. A deliberate mic-off cancellation is NOT a failure. */
+export type BridgeOpenResult = "opened" | "cancelled" | "failed";
+
+/**
+ * Post-await guard for a just-acquired microphone stream. A Mute click while
+ * permission was pending, or a bridge handshake cancelled by mic-off, both
+ * mean the acquired stream must be released and startup abandoned — before a
+ * PCM relay (which no later teardown could stop) or a batch recorder starts.
+ * A failed bridge is handled separately so its failure notice is preserved;
+ * a Mute click on an already-open bridge is still finalized after draining.
+ */
+export function abandonAcquiredStream(input: {
+  /** Live mute intent; omit when only the bridge outcome is being checked. */
+  muted?: boolean;
+  /** Null before the handshake; the bridge result once it settles. */
+  bridge: BridgeOpenResult | null;
+}): boolean {
+  return input.muted === true || input.bridge === "cancelled";
+}
+
 export function InterviewRoom({ token, interview }: { token: string; interview: InvitationView }) {
   const [messages, setMessages] = useState<TranscriptEntry[]>([]);
   // Authoritative transcript for async retry bookkeeping; the render closure
@@ -120,21 +142,30 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   const [draft, setDraft] = useState("");
   const [state, setState] = useState<"listening" | "thinking" | "speaking">("listening");
   const [overlayOpen, setOverlayOpen] = useState(false);
-  // Continuous ASR starts with the microphone off; the saved device preference
-  // is applied after mount. The ref stays authoritative across async boundaries.
+  // The microphone starts off unless the candidate chose otherwise in the
+  // waiting room; the ref stays authoritative for mute clicks made while
+  // getUserMedia is pending.
   const [muted, setMuted] = useState(true);
   const mutedRef = useRef(muted);
   const [error, setError] = useState<string | null>(null);
 
-  // Apply the waiting-room device choices after mount (sessionStorage is
-  // browser-only, so reading it during render would break SSR hydration).
   useEffect(() => {
-    const preferences = readDevicePreferences();
-    mutedRef.current = preferences.muted;
-    // Defer the state update out of the effect body: sessionStorage is only
-    // available after mount, and a synchronous setState here cascades renders.
-    queueMicrotask(() => setMuted(preferences.muted));
-  }, []);
+    let active = true;
+    void fetch(`/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/config`)
+      .then(async (response) => {
+        if (!response.ok) return null;
+        const body = (await response.json().catch(() => null)) as { mode?: string } | null;
+        return body?.mode === "stream" || body?.mode === "batch" ? body.mode : null;
+      })
+      .then((mode) => {
+        if (active) asrModeRef.current = mode;
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [token]);
+
   const [ended, setEnded] = useState(false);
   // A ref keeps the room-lifetime guard reliable inside in-flight async work,
   // whose closure would otherwise keep the pre-end value of `ended`.
@@ -147,6 +178,11 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
 
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  // Waiting-room microphone choice, consumed by the next acquisition.
+  const micIdRef = useRef<string | null>(null);
+  // ASR mode prefetched on mount so the mic click can call getUserMedia
+  // synchronously; mobile Safari drops the user gesture across awaits.
+  const asrModeRef = useRef<"stream" | "batch" | null>(null);
   const overlayRef = useRef<HTMLDivElement | null>(null);
   // True while a getUserMedia request is in flight (ignores duplicate activation).
   const acquisitionPendingRef = useRef(false);
@@ -200,6 +236,9 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   const bridgeRetargetRef = useRef<((streamId: string) => void) | null>(null);
   // Last live-bridge failure, reported when the configured bridge cannot start.
   const bridgeErrorRef = useRef<string | null>(null);
+  // A bridge still waiting for its "ready" ack. streamModeRef flips only on
+  // that ack, so mic-off must cancel this pending bridge explicitly.
+  const pendingBridgeRef = useRef<{ es: EventSource; cancel: () => void } | null>(null);
 
   /** Releases a track; an already-ended track is a no-op. */
   const stopCaptureTrack = useCallback((track: MediaStreamTrack) => {
@@ -245,7 +284,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     streamRef.current = null;
   }, [stopCaptureTrack, token]);
 
-  /** Overlay dialog behaviour is shared with the WebRTC room (TT-8 dedup). */
+  /** Overlay dialog behaviour is shared with the WebRTC room. */
   useOverlayFocusTrap(overlayOpen, overlayRef, () => setOverlayOpen(false));
 
   // End and unmount both cancel capture: a recording must never post a turn
@@ -331,15 +370,18 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     const playbackToken = ++playbackTokenRef.current;
     if (body.audioBase64) {
       try {
-        const audio = new Audio(`data:audio/mp3;base64,${body.audioBase64}`);
-        // Only this reply's callbacks may change the speaking state; an older
-        // audio element that finishes late is ignored.
+        // Use the format the synthesis wire actually returned; the fallback
+        // keeps older responses (which had no mime field) playing unchanged.
+        const mimeType = body.audioMimeType ?? "audio/mpeg";
+        const audio = new Audio(`data:${mimeType};base64,${body.audioBase64}`);
+        // Only this reply's callbacks may change the speaking state; a newer
+        // answer or a late-finishing older audio element is ignored (PR #13).
         audio.onended = () => {
           if (playbackTokenRef.current !== playbackToken || endedRef.current) return;
           setState((current) => (current === "speaking" ? "listening" : current));
         };
         // Autoplay can be rejected asynchronously: stay "listening" until the
-        // browser confirms playback actually started.
+        // browser confirms playback actually started (PR #14 voice path).
         void audio.play().then(() => {
           if (playbackTokenRef.current === playbackToken && !endedRef.current) setState("speaking");
         }).catch(() => undefined);
@@ -418,6 +460,9 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
       }
       draftRevisionRef.current += 1;
       // The typed operation succeeded: its retry key is no longer needed.
+      // Route through the capture-order queue so a pending voice answer cannot
+      // be overwritten by this later reply (PR #13); applyTurnResult runs as
+      // the queue consumer, keeping idempotency and lifecycle handling shared.
       pendingKeyRef.current = null;
       setDraft("");
       applyOrderedTurn(sequence, submittedTurnResult<TurnBody>(body));
@@ -435,10 +480,10 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   }
 
   /**
-   * Continuous transcription (owner decision 2026-11-25): while the microphone
-   * is on, audio windows are transcribed by the configured ASR provider and
-   * recognised speech becomes a candidate turn. Silence is ignored. A window
-   * that resolves after its mic session was cancelled is discarded.
+   * Continuous transcription: while the microphone is on, audio windows are
+   * transcribed by the configured speech-recognition provider and recognised
+   * speech becomes a candidate turn. Silence is ignored. A window that
+   * resolves after its mic session was cancelled is discarded.
    */
   async function submitWindow(blob: Blob, recorderMime: string) {
     const generation = recordingGenerationRef.current;
@@ -538,6 +583,19 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     }
   }
 
+  /** Mirror a mute-intent change into both render state and the live tracks. */
+  function setMuteIntent(next: boolean) {
+    mutedRef.current = next;
+    setMuted(next);
+    streamRef.current?.getAudioTracks().forEach((track) => { track.enabled = !next; });
+  }
+
+  /** Flip the mute intent (PR #13), keeping the ref authoritative. */
+  function toggleMute() {
+    setMuteIntent(!mutedRef.current);
+  }
+
+
   /** Feed a live-transcription result into the interview as a candidate turn. */
   async function submitLiveTranscript(text: string, generation: number, retryKey?: string) {
     const contentText = text.trim();
@@ -606,20 +664,21 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   }
 
   /** Open the server-side Gemini Live transcription bridge for this mic session. */
-  async function openLiveBridge(): Promise<boolean> {
+  async function openLiveBridge(): Promise<BridgeOpenResult> {
     const generation = recordingGenerationRef.current;
     const es = new EventSource(
       `/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/stream`,
     );
     eventSourceRef.current = es;
     bridgeErrorRef.current = null;
-    return await new Promise<boolean>((resolve) => {
+    return await new Promise<BridgeOpenResult>((resolve) => {
       let ready = false;
       let settled = false;
       // Before `ready` a failure closes the bridge so the caller can retry the
       // SAME provider. After `ready` the EventSource stays open so it can
       // reconnect — closing it would strand a live bridge with no transcript.
       const detach = () => {
+        if (pendingBridgeRef.current?.es === es) pendingBridgeRef.current = null;
         if (eventSourceRef.current === es) eventSourceRef.current = null;
         es.onmessage = null;
         es.onerror = null;
@@ -631,7 +690,20 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
         clearTimeout(timer);
         detach();
         bridgeErrorRef.current = message;
-        resolve(false);
+        resolve("failed");
+      };
+      // Cancel an opening handshake on mic-off. This is a distinct outcome:
+      // callers abandon the acquired tracks without surfacing a bridge-failure
+      // notice and, critically, without starting a PCM relay.
+      pendingBridgeRef.current = {
+        es,
+        cancel: () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          detach();
+          resolve("cancelled");
+        },
       };
       const timer = setTimeout(
         () => fail("Live transcription did not start. Check your connection and try again."),
@@ -657,11 +729,12 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
           }
           ready = true;
           settled = true;
+          if (pendingBridgeRef.current?.es === es) pendingBridgeRef.current = null;
           streamIdRef.current = data.streamId;
           streamModeRef.current = true;
           clearTimeout(timer);
           // Keep the bridge open: it must keep delivering transcripts.
-          resolve(true);
+          resolve("opened");
         } else if (data.type === "transcript" && data.text) {
           void submitLiveTranscript(data.text, generation);
         } else if (data.type === "error") {
@@ -706,6 +779,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   }
 
   async function startMic() {
+    const customMode = interview.runtimeMode === "custom";
     // One microphone request at a time: a second activation while the first is
     // pending is ignored instead of acquiring a second stream (and leaking it).
     if (acquisitionPendingRef.current || recorderRef.current?.state === "recording" || ended) return;
@@ -721,32 +795,51 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     const generation = ++recordingGenerationRef.current;
     bridgeRetargetRef.current = null;
     try {
-      const configResponse = await fetch(
-        `/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/config`,
-      );
-      if (generation !== recordingGenerationRef.current || ended) return;
-      // Never acquire the microphone when no ASR provider is configured: the
-      // failure must be shown while typed answers remain available.
-      if (!configResponse.ok) {
-        const configBody = (await configResponse.json().catch(() => null)) as { error?: { message?: string } } | null;
-        setVoiceNotice(configBody?.error?.message ?? "Speech-to-text is not configured. You can type your answer instead.");
-        mutedRef.current = true;
-        return;
+      // Normally prefetched on mount. Only a slow first load still needs a
+      // request here — getUserMedia stays as close to the tap as possible so
+      // mobile browsers still show the permission prompt.
+      let mode = asrModeRef.current;
+      if (!mode) {
+        const configResponse = await fetch(
+          `/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/config`,
+        );
+        if (generation !== recordingGenerationRef.current || ended) return;
+        // Never acquire the microphone when no ASR provider is configured: the
+        // failure must be shown while typed answers remain available.
+        if (!configResponse.ok) {
+          const configBody = (await configResponse.json().catch(() => null)) as { error?: { message?: string } } | null;
+          setVoiceNotice(
+            customMode
+              ? configBody?.error?.message ?? ASR_SETUP_REQUIRED
+              : configBody?.error?.message ?? "Speech-to-text is not configured. You can type your answer instead.",
+          );
+          // Reset the rendered mute state too: startMic() set the mic-on intent
+          // before this failure, so the UI must not show an enabled microphone.
+          setMuteIntent(true);
+          return;
+        }
+        const config = (await configResponse.json().catch(() => null)) as { mode?: string } | null;
+        if (config?.mode !== "stream" && config?.mode !== "batch") {
+          setVoiceNotice(
+            customMode
+              ? ASR_UNAVAILABLE
+              : "Speech-to-text is not available. You can type your answer instead.",
+          );
+          setMuteIntent(true);
+          return;
+        }
+        mode = config.mode;
+        if (generation !== recordingGenerationRef.current || ended) return;
       }
-      const config = (await configResponse.json().catch(() => null)) as { mode?: string } | null;
-      if (config?.mode !== "stream" && config?.mode !== "batch") {
-        setVoiceNotice("Speech-to-text is not available. You can type your answer instead.");
-        mutedRef.current = true;
-        return;
-      }
-      if (generation !== recordingGenerationRef.current || ended) return;
+      // A Mute click while ASR config was pending is newer than this
+      // activation: do not acquire the microphone after mic-off.
+      if (mutedRef.current) return;
 
-      // Prefer the microphone chosen in the waiting room. An "ideal" constraint
-      // falls back to the browser default when that device is missing or no
-      // longer available.
-      const { micId } = readDevicePreferences();
+      // Prefer the microphone chosen in the waiting room (seeded into micIdRef
+      // after mount); "ideal" falls back to the browser default when that
+      // device is missing or no longer available.
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: micId ? { deviceId: { ideal: micId } } : true,
+        audio: micIdRef.current ? { deviceId: { ideal: micIdRef.current } } : true,
       });
       if (generation !== recordingGenerationRef.current || ended) {
         // The room ended/unmounted or a newer activation started while the
@@ -754,21 +847,42 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
         stream.getTracks().forEach((track) => stopCaptureTrack(track));
         return;
       }
-      // A Mute click while the permission prompt was pending is newer than
-      // this render's `muted`: read the ref so that intent is not lost.
+      // A Mute click while the permission prompt was pending wins over this
+      // activation: release every returned track BEFORE the mode branch, so
+      // neither a live bridge nor a batch recorder can start for a muted room.
+      if (abandonAcquiredStream({ muted: mutedRef.current, bridge: null })) {
+        stream.getTracks().forEach((track) => stopCaptureTrack(track));
+        return;
+      }
+      // Keep the track-enabled intent for the unmuted case: the ref is read
+      // after the last await, so a newer mute click is still honoured.
       const trackEnabled = acquisitionTrackEnabled(() => mutedRef.current);
       stream.getAudioTracks().forEach((track) => { track.enabled = trackEnabled; });
       streamRef.current = stream;
 
-      if (config.mode === "stream") {
-        if (!(await openLiveBridge())) {
+      if (mode === "stream") {
+        const bridge = await openLiveBridge();
+        if (abandonAcquiredStream({ bridge })) {
+          // Mic-off cancelled the handshake: stop the acquired tracks and clear
+          // this stream, then return BEFORE starting any relay. A relay started
+          // with a stale stream id can never be stopped by a later teardown.
+          // Cancellation is not a bridge failure, so no notice is surfaced.
+          stream.getTracks().forEach((track) => stopCaptureTrack(track));
+          if (streamRef.current === stream) streamRef.current = null;
+          return;
+        }
+        if (bridge === "failed") {
           // A bridge failure must stay on the configured streaming provider:
           // never silently switch to batch transcription. The mic is released
           // and the failure is surfaced for an explicit retry.
           setVoiceNotice(bridgeErrorRef.current ?? "Live transcription could not start. You can type your answer instead.");
+          // The mode is prefetched on mount; a failed bridge means the owner's
+          // ASR configuration may have changed since. Force the next activation
+          // to re-read /asr/config instead of retrying a stale mode forever.
+          asrModeRef.current = null;
           stream.getTracks().forEach((track) => stopCaptureTrack(track));
           if (streamRef.current === stream) streamRef.current = null;
-          mutedRef.current = true;
+          setMuteIntent(true);
           return;
         }
         if (generation !== recordingGenerationRef.current || ended) {
@@ -823,7 +937,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
           return;
         }
         streamModeRef.current = true;
-        setMuted(false);
+        setMuteIntent(false);
         return;
       }
       // A generation change or end/unmount must not resume batch acquisition.
@@ -956,6 +1070,25 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     }
   }
 
+  // Apply the waiting-room choice after mount (sessionStorage is browser-only,
+  // so reading it during render would break SSR hydration). A stored "mic on"
+  // is the candidate's join decision and starts capture; the LiveKit room
+  // already honours the same preference. A direct room link has no stored
+  // choice, so it keeps the microphone off until the candidate turns it on.
+  // Declared after startMic so the callback never reads an early binding.
+  useEffect(() => {
+    const preferences = readStoredDevicePreferences();
+    micIdRef.current = preferences?.micId ?? null;
+    if (!preferences || preferences.muted) return;
+    // Deferred one task: starting the microphone settles UI state, and the
+    // timer also lets the cleanup cancel a start whose room already unmounted.
+    const timer = setTimeout(() => { void startMic(); }, 0);
+    return () => clearTimeout(timer);
+    // Mount-only: a dependency on startMic would re-run this on every render
+    // and open a second capture for the same session.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   /**
    * Mic-off on the live bridge: stop capture, but keep SSE open while DELETE
    * finalizes so the provider's last transcript can still reach the UI. The
@@ -1016,19 +1149,35 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
       // drains and the tracks are released asynchronously.
       mutedRef.current = true;
       setMuted(true);
+      // An opening handshake is never allowed to linger on mic-off: cancel it
+      // and release the tracks startMic already acquired, regardless of an
+      // earlier bridge's stream mode or a stale recorder. Otherwise the 12s
+      // "ready" wait would keep acquisitionPendingRef stuck after a Mute click.
+      const pending = pendingBridgeRef.current;
+      if (pending) {
+        pending.cancel();
+        const acquired = streamRef.current;
+        acquired?.getTracks().forEach((track) => stopCaptureTrack(track));
+        if (streamRef.current === acquired) streamRef.current = null;
+      }
       if (streamModeRef.current) {
+        // An earlier, already-open bridge still drains so its final transcript
+        // can reach the UI before DELETE finalizes the stream.
         void finalizeLiveBridge();
       } else if (batchLoopRef.current) {
         // onstop flushes the final complete window before releasing the tracks.
         batchLoopRef.current.stop(true);
-      } else {
-        recorderRef.current?.stop();
+      } else if (recorderRef.current) {
+        recorderRef.current.stop();
       }
       streamRef.current?.getAudioTracks().forEach((track) => { track.enabled = false; });
+      setMuteIntent(true);
       return;
     }
-    // Explicit mic-on intent; startMic checks it again after every await.
-    mutedRef.current = false;
+    // Record the explicit mic-on intent in both ref and render state before the
+    // async acquisition, so a Mute click during getUserMedia is observed by
+    // acquisitionTrackEnabled above; startMic re-checks it after every await.
+    toggleMute();
     void startMic();
   }
 
@@ -1036,7 +1185,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     <div className="flex min-h-[calc(100vh-2rem)] flex-col gap-4">
       <header className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-surface px-5 py-3">
         <div>
-          <h1 className="font-display text-lg font-semibold text-ink">Mock interview · {interview.jobRole}</h1>
+          <h1 className="font-display text-lg font-semibold text-ink">Mock Interview for {interview.jobRole}</h1>
           <p className="text-xs text-ink-muted">{interview.categoryNameSnapshot} · {evaluationModeLabel(interview.evaluationMode)} mode</p>
         </div>
         <button type="button" onClick={() => setOverlayOpen((open) => !open)} className="btn-ghost">

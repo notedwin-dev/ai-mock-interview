@@ -81,14 +81,30 @@ d("interview session service (integration)", () => {
     return category.categoryId;
   }
 
-  /** The M1 exit path requires a provider with an LLM capability. */
+  /**
+   * Custom mode requires all three capabilities configured AND validated.
+   * Keep this helper as the single setup path so every session-creation test
+   * still exercises the normal ready state.
+   */
   async function createLlmConfig(userId: string): Promise<void> {
-    await createProviderConfiguration(userId, {
-      providerType: "custom",
-      providerName: "test-endpoint",
-      baseUrl: "https://api.example.com/v1",
-      apiKey: "sk-plaintext-secret",
-      capabilities: { llm: { modelId: "test-model-1" } },
+    for (const capabilities of [
+      { llm: { modelId: "test-model-1" } },
+      { asr: { modelId: "test-asr-1" } },
+      { tts: { modelId: "test-tts-1" } },
+    ]) {
+      await createProviderConfiguration(userId, {
+        providerType: "custom",
+        providerName: "test-endpoint",
+        baseUrl: "https://api.example.com/v1",
+        apiKey: "sk-plaintext-secret",
+        capabilities,
+      });
+    }
+    // Probe results are normally written by the capability probe; set them
+    // directly here because this helper only needs the ready state.
+    await db.userProviderConfiguration.updateMany({
+      where: { userId },
+      data: { credentialStatus: "valid" },
     });
   }
 

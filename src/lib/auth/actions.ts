@@ -5,7 +5,11 @@ import { Prisma } from "@/generated/prisma/client";
 import { db } from "@/lib/db";
 import { signIn, signOut } from "./index";
 import { hashPassword } from "./password";
-import { registrationSchema, type AuthFormState } from "./validation";
+import {
+  CURRENT_AUDIO_CONSENT_VERSION,
+  registrationSchema,
+  type AuthFormState,
+} from "./validation";
 
 /**
  * Self-service registration (FR-AUTH-001/004). The account and its
@@ -22,9 +26,17 @@ export async function registerAction(
     password: formData.get("password"),
     displayName: formData.get("displayName"),
     role: formData.get("role"),
+    // FormData.get returns null for an absent checkbox (recruiters have no
+    // consent field). The schema accepts undefined, not null.
+    audioConsent: formData.get("audioConsent") ?? undefined,
   });
   if (!parsed.success) {
-    return { error: "Check the highlighted fields and try again." };
+    const consentIssue = parsed.error.issues.find(
+      (issue) => issue.path[0] === "audioConsent",
+    );
+    return {
+      error: consentIssue?.message ?? "Check the highlighted fields and try again.",
+    };
   }
 
   const passwordHash = await hashPassword(parsed.data.password);
@@ -36,6 +48,12 @@ export async function registerAction(
           email: parsed.data.email,
           passwordHash,
           accountRole: parsed.data.role,
+          ...(parsed.data.role === "candidate"
+            ? {
+                audioProcessingConsentAt: new Date(),
+                audioProcessingNoticeVersion: CURRENT_AUDIO_CONSENT_VERSION,
+              }
+            : {}),
         },
       });
       if (parsed.data.role === "candidate") {
