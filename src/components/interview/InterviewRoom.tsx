@@ -4,7 +4,6 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { Loader2, MessageSquare, Mic, MicOff, Send, X } from "lucide-react";
 import { EndInterviewButton } from "@/components/interview/EndInterviewButton";
 import { VoiceRoomPanels } from "@/components/interview/VoiceRoomPanels";
-import { startSilenceDetector, type SilenceDetector } from "@/lib/interview/silence-detector";
 import { useOverlayFocusTrap } from "@/components/interview/use-overlay-focus-trap";
 import { readDevicePreferences } from "@/lib/interview/device-preferences";
 import { acquisitionTrackEnabled } from "@/lib/interview/mute-intent";
@@ -244,7 +243,6 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   // The batch recorder is stopped/restarted at each window boundary so every
   // submitted window is a complete, independently decodable recording.
   const batchLoopRef = useRef<{ stop: (finalFlush: boolean) => void } | null>(null);
-  const silenceRef = useRef<SilenceDetector | null>(null);
   // Streaming ASR bridge state (Gemini Live transcription relay).
   const streamModeRef = useRef(false);
   const eventSourceRef = useRef<EventSource | null>(null);
@@ -285,8 +283,6 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
    *  so no microphone audio can outlive the room or post a late turn. */
   const releaseRecording = useCallback((cancelled: boolean) => {
     // End/unmount discards pending audio and prevents a batch-window restart.
-    silenceRef.current?.stop();
-    silenceRef.current = null;
     batchLoopRef.current?.stop(false);
     playbackTokenRef.current += 1;
     cancelledRecorderRef.current = cancelled ? recorderRef.current : null;
@@ -1033,8 +1029,6 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
         if (finished) return;
         finished = true;
         forceCancel = !finalFlush;
-        silenceRef.current?.stop();
-        silenceRef.current = null;
         if (timer) {
           clearTimeout(timer);
           timer = null;
@@ -1063,7 +1057,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
               // A mic-off/end already stopped it.
             }
           }
-        }, 12_000);
+        }, 4000);
       };
       const createRecorder = (): MediaRecorder => {
         const recorder = new MediaRecorder(stream);
@@ -1075,8 +1069,6 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
             clearTimeout(timer);
             timer = null;
           }
-          silenceRef.current?.stop();
-          silenceRef.current = null;
           const cancel = forceCancel || generation !== recordingGenerationRef.current
             || ended || cancelledRecorderRef.current === recorder;
           if (cancelledRecorderRef.current === recorder) cancelledRecorderRef.current = null;
@@ -1090,17 +1082,6 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
             const next = createRecorder();
             recorderRef.current = next;
             next.start();
-            silenceRef.current = startSilenceDetector(stream, {
-              onSilence: () => {
-                if (next.state === "recording") {
-                  try {
-                    next.stop();
-                  } catch {
-                    // Already stopped by mic-off/end.
-                  }
-                }
-              },
-            });
             scheduleNext();
           } catch {
             // Recorder could not be recreated; do not keep the mic live.
@@ -1114,17 +1095,6 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
         const recorder = createRecorder();
         recorderRef.current = recorder;
         recorder.start();
-        silenceRef.current = startSilenceDetector(stream, {
-          onSilence: () => {
-            if (recorder.state === "recording") {
-              try {
-                recorder.stop();
-              } catch {
-                // Already stopped by mic-off/end.
-              }
-            }
-          },
-        });
         scheduleNext();
       } catch (error) {
         batchLoopRef.current = null;

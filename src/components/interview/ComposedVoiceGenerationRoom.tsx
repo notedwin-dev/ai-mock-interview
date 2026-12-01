@@ -10,7 +10,6 @@ import {
 import { VoiceRoomPanels, type TranscriptLine } from "@/components/interview/VoiceRoomPanels";
 import { useStreamingAudio } from "@/components/interview/use-streaming-audio";
 import type { AgentConfig } from "@/lib/interview/agent";
-import { startSilenceDetector, type SilenceDetector } from "@/lib/interview/silence-detector";
 
 /**
  * Composed-mode interview generation room. It uses only the caller's custom
@@ -107,7 +106,7 @@ function toBase64(buffer: ArrayBuffer): string {
  *
  * Exported so the timer/guard rules can be tested without a DOM renderer.
  */
-export const QUIET_COMMIT_MS = 1000;
+export const QUIET_COMMIT_MS = 900;
 
 export interface QuietCommitter {
   /** Start (or replace) the grace window for one generation's draft. */
@@ -288,22 +287,15 @@ export function ComposedVoiceGenerationRoom() {
   const runTurnRef = useRef<(text: string) => Promise<boolean>>(async () => false);
   const quietRef = useRef<QuietCommitter | null>(null);
   const finalRevisionRef = useRef<FinalRevisionTracker | null>(null);
-  const silenceRef = useRef<SilenceDetector | null>(null);
-  // A turn can be committed by the quiet timer, the VAD or the decisive server
-  // event; all three must agree on a single utterance. Drafts arriving after a
-  // commit are ignored until the next speech onset.
-  const acceptDraftsRef = useRef(true);
   const pendingRevisionRef = useRef<number | null>(null);
   const lastSpokenRef = useRef<{ key: string; at: number } | null>(null);
-  // True only after the provider marks the current draft as final. The VAD
-  // must never submit an interim transcript ("Let's get") as a whole answer.
+  // True only after the ASR provider marks the transcript final. Interim
+  // partials may be displayed but never committed as a turn.
   const draftFinalRef = useRef(false);
-  // If the provider is slow to mark the transcript final, commit the stable
-  // text after this grace instead of making the candidate mute the mic.
-  const fallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     const committer = createQuietCommitter((text, id) => {
       if (id !== idRef.current || completedRef.current || !mountedRef.current) return;
+      if (!draftFinalRef.current) return;
       partialRef.current = "";
       setCandidateCaption("");
       void runTurnRef.current(text);
@@ -322,20 +314,23 @@ export function ComposedVoiceGenerationRoom() {
   const micStartingRef = useRef(false);
   const micStartupEpochRef = useRef(0);
 
-  const stopMic = useCallback(() => {
+  const stopMic = useCallback((preservePending = false) => {
+    // Muting is not a submit gesture. If the automatic finalization has not
+    // completed yet, keep the pending words in the typed field instead of
+    // deleting them; the candidate can edit and send explicitly.
+    if (preservePending) {
+      const pending = (quietRef.current?.armedText() || partialRef.current).trim();
+      if (pending) setTypedDraft((current) => (current === "" ? pending : current));
+    }
     // Invalidate any startup between the first click and getUserMedia: when the
     // permission promise resolves its tracks must be stopped, not captured.
     micStartupEpochRef.current += 1;
     micStartingRef.current = false;
     quietRef.current?.cancel();
     finalRevisionRef.current?.reset();
-    silenceRef.current?.stop();
-    silenceRef.current = null;
-    acceptDraftsRef.current = true;
     pendingRevisionRef.current = null;
     lastSpokenRef.current = null;
     draftFinalRef.current = false;
-    clearFallback();
     teardownRef.current?.();
     teardownRef.current = null;
     setMicOn(false);
@@ -565,7 +560,6 @@ export function ComposedVoiceGenerationRoom() {
       micStartupEpochRef.current += 1;
       micStartingRef.current = false;
       quietRef.current?.cancel();
-      clearFallback();
       teardownRef.current?.();
       teardownRef.current = null;
       const audio = audioElementRef.current;
@@ -637,25 +631,23 @@ export function ComposedVoiceGenerationRoom() {
           // A draft after a non-decisive boundary may carry only the newest
           // segment, so append it to the armed text instead of losing it.
           const applyDraft = (text: string, finalized: boolean) => {
-            // A provider can emit a late transcript after the client already
-            // committed the utterance. Ignore it until the next speech onset,
-            // otherwise the VAD/mic-off path submits the same answer again.
-            if (!acceptDraftsRef.current) return;
             const armed = quietRef.current?.isArmed() ?? false;
             const nextText = nextDraftText(
               text,
               armed ? (quietRef.current?.armedText() ?? "") : null,
             );
-            if (finalized || nextText !== partialRef.current) clearFallback();
             partialRef.current = nextText;
             draftFinalRef.current = finalized;
             setCandidateCaption(nextText);
-            if (armed) {
-              quietRef.current?.refresh(nextText);
-            } else if (finalized && pendingRevisionRef.current !== null) {
-              // A provider boundary arrived before the transcript was final.
-              // Now that it is final, arm the fallback grace.
+            if (finalized) {
+              // The ASR provider has produced a final transcript. Commit it
+              // after a short grace; a later decisive server event commits
+              // immediately and supersedes this timer.
               quietRef.current?.arm(nextText, idRef.current ?? "");
+            } else {
+              // A new interim segment means the previous final is no longer
+              // the whole utterance; wait for the next ASR final.
+              quietRef.current?.cancel();
             }
           };
           es.onmessage = (event) => {
@@ -681,7 +673,6 @@ export function ComposedVoiceGenerationRoom() {
             } else if (data.type === "transcript" && data.text) {
               applyDraft(data.text, true);
             } else if (data.type === "final") {
-              clearFallback();
               const revision = data.revision ?? -1;
               if (data.decisive === true) {
                 // Commit only for the utterance this decision evaluated, and
@@ -689,7 +680,7 @@ export function ComposedVoiceGenerationRoom() {
                 const tracker = finalRevisionRef.current;
                 if (!tracker || !tracker.canCommit(revision)) return;
                 tracker.markSubmitted(revision);
-                submitSpoken(partialRef.current, true);
+                submitSpoken(partialRef.current);
               } else {
                 // Provider boundary only. Record the revision whose grace is
                 // now armed; a later decisive reply must match it to commit.
@@ -733,8 +724,6 @@ export function ComposedVoiceGenerationRoom() {
           es.onerror = null;
           es.close();
           relayStop?.();
-          silenceRef.current?.stop();
-          silenceRef.current = null;
           const activeId = streamId;
           void pcmChain.then(() => {
             if (activeId) {
@@ -746,13 +735,6 @@ export function ComposedVoiceGenerationRoom() {
           });
           stream.getTracks().forEach((track) => track.stop());
         };
-        silenceRef.current = startSilenceDetector(stream, {
-          onSilence: commitSpoken,
-          onSpeechStart: () => {
-            acceptDraftsRef.current = true;
-            draftFinalRef.current = false;
-          },
-        });
         setMicOn(true);
         return;
       }
@@ -802,8 +784,8 @@ export function ComposedVoiceGenerationRoom() {
         }
       };
       const schedule = () => {
-        // Hard ceiling only; the silence detector closes the window at a normal
-        // turn boundary (~1 s after speech), so a long monologue still flushes.
+        // Batch providers expose no streaming turn boundary; each complete
+        // window is the ASR unit. Streaming providers use their own final.
         timer = setTimeout(() => {
           timer = null;
           if (recorder.state === "recording") {
@@ -813,7 +795,7 @@ export function ComposedVoiceGenerationRoom() {
               /* already stopped by teardown */
             }
           }
-        }, 12_000);
+        }, 4000);
       };
       recorder.ondataavailable = (event) => {
         if (event.data.size > 0) pending.push(event.data);
@@ -823,8 +805,6 @@ export function ComposedVoiceGenerationRoom() {
           clearTimeout(timer);
           timer = null;
         }
-        silenceRef.current?.stop();
-        silenceRef.current = null;
         void submitWindow();
         if (stopped) {
           stream.getTracks().forEach((track) => track.stop());
@@ -832,17 +812,6 @@ export function ComposedVoiceGenerationRoom() {
         }
         try {
           recorder.start();
-          silenceRef.current = startSilenceDetector(stream, {
-            onSilence: () => {
-              if (recorder.state === "recording") {
-                try {
-                  recorder.stop();
-                } catch {
-                  /* already stopped by teardown */
-                }
-              }
-            },
-          });
           schedule();
         } catch {
           setError("Microphone capture stopped unexpectedly.");
@@ -850,8 +819,6 @@ export function ComposedVoiceGenerationRoom() {
       };
       teardownRef.current = () => {
         stopped = true;
-        silenceRef.current?.stop();
-        silenceRef.current = null;
         if (timer) clearTimeout(timer);
         if (recorder.state !== "inactive") {
           try {
@@ -864,17 +831,6 @@ export function ComposedVoiceGenerationRoom() {
         }
       };
       recorder.start();
-      silenceRef.current = startSilenceDetector(stream, {
-        onSilence: () => {
-          if (recorder.state === "recording") {
-            try {
-              recorder.stop();
-            } catch {
-              /* already stopped by teardown */
-            }
-          }
-        },
-      });
       schedule();
       setMicOn(true);
     } catch {
@@ -888,76 +844,43 @@ export function ComposedVoiceGenerationRoom() {
   }
 
   /**
-   * The single spoken-answer commit path. The quiet timer, the VAD and a
-   * decisive server event all funnel through here so one utterance can never
-   * be submitted twice; a late provider draft is ignored until speech resumes.
+   * The decisive-server commit path. The ASR transcript's own quiet timer is
+   * the normal path; this handles the server's semantic end-of-turn signal.
    */
-  function clearFallback() {
-    if (fallbackTimerRef.current) {
-      clearTimeout(fallbackTimerRef.current);
-      fallbackTimerRef.current = null;
-    }
-  }
-
-  function submitSpoken(raw: string, allowPartial = false): boolean {
+  function submitSpoken(raw: string): boolean {
     const id = idRef.current;
     const text = raw.trim();
     if (!id || completedRef.current || !text) return false;
-    // Two guards against the same utterance being committed by a different
-    // path: the VAD/quiet timer may only submit provider-final text, and an
-    // identical answer is not submitted again within the same reply window.
-    if (!allowPartial && !draftFinalRef.current) return false;
     const now = Date.now();
     const key = text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
     const last = lastSpokenRef.current;
     if (last && last.key === key && now - last.at < 10_000) {
       partialRef.current = "";
       setCandidateCaption("");
-      clearFallback();
       return true;
     }
     lastSpokenRef.current = { key, at: now };
     draftFinalRef.current = false;
     const pendingRevision = pendingRevisionRef.current;
     if (pendingRevision !== null) {
-      // A quiet/VAD commit can beat the server's decisive reply. Marking this
-      // revision submitted prevents the later decisive event from committing
-      // the same utterance again.
+      // A transcript-final commit can beat the server's decisive reply.
+      // Marking this revision submitted prevents the later decisive event
+      // from committing the same utterance again.
       finalRevisionRef.current?.markSubmitted(pendingRevision);
       pendingRevisionRef.current = null;
     }
-    acceptDraftsRef.current = false;
     partialRef.current = "";
     setCandidateCaption("");
-    clearFallback();
     quietRef.current?.commitNow(text, id);
     return true;
-  }
-
-  /**
-   * VAD/quiet commit. If the provider has not finalized the transcript yet,
-   * wait briefly for stable text and commit it rather than requiring the
-   * candidate to mute the microphone.
-   */
-  function commitSpoken(): boolean {
-    const text = quietRef.current?.armedText() || partialRef.current;
-    const committed = submitSpoken(text);
-    if (committed) return true;
-    const stable = partialRef.current.trim();
-    if (!stable) return false;
-    clearFallback();
-    fallbackTimerRef.current = setTimeout(() => {
-      fallbackTimerRef.current = null;
-      if (partialRef.current.trim() === stable) submitSpoken(stable, true);
-    }, 1500);
-    return false;
   }
 
   function toggleMic() {
     unlockAudio();
     if (micOn) {
-      // Muting only stops capture; the VAD/quiet timer owns turn submission.
-      stopMic();
+      // Muting only stops capture; the ASR final owns turn submission.
+      // Uncommitted words are preserved in the input, never silently deleted.
+      stopMic(true);
       return;
     }
     void startMic();
