@@ -176,7 +176,7 @@ d("provider configuration service (integration)", () => {
     ]);
   });
 
-  it("accepts the openai TTS preset (OWNER-020) and still rejects undeclared capabilities", async () => {
+  it("accepts the openai TTS preset and still rejects undeclared capabilities", async () => {
     const userId = await createUser();
     // Adding tts to OpenAI is now an approved preset capability: it must be
     // accepted without inventing a new provider row.
@@ -199,7 +199,7 @@ d("provider configuration service (integration)", () => {
     ).rejects.toMatchObject({ code: "capability_not_supported" });
   });
 
-  it("reuses the stored credential when a TTS capability is added to an existing preset row (OWNER-021)", async () => {
+  it("reuses the stored credential when a TTS capability is added to an existing preset row", async () => {
     const userId = await createUser();
     await createProviderConfiguration(userId, {
       providerType: "preset",
@@ -416,7 +416,7 @@ d("provider configuration service (integration)", () => {
   });
 
   it("accepts the elevenlabs preset for realtime and locks its admin-fixed model", async () => {
-    // Owner decision 2026-11-25: ElevenLabs realtime is a declared preset
+    // ElevenLabs realtime is a declared preset
     // capability (OpenAI-compatible Realtime API), so configuration must go
     // through the same admin-fixed-model rule as google.
     const userId = await createUser();

@@ -23,14 +23,13 @@ import {
 import { realtimeModelFor } from "@/lib/providers/realtime-models";
 
 /**
- * The LiveKit agent's exact model ID is admin-fixed (owner decision 2026-11-20,
- * ADR-006) and must be preserved: the agent, the app's realtime catalogue and
- * the shared constant all reference the SAME value (owner decision 2026-11-23).
- * This test pins the catalogue to the constant so the deployed worker and the
- * candidate-facing configuration can never drift apart, and asserts the agent
- * imports the constant instead of hardcoding a model literal (source boundary,
- * since the agent script is a standalone ESM worker, not a unit-importable
- * module).
+ * The LiveKit agent's exact model ID is admin-fixed (ADR-006) and must be
+ * preserved: the agent, the app's realtime catalogue and the shared constant
+ * all reference the SAME value. This test pins the catalogue to the constant
+ * so the deployed worker and the candidate-facing configuration can never
+ * drift apart, and asserts the agent imports the constant instead of
+ * hardcoding a model literal (source boundary, since the agent script is a
+ * standalone ESM worker, not a unit-importable module).
  */
 describe("shared admin-fixed realtime model id", () => {
   it("is the admin-fixed Google realtime model", () => {
@@ -70,7 +69,7 @@ describe("LiveKit agent sources the model id from the shared constant", () => {
   });
 });
 
-describe("shared provider wire constants (OWNER-023 centralization)", () => {
+describe("shared provider wire constants", () => {
   it("fixes the provider credential and version header names", () => {
     expect(XI_API_KEY_HEADER).toBe("xi-api-key");
     expect(X_GOOG_API_KEY_HEADER).toBe("x-goog-api-key");

@@ -53,7 +53,7 @@ describe("LiveKit interviewer agent", () => {
   });
 });
 
-describe("turn ending patience (owner decision 2026-11-30)", () => {
+describe("turn ending patience", () => {
   it("makes both the Gemini Live and non-realtime paths slightly more patient", () => {
     expect(helpers.REALTIME_INPUT_CONFIG).toEqual({
       automaticActivityDetection: {

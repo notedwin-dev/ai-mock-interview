@@ -1,7 +1,7 @@
 /**
  * ASR adapter for the custom interview pipeline (TT-9/TT-26; ADR-006).
  *
- * Provider-aware runtime wires (ADR-030 register + OWNER-020/021): the route is
+ * Provider-aware runtime wires (ADR-030 register): the route is
  * dispatched on provider identity — preset name first, then the canonical
  * provider host when a custom row points at a documented endpoint — so every
  * preset model has a usable wire and nothing is silently sent to the wrong one:

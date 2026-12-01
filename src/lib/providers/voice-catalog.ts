@@ -36,7 +36,7 @@ import { withDeadline } from "@/lib/utils/deadline";
  * one UI click into an unbounded request chain.
  */
 
-/** Malaysian-relevant Fish default-voice languages (owner decision: no `ja`). */
+/** Malaysian-relevant Fish default-voice languages (no `ja`). */
 export const VOICE_LANGUAGES = ["en", "zh", "ms"] as const;
 export type VoiceLanguage = (typeof VOICE_LANGUAGES)[number];
 
@@ -241,7 +241,7 @@ async function listElevenLabsVoices(
     const payload = asRecord(
       await fetchJson(fetchImpl, url, { [XI_API_KEY_HEADER]: apiKey }),
     );
-    // OWNER-021 (free tier): only premade voices are reachable via the API.
+    // Free tier: only premade voices are reachable via the API.
     for (const voice of collectVoices(payload?.voices, "voice_id", "name", (item) => item.category === "premade")) {
       if (seen.has(voice.id)) continue;
       seen.add(voice.id);

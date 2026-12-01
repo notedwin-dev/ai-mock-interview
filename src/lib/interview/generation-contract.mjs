@@ -11,8 +11,8 @@ import { CAPTION_TOPIC } from "../utils/constants.mjs";
 
 /**
  * LiveKit room data topic for instant captions during generation.
- * Re-exported from the shared constants module (OWNER-023: all shared
- * constants live in `lib/utils/constants.*`); this module keeps exporting
+ * Re-exported from the shared constants module (all shared constants live in
+ * `lib/utils/constants.*`); this module keeps exporting
  * it so existing consumers — including the standalone agent — are unchanged.
  */
 export { CAPTION_TOPIC };

@@ -4,7 +4,7 @@ import { openAiVoicesForModel } from "@/lib/providers/voice-catalog";
 import { withDeadline } from "@/lib/utils/deadline";
 
 /**
- * Interviewer voice adapter (TT-9/TT-26; ADR-0005/006, ADR-030 + OWNER-020/021).
+ * Interviewer voice adapter (TT-9/TT-26; ADR-0005/006, ADR-030).
  *
  * Provider dispatch: the exact configured model id is ALWAYS sent (never
  * substituted — Fish Audio silently serves its PAID s2.1-pro when the `model`
@@ -14,8 +14,8 @@ import { withDeadline } from "@/lib/utils/deadline";
  *   `POST {base}/v1/text-to-speech/{voiceId ?? modelId}?output_format=mp3_44100_128`
  *   with the `xi-api-key` header and JSON `{text, model_id}`. The path segment
  *   is a VOICE id; `model_id` always stays the exact configured model. The
- *   picker offers only `category === "premade"` voices (OWNER-021: free tier
- *   cannot use Voice Library voices through the API).
+ *   picker offers only `category === "premade"` voices (the free tier cannot
+ *   use Voice Library voices through the API).
  * - `openai` preset / api.openai.com base (or any other OpenAI-compatible
  *   target) → `POST {base}/audio/speech` with Bearer key; body `voice` is the
  *   chosen voice or `OPENAI_COMPAT_DEFAULT_VOICE`.
@@ -163,7 +163,7 @@ function assertFishAudioModelSupported(route: TtsRoute): void {
   );
 }
 
-/** Presets whose native runtime wire is implemented here (ADR-030 + OWNER-020).
+/** Presets whose native runtime wire is implemented here (ADR-030).
  * Google is checked separately because only two of its models have a TTS wire. */
 const SUPPORTED_TTS_PRESETS: ReadonlySet<string> = new Set([
   "fish-audio",
@@ -240,8 +240,8 @@ export async function synthesizeSpeech(
 
   if (isElevenLabs(route)) {
     // The URL path segment is a premade VOICE id; the exact configured model
-    // id stays in `model_id` (never substituted). OWNER-021: the picker only
-    // offers premade voices because the free tier cannot use Voice Library.
+    // id stays in `model_id` (never substituted). The picker only offers
+    // premade voices because the free tier cannot use Voice Library.
     url = `${base}/v1/text-to-speech/${encodeURIComponent(route.voiceId ?? route.modelId)}?output_format=mp3_44100_128`;
     headers = { [XI_API_KEY_HEADER]: route.apiKey, "content-type": "application/json" };
     body = JSON.stringify({ text, model_id: route.modelId });

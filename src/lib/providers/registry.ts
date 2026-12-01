@@ -47,11 +47,10 @@ export const PRESET_ADAPTERS: readonly ProviderPreset[] = [
     displayName: "OpenAI",
     defaultBaseUrl: "https://api.openai.com/v1",
     // `tts` = the Speech API (`POST /audio/speech`) on the same documented
-    // base URL (owner decision OWNER-020, 2026-11-25). `realtime` = the
-    // OpenAI Realtime API on the same documented base URL (register Option A,
-    // "Pre-configured Realtime Agents"). The exact realtime model ID is fixed
-    // by the administrator in `realtime-models.ts` and is never user-editable
-    // or invented here.
+    // base URL. `realtime` = the OpenAI Realtime API on the same documented
+    // base URL (register Option A, "Pre-configured Realtime Agents"). The exact
+    // realtime model ID is fixed by the administrator in `realtime-models.ts`
+    // and is never user-editable or invented here.
     capabilities: ["asr", "llm", "scorer", "tts", "realtime"],
   },
   {
@@ -65,8 +64,8 @@ export const PRESET_ADAPTERS: readonly ProviderPreset[] = [
     displayName: "Google",
     defaultBaseUrl: "https://generativelanguage.googleapis.com",
     // `tts` = the Gemini TTS models on the native `POST /v1beta/interactions`
-    // wire with `x-goog-api-key` (owner decision OWNER-020, 2026-11-25;
-    // verified against the official speech-generation docs 2026-11-25).
+    // wire with `x-goog-api-key` (verified against the official
+    // speech-generation docs 2026-11-25).
     // `realtime` = the Gemini Live API on the same documented base URL
     // (register Option A, "Pre-configured Realtime Agents"). The exact realtime
     // model ID is fixed by the administrator in `realtime-models.ts`; this
@@ -83,7 +82,7 @@ export const PRESET_ADAPTERS: readonly ProviderPreset[] = [
     // `POST /v1/speech-to-text` with `xi-api-key`).
     // `realtime` = the OpenAI-compatible Realtime API on the same base
     // (`wss://api.elevenlabs.io/v1/convai/realtime`; client secret minted
-    // server-side, owner decision 2026-11-25). The exact model is admin-fixed
+    // server-side). The exact model is admin-fixed
     // in `realtime-models.ts`; this registry never invents or substitutes one.
     capabilities: ["asr", "tts", "realtime"],
   },
@@ -97,7 +96,7 @@ export const PRESET_ADAPTERS: readonly ProviderPreset[] = [
     // runtime ASR adapter dispatches fish.audio to the native /v1/asr wire.
     capabilities: ["asr", "tts"],
   },
-  // ADR-030 additions (owner decision 2026-11-16). All three speak the
+  // ADR-030 additions. All three speak the
   // OpenAI-compatible wire (verified against provider docs, 2026-11-16) and
   // serve the LLM-shaped capabilities only — ASR/TTS stay on their approved
   // preset providers.

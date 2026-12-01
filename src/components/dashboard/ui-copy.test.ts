@@ -55,7 +55,7 @@ describe("candidate-facing source copy", () => {
   });
 });
 
-/** Owner decision 2026-11-30: one name per room across both runtimes. */
+/** One name per room across both runtimes. */
 describe("planner and interview room names", () => {
   const composed = rendered("src/components/interview/ComposedVoiceGenerationRoom.tsx");
   const realtime = rendered("src/components/interview/VoiceGenerationRoom.tsx");
@@ -88,7 +88,7 @@ describe("planner and interview room names", () => {
   });
 });
 
-/** Owner decision 2026-11-30: nothing is optional in custom mode. */
+/** Nothing is optional in custom mode. */
 describe("custom-mode all-three launch readiness copy", () => {
   const strip = rendered("src/components/dashboard/CapabilityStrip.tsx");
   const dashboard = rendered("src/app/dashboard/page.tsx");

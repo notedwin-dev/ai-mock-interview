@@ -82,9 +82,9 @@ d("interview session service (integration)", () => {
   }
 
   /**
-   * Custom mode requires all three capabilities configured AND validated
-   * (owner decision 2026-11-30). Keep this helper as the single setup path so
-   * every session-creation test still exercises the normal ready state.
+   * Custom mode requires all three capabilities configured AND validated.
+   * Keep this helper as the single setup path so every session-creation test
+   * still exercises the normal ready state.
    */
   async function createLlmConfig(userId: string): Promise<void> {
     for (const capabilities of [

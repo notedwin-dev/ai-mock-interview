@@ -354,9 +354,9 @@ export async function runRoomTurn(
 
     // Voice resolution and wire pre-flight happen BEFORE any NEW write
     // (fail closed, FR-PROVIDER-006); the replay above is read/completion
-    // repair only. In custom mode TTS is REQUIRED (owner decision
-    // 2026-11-30): a missing route or an unsupported wire rejects the turn
-    // with a typed, privacy-safe error and persists no text-only reply.
+    // repair only. In custom mode TTS is REQUIRED: a missing route or an
+    // unsupported wire rejects the turn with a typed, privacy-safe error and
+    // persists no text-only reply.
     // Non-custom sessions keep the legacy optional-voice behaviour; their
     // voice is the native realtime agent's, not this typed route. Resolution
     // inside the claim scope lets a rejection release the claim immediately.
