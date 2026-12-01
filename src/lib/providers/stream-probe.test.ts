@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   decodeMsgpack,
   encodeMsgpack,
@@ -131,6 +131,46 @@ describe("probeWebSocketSession", () => {
 
     expect(result).toMatchObject({ ok: false, errorCode: "network_unreachable" });
     expect(socket.readyState).toBe(3);
+    expect(socket.closedWith).toBe("close");
+  });
+
+  it("terminates a connection that never completes the handshake", async () => {
+    vi.useFakeTimers();
+    try {
+      const socket = new FakeSocket();
+      const result = probeWebSocketSession({
+        url: "wss://provider.example/stream",
+        timeoutMs: 25,
+        factory: () => socket,
+      });
+
+      await vi.advanceTimersByTimeAsync(25);
+
+      await expect(result).resolves.toMatchObject({
+        ok: false,
+        errorCode: "network_unreachable",
+        endpointReachable: false,
+      });
+      expect(socket.closedWith).toBe("terminate");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("closes an open socket if sending the probe frame throws", async () => {
+    const socket = new FakeSocket();
+    vi.spyOn(socket, "send").mockImplementation(() => {
+      throw new Error("transport closed during send");
+    });
+    const result = probeWebSocketSession({
+      url: "wss://provider.example/stream",
+      openFrame: "probe",
+      factory: () => socket,
+    });
+
+    socket.open();
+
+    await expect(result).resolves.toMatchObject({ ok: false, endpointReachable: true });
     expect(socket.closedWith).toBe("close");
   });
 
