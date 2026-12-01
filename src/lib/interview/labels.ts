@@ -1,10 +1,9 @@
 /**
  * Interview-facing UI copy shared by the candidate rooms and the room APIs.
  *
- * Requirement-facing names are Supportive / Balanced / Rigorous. The
- * speech-recognition notices live here because every room and route that can
- * start a microphone reports the same failure, and duplicated literals drift
- * apart between copy-edits.
+ * The speech-recognition notices live here because every room and route that
+ * can start a microphone reports the same failure, and duplicated literals
+ * drift apart between copy-edits.
  */
 
 /**
@@ -19,6 +18,7 @@ export const ASR_SETUP_REQUIRED =
 export const ASR_UNAVAILABLE =
   "Speech recognition is not available for this interview. Configure a validated speech-recognition provider in AI configuration; you can still type your answer.";
 
+/** Requirement-facing names are Supportive / Balanced / Rigorous. */
 export function evaluationModeLabel(mode: string): string {
   return mode ? mode.charAt(0).toUpperCase() + mode.slice(1) : mode;
 }

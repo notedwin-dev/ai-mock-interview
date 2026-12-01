@@ -168,6 +168,10 @@ export function createFinalRevisionTracker(): FinalRevisionTracker {
  * replaced by the combined result: the provider keeps sending cumulative text
  * for the new segment ("Second", "Second segment"), so feeding the combination
  * back would repeat that segment ("First Second Second segment").
+ *
+ * Post-boundary text never repeats the prefix: the stream route clears its
+ * transcript buffer on every provider final, so the provider's next turn starts
+ * from empty and only the new segment is cumulative.
  */
 export function nextDraftText(incoming: string, boundaryPrefix: string | null): string {
   const next = incoming.trim();

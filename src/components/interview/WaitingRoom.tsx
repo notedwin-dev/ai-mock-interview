@@ -62,7 +62,8 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
   const [busy, setBusy] = useState(false);
   const [micPermissionPending, setMicPermissionPending] = useState(false);
   const micRequestRef = useRef(0);
-  const [notice, setNotice] = useState<string | null>(null);
+  const micRequestInFlightRef = useRef(false);
+  const [notice, setNotice] = useState<{ message: string; retryMic?: boolean } | null>(null);
   const hydrated = useHydrated();
 
   const loadDevices = useCallback(() => {
@@ -82,9 +83,12 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
   // Ask for the microphone as soon as this page loads, regardless of any
   // device-pill or mute-button interaction. The stream is released immediately:
   // this page only needs permission and real device labels, never audio.
+  // Only an in-flight attempt is skipped: a denied or dismissed prompt must
+  // still be retryable once the candidate changes the browser decision.
   const requestMicPermission = useCallback(async () => {
-    if (!navigator.mediaDevices?.getUserMedia || micRequestRef.current > 0) return;
+    if (!navigator.mediaDevices?.getUserMedia || micRequestInFlightRef.current) return;
     const request = ++micRequestRef.current;
+    micRequestInFlightRef.current = true;
     setMicPermissionPending(true);
     setNotice(null);
     try {
@@ -93,9 +97,13 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
       if (request === micRequestRef.current && mountedRef.current) loadDevices();
     } catch {
       if (request === micRequestRef.current && mountedRef.current) {
-        setNotice("Microphone access was not granted. You can still join and answer by typing.");
+        setNotice({
+          message: "Microphone access was not granted. You can still join and answer by typing.",
+          retryMic: true,
+        });
       }
     } finally {
+      micRequestInFlightRef.current = false;
       if (request === micRequestRef.current && mountedRef.current) setMicPermissionPending(false);
     }
   }, [loadDevices]);
@@ -144,7 +152,7 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
       loadDevices();
     } catch {
       if (request === cameraRequestRef.current && mountedRef.current) {
-        setNotice("Camera access was not granted. You can still join without a preview.");
+        setNotice({ message: "Camera access was not granted. You can still join without a preview." });
       }
     } finally {
       if (request === cameraRequestRef.current && mountedRef.current) setBusy(false);
@@ -313,7 +321,19 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
             Camera preview stays in this browser. Microphone and speaker choices
             apply when you join.
           </p>
-          {notice ? <p className="text-xs text-amber-300" role="status">{notice}</p> : null}
+          {notice ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-xs text-amber-300" role="status">{notice.message}</p>
+              {notice.retryMic ? (
+                <button
+                  type="button"
+                  onClick={() => void requestMicPermission()}
+                  className="text-xs text-amber-300 underline">
+                  Try again
+                </button>
+              ) : null}
+            </div>
+          ) : null}
         </div>
 
         {/* Right: the single, intentional action */}
