@@ -123,30 +123,41 @@ export function openLiveTranscription(
     });
   });
 
-  socket.addEventListener("message", (event: MessageEvent<string>) => {
-    try {
-      const message = JSON.parse(typeof event.data === "string" ? event.data : "") as {
-        setupComplete?: unknown;
-        serverContent?: {
-          inputTranscription?: { text?: string };
-          interimInputTranscription?: { text?: string };
-          turnComplete?: boolean;
+  // Node 22's built-in WebSocket delivers text frames as Blob/ArrayBuffer,
+  // not strings. Parsing only strings silently dropped `setupComplete`, so the
+  // bridge never announced readiness and the room timed out waiting for it.
+  // Frames are processed through an ordered promise chain so an async Blob
+  // read cannot reorder transcription frames.
+  let processing: Promise<void> = Promise.resolve();
+  socket.addEventListener("message", (event: MessageEvent<unknown>) => {
+    processing = processing.then(async () => {
+      try {
+        let raw = event.data;
+        if (raw instanceof Blob) raw = await raw.text();
+        else if (raw instanceof ArrayBuffer) raw = new TextDecoder().decode(raw);
+        const message = JSON.parse(typeof raw === "string" ? raw : "") as {
+          setupComplete?: unknown;
+          serverContent?: {
+            inputTranscription?: { text?: string };
+            interimInputTranscription?: { text?: string };
+            turnComplete?: boolean;
+          };
         };
-      };
-      if (!ready && message.setupComplete !== undefined) {
-        ready = true;
-        callbacks.onReady?.();
+        if (!ready && message.setupComplete !== undefined) {
+          ready = true;
+          callbacks.onReady?.();
+        }
+        // Interim hypotheses are cumulative for the current turn — publish
+        // them as a live draft that replaces the previous one, not as lines.
+        const partial = message.serverContent?.interimInputTranscription?.text;
+        if (partial?.trim()) callbacks.onPartial?.(partial.trim());
+        const text = message.serverContent?.inputTranscription?.text;
+        if (text?.trim()) callbacks.onTranscript(text.trim());
+        if (message.serverContent?.turnComplete) callbacks.onFinal?.();
+      } catch {
+        // Ignore malformed provider frames; the session stays usable.
       }
-      // Interim hypotheses are cumulative for the current turn — publish them
-      // as a live draft that replaces the previous one, not as stacked lines.
-      const partial = message.serverContent?.interimInputTranscription?.text;
-      if (partial?.trim()) callbacks.onPartial?.(partial.trim());
-      const text = message.serverContent?.inputTranscription?.text;
-      if (text?.trim()) callbacks.onTranscript(text.trim());
-      if (message.serverContent?.turnComplete) callbacks.onFinal?.();
-    } catch {
-      // Ignore malformed provider frames; the session stays usable.
-    }
+    });
   });
 
   socket.addEventListener("error", () => {

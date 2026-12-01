@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AsrRoute } from "./asr";
 import { openLiveTranscription } from "./live-transcribe";
 
@@ -52,7 +52,7 @@ describe("openLiveTranscription", () => {
     (globalThis as { WebSocket: unknown }).WebSocket = original;
   });
 
-  it("uses the documented WS endpoint and patient, language-neutral setup", () => {
+  it("uses the documented WS endpoint and patient, language-neutral setup", async () => {
     const partials: string[] = [];
     const session = openLiveTranscription(route, {
       onPartial: (text) => partials.push(text),
@@ -84,6 +84,36 @@ describe("openLiveTranscription", () => {
     socket.emit("message", {
       data: JSON.stringify({ serverContent: { interimInputTranscription: { text: "Frontend" } } }),
     });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(partials).toEqual(["Frontend"]);
+    session.close();
+  });
+
+  it("announces setupComplete from Blob/ArrayBuffer frames (Node 22 WebSocket)", async () => {
+    const onReady = vi.fn();
+    const partials: string[] = [];
+    const session = openLiveTranscription(route, {
+      onReady,
+      onPartial: (text) => partials.push(text),
+      onTranscript: () => undefined,
+      onError: () => undefined,
+      onClose: () => undefined,
+    });
+    const socket = FakeSocket.instances[0]!;
+    socket.emit("open");
+
+    // Node's built-in WebSocket does NOT deliver text frames as strings.
+    socket.emit("message", { data: new Blob([JSON.stringify({ setupComplete: {} })]) });
+    socket.emit("message", {
+      data: new TextEncoder().encode(
+        JSON.stringify({ serverContent: { interimInputTranscription: { text: "Frontend" } } }),
+      ).buffer,
+    });
+    // Let the ordered async frame processing settle.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    expect(session.ready).toBe(true);
+    expect(onReady).toHaveBeenCalledTimes(1);
     expect(partials).toEqual(["Frontend"]);
     session.close();
   });
