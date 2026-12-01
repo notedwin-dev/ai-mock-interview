@@ -63,7 +63,10 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
   const [micPermissionPending, setMicPermissionPending] = useState(false);
   const micRequestRef = useRef(0);
   const micRequestInFlightRef = useRef(false);
-  const [notice, setNotice] = useState<{ message: string; retryMic?: boolean } | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  // Microphone recovery is independent of the camera notice: a camera retry
+  // must not hide the only action that can re-request microphone permission.
+  const [micPermissionFailed, setMicPermissionFailed] = useState(false);
   const hydrated = useHydrated();
 
   const loadDevices = useCallback(() => {
@@ -90,17 +93,17 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
     const request = ++micRequestRef.current;
     micRequestInFlightRef.current = true;
     setMicPermissionPending(true);
-    setNotice(null);
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       stream.getTracks().forEach((track) => track.stop());
-      if (request === micRequestRef.current && mountedRef.current) loadDevices();
+      if (request === micRequestRef.current && mountedRef.current) {
+        // Only a granted permission clears the recovery state.
+        setMicPermissionFailed(false);
+        loadDevices();
+      }
     } catch {
       if (request === micRequestRef.current && mountedRef.current) {
-        setNotice({
-          message: "Microphone access was not granted. You can still join and answer by typing.",
-          retryMic: true,
-        });
+        setMicPermissionFailed(true);
       }
     } finally {
       micRequestInFlightRef.current = false;
@@ -110,7 +113,10 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
 
   useEffect(() => {
     loadDevices();
-    void requestMicPermission();
+    // Deferred one task: the request settles this page's own pending flag, and
+    // the cleanup cancels a request whose page already unmounted.
+    const timer = setTimeout(() => { void requestMicPermission(); }, 0);
+    return () => clearTimeout(timer);
   }, [loadDevices, requestMicPermission]);
 
   useEffect(() => {
@@ -152,7 +158,7 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
       loadDevices();
     } catch {
       if (request === cameraRequestRef.current && mountedRef.current) {
-        setNotice({ message: "Camera access was not granted. You can still join without a preview." });
+        setNotice("Camera access was not granted. You can still join without a preview.");
       }
     } finally {
       if (request === cameraRequestRef.current && mountedRef.current) setBusy(false);
@@ -321,19 +327,21 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
             Camera preview stays in this browser. Microphone and speaker choices
             apply when you join.
           </p>
-          {notice ? (
+          {micPermissionFailed ? (
             <div className="flex flex-wrap items-center gap-2">
-              <p className="text-xs text-amber-300" role="status">{notice.message}</p>
-              {notice.retryMic ? (
-                <button
-                  type="button"
-                  onClick={() => void requestMicPermission()}
-                  className="text-xs text-amber-300 underline">
-                  Try again
-                </button>
-              ) : null}
+              <p className="text-xs text-amber-300" role="status">
+                Microphone access was not granted. You can still join and answer by typing.
+              </p>
+              <button
+                type="button"
+                onClick={() => void requestMicPermission()}
+                disabled={micPermissionPending}
+                className="text-xs text-amber-300 underline disabled:opacity-60">
+                Try again
+              </button>
             </div>
           ) : null}
+          {notice ? <p className="text-xs text-amber-300" role="status">{notice}</p> : null}
         </div>
 
         {/* Right: the single, intentional action */}
