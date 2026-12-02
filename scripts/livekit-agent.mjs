@@ -28,15 +28,21 @@ export const AGENT_NAME = "aimis-agent";
 // constants module — never hardcoded here (owner decision 2026-11-23).
 export const REALTIME_MODEL = AIMIS_REALTIME_MODEL_ID;
 
-// Owner decision 2026-12-01: a 0.8–1.2 s turn boundary is enough for normal
-// answers and keeps the conversation feeling live. The realtime model's
-// server-side activity detection uses LOW sensitivity with an 800 ms silence
-// window; no language is pinned (auto-detection stays in play).
+// Owner decision 2026-12-03: keep LOW end-of-speech sensitivity with a
+// 1200 ms silence window so short pauses and thinking gaps are less likely to
+// end the candidate's turn. Candidate input transcriptions use SMART cleanup;
+// interviewer output transcriptions stay VERBATIM.
 export const REALTIME_INPUT_CONFIG = {
   automaticActivityDetection: {
     endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
-    silenceDurationMs: 800,
+    silenceDurationMs: 1200,
   },
+};
+
+/** Candidate input only: SMART cleanup, while interviewer output stays verbatim. */
+export const REALTIME_TRANSCRIPTION_CONFIG = {
+  inputAudioTranscription: { mode: "SMART" },
+  outputAudioTranscription: {},
 };
 
 // The custom/non-realtime path has no server-side detection from the realtime
@@ -92,8 +98,7 @@ function sessionFor(instructions) {
       instructions,
       // Do not pin `language`: candidates may speak Chinese/Malay and the
       // provider auto-detects per turn (owner decision 2026-11-29).
-      inputAudioTranscription: {},
-      outputAudioTranscription: {},
+      ...REALTIME_TRANSCRIPTION_CONFIG,
       realtimeInputConfig: REALTIME_INPUT_CONFIG,
       ...thinkingOptions,
     }),

@@ -77,7 +77,7 @@ describe("openLiveTranscription", () => {
         silenceDurationMs: 2000,
       },
     });
-    expect(setup.setup.inputAudioTranscription).toEqual({});
+    expect(setup.setup.inputAudioTranscription).toEqual({ mode: "SMART" });
     expect(JSON.stringify(setup)).not.toContain("language");
 
     // Interim hypotheses stream live, separately from the final transcript.

@@ -52,7 +52,6 @@ const LIVE_REALTIME_INPUT_CONFIG = {
     silenceDurationMs: 2000,
   },
 };
-
 /** True when the configured ASR model is a Gemini Live transcription model. */
 export function isLiveTranscribeModel(modelId: string): boolean {
   return modelId.includes("transcribe-live");
@@ -118,7 +117,7 @@ export function openLiveTranscription(
         model: modelName(route.modelId),
         generationConfig: { responseModalities: ["TEXT"] },
         realtimeInputConfig: LIVE_REALTIME_INPUT_CONFIG,
-        inputAudioTranscription: {},
+        inputAudioTranscription: { mode: "SMART" },
       },
     });
   });
