@@ -28,6 +28,11 @@ export function useStreamingAudio(): StreamingAudio {
   const contextRef = useRef<AudioContext | null>(null);
   const nextTimeRef = useRef(0);
   const sourcesRef = useRef<AudioBufferSourceNode[]>([]);
+  // One playback generation owns the context at a time. A replaced stream must
+  // stop reading and scheduling; stopping only the already-scheduled sources
+  // lets the old reader enqueue new audio on top of the new reply.
+  const generationRef = useRef(0);
+  const activeReaderRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
 
   const ensureContext = useCallback((): AudioContext | null => {
     if (typeof window === "undefined") return null;
@@ -47,6 +52,10 @@ export function useStreamingAudio(): StreamingAudio {
   }, [ensureContext]);
 
   const stop = useCallback(() => {
+    generationRef.current += 1;
+    const reader = activeReaderRef.current;
+    activeReaderRef.current = null;
+    if (reader) void reader.cancel().catch(() => undefined);
     for (const source of sourcesRef.current) {
       try {
         source.stop();
@@ -60,16 +69,29 @@ export function useStreamingAudio(): StreamingAudio {
 
   const playPcmStream = useCallback(
     async (body: ReadableStream<Uint8Array>) => {
+      // A new reply owns the context: hard-stop and cancel the previous
+      // reader before scheduling this one.
+      stop();
+      const generation = generationRef.current;
       const context = ensureContext();
       if (!context) return;
       if (context.state === "suspended") await context.resume().catch(() => undefined);
       if (context.state !== "running") return;
 
       const reader = body.getReader();
+      activeReaderRef.current = reader;
       let leftover: Uint8Array | null = null;
       try {
         for (;;) {
+          if (generation !== generationRef.current) {
+            await reader.cancel().catch(() => undefined);
+            return;
+          }
           const { done, value } = await reader.read();
+          if (generation !== generationRef.current) {
+            await reader.cancel().catch(() => undefined);
+            return;
+          }
           if (done) break;
           if (!value || value.byteLength === 0) continue;
 
@@ -113,12 +135,14 @@ export function useStreamingAudio(): StreamingAudio {
       } catch {
         // A cancelled/replaced turn is not an error the candidate needs to see.
       } finally {
+        if (activeReaderRef.current === reader) activeReaderRef.current = null;
         try {
           reader.releaseLock();
         } catch {
           // Already released.
         }
       }
+      if (generation !== generationRef.current) return;
       // Resolve only after the last scheduled buffer has played, so callers can
       // clear the "speaking" indicator at the right time.
       const remainingMs = Math.max(0, (nextTimeRef.current - context.currentTime) * 1000);
@@ -127,8 +151,9 @@ export function useStreamingAudio(): StreamingAudio {
           setTimeout(resolve, remainingMs);
         });
       }
+      if (generation !== generationRef.current) return;
     },
-    [ensureContext],
+    [ensureContext, stop],
   );
 
   const dispose = useCallback(() => {
