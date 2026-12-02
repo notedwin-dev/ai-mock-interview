@@ -97,6 +97,11 @@ interface StreamSession {
   bargeDecisionAttemptedText: string;
   /** Increments when a segment ends, so a stale early result cannot yield. */
   bargeDecisionGeneration: number;
+  /**
+   * Provider failure message held until finalized segments are flushed, so the
+   * client receives the transcript before the terminal error that closes it.
+   */
+  terminalError?: string;
 }
 
 const streams = new Map<string, StreamSession>();
@@ -207,9 +212,27 @@ function clearTurnBuffer(entry: StreamSession) {
   resetBargeDecision(entry);
 }
 
+/**
+ * A provider failure discards input that never reached a final boundary, but
+ * keeps settled segments so cleanup can still publish the candidate's finalized
+ * answer. The pending decision's snapshot does not depend on these buffers.
+ */
+function discardUnsettledInput(entry: StreamSession) {
+  for (const chunk of entry.segmentAudio) entry.audioBytes -= chunk.length;
+  if (entry.finalizingAudio) {
+    for (const chunk of entry.finalizingAudio) entry.audioBytes -= chunk.length;
+  }
+  entry.segmentTranscript = "";
+  entry.segmentCumulative = "";
+  entry.segmentAudio = [];
+  entry.finalizingAudio = null;
+  entry.audioBytes = Math.max(0, entry.audioBytes);
+  resetBargeDecision(entry);
+}
+
 /** Combined text of a segment list, in capture order. */
 function segmentsText(segments: readonly AnswerSegment[]): string {
-  return segments.map((segment) => segment.text).reduce(combineTranscript, "");
+  return segments.map((segment) => segment.text).reduce(appendTranscript, "");
 }
 
 /**
@@ -218,7 +241,7 @@ function segmentsText(segments: readonly AnswerSegment[]): string {
  * live captions only; decisions never merge a pending segment early.
  */
 function captionText(entry: StreamSession): string {
-  return combineTranscript(segmentsText(entry.turnSegments), segmentsText(entry.pendingSegments));
+  return appendTranscript(segmentsText(entry.turnSegments), segmentsText(entry.pendingSegments));
 }
 
 /**
@@ -371,6 +394,10 @@ function scheduleBargeDecision(entry: StreamSession): void {
 /** Replace the pending 450 ms wait as soon as ~300 ms of PCM is buffered. */
 function triggerBargeDecisionIfReady(entry: StreamSession): void {
   if (!entry.bargeDecisionTimer) return;
+  // Accelerate only the initial wait. Once a call has run, this timer is the
+  // 1200 ms retry: leave it armed so a richer partial that arrives before the
+  // retry is the one that gets evaluated.
+  if (entry.bargeDecisionCalls > 0) return;
   if (!entry.bargeDecisionText.trim()) return;
   if (segmentAudioBytes(entry) < BARGE_MIN_PCM_BYTES) return;
   clearBargeTimer(entry);
@@ -387,14 +414,30 @@ function triggerBargeDecisionIfReady(entry: StreamSession): void {
  * this event still reaches it.
  */
 function flushFinalAnswer(entry: StreamSession) {
-  const text = combineTranscript(segmentsText(entry.turnSegments), segmentsText(entry.pendingSegments));
+  const text = appendTranscript(
+    segmentsText(entry.turnSegments),
+    segmentsText(entry.pendingSegments),
+  );
   if (text.trim()) emitTranscript(entry, text);
 }
 
 /**
- * Combine a new provider segment with the answer accumulated so far. A
- * cumulative chunk that already includes the prefix replaces it; a fresh
- * segment is appended. This is what makes resumed speech one answer.
+ * Append a finalized provider delta in capture order. SMART deltas are already
+ * the new tail of the session, so repeated opening words are real speech and
+ * must never be treated as a cumulative replacement.
+ */
+function appendTranscript(previous: string, next: string): string {
+  const before = previous.trim();
+  const incoming = next.trim();
+  if (!before) return incoming;
+  if (!incoming) return before;
+  return `${before} ${incoming}`;
+}
+
+/**
+ * Combine a cumulative interim/raw provider hypothesis with the caption so far.
+ * A chunk that already includes the prefix replaces it; a fresh segment is
+ * appended. Finalized deltas use `appendTranscript` instead.
  */
 function combineTranscript(previous: string, next: string): string {
   const before = previous.trim();
@@ -545,6 +588,11 @@ function cleanup(id: string) {
   // Finalization is server-owned: any finalized text that no decision has
   // committed yet is published as a last transcript before the SSE closes.
   flushFinalAnswer(entry);
+  // A provider failure is reported only after the transcript above, so the
+  // terminal error cannot make the client close before it processes the answer.
+  if (entry.terminalError) {
+    entry.push(`data: ${JSON.stringify({ type: "error", message: entry.terminalError })}\n\n`);
+  }
   clearTurnBuffer(entry);
   entry.decisionInFlight = false;
   entry.decisionPending = false;
@@ -722,9 +770,10 @@ export async function GET(
               entry.push(
                 `data: ${JSON.stringify({ type: "partial", text: combineTranscript(captionText(entry), text) })}\n\n`,
               );
-              // Only classify once the interviewer is actually speaking; a
-              // backchannel must never stop them.
-              if (entry.turnDecisionEnabled && entry.agentSpeaking) {
+              // Only classify once the interviewer is actually speaking and the
+              // client has not started its mic-off flush; a backchannel must
+              // never stop them. Captions above still process during flush.
+              if (!entry.endRequested && entry.turnDecisionEnabled && entry.agentSpeaking) {
                 entry.bargeDecisionText = text;
                 scheduleBargeDecision(entry);
               }
@@ -743,7 +792,7 @@ export async function GET(
               entry.segmentTranscript = delta;
               if (!delta) return;
               entry.push(
-                `data: ${JSON.stringify({ type: "partial", text: combineTranscript(captionText(entry), delta) })}\n\n`,
+                `data: ${JSON.stringify({ type: "partial", text: appendTranscript(captionText(entry), delta) })}\n\n`,
               );
             },
             onFinal: () => {
@@ -771,10 +820,23 @@ export async function GET(
             // fallback that closes the session and SSE.
             onError: (message) => {
               if (entry) {
-                clearFinalTimer(entry);
-                clearTurnBuffer(entry);
-                entry.decisionInFlight = false;
-                entry.decisionPending = false;
+                const current = entry;
+                // A final boundary that reached us just before the failure is
+                // settled input: promote it instead of dropping its answer.
+                if (current.finalTimer) {
+                  clearFinalTimer(current);
+                  handleProviderFinal(current);
+                }
+                // Discard only unsettled input. Finalized segments stay for
+                // cleanup's flush, and an in-flight decision may still commit.
+                discardUnsettledInput(current);
+                current.terminalError = message;
+                if (current.decisionInFlight || current.finalTimer) {
+                  scheduleCleanup(current, 0);
+                  return;
+                }
+                cleanup(id);
+                return;
               }
               push(`data: ${JSON.stringify({ type: "error", message })}\n\n`);
               cleanup(id);
@@ -949,9 +1011,11 @@ export async function PUT(
     if (!entry || entry.sessionId !== interview.sessionId) {
       return jsonError(404, "invitation_not_found", "This interview link is not available.");
     }
-    // A fresh interviewer turn deserves a fresh early-decision budget, but an
-    // idempotent repeat of `true` must not clear a decision already in flight.
-    if (parsed.data.speaking && !entry.agentSpeaking) resetBargeDecision(entry);
+    // A fresh interviewer turn deserves a fresh early-decision budget. Any
+    // change of speaking state fences a pending result: a late yield must not
+    // arrive after playback stopped, and an idempotent repeat of `true` must
+    // not clear a decision already in flight.
+    if (parsed.data.speaking !== entry.agentSpeaking) resetBargeDecision(entry);
     entry.agentSpeaking = parsed.data.speaking;
     return new Response(null, { status: 204 });
   } catch {

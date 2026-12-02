@@ -383,6 +383,69 @@ describe("ASR live-stream route", () => {
     });
   });
 
+  it("keeps repeated opening words when a finalized delta follows an incomplete segment", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+    mocks.decideTurnCompletion
+      .mockResolvedValueOnce({
+        complete: true,
+        scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
+        decidedAt: 1,
+      })
+      .mockResolvedValueOnce({
+        complete: false,
+        scores: { is_turn_complete: 0.4, is_thinking_pause: 0.8, is_filler_only: 0.1 },
+        decidedAt: 2,
+      })
+      .mockResolvedValueOnce({
+        complete: true,
+        scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
+        decidedAt: 3,
+      });
+
+    callbacks.onTranscript?.("I used React.");
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "I used React.",
+    });
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "I used React.",
+    });
+
+    // The second segment is incomplete and stays open.
+    expect((await POST(postRequest(streamId, B), ctx)).status).toBe(200);
+    callbacks.onTranscript?.("I used React. I used Vue");
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "I used Vue",
+    });
+
+    // SMART's delta repeats the opening words of the open answer. They are
+    // sequential finalized speech, not a cumulative replacement.
+    callbacks.onTranscript?.("I used React. I used Vue. I used Vue for two years.");
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "I used Vue I used Vue for two years.",
+    });
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+
+    expect(mocks.decideTurnCompletion).toHaveBeenNthCalledWith(
+      3,
+      expect.objectContaining({ transcript: "I used Vue I used Vue for two years." }),
+    );
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "I used Vue I used Vue for two years.",
+    });
+  });
+
   it("keeps an incomplete answer open and combines the next segment", async () => {
     const { streamId, reader, decoder } = await startBridge();
     expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
@@ -748,6 +811,54 @@ describe("ASR live-stream route", () => {
     }
   });
 
+  it("flushes finalized segments before the terminal error when the provider fails mid-decision", async () => {
+    vi.useFakeTimers();
+    try {
+      const { streamId, session, reader, decoder } = await startBridge();
+      expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+      const callbacks = mocks.opened[0]!.callbacks;
+
+      let releaseDecision!: (value: unknown) => void;
+      mocks.decideTurnCompletion.mockImplementationOnce(
+        () => new Promise((resolve) => {
+          releaseDecision = resolve;
+        }),
+      );
+
+      callbacks.onTranscript?.("unfinished answer");
+      callbacks.onFinal?.();
+      await vi.advanceTimersByTimeAsync(150); // settle window -> decision pending
+      expect(mocks.decideTurnCompletion).toHaveBeenCalledTimes(1);
+
+      callbacks.onError?.("provider failed");
+      // The failure must not discard the finalized segment or fence the
+      // decision; let it settle incomplete so cleanup has to flush the answer.
+      releaseDecision({
+        complete: false,
+        scores: { is_turn_complete: 0.4, is_thinking_pause: 0.8, is_filler_only: 0.1 },
+        decidedAt: 1,
+      });
+      await vi.advanceTimersByTimeAsync(500);
+
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "partial",
+        text: "unfinished answer",
+      });
+      // The transcript arrives before the error that makes the client close.
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "transcript",
+        text: "unfinished answer",
+      });
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "error",
+        message: "provider failed",
+      });
+      expect(session.close).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("publishes all finalized segments when deferred finalization hits its deadline", async () => {
     vi.useFakeTimers();
     try {
@@ -1011,6 +1122,110 @@ describe("ASR live-stream route", () => {
       text: "I actually think that...",
     });
     expect(await readEvent(reader, decoder)).toEqual({ type: "yield" });
+  });
+
+  it("invalidates a pending barge decision when the interviewer stops speaking", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await PUT(putRequest(streamId, true), ctx)).status).toBe(204);
+    expect((await POST(postRequest(streamId, BARGE_PCM), ctx)).status).toBe(200);
+
+    let releaseDecision!: (value: unknown) => void;
+    mocks.decideBargeIn.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        releaseDecision = resolve;
+      }),
+    );
+    mocks.opened[0]!.callbacks.onPartial?.("I was saying something");
+    await delay(undefined, 10);
+    expect(mocks.decideBargeIn).toHaveBeenCalledTimes(1);
+
+    // Playback stopped while the classifier was still running.
+    expect((await PUT(putRequest(streamId, false), ctx)).status).toBe(204);
+    releaseDecision({
+      yield: true,
+      scores: { is_backchannel: 0.1, is_taking_turn: 0.9 },
+      decidedAt: 1,
+    });
+    await delay(undefined, 50);
+
+    // No yield was queued: the next event is the next segment's caption.
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "I was saying something",
+    });
+    mocks.opened[0]!.callbacks.onTranscript?.("next answer");
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "next answer",
+    });
+  });
+
+  it("does not accelerate the barge retry with extra PCM", async () => {
+    vi.useFakeTimers();
+    try {
+      const { streamId } = await startBridge();
+      expect((await PUT(putRequest(streamId, true), ctx)).status).toBe(204);
+      expect((await POST(postRequest(streamId, BARGE_PCM), ctx)).status).toBe(200);
+
+      mocks.decideBargeIn
+        .mockResolvedValueOnce({
+          yield: false,
+          scores: { is_backchannel: 0.9, is_taking_turn: 0.1 },
+          decidedAt: 1,
+        })
+        .mockResolvedValueOnce({
+          yield: true,
+          scores: { is_backchannel: 0.1, is_taking_turn: 0.9 },
+          decidedAt: 2,
+        });
+
+      const callbacks = mocks.opened[0]!.callbacks;
+      callbacks.onPartial?.("first thought");
+      await vi.advanceTimersByTimeAsync(10);
+      expect(mocks.decideBargeIn).toHaveBeenCalledTimes(1);
+      expect(mocks.decideBargeIn).toHaveBeenLastCalledWith(
+        expect.objectContaining({ transcript: "first thought" }),
+      );
+
+      // PCM during the retry window must leave the 1200 ms timer alone.
+      expect((await POST(postRequest(streamId, BARGE_PCM), ctx)).status).toBe(200);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(mocks.decideBargeIn).toHaveBeenCalledTimes(1);
+
+      // A richer partial before the retry is the text that gets evaluated.
+      callbacks.onPartial?.("first thought and more");
+      await vi.advanceTimersByTimeAsync(1_200);
+      expect(mocks.decideBargeIn).toHaveBeenCalledTimes(2);
+      expect(mocks.decideBargeIn).toHaveBeenLastCalledWith(
+        expect.objectContaining({ transcript: "first thought and more" }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not start an early decision during mic-off finalization", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await PUT(putRequest(streamId, true), ctx)).status).toBe(204);
+    expect((await POST(postRequest(streamId, BARGE_PCM), ctx)).status).toBe(200);
+    expect((await DELETE(deleteRequest(streamId), ctx)).status).toBe(200);
+
+    const callbacks = mocks.opened[0]!.callbacks;
+    callbacks.onPartial?.("late interruption");
+    await delay(undefined, 100);
+
+    expect(mocks.decideBargeIn).not.toHaveBeenCalled();
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "late interruption",
+    });
+
+    // Final transcripts during the flush still reach the client.
+    callbacks.onTranscript?.("final answer");
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "final answer",
+    });
   });
 
   it("does not emit yield for a backchannel", async () => {

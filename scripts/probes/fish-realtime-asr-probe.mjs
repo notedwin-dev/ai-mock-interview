@@ -19,7 +19,8 @@
  * calls are billed per session-hour. Do not run this without an explicit cost
  * decision.
  *
- * Requirements: Node 22+, ffmpeg on PATH, FISH_AUDIO_API_KEY in .env.
+ * Requirements: Node 22.18+ (it must strip types for the direct `msgpack.ts`
+ * import), ffmpeg on PATH, FISH_AUDIO_API_KEY in .env.
  */
 import "dotenv/config";
 import WebSocket from "ws";
@@ -125,6 +126,8 @@ try {
 const events = [];
 const committed = [];
 let finished = false;
+let scenarioCompleted = false;
+let backchannelEvents = [];
 
 const ws = new WebSocket(URL, {
   headers: { authorization: `Bearer ${KEY}`, model: MODEL },
@@ -182,7 +185,10 @@ ws.on("message", (data) => {
   events.push(message);
   if (type === "committed") committed.push(message);
   if (type === "session_done") {
+    // Reaching session_done means every scenario step finished, which
+    // summarize() requires before it may report success.
     finished = true;
+    scenarioCompleted = true;
     ws.close();
   }
   if (type === "error") console.error("  provider error:", JSON.stringify(message));
@@ -227,6 +233,7 @@ async function runScenario() {
     await waitFor((event) => event.type === "committed" && committed.indexOf(event) === 0, "first committed");
 
     console.log("\n[2] backchannel while the agent is speaking");
+    const beforeBackchannel = events.length;
     send({ type: "agent_speaking", speaking: true });
     send({
       type: "context_add",
@@ -236,6 +243,10 @@ async function runScenario() {
     await feed(samples.backchannel);
     await feed(silence(2500));
     await waitFor((event) => event.type === "committed" && committed.indexOf(event) === 1, "backchannel committed");
+    // Everything the provider sent for the backchannel utterance. A commit
+    // with user_turn:false is not enough on its own: the turn must never have
+    // been taken in the first place.
+    backchannelEvents = events.slice(beforeBackchannel);
     send({ type: "agent_speaking", speaking: false });
     await sleep(500);
 
@@ -303,10 +314,12 @@ function summarize() {
   const second = committed.find((event) => /cache the responses/i.test(String(event.text ?? "")));
   const backchannels = events.filter((event) => event.type === "user_backchannel").length;
   const turnTaken = events.filter((event) => event.type === "user_turn_taken").length;
+  const backchannelTurnTaken = backchannelEvents.some((event) => event.type === "user_turn_taken");
 
   const checks = {
     "normal answer is the user's turn": Boolean(first && first.user_turn !== false),
     "acknowledgement did not take the turn": Boolean(ack && ack.user_turn === false),
+    "backchannel phase emitted no user_turn_taken": backchannelEvents.length > 0 && !backchannelTurnTaken,
     "real interruption produced user_turn_taken": turnTaken > 0,
     "interruption was committed as the user's turn": Boolean(interruption && interruption.user_turn !== false),
     "later answer is the user's turn": Boolean(second && second.user_turn !== false),
@@ -318,9 +331,15 @@ function summarize() {
     `\nbackchannel event: ${backchannels > 0 ? "yes" : "no"} ` +
       `(ack classified as ${JSON.stringify(ack?.turn_kind ?? "missing")}; either way it must not take the turn)`,
   );
-  const ok = Object.values(checks).every(Boolean);
+  // A scenario failure or the watchdog may already have set a nonzero exit
+  // code before the socket closed. Never mask it, and only report success
+  // (0) after the whole scenario finished and every check passed.
+  const previousExitCode = process.exitCode;
+  const earlierFailure = typeof previousExitCode === "number" && previousExitCode !== 0;
+  const ok = Object.values(checks).every(Boolean) && scenarioCompleted && !earlierFailure;
   console.log(ok ? "\nFISH TURN-TAKING OK" : "\nFISH TURN-TAKING NEEDS TUNING");
-  process.exitCode = ok ? 0 : 1;
+  if (earlierFailure) console.log(`preserving exit code ${previousExitCode} from an earlier failure`);
+  process.exitCode = ok ? 0 : earlierFailure ? previousExitCode : 1;
 }
 
 const watchdog = setTimeout(() => {

@@ -1,6 +1,14 @@
-import { describe, expect, it } from "vitest";
-import { nextDraftText } from "@/lib/interview/planner/quiet-committer";
-import { splitDecisiveDraft } from "./use-composed-planner";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  createQuietCommitter,
+  nextDraftText,
+  QUIET_COMMIT_MS,
+} from "@/lib/interview/planner/quiet-committer";
+import {
+  type QueuedTurnSnapshot,
+  shouldPreserveNewerDraft,
+  splitDecisiveDraft,
+} from "./use-composed-planner";
 
 describe("decisive draft snapshot binding", () => {
   it("commits revision N's snapshot when the next segment arrives first", () => {
@@ -63,5 +71,62 @@ describe("decisive draft snapshot binding", () => {
       commit: "",
       leftover: "we cut p95 by 40%",
     });
+  });
+});
+
+describe("queued answer start", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("keeps a newer draft and its grace timer when the queued snapshot starts", () => {
+    const commits: string[] = [];
+    const committer = createQuietCommitter((text) => commits.push(text));
+
+    // Answer A is in flight, so B's commit is queued. Nothing was on screen
+    // when B was queued, so the queued start owns no live draft.
+    const queued: QueuedTurnSnapshot = { text: "I led the migration", draftAtQueue: "" };
+
+    // While A is still in flight, the candidate speaks a newer segment C.
+    const newerDraft = nextDraftText("we cut p95 by 40%", queued.text);
+    committer.arm(newerDraft, "gen");
+
+    // A returns non-final and B starts. C is not the queued snapshot, so the
+    // start must not clear it or cancel its timer.
+    expect(shouldPreserveNewerDraft(newerDraft, queued)).toBe(true);
+    expect(committer.isArmed()).toBe(true);
+    expect(committer.armedText()).toBe(newerDraft);
+
+    // C is still available for the next utterance and submits normally.
+    vi.advanceTimersByTime(QUIET_COMMIT_MS);
+    expect(commits).toEqual([newerDraft]);
+  });
+
+  it("keeps the existing cleanup when the queued start owns the draft", () => {
+    // No newer draft: the queued snapshot may clear as before.
+    expect(shouldPreserveNewerDraft("", { text: "I led the migration", draftAtQueue: "" })).toBe(
+      false,
+    );
+    // A draft captured when the answer was queued is not newer than it.
+    expect(
+      shouldPreserveNewerDraft("same answer", {
+        text: "same answer",
+        draftAtQueue: "same answer",
+      }),
+    ).toBe(false);
+    // A duplicate final of the answer being submitted is that answer, not a
+    // newer draft.
+    expect(
+      shouldPreserveNewerDraft("I led the migration", {
+        text: "I led the migration",
+        draftAtQueue: "",
+      }),
+    ).toBe(false);
+    // A direct (non-queued) submission always clears its own draft.
+    expect(shouldPreserveNewerDraft("newer words", null)).toBe(false);
   });
 });

@@ -40,7 +40,7 @@ function fakeStore(initial: RoomContext = context) {
   let unitSeq = 0;
   const messages: TranscriptEntry[] = [];
   const units: Array<{ id: string; status: string }> = [];
-  // Idempotency ledger keyed by (session, key) — mirrors the DB's partial
+  // Idempotency ledger keyed by (session, key) â€” mirrors the DB's partial
   // unique index: the KEY deduplicates, not the message text.
   const byKey = new Map<string, TranscriptEntry>();
   const store: RoomStore = {
@@ -283,7 +283,7 @@ describe("runRoomTurn", () => {
     await expect(
       runRoomTurn(TOKEN, { contentText: "answer", idempotencyKey: "turn-1" }, deps),
     ).rejects.toMatchObject({ code: "invalid_state" });
-    // The persisted candidate message was rolled back — nothing is left
+    // The persisted candidate message was rolled back â€” nothing is left
     // unanswered in the transcript.
     expect(messages.filter((m) => m.speakerType === "candidate")).toHaveLength(0);
   });
@@ -323,7 +323,7 @@ describe("runRoomTurn", () => {
       call += 1;
       return call <= 6
         ? { interviewerText: `Q${call}?`, messageKind: "primary_question" as const, endCall: false }
-        : { interviewerText: "Thanks — that's everything.", messageKind: "transition" as const, endCall: false };
+        : { interviewerText: "Thanks â€” that's everything.", messageKind: "transition" as const, endCall: false };
     };
     const deps = { store, resolveRoute: async () => llmRoute, generate };
 
@@ -387,7 +387,7 @@ describe("runRoomTurn", () => {
         store,
         resolveRoute: async () => llmRoute,
         generate: async () => ({
-          interviewerText: "Thanks — that's everything.",
+          interviewerText: "Thanks â€” that's everything.",
           messageKind: "follow_up_question" as const,
           endCall: true,
         }),
@@ -545,6 +545,49 @@ describe("runRoomTurn", () => {
     await runRoomTurn(TOKEN, { contentText: "answer 3", idempotencyKey: "turn-3" }, deps);
     expect(messages.filter((m) => m.messageKind === "primary_question")).toHaveLength(2);
     expect(messages.at(-1)?.contentText).toBe("Planned two?");
+  });
+
+  it("asks the edited plan when an edit lands between the context read and activation", async () => {
+    const base = fakeStore({
+      ...context,
+      questionCount: 2,
+      plannedQuestions: ["Original one?", "Original two?"],
+    });
+    const store = {
+      ...base.store,
+      async activate(sessionId: string) {
+        const admitted = await base.store.activate(sessionId);
+        // Details stay editable until activation completes, so this edit
+        // replaces the plan after runRoomTurn's initial context read.
+        base.state().plannedQuestions = ["Edited one?", "Edited two?"];
+        return admitted;
+      },
+    };
+    let instructions = "";
+    const generate = vi.fn(
+      async (_route: unknown, options: { instructions: string }) => {
+        instructions = options.instructions;
+        return {
+          interviewerText: "Model primary?",
+          messageKind: "primary_question" as const,
+          endCall: false,
+        };
+      },
+    );
+
+    const result = await runRoomTurn(
+      TOKEN,
+      { contentText: "first answer" },
+      { store, resolveRoute: async () => llmRoute, generate },
+    );
+
+    // The reload after activation means both the prompt and the stored question
+    // come from the final plan, not the snapshot read before activation.
+    expect(instructions).toContain("Edited one?");
+    expect(instructions).not.toContain("Original one?");
+    const asked = result.messages.find((message) => message.messageKind === "primary_question");
+    expect(asked?.contentText).toBe("Edited one?");
+    expect(result.messages.some((message) => message.contentText === "Original one?")).toBe(false);
   });
 
   it("never prepends model primary text to the planned question", async () => {
@@ -1417,6 +1460,63 @@ describe("runRoomTurn", () => {
     expect(base.messages.filter((m) => m.messageKind === "primary_question")).toHaveLength(1);
   });
 
+  it("keeps an answer when a newer unit opens after it, despite an older unit before it", async () => {
+    const base = fakeStore();
+    const firstUnitId = "11111111-1111-4111-8111-111111111111";
+    const answerUnitId = "22222222-2222-4222-8222-222222222222";
+    const newerUnitId = "33333333-3333-4333-8333-333333333333";
+    let activeReads = 0;
+    const generate = vi.fn(async () => ({
+      interviewerText: "Follow up?",
+      messageKind: "follow_up_question" as const,
+      endCall: false,
+    }));
+    const store = {
+      ...base.store,
+      async activeUnit() {
+        activeReads += 1;
+        // The pre-read sees U2 (the answer's unit). A later writer opens U3
+        // after the answer is stored, so an active-unit comparison would see a
+        // mismatch and mistake the older Q1 for the answer's own question.
+        return activeReads === 1 ? answerUnitId : newerUnitId;
+      },
+      async appendCandidate(
+        sessionId: string,
+        contentText: string,
+        idempotencyKey: string | undefined,
+        assessmentUnitId: string | null,
+      ) {
+        // Q1/U1 precedes Q2/U2, the answer belongs to U2, and only then does
+        // another writer open U3.
+        await base.store.appendInterviewer(sessionId, "Q1?", "primary_question", firstUnitId);
+        await base.store.appendInterviewer(sessionId, "Q2?", "primary_question", answerUnitId);
+        const candidate = await base.store.appendCandidate(
+          sessionId,
+          contentText,
+          idempotencyKey,
+          assessmentUnitId,
+        );
+        await base.store.appendInterviewer(sessionId, "Q3?", "primary_question", newerUnitId);
+        return candidate;
+      },
+    };
+
+    const result = await runRoomTurn(
+      TOKEN,
+      { contentText: "valid answer", expectedUnitId: answerUnitId },
+      { store, resolveRoute: async () => llmRoute, generate },
+    );
+
+    // The latest question before the answer is Q2/U2, so the answer is valid;
+    // Q3 came afterwards and must not make the older Q1 look decisive.
+    expect(result.created).toBe(true);
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(
+      base.messages.filter((message) => message.speakerType === "candidate"),
+    ).toHaveLength(1);
+    expect(base.messages.some((message) => message.contentText === "valid answer")).toBe(true);
+  });
+
   it("rejects resuming a stored answer that a newer unit has superseded", async () => {
     const { store } = fakeStore({ ...context, status: "active" });
     const storedAnswer: TranscriptEntry = {
@@ -1736,7 +1836,7 @@ describe("runRoomTurn", () => {
         store,
         resolveRoute: async () => llmRoute,
         generate: async () => ({
-          interviewerText: "That is everything — thanks for your time.",
+          interviewerText: "That is everything â€” thanks for your time.",
           messageKind: "transition" as const,
           endCall: true,
         }),

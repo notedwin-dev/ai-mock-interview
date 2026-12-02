@@ -459,10 +459,13 @@ async function assertStoredCandidateResumable(
 /**
  * The expected unit is read before the candidate insert; another writer can open
  * a new unit in between. Unit opening and the candidate insert both serialise on
- * the session row, so ordering is decidable from sequence numbers: a primary
- * question from a different unit stored BEFORE this answer means the interview
- * had already moved on when the answer was persisted. A question stored AFTER
- * the answer is not a conflict (the answer legitimately preceded it).
+ * the session row, so ordering is decidable from sequence numbers: the primary
+ * question immediately BEFORE this answer identifies the unit it belongs to. If
+ * that unit differs from the expected one, the interview had already moved on
+ * when the answer was persisted. Questions stored AFTER the answer are not a
+ * conflict (the answer legitimately preceded them), even when one of them has
+ * since become the active unit; comparing against the active unit here would
+ * wrongly discard an answer that a later question merely followed.
  */
 async function candidateUnitWasSuperseded(
   store: RoomStore,
@@ -470,14 +473,17 @@ async function candidateUnitWasSuperseded(
   candidate: TranscriptEntry,
   expectedUnitId: string | null,
 ): Promise<boolean> {
-  if ((await store.activeUnit(sessionId)) === expectedUnitId) return false;
   const history = await store.messages(sessionId);
-  return history.some(
-    (message) =>
-      message.messageKind === "primary_question" &&
-      message.sequenceNumber < candidate.sequenceNumber &&
-      (message.assessmentUnitId ?? null) !== expectedUnitId,
-  );
+  let latestPrimary: TranscriptEntry | null = null;
+  for (const message of history) {
+    if (message.messageKind !== "primary_question") continue;
+    if (message.sequenceNumber >= candidate.sequenceNumber) continue;
+    if (!latestPrimary || message.sequenceNumber > latestPrimary.sequenceNumber) {
+      latestPrimary = message;
+    }
+  }
+  if (!latestPrimary) return false;
+  return (latestPrimary.assessmentUnitId ?? null) !== expectedUnitId;
 }
 
 /**
@@ -616,6 +622,7 @@ export async function runRoomTurn(
     // Atomic admission BEFORE the candidate row is inserted: a concurrent
     // completion must win (no candidate row), and an already-active interview
     // must not have startedAt reset by this retry.
+    let turnContext = context;
     if (context.status === "scheduled" || context.status === "active") {
       const admitted = await store.activate(context.sessionId);
       if (admitted === "rejected") {
@@ -630,6 +637,11 @@ export async function runRoomTurn(
         }
         throw new RoomError("invalid_state", "This interview is not accepting turns.");
       }
+      // Details stay editable until the interview starts, so an edit can replace
+      // the plan between the context read and activation. Reload after
+      // activation (edits are blocked from here on) so this turn asks from the
+      // final plan rather than persisting a question the owner already removed.
+      turnContext = (await store.context(token)) ?? context;
     }
 
     // Renew ownership before the first write that carries this turn's content:
@@ -712,7 +724,7 @@ export async function runRoomTurn(
       );
     }
 
-    return await completeTurn(context, {
+    return await completeTurn(turnContext, {
       store,
       deps,
       parsed,

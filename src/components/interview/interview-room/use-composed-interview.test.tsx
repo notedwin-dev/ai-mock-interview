@@ -8,6 +8,7 @@ import {
   isLiveBridgeYield,
   liveAnswerFailureOwnsCaption,
   typedAnswerKeyForDispatch,
+  typedTurnRequestBody,
 } from "./use-composed-interview";
 
 function bargeInActions() {
@@ -161,6 +162,32 @@ describe("typed answer dispatch binding", () => {
       reused: true,
     });
   });
+
+  it("sends the dispatch unit on the first attempt, not only on retry", () => {
+    const first = typedAnswerKeyForDispatch({
+      contentText: "my typed answer",
+      pending: null,
+      unitId: "unit-b",
+      createKey: () => "typed-key",
+    });
+    expect(typedTurnRequestBody("my typed answer", first)).toEqual({
+      contentText: "my typed answer",
+      idempotencyKey: "typed-key",
+      expectedUnitId: "unit-b",
+    });
+
+    const retry = typedAnswerKeyForDispatch({
+      contentText: "my typed answer",
+      pending: first,
+      unitId: "unit-c",
+      createKey: () => "unexpected-new-key",
+    });
+    expect(typedTurnRequestBody("my typed answer", retry)).toEqual({
+      contentText: "my typed answer",
+      idempotencyKey: "typed-key",
+      expectedUnitId: "unit-b",
+    });
+  });
 });
 
 describe("terminal answer capture order", () => {
@@ -201,6 +228,40 @@ describe("terminal answer capture order", () => {
       "newer:posted",
       "newer:applied",
     ]);
+  });
+
+  it("keeps an ordinary answer's slot ahead of its bridge's terminal slot", async () => {
+    const queue = createCapturePostGateQueue();
+    let nextSequence = 0;
+    const terminal = createTerminalAnswerSlots({
+      issueSequence: () => {
+        nextSequence += 1;
+        return nextSequence;
+      },
+      reserveGate: () => queue.reserve(),
+    });
+    // The ordinary transcript arrived while an older bridge was still draining,
+    // so it reserves on arrival, before this bridge's mic-off drain starts.
+    const ordinaryGate = queue.reserve();
+    const ordinarySequence = ++nextSequence;
+    terminal.reserve(1);
+    const terminalSlot = terminal.claim(1);
+
+    expect(ordinarySequence).toBeLessThan(terminalSlot.sequence);
+    let terminalPosted = false;
+    const terminalPost = (async () => {
+      await terminalSlot.gate.wait();
+      terminalPosted = true;
+      terminal.complete(terminalSlot, () => undefined);
+    })();
+    await Promise.resolve();
+    await Promise.resolve();
+    // The terminal answer arrived first but must wait behind the earlier
+    // ordinary answer from the same microphone generation.
+    expect(terminalPosted).toBe(false);
+    ordinaryGate.release();
+    await terminalPost;
+    expect(terminalPosted).toBe(true);
   });
 
   it("abandons a silent bridge's slot so a later terminal answer can post", async () => {
@@ -259,7 +320,11 @@ describe("speaking reporter", () => {
     return { calls, fetchImpl };
   }
 
-  it("PUTs speaking true once, then false when playback stops", () => {
+  async function flushReporter() {
+    for (let i = 0; i < 12; i += 1) await Promise.resolve();
+  }
+
+  it("PUTs speaking true once, then false when playback stops", async () => {
     const { calls, fetchImpl } = fetchSpy();
     const reporter = createSpeakingReporter({
       token: "token-1",
@@ -279,6 +344,7 @@ describe("speaking reporter", () => {
 
     reporter.silence();
     reporter.silence();
+    await flushReporter();
     expect(calls).toHaveLength(2);
     expect(JSON.parse(String(calls[1]?.init?.body))).toEqual({
       streamId: "stream-1",
@@ -286,7 +352,7 @@ describe("speaking reporter", () => {
     });
   });
 
-  it("reports again on a new bridge stream even if the last state matched", () => {
+  it("reports again on a new bridge stream even if the last state matched", async () => {
     const { calls, fetchImpl } = fetchSpy();
     let streamId = "stream-1";
     const reporter = createSpeakingReporter({
@@ -298,6 +364,7 @@ describe("speaking reporter", () => {
     reporter.speak();
     streamId = "stream-2";
     reporter.speak();
+    await flushReporter();
 
     expect(calls).toHaveLength(2);
     expect(JSON.parse(String(calls[1]?.init?.body))).toEqual({
@@ -318,6 +385,104 @@ describe("speaking reporter", () => {
     reporter.silence();
 
     expect(calls).toHaveLength(0);
+  });
+
+  it("replays playback started without a stream when the bridge becomes ready", async () => {
+    const { calls, fetchImpl } = fetchSpy();
+    let streamId: string | null = null;
+    const reporter = createSpeakingReporter({
+      token: "token-1",
+      getStreamId: () => streamId,
+      fetchImpl,
+    });
+
+    // The interviewer started speaking while the mic (and bridge) was off.
+    reporter.speak();
+    expect(calls).toHaveLength(0);
+
+    streamId = "stream-1";
+    reporter.sync();
+    await flushReporter();
+
+    expect(calls).toHaveLength(1);
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({
+      streamId: "stream-1",
+      speaking: true,
+    });
+  });
+
+  it("keeps playback active across a bridge detach and re-syncs the next stream", async () => {
+    const { calls, fetchImpl } = fetchSpy();
+    let streamId: string | null = "stream-1";
+    const reporter = createSpeakingReporter({
+      token: "token-1",
+      getStreamId: () => streamId,
+      fetchImpl,
+    });
+
+    reporter.speak();
+    reporter.detach();
+    streamId = "stream-2";
+    reporter.sync();
+    await flushReporter();
+
+    expect(calls.map((call) => JSON.parse(String(call.init?.body)))).toEqual([
+      { streamId: "stream-1", speaking: true },
+      { streamId: "stream-1", speaking: false },
+      { streamId: "stream-2", speaking: true },
+    ]);
+  });
+
+  it("syncs a stopped playback as false instead of replaying stale true", async () => {
+    const { calls, fetchImpl } = fetchSpy();
+    let streamId: string | null = null;
+    const reporter = createSpeakingReporter({
+      token: "token-1",
+      getStreamId: () => streamId,
+      fetchImpl,
+    });
+
+    // A reply that started while detached was superseded before the bridge
+    // became ready: only its silence may be replayed.
+    reporter.speak();
+    reporter.silence();
+    streamId = "stream-1";
+    reporter.sync();
+    await flushReporter();
+
+    expect(calls).toHaveLength(1);
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({
+      streamId: "stream-1",
+      speaking: false,
+    });
+  });
+
+  it("serializes a delayed true behind a later false", async () => {
+    let resolveFirst!: (response: Response) => void;
+    const bodies: Array<{ streamId: string; speaking: boolean }> = [];
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      if (bodies.length === 1) {
+        return await new Promise<Response>((resolve) => { resolveFirst = resolve; });
+      }
+      return {} as Response;
+    }) as unknown as typeof fetch;
+    const reporter = createSpeakingReporter({
+      token: "token-1",
+      getStreamId: () => "stream-1",
+      fetchImpl,
+    });
+
+    reporter.speak();
+    reporter.silence();
+    // The second state must not start until the first PUT settles.
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]?.speaking).toBe(true);
+
+    resolveFirst({} as Response);
+    await flushReporter();
+
+    expect(bodies.map((body) => body.speaking)).toEqual([true, false]);
   });
 
   it("swallows a failing PUT so playback is never affected", async () => {

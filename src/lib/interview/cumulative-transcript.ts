@@ -6,9 +6,11 @@
  *
  * The primary match is character-level: case, whitespace and punctuation are
  * ignored, so SMART rewrites such as `frontend` -> `front end` still align.
- * A word-level fallback only accepts a full, in-order match of the committed
- * tokens (for insertions such as `Vue` -> `Vue.js`); anything less confident
- * returns the whole incoming text rather than risk dropping candidate speech.
+ * A word-level fallback accepts a full, in-order match of the committed tokens
+ * (for insertions such as `Vue` -> `Vue.js`), but only when the match does not
+ * jump across a sentence boundary the committed text did not have. Anything
+ * less confident returns the whole incoming text rather than risk dropping
+ * candidate speech.
  */
 
 interface NormalizedText {
@@ -21,6 +23,8 @@ interface NormalizedText {
 interface WordToken {
   start: number;
   end: number;
+  /** Lower-case letters and digits in this token, used only for comparison. */
+  normalized: string;
 }
 
 function normalizeWithOrigin(value: string): NormalizedText {
@@ -39,53 +43,171 @@ function normalizeWithOrigin(value: string): NormalizedText {
   return { text, origin };
 }
 
-function wordsWithOffsets(value: string): WordToken[] {
+function normalizeTokenText(value: string): string {
+  let text = "";
+  for (const char of value) {
+    if (/[\p{L}\p{N}]/u.test(char)) {
+      text += char.toLowerCase();
+    }
+  }
+  return text;
+}
+
+/**
+ * Tokenize once so alignment and slicing always share the same offsets. The
+ * comparison text is derived per token; re-tokenizing a lower-cased copy could
+ * shift indices when a character expands (for example `İ` -> `i` + combining
+ * dot).
+ */
+function tokenizeWords(value: string): WordToken[] {
   const tokens: WordToken[] = [];
   const matcher = /[\p{L}\p{N}]+/gu;
   let match: RegExpExecArray | null;
   while ((match = matcher.exec(value)) !== null) {
-    tokens.push({ start: match.index, end: match.index + match[0].length });
+    tokens.push({
+      start: match.index,
+      end: match.index + match[0].length,
+      normalized: normalizeTokenText(match[0]),
+    });
   }
   return tokens;
 }
 
-function wordText(value: string): string[] {
-  return value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+function characterAt(value: string, index: number): string | undefined {
+  const codePoint = value.codePointAt(index);
+  return codePoint === undefined ? undefined : String.fromCodePoint(codePoint);
 }
 
 function isWordCharacter(char: string | undefined): boolean {
   return char !== undefined && /[\p{L}\p{N}]/u.test(char);
 }
 
-/** Cardinally matched incoming indices for the baseline words (LCS). */
-function lcsIncomingIndices(baseline: string[], incoming: string[]): number[] {
-  const rows = baseline.length + 1;
-  const cols = incoming.length + 1;
-  const table: number[][] = Array.from({ length: rows }, () => new Array<number>(cols).fill(0));
-  for (let i = baseline.length - 1; i >= 0; i -= 1) {
-    for (let j = incoming.length - 1; j >= 0; j -= 1) {
-      table[i]![j] =
-        baseline[i] === incoming[j]
-          ? table[i + 1]![j + 1]! + 1
-          : Math.max(table[i + 1]![j]!, table[i]![j + 1]!);
-    }
+/**
+ * Count sentence terminators that actually separate sentences. A terminator
+ * glued to the next word (`.js` in `Vue.js`) is internal punctuation, not a
+ * sentence boundary.
+ */
+function countSentenceBoundaries(value: string): number {
+  const matcher = /[.!?…。！？]+["'”’)\]]*(?=\s)/gu;
+  let count = 0;
+  while (matcher.exec(value) !== null) {
+    count += 1;
+  }
+  return count;
+}
+
+/**
+ * Subtract a normalized character prefix when it ends on a safe boundary.
+ * Returns `null` when the prefix cannot be trusted, so the caller can fall
+ * back. The boundary check prevents `the` from stripping the start of
+ * `theater`; punctuation glued to the next word (`Vue.js`) is part of the same
+ * token, so the committed span extends through that token instead of starting
+ * at `js`.
+ */
+function subtractNormalizedPrefix(
+  after: string,
+  normalizedBefore: NormalizedText,
+  normalizedAfter: NormalizedText,
+): string | null {
+  const prefixLength = normalizedBefore.text.length;
+  if (prefixLength === 0) return null;
+  if (!normalizedAfter.text.startsWith(normalizedBefore.text)) return null;
+  if (prefixLength === normalizedAfter.text.length) return "";
+
+  const previousIndex = normalizedAfter.origin[prefixLength - 1]!;
+  const nextIndex = normalizedAfter.origin[prefixLength]!;
+  const between = after.slice(previousIndex + 1, nextIndex);
+
+  // Adjacent word characters mean the prefix ended inside a longer word
+  // (`the` inside `theater`), so the prefix cannot be trusted.
+  if (
+    between.length === 0 &&
+    isWordCharacter(characterAt(after, previousIndex)) &&
+    isWordCharacter(characterAt(after, nextIndex))
+  ) {
+    return null;
   }
 
-  const matched: number[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < baseline.length && j < incoming.length) {
-    if (baseline[i] === incoming[j]) {
-      matched.push(j);
-      i += 1;
-      j += 1;
-    } else if (table[i + 1]![j]! >= table[i]![j + 1]!) {
-      i += 1;
-    } else {
-      j += 1;
+  let cut = nextIndex;
+  if (!/\s/u.test(between)) {
+    // No whitespace between the matched word and the next word means the
+    // intervening punctuation is internal to the token (`Vue.js`, `e-mail`).
+    while (cut < after.length && !/\s/u.test(after[cut]!)) {
+      cut += 1;
     }
   }
+  return after.slice(cut).trim();
+}
+
+/**
+ * Match every baseline token in order from the first incoming token, rejecting
+ * an alignment that crosses more sentence boundaries than the corresponding
+ * baseline span. A rewritten baseline such as `I used Vue` inside
+ * `I used React. I also used Vue ...` must not match `I used` in one sentence
+ * and `Vue` in the next; that would drop the new sentence. Same-sentence
+ * insertions such as `Vue.js` stay eligible because their punctuation is
+ * internal.
+ */
+function matchBaselineTokens(
+  before: string,
+  after: string,
+  beforeTokens: WordToken[],
+  afterTokens: WordToken[],
+): number[] | null {
+  if (beforeTokens.length === 0) return null;
+  if (afterTokens.length < beforeTokens.length) return null;
+  if (beforeTokens[0]!.normalized !== afterTokens[0]!.normalized) return null;
+
+  const matched = [0];
+  let previousIncoming = 0;
+  for (let index = 1; index < beforeTokens.length; index += 1) {
+    const baselineToken = beforeTokens[index]!;
+    const previousBaselineToken = beforeTokens[index - 1]!;
+    const baselineBoundaries = countSentenceBoundaries(
+      before.slice(previousBaselineToken.end, baselineToken.start),
+    );
+
+    let found = -1;
+    for (let candidate = previousIncoming + 1; candidate < afterTokens.length; candidate += 1) {
+      if (afterTokens[candidate]!.normalized !== baselineToken.normalized) continue;
+      const incomingGap = after.slice(
+        afterTokens[previousIncoming]!.end,
+        afterTokens[candidate]!.start,
+      );
+      if (countSentenceBoundaries(incomingGap) > baselineBoundaries) {
+        // A later candidate can only be further away, so no alignment can
+        // recover once the first match already crosses an extra boundary.
+        return null;
+      }
+      found = candidate;
+      break;
+    }
+    if (found === -1) return null;
+    matched.push(found);
+    previousIncoming = found;
+  }
   return matched;
+}
+
+/**
+ * Skip tokens glued to the last matched token by internal punctuation, then
+ * return the text after the next whitespace-separated token.
+ */
+function remainderAfterMatchedToken(
+  after: string,
+  tokens: WordToken[],
+  matchedIndex: number,
+): string {
+  let nextIndex = matchedIndex + 1;
+  while (nextIndex < tokens.length) {
+    const gap = after.slice(tokens[nextIndex - 1]!.end, tokens[nextIndex]!.start);
+    if (/\s/u.test(gap)) break;
+    nextIndex += 1;
+  }
+
+  const next = tokens[nextIndex];
+  if (!next) return "";
+  return after.slice(next.start).trim();
 }
 
 /**
@@ -101,38 +223,24 @@ export function subtractCommittedText(committed: string, incoming: string): stri
 
   const normalizedBefore = normalizeWithOrigin(before);
   const normalizedAfter = normalizeWithOrigin(after);
-  const prefixLength = normalizedBefore.text.length;
 
-  // Fast, high-confidence path: normalized characters are an exact prefix.
-  // The boundary check prevents `the` from stripping the start of `theater`.
+  // A provider rewrite that only changes case, spacing or punctuation is the
+  // same answer, not a new tail.
   if (
-    prefixLength > 0 &&
-    normalizedAfter.text.startsWith(normalizedBefore.text) &&
-    prefixLength < normalizedAfter.text.length
+    normalizedBefore.text.length > 0 &&
+    normalizedBefore.text === normalizedAfter.text
   ) {
-    const boundary = normalizedAfter.origin[prefixLength]!;
-    const previous = after[boundary - 1];
-    const next = after[boundary];
-    if (!(isWordCharacter(previous) && isWordCharacter(next))) {
-      const remaining = after.slice(boundary).trim();
-      return remaining;
-    }
+    return "";
   }
 
-  // Fallback for inserted words/punctuation (`Vue` -> `Vue.js`). Only a full
-  // in-order match of every committed token is trusted; a substituted word
-  // means SMART changed the earlier answer, so keep the whole incoming text.
-  const beforeWords = wordText(before);
-  const afterWords = wordText(after);
-  if (beforeWords.length > 0) {
-    const matched = lcsIncomingIndices(beforeWords, afterWords);
-    if (matched.length === beforeWords.length && matched[0] === 0) {
-      const tokens = wordsWithOffsets(after);
-      const lastMatched = matched[matched.length - 1]!;
-      const next = tokens[lastMatched + 1];
-      if (!next) return "";
-      return after.slice(next.start).trim();
-    }
+  const prefixDelta = subtractNormalizedPrefix(after, normalizedBefore, normalizedAfter);
+  if (prefixDelta !== null) return prefixDelta;
+
+  const beforeTokens = tokenizeWords(before);
+  const afterTokens = tokenizeWords(after);
+  const matched = matchBaselineTokens(before, after, beforeTokens, afterTokens);
+  if (matched) {
+    return remainderAfterMatchedToken(after, afterTokens, matched[matched.length - 1]!);
   }
 
   return after;

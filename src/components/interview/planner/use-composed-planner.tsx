@@ -67,6 +67,31 @@ export interface DecisiveDraftSplit {
  * submitted as the earlier answer. Split them off so they stay available for
  * the next revision.
  */
+export interface QueuedTurnSnapshot {
+  /** The answer to submit once the in-flight turn settles. */
+  text: string;
+  /** Draft visible when this answer was queued behind another request. */
+  draftAtQueue: string;
+}
+
+/**
+ * A queued answer starts only after the in-flight request settles, so the
+ * candidate may have spoken a newer segment in the meantime. A queued start may
+ * clear only the draft it captured when queued: a different, live draft (and
+ * its grace timer) belongs to the next utterance and must survive.
+ */
+export function shouldPreserveNewerDraft(
+  liveDraft: string,
+  queued: QueuedTurnSnapshot | null,
+): boolean {
+  if (!queued) return false;
+  const live = liveDraft.trim();
+  if (!live) return false;
+  // A repeat of the answer being submitted is that utterance, not newer speech.
+  if (live === queued.text.trim()) return false;
+  return live !== queued.draftAtQueue.trim();
+}
+
 export function splitDecisiveDraft(
   currentDraft: string,
   snapshot: string | null,
@@ -141,12 +166,16 @@ export function useComposedPlanner(): VoiceRoomShellProps {
   // so combining against the ever-growing draft would repeat the new segment.
   const boundaryPrefixRef = useRef<string | null>(null);
   // A final utterance arriving while the LLM is thinking is queued, not lost.
-  const pendingTurnsRef = useRef<string[]>([]);
+  // Each entry remembers the draft it saw when queued so a later start cannot
+  // consume speech that arrived while it waited.
+  const pendingTurnsRef = useRef<QueuedTurnSnapshot[]>([]);
   const teardownRef = useRef<(() => void) | null>(null);
   const playbackTokenRef = useRef(0);
   const audioUrlRef = useRef<string | null>(null);
   const audioElementRef = useRef<HTMLAudioElement | null>(null);
-  const runTurnRef = useRef<(text: string) => Promise<boolean>>(async () => false);
+  const runTurnRef = useRef<
+    (text: string, queuedSnapshot?: QueuedTurnSnapshot | null) => Promise<boolean>
+  >(async () => false);
   const quietRef = useRef<QuietCommitter | null>(null);
   const finalRevisionRef = useRef<FinalRevisionTracker | null>(null);
   const pendingRevisionRef = useRef<number | null>(null);
@@ -319,70 +348,81 @@ export function useComposedPlanner(): VoiceRoomShellProps {
   }, [stopMic]);
 
   /** Resolves true only when the answer is in the conversation (or queued there). */
-  const runTurn = useCallback(async (text: string): Promise<boolean> => {
-    const id = idRef.current;
-    if (!id || completedRef.current || !mountedRef.current) return false;
-    // A replacement answer supersedes any pending quiet grace. Calls that came
-    // FROM the timer already disarmed it in the committer before invoking us,
-    // so this is a no-op there and cannot cause a double submission.
-    clearPendingQuietGrace(quietRef.current);
-    if (busyRef.current) {
-      pendingTurnsRef.current.push(text);
-      return true; // accepted for later delivery, not a failure to retry
-    }
-    const next: ChatMessage[] = [...messagesRef.current, { role: "candidate", content: text }];
-    messagesRef.current = next;
-    setMessages(next);
-    setCandidateCaption("");
-    partialRef.current = "";
-    boundaryPrefixRef.current = null;
-    busyRef.current = true;
-    setBusy(true);
-    setError(null);
-    const response = await postComposedTurn(id, next);
-    busyRef.current = false;
-    setBusy(false);
-    if (!mountedRef.current) return false;
-    if (!response.ok) {
-      // Roll back the submit so the candidate can retry the same answer. A
-      // spoken answer that failed after the caption was cleared is restored
-      // into the typed field so it is never lost to a transient provider error.
-      messagesRef.current = messagesRef.current.slice(0, -1);
-      setMessages(messagesRef.current);
-      setError(
-        response.code === "provider_failed" || response.code === "provider_invalid_output"
-          ? "The interviewer could not respond. Your answer was kept — try again or edit it."
-          : response.message,
-      );
-      // Restore into an empty field, but never overwrite a newer typed draft:
-      // retain the failed answer for its own retry control instead.
-      const kept = keepFailedAnswer({ failedText: text, typedDraft: typedDraftRef.current });
-      setTypedDraft(kept.typedDraft);
-      setFailedSpoken(kept.retryText);
+  const runTurn = useCallback(
+    async (text: string, queuedSnapshot: QueuedTurnSnapshot | null = null): Promise<boolean> => {
+      const id = idRef.current;
+      if (!id || completedRef.current || !mountedRef.current) return false;
+      // A newer draft that arrived while this answer waited in the queue is the
+      // candidate's next utterance: keep both it and its grace timer intact.
+      const preserveNewerDraft = shouldPreserveNewerDraft(partialRef.current, queuedSnapshot);
+      // A replacement answer supersedes any pending quiet grace. Calls that came
+      // FROM the timer already disarmed it in the committer before invoking us,
+      // so this is a no-op there and cannot cause a double submission.
+      if (!preserveNewerDraft) clearPendingQuietGrace(quietRef.current);
+      if (busyRef.current) {
+        pendingTurnsRef.current.push({ text, draftAtQueue: partialRef.current });
+        return true; // accepted for later delivery, not a failure to retry
+      }
+      const next: ChatMessage[] = [...messagesRef.current, { role: "candidate", content: text }];
+      messagesRef.current = next;
+      setMessages(next);
+      if (!preserveNewerDraft) {
+        setCandidateCaption("");
+        partialRef.current = "";
+        boundaryPrefixRef.current = null;
+      }
+      busyRef.current = true;
+      setBusy(true);
+      setError(null);
+      const response = await postComposedTurn(id, next);
+      busyRef.current = false;
+      setBusy(false);
+      if (!mountedRef.current) return false;
+      if (!response.ok) {
+        // Roll back the submit so the candidate can retry the same answer. A
+        // spoken answer that failed after the caption was cleared is restored
+        // into the typed field so it is never lost to a transient provider error.
+        messagesRef.current = messagesRef.current.slice(0, -1);
+        setMessages(messagesRef.current);
+        setError(
+          response.code === "provider_failed" || response.code === "provider_invalid_output"
+            ? "The interviewer could not respond. Your answer was kept — try again or edit it."
+            : response.message,
+        );
+        // Restore into an empty field, but never overwrite a newer typed draft:
+        // retain the failed answer for its own retry control instead.
+        const kept = keepFailedAnswer({ failedText: text, typedDraft: typedDraftRef.current });
+        setTypedDraft(kept.typedDraft);
+        setFailedSpoken(kept.retryText);
+        const queued = pendingTurnsRef.current.shift();
+        if (queued) queueMicrotask(() => void runTurnRef.current(queued.text, queued));
+        return false;
+      }
+      // The planner just answered the REVISED conversation: any ready result
+      // saved before this turn is now stale. Clear it before handling the reply
+      // (a failed turn above rolls the answer back and keeps the retry instead).
+      // When the message cap is reached without a new ready result, no retry
+      // remains — the candidate cannot save a config from an old conversation.
+      setFailedSpoken(null);
+      setCompletionRetry(null);
+      const result = response.data.result;
+      const withReply: ChatMessage[] = [
+        ...messagesRef.current,
+        { role: "agent", content: result.reply },
+      ];
+      messagesRef.current = withReply;
+      setMessages(withReply);
+      void speak(id, result.reply);
+      if (result.ready && result.config) {
+        void complete(id, result);
+        return true;
+      }
       const queued = pendingTurnsRef.current.shift();
-      if (queued) queueMicrotask(() => void runTurnRef.current(queued));
-      return false;
-    }
-    // The planner just answered the REVISED conversation: any ready result
-    // saved before this turn is now stale. Clear it before handling the reply
-    // (a failed turn above rolls the answer back and keeps the retry instead).
-    // When the message cap is reached without a new ready result, no retry
-    // remains — the candidate cannot save a config from an old conversation.
-    setFailedSpoken(null);
-    setCompletionRetry(null);
-    const result = response.data.result;
-    const withReply: ChatMessage[] = [...messagesRef.current, { role: "agent", content: result.reply }];
-    messagesRef.current = withReply;
-    setMessages(withReply);
-    void speak(id, result.reply);
-    if (result.ready && result.config) {
-      void complete(id, result);
+      if (queued) queueMicrotask(() => void runTurnRef.current(queued.text, queued));
       return true;
-    }
-    const queued = pendingTurnsRef.current.shift();
-    if (queued) queueMicrotask(() => void runTurnRef.current(queued));
-    return true;
-  }, [complete, setTypedDraft, speak]);
+    },
+    [complete, setTypedDraft, speak],
+  );
 
   // Keep the latest turn callback for async/EventSource paths without touching
   // a ref during render.

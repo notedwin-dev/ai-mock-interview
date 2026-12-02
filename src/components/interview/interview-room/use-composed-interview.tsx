@@ -201,6 +201,20 @@ export function typedAnswerKeyForDispatch(input: {
   };
 }
 
+/**
+ * Wire body for a typed answer. The unit bound at dispatch is sent on the first
+ * attempt too, not only on retries: if the first POST never reaches the server,
+ * the retry must still be checked against the unit it was actually written for.
+ * Stored-key replays ignore the field server-side.
+ */
+export function typedTurnRequestBody(contentText: string, typedKey: TypedAnswerKey) {
+  return {
+    contentText,
+    idempotencyKey: typedKey.key,
+    expectedUnitId: typedKey.unitId,
+  };
+}
+
 /** One reservation in the capture-order POST chain. */
 export type CapturePostGate = {
   wait: () => Promise<void>;
@@ -299,8 +313,13 @@ export function liveAnswerFailureOwnsCaption(input: {
 export interface SpeakingReporter {
   /** The interviewer's audio actually started. */
   speak: () => void;
-  /** Playback ended, failed, was interrupted, or the room tore down. */
+  /** Playback ended, failed, or was interrupted. */
   silence: () => void;
+  /** The bridge is closing: stop its reporting without changing the playback
+   *  state, so a later stream can still be told the interviewer is speaking. */
+  detach: () => void;
+  /** Send the current playback state to a bridge that just became ready. */
+  sync: () => void;
   /** Forget the last reported state for the next bridge session. */
   reset: () => void;
 }
@@ -308,7 +327,10 @@ export interface SpeakingReporter {
 /**
  * Reports the interviewer playback state to the ASR bridge so the server only
  * runs early barge-in decisions while the interviewer is speaking. Deduplicated
- * per stream and strictly advisory: a failed PUT never affects playback.
+ * per stream and strictly advisory: a failed PUT never affects playback. Sends
+ * are serialized so a delayed `true` cannot overwrite a later `false`, and
+ * playback started while no bridge exists is replayed by `sync()` when the next
+ * stream becomes ready.
  */
 export function createSpeakingReporter({
   token,
@@ -319,32 +341,71 @@ export function createSpeakingReporter({
   getStreamId: () => string | null;
   fetchImpl?: typeof fetch;
 }): SpeakingReporter {
+  // Last state enqueued per stream (dedupe) and the current playback state even
+  // while no stream is attached.
   let last: { streamId: string; speaking: boolean } | null = null;
-  const send = (speaking: boolean) => {
-    const streamId = getStreamId();
-    // No open bridge: nothing can act on the state yet.
-    if (!streamId) return;
+  let desired: boolean | null = null;
+  const queue: Array<{ streamId: string; speaking: boolean }> = [];
+  let pumping = false;
+
+  const pump = () => {
+    if (pumping) return;
+    pumping = true;
+    // The first fetch starts synchronously; each later send waits for the
+    // previous request to settle, preserving the order the interviewer's audio
+    // actually changed state.
+    void (async () => {
+      try {
+        while (queue.length > 0) {
+          const { streamId, speaking } = queue.shift()!;
+          try {
+            await fetchImpl(
+              `/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/stream`,
+              {
+                method: "PUT",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ streamId, speaking }),
+              },
+            );
+          } catch {
+            // Reporting is advisory; never let it break playback.
+          }
+        }
+      } finally {
+        pumping = false;
+        if (queue.length > 0) pump();
+      }
+    })();
+  };
+
+  const enqueue = (streamId: string, speaking: boolean) => {
     if (last?.streamId === streamId && last.speaking === speaking) return;
     last = { streamId, speaking };
-    try {
-      const request = fetchImpl(
-        `/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/stream`,
-        {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ streamId, speaking }),
-        },
-      );
-      void request.catch(() => undefined);
-    } catch {
-      // Reporting is advisory; never let it break playback.
-    }
+    queue.push({ streamId, speaking });
+    pump();
+  };
+  const send = (speaking: boolean) => {
+    desired = speaking;
+    const streamId = getStreamId();
+    // No open bridge: remember the state for when the next stream attaches.
+    if (!streamId) return;
+    enqueue(streamId, speaking);
   };
   return {
     speak: () => send(true),
     silence: () => send(false),
+    detach: () => {
+      // Tell the closing stream to stop making early decisions, but keep
+      // `desired` so `sync()` can restore the true playback state on reconnect.
+      const streamId = getStreamId();
+      if (streamId) enqueue(streamId, false);
+    },
+    sync: () => {
+      if (desired !== null) send(desired);
+    },
     reset: () => {
       last = null;
+      desired = null;
     },
   };
 }
@@ -811,7 +872,14 @@ export function useComposedInterview({
       setState("speaking");
       // Report playback once the first PCM chunk is scheduled; the server only
       // ducks/makes early decisions while the interviewer is truly speaking.
-      await playPcmStream(response.body, { onStart: () => speakingReporter.speak() });
+      // The token guard keeps a superseded reply from reporting itself active.
+      await playPcmStream(response.body, {
+        onStart: () => {
+          if (playbackToken === playbackTokenRef.current && !endedRef.current) {
+            speakingReporter.speak();
+          }
+        },
+      });
       if (
         !controller.signal.aborted &&
         !endedRef.current &&
@@ -1030,14 +1098,7 @@ export function useComposedInterview({
             {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                contentText,
-                idempotencyKey: typedKey.key,
-                // A retry carries the assessment unit captured with the first
-                // attempt; the server rejects an unseen key if the interview
-                // has moved on. Stored keys keep their replay behaviour.
-                ...(typedKey.reused ? { expectedUnitId: typedKey.unitId } : {}),
-              }),
+              body: JSON.stringify(typedTurnRequestBody(contentText, typedKey)),
               signal,
             },
           );
@@ -1232,14 +1293,24 @@ export function useComposedInterview({
       isDraining,
     });
     if (!contentText || !canPost()) return;
+    // A normal transcript is captured before the microphone can start draining,
+    // so it reserves its sequence/gate NOW, before waiting on an older bridge's
+    // drain barrier. Otherwise the mic-off terminal slot (reserved when the
+    // drain starts) could take a later sequence first and apply before an answer
+    // that was actually captured earlier in the same microphone generation.
+    // Typed answers and explicit retries remain later work and still wait for
+    // the barrier before reserving.
+    let sequence: number | null = null;
+    let gate: ReturnType<typeof capturePostGate> | null = null;
+    if (!isRetry && !isDraining) {
+      sequence = turnOrderRef.current.issue();
+      gate = capturePostGate();
+    }
     // A draining terminal transcript is older than any typed/retried/later
     // live answer. Its slot was reserved when the drain started, BEFORE the
     // provider's final transcript arrived, so two bridges finalizing out of
-    // order still POST in mic-generation order. Typed answers and retries wait
-    // for the barrier before taking their own later slot.
+    // order still POST in mic-generation order.
     const terminalSlot = isDraining ? terminalAnswerSlots.claim(generation) : null;
-    let sequence: number | null = null;
-    let gate: ReturnType<typeof capturePostGate> | null = null;
     const idempotencyKey = retry?.key ?? newVoiceKey();
     let result: TurnResult<TurnBody> = capturedTurnResult<TurnBody>(generation, null);
     let posted = false;
@@ -1445,6 +1516,10 @@ export function useComposedInterview({
             // superseded server stream instead of posting into a closed one.
             streamIdRef.current = transition.streamId;
             bridgeRetargetRef.current?.(transition.streamId);
+            // The new stream has no playback state yet: if the interviewer is
+            // already speaking, tell it now rather than waiting for the next
+            // playback transition.
+            speakingReporter.sync();
             const previous = liveBridgeStreamToRelease(transition);
             if (previous) {
               void fetch(`/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/stream?streamId=${encodeURIComponent(previous)}`, { method: "DELETE" }).catch(() => undefined);
@@ -1456,6 +1531,9 @@ export function useComposedInterview({
           if (pendingBridgeRef.current?.es === es) pendingBridgeRef.current = null;
           streamIdRef.current = transition.streamId;
           streamModeRef.current = true;
+          // Playback may have started while the microphone (and therefore the
+          // bridge) was off; sync tells the new stream it is still speaking.
+          speakingReporter.sync();
           clearTimeout(timer);
           // Keep the bridge open: it must keep delivering transcripts.
           resolve("opened");
@@ -1970,10 +2048,11 @@ export function useComposedInterview({
     const es = scope ? scope.eventSource : eventSourceRef.current;
     const stream = scope ? scope.stream : streamRef.current;
     const retarget = scope ? scope.retarget : bridgeRetargetRef.current;
-    // The bridge is closing: drop any pending duck restore and stop reporting
-    // playback, which the server can no longer associate with this stream.
+    // The bridge is closing: drop any pending duck restore and detach playback
+    // reporting from this stream. The audio may still be playing, so keep the
+    // playback state for the next bridge's sync().
     bargeIn.reset({ duck: duckInterviewer, restore: restoreInterviewer });
-    speakingReporter.silence();
+    speakingReporter.detach();
     try {
       // Mark BEFORE the first await/DELETE: the server closes SSE on finalize and
       // that expected error must not surface as "connection lost".
@@ -2061,9 +2140,10 @@ export function useComposedInterview({
       // drains and the tracks are released asynchronously.
       mutedRef.current = true;
       setMuted(true);
-      // Mic-off ends any duck window/timer and stops playback reporting.
+      // Mic-off ends any duck window/timer and detaches playback reporting from
+      // this stream; playback itself may continue for the next bridge's sync().
       bargeIn.reset({ duck: duckInterviewer, restore: restoreInterviewer });
-      speakingReporter.silence();
+      speakingReporter.detach();
       // An opening handshake is never allowed to linger on mic-off: cancel it
       // and release the tracks startMic already acquired, regardless of an
       // earlier bridge's stream mode or a stale recorder. Otherwise the 12s

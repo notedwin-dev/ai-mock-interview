@@ -96,11 +96,7 @@ export function useStreamingAudio(): StreamingAudio {
     if (context?.state === "suspended") void context.resume().catch(() => undefined);
   }, [ensureContext]);
 
-  const stop = useCallback(() => {
-    generationRef.current += 1;
-    const reader = activeReaderRef.current;
-    activeReaderRef.current = null;
-    if (reader) void reader.cancel().catch(() => undefined);
+  const stopSources = useCallback(() => {
     for (const source of sourcesRef.current) {
       try {
         source.stop();
@@ -109,10 +105,28 @@ export function useStreamingAudio(): StreamingAudio {
       }
     }
     sourcesRef.current = [];
+  }, []);
+
+  /**
+   * Replaces the current playback: bumps the generation, cancels the reader and
+   * stops scheduled sources. This deliberately leaves the master gain alone so a
+   * duck raised while the reply was still waiting for headers survives the first
+   * chunk. Only an explicit `stop()`/teardown restores normal gain.
+   */
+  const releasePlayback = useCallback(() => {
+    generationRef.current += 1;
+    const reader = activeReaderRef.current;
+    activeReaderRef.current = null;
+    if (reader) void reader.cancel().catch(() => undefined);
+    stopSources();
     nextTimeRef.current = 0;
+  }, [stopSources]);
+
+  const stop = useCallback(() => {
+    releasePlayback();
     // A stop ends any duck: the next reply must not start at 0.2 gain.
     setGain(1);
-  }, [setGain]);
+  }, [releasePlayback, setGain]);
 
   const playPcmStream = useCallback(
     async (
@@ -120,13 +134,20 @@ export function useStreamingAudio(): StreamingAudio {
       options?: { onStart?: () => void },
     ) => {
       // A new reply owns the context: hard-stop and cancel the previous
-      // reader before scheduling this one.
-      stop();
+      // reader before scheduling this one. This is not an explicit stop, so a
+      // duck raised while this reply was pending stays in effect.
+      releasePlayback();
       const generation = generationRef.current;
       const context = ensureContext();
-      if (!context) return;
+      if (!context) {
+        void body.cancel().catch(() => undefined);
+        return;
+      }
       if (context.state === "suspended") await context.resume().catch(() => undefined);
-      if (context.state !== "running") return;
+      if (context.state !== "running") {
+        void body.cancel().catch(() => undefined);
+        return;
+      }
 
       const reader = body.getReader();
       activeReaderRef.current = reader;
@@ -195,6 +216,11 @@ export function useStreamingAudio(): StreamingAudio {
         // and cancels the reader. Anything else is a real truncated-stream
         // failure, and the caller must be able to tell it apart from success.
         if (generation !== generationRef.current) return;
+        // Silence this generation's already-scheduled tail before reporting the
+        // failure, otherwise the caller clears the speaking indicator while the
+        // tail is still audible. The generation check above guarantees a newer
+        // reply's sources are never touched.
+        stopSources();
         throw error;
       } finally {
         if (activeReaderRef.current === reader) activeReaderRef.current = null;
@@ -215,7 +241,7 @@ export function useStreamingAudio(): StreamingAudio {
       }
       if (generation !== generationRef.current) return;
     },
-    [ensureContext, stop],
+    [ensureContext, releasePlayback, stopSources],
   );
 
   const dispose = useCallback(() => {

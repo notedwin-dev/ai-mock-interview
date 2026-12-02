@@ -379,12 +379,29 @@ describe("decideBargeIn failure fallback", () => {
     ).toBeNull();
   });
 
+  const validBargeInAnswers = bargeInAnswer(0.1, 0.9).answers;
   it.each([
     ["missing answers", {}],
-    ["wrong answer type", { answers: { is_backchannel: { type: "bool", noul: 0.1 } } }],
+    [
+      "wrong answer type",
+      {
+        answers: {
+          ...validBargeInAnswers,
+          is_backchannel: { type: "bool", noul: 0.1 },
+        },
+      },
+    ],
     ["out-of-range noul", bargeInAnswer(1, 0.9)],
-    ["missing confidence", { answers: { is_taking_turn: { type: "noul", noul: 0.9 } } }],
-    ["non-finite noul", bargeInAnswer(0.1, Number.NaN)],
+    [
+      "missing confidence",
+      {
+        answers: {
+          ...validBargeInAnswers,
+          is_taking_turn: { type: "noul", noul: 0.9 },
+        },
+      },
+    ],
+    ["null noul", bargeInAnswer(0.1, Number.NaN)],
     [
       "one missing question",
       { answers: { is_backchannel: { type: "noul", noul: 0.1, confidence: 1 } } },

@@ -21,6 +21,30 @@ class FakeGainNode {
   disconnect = () => undefined;
 }
 
+class FakeBufferSource {
+  buffer: AudioBuffer | null = null;
+  stopped = false;
+  onended: (() => void) | null = null;
+
+  constructor(
+    private readonly events: string[],
+    private readonly connectTargets: unknown[],
+  ) {}
+
+  connect(target: unknown) {
+    this.connectTargets.push(target);
+  }
+
+  start() {
+    // Recorded so tests can prove scheduling happens before `onStart` fires.
+    this.events.push("start");
+  }
+
+  stop() {
+    this.stopped = true;
+  }
+}
+
 let latestContext: FakeAudioContext | null = null;
 
 /** Records the context production code created so tests can inspect its gain. */
@@ -34,6 +58,8 @@ class FakeAudioContext {
   destination = {} as AudioDestinationNode;
   gain = new FakeGainNode();
   connectTargets: unknown[] = [];
+  sources: FakeBufferSource[] = [];
+  events: string[] = [];
 
   constructor() {
     registerFakeContext(this);
@@ -51,20 +77,20 @@ class FakeAudioContext {
   }
 
   createBufferSource(): AudioBufferSourceNode {
-    return {
-      buffer: null,
-      connect: (target: unknown) => {
-        this.connectTargets.push(target);
-      },
-      start: () => undefined,
-      stop: () => undefined,
-      onended: null,
-    } as unknown as AudioBufferSourceNode;
+    const source = new FakeBufferSource(this.events, this.connectTargets);
+    this.sources.push(source);
+    return source as unknown as AudioBufferSourceNode;
   }
 
   async resume(): Promise<void> {}
 
   async close(): Promise<void> {}
+}
+
+/** A context whose `resume()` never reaches `running`. */
+class NeverRunningContext extends FakeAudioContext {
+  override state: AudioContextState = "suspended";
+  override async resume(): Promise<void> {}
 }
 
 function renderAudioHook(): StreamingAudio {
@@ -76,6 +102,71 @@ function renderAudioHook(): StreamingAudio {
   renderToStaticMarkup(createElement(Probe));
   if (!holder.api) throw new Error("The streaming-audio hook did not render.");
   return holder.api;
+}
+
+async function waitFor(predicate: () => boolean) {
+  for (let attempt = 0; attempt < 200 && !predicate(); attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  if (!predicate()) throw new Error("Timed out waiting for playback to start.");
+}
+
+/** A stream that yields one chunk, then holds the reader open until failed. */
+function makeControlledStream() {
+  let rejectRead: ((error: unknown) => void) | undefined;
+  let firstRead = true;
+  const body = {
+    getReader: () => ({
+      read: () => {
+        if (firstRead) {
+          firstRead = false;
+          return Promise.resolve({ done: false, value: new Uint8Array([0, 0]) });
+        }
+        return new Promise<ReadableStreamReadResult<Uint8Array>>((_resolve, reject) => {
+          rejectRead = reject;
+        });
+      },
+      cancel: async () => undefined,
+      releaseLock: () => undefined,
+    }),
+  } as unknown as ReadableStream<Uint8Array>;
+
+  return {
+    body,
+    fail: (error: unknown) => {
+      if (!rejectRead) throw new Error("The stream has no pending read to fail.");
+      rejectRead(error);
+    },
+  };
+}
+
+/** A stream that records whether the consumer cancelled or read from it. */
+function makeCancelableStream() {
+  const state = { cancelled: false, read: false };
+  const body = {
+    getReader: () => ({
+      read: async () => {
+        state.read = true;
+        return { done: true, value: undefined };
+      },
+      cancel: async () => undefined,
+      releaseLock: () => undefined,
+    }),
+    cancel: async () => {
+      state.cancelled = true;
+    },
+  } as unknown as ReadableStream<Uint8Array>;
+
+  return { body, state };
+}
+
+function singleChunkStream(): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new Uint8Array([0, 0]));
+      controller.close();
+    },
+  });
 }
 
 describe("useStreamingAudio.playPcmStream", () => {
@@ -124,6 +215,73 @@ describe("useStreamingAudio.playPcmStream", () => {
 
     await expect(playback).resolves.toBeUndefined();
   });
+
+  it("cancels the response body when no AudioContext is available", async () => {
+    (globalThis as { window?: unknown }).window = {};
+    const api = renderAudioHook();
+    const { body, state } = makeCancelableStream();
+
+    await expect(api.playPcmStream(body)).resolves.toBeUndefined();
+
+    expect(state.cancelled).toBe(true);
+    expect(state.read).toBe(false);
+  });
+
+  it("cancels the response body when the context cannot reach running", async () => {
+    (globalThis as { window?: unknown }).window = { AudioContext: NeverRunningContext };
+    const api = renderAudioHook();
+    const { body, state } = makeCancelableStream();
+
+    await expect(api.playPcmStream(body)).resolves.toBeUndefined();
+
+    expect(state.cancelled).toBe(true);
+    expect(state.read).toBe(false);
+    expect(latestContext?.sources).toHaveLength(0);
+  });
+
+  it("stops the current reply's scheduled tail when a read fails", async () => {
+    const api = renderAudioHook();
+    const stream = makeControlledStream();
+    let started = false;
+    const playback = api.playPcmStream(stream.body, {
+      onStart: () => {
+        started = true;
+      },
+    });
+    await waitFor(() => started);
+
+    const sources = latestContext?.sources ?? [];
+    expect(sources).toHaveLength(1);
+    expect(sources[0]?.stopped).toBe(false);
+
+    stream.fail(new Error("read broke"));
+
+    // The tail must not stay audible after the caller is told playback failed.
+    await expect(playback).rejects.toThrow("read broke");
+    expect(sources[0]?.stopped).toBe(true);
+  });
+
+  it("does not stop a newer reply's sources when an older stream fails", async () => {
+    const api = renderAudioHook();
+    const first = makeControlledStream();
+    let firstStarted = false;
+    const firstPlayback = api.playPcmStream(first.body, {
+      onStart: () => {
+        firstStarted = true;
+      },
+    });
+    await waitFor(() => firstStarted);
+
+    await api.playPcmStream(singleChunkStream());
+    const contextSources = latestContext?.sources ?? [];
+    const newerSource = contextSources[contextSources.length - 1];
+    expect(newerSource).toBeDefined();
+
+    first.fail(new Error("late failure on a replaced stream"));
+
+    await expect(firstPlayback).resolves.toBeUndefined();
+    expect(newerSource?.stopped).toBe(false);
+  });
 });
 
 describe("useStreamingAudio ducking", () => {
@@ -149,7 +307,7 @@ describe("useStreamingAudio ducking", () => {
     expect(latestContext?.gain.gain.value).toBe(1);
   });
 
-  it("resets a ducked gain on stop so the next reply is audible", () => {
+  it("resets a ducked gain on explicit stop so the next reply is audible", () => {
     const api = renderAudioHook();
     api.unlock();
     api.duck();
@@ -159,23 +317,28 @@ describe("useStreamingAudio ducking", () => {
     expect(latestContext?.gain.gain.value).toBe(1);
   });
 
+  it("keeps a duck raised while the reply was pending when playback starts", async () => {
+    const api = renderAudioHook();
+    api.unlock();
+    api.duck();
+    expect(latestContext?.gain.gain.value).toBe(0.2);
+
+    // The reply arriving must not reset a duck that preceded its first chunk.
+    await api.playPcmStream(singleChunkStream());
+
+    expect(latestContext?.gain.gain.value).toBe(0.2);
+  });
+
   it("routes scheduled audio through the master gain", async () => {
     const api = renderAudioHook();
-    const body = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(new Uint8Array([0, 0]));
-        controller.close();
-      },
-    });
 
-    await api.playPcmStream(body);
+    await api.playPcmStream(singleChunkStream());
 
     expect(latestContext?.connectTargets[0]).toBe(latestContext?.gain);
   });
 
-  it("reports playback start exactly once after audio is scheduled", async () => {
+  it("reports playback start exactly once after the first source starts", async () => {
     const api = renderAudioHook();
-    let starts = 0;
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(new Uint8Array([0, 0]));
@@ -184,8 +347,16 @@ describe("useStreamingAudio ducking", () => {
       },
     });
 
-    await api.playPcmStream(body, { onStart: () => { starts += 1; } });
+    await api.playPcmStream(body, {
+      onStart: () => {
+        latestContext?.events.push("onStart");
+      },
+    });
 
-    expect(starts).toBe(1);
+    const events = latestContext?.events ?? [];
+    expect(events.filter((event) => event === "onStart")).toHaveLength(1);
+    expect(events.filter((event) => event === "start")).toHaveLength(2);
+    // The notification must not precede the scheduling it claims.
+    expect(events.indexOf("start")).toBeLessThan(events.indexOf("onStart"));
   });
 });

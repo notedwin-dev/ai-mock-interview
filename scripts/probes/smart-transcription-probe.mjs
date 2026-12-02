@@ -10,7 +10,9 @@
  * Run:
  *   pnpm probe:smart-transcription
  *
- * Requirements: Node 22+, ffmpeg on PATH, Windows System.Speech (for TTS).
+ * Requirements: Node 22.18+ (it must strip types for the direct
+ * `cumulative-transcript.ts` import), ffmpeg on PATH, Windows System.Speech
+ * (for TTS).
  * The Google key comes from GOOGLE_GENERATIVE_AI_API_KEY in .env.
  *
  * Set SMART_PROBE_TTS=fish to synthesize the answers with Fish Audio's free

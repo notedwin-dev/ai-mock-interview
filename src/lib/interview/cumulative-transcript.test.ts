@@ -11,6 +11,12 @@ describe("subtractCommittedText", () => {
     expect(subtractCommittedText("I used Vue.", "I used Vue.")).toBe("");
   });
 
+  it("returns nothing when only case, spacing or punctuation changed", () => {
+    expect(subtractCommittedText("I used frontend.", "I used front end.")).toBe("");
+    expect(subtractCommittedText("I used frontend.", "I used front-end.")).toBe("");
+    expect(subtractCommittedText("I used Vue.", "i used vue")).toBe("");
+  });
+
   it("strips an exact cumulative prefix", () => {
     expect(
       subtractCommittedText(
@@ -38,11 +44,46 @@ describe("subtractCommittedText", () => {
     ).toBe("I wrote tests.");
   });
 
+  it("does not split the last committed token at internal punctuation", () => {
+    const incoming = "I used Vue.js. I wrote tests.";
+    expect(subtractCommittedText("I used Vue", incoming)).toBe("I wrote tests.");
+    expect(subtractCommittedText("I used Vue.", incoming)).toBe("I wrote tests.");
+    expect(subtractCommittedText("I used Vue.", "I used Vue. I wrote tests.")).toBe(
+      "I wrote tests.",
+    );
+  });
+
   it("keeps the whole text when the committed answer was actually rewritten", () => {
     const incoming = "I used React for the frontend and wrote tests.";
     expect(
       subtractCommittedText("I used Vue for the frontend.", incoming),
     ).toBe(incoming);
+  });
+
+  it("does not match a rewritten baseline across a sentence boundary", () => {
+    const incoming = "I used React. I also used Vue for tests.";
+    expect(subtractCommittedText("I used Vue", incoming)).toBe(incoming);
+    expect(
+      subtractCommittedText("I used Vue for the frontend.", incoming),
+    ).toBe(incoming);
+  });
+
+  it("allows a boundary the committed span already had", () => {
+    expect(
+      subtractCommittedText(
+        "I used Vue. I wrote tests.",
+        "I used Vue. I wrote tests. I deployed it.",
+      ),
+    ).toBe("I deployed it.");
+  });
+
+  it("uses the same tokens for alignment and slicing after Unicode normalization", () => {
+    expect(
+      subtractCommittedText("Špek used Vue.", "Špek often used Vue. I wrote tests."),
+    ).toBe("I wrote tests.");
+    expect(
+      subtractCommittedText("İpek used Vue.", "İpek often used Vue. I wrote tests."),
+    ).toBe("I wrote tests.");
   });
 
   it("does not strip the start of a longer word", () => {
