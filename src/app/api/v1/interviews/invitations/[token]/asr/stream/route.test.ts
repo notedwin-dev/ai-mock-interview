@@ -30,6 +30,9 @@ const mocks = vi.hoisted(() => {
   return {
     context: vi.fn(),
     resolveForOutboundCall: vi.fn(),
+    getDecisionsApiKey: vi.fn(),
+    decideTurnCompletion: vi.fn(),
+    findUnique: vi.fn(),
     sessions,
     opened,
     makeSession() {
@@ -69,6 +72,15 @@ vi.mock("@/lib/ai/live-transcribe", () => ({
     callbacks.onReady?.();
     return session;
   },
+}));
+vi.mock("@/lib/interview/decisions-env", () => ({
+  getDecisionsApiKey: mocks.getDecisionsApiKey,
+}));
+vi.mock("@/lib/interview/turn-decision", () => ({
+  decideTurnCompletion: mocks.decideTurnCompletion,
+}));
+vi.mock("@/lib/db", () => ({
+  db: { userAccount: { findUnique: mocks.findUnique } },
 }));
 
 import { DELETE, GET, POST } from "./route";
@@ -136,6 +148,13 @@ describe("ASR live-stream route", () => {
       baseUrl: "https://generativelanguage.googleapis.com",
       modelId: "gemini-3.5-transcribe-live",
       apiKey: "k",
+    });
+    mocks.getDecisionsApiKey.mockReturnValue("decision-key");
+    mocks.findUnique.mockResolvedValue({ audioProcessingConsentAt: new Date() });
+    mocks.decideTurnCompletion.mockResolvedValue({
+      complete: true,
+      scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
+      decidedAt: 1,
     });
   });
 
@@ -268,6 +287,7 @@ describe("ASR live-stream route", () => {
 
   it("keeps the bridge open for the final transcript after turnComplete", async () => {
     const { streamId, session, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
     expect((await DELETE(deleteRequest(streamId), ctx)).status).toBe(200);
     expect(session.close).not.toHaveBeenCalled();
 
@@ -291,7 +311,8 @@ describe("ASR live-stream route", () => {
   });
 
   it("emits one transcript for cumulative input chunks", async () => {
-    const { reader, decoder } = await startBridge();
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
     const callbacks = mocks.opened[0]!.callbacks;
 
     // Google emits several cumulative inputTranscription chunks per
@@ -310,6 +331,55 @@ describe("ASR live-stream route", () => {
       type: "transcript",
       text: "Hello world",
     });
+  });
+
+  it("keeps an incomplete answer open and combines the next segment", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+    mocks.decideTurnCompletion
+      .mockResolvedValueOnce({
+        complete: false,
+        scores: { is_turn_complete: 0.4, is_thinking_pause: 0.8, is_filler_only: 0.1 },
+        decidedAt: 1,
+      })
+      .mockResolvedValueOnce({
+        complete: true,
+        scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
+        decidedAt: 2,
+      });
+
+    callbacks.onTranscript?.("I was saying");
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+
+    // The semantic gate says the answer is still in progress: caption only.
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "I was saying",
+    });
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "I was saying",
+    });
+
+    callbacks.onTranscript?.("and then I finished");
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+
+    // The second segment is combined with the first, then committed once.
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "I was saying and then I finished",
+    });
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "I was saying and then I finished",
+    });
+    expect(mocks.decideTurnCompletion).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ transcript: "I was saying and then I finished" }),
+    );
   });
 
   it("keeps same-stream order when the earlier body read is stalled", async () => {

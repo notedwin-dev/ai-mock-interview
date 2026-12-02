@@ -218,6 +218,9 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
   // Playback callbacks are token-guarded so an older reply cannot change the
   // state of a newer one.
   const playbackTokenRef = useRef(0);
+  // Unary (non-streamed) interviewer audio. The streamed Fish path is owned by
+  // useStreamingAudio; this ref lets barge-in stop either one.
+  const interviewerAudioRef = useRef<HTMLAudioElement | null>(null);
   // The batch recorder is stopped/restarted at each window boundary so every
   // submitted window is a complete, independently decodable recording.
   const batchLoopRef = useRef<{ stop: (finalFlush: boolean) => void } | null>(null);
@@ -263,6 +266,12 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     // End/unmount discards pending audio and prevents a batch-window restart.
     batchLoopRef.current?.stop(false);
     playbackTokenRef.current += 1;
+    const interviewerAudio = interviewerAudioRef.current;
+    if (interviewerAudio) {
+      interviewerAudio.onended = null;
+      interviewerAudio.pause();
+      interviewerAudioRef.current = null;
+    }
     cancelledRecorderRef.current = cancelled ? recorderRef.current : null;
     // Bump BEFORE stopping, for a recorder that has no onstop installed yet.
     recordingGenerationRef.current += 1;
@@ -400,10 +409,27 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     return { wait: () => prior, release };
   }
 
+  /**
+   * Barge-in: the candidate's voice always wins. Stop the streamed or unary
+   * interviewer audio immediately and return the room to listening. The
+   * in-flight reply remains in the transcript; only its voice is cut.
+   */
+  function interruptInterviewer() {
+    playbackTokenRef.current += 1;
+    stopStreamingAudio();
+    const audio = interviewerAudioRef.current;
+    if (audio) {
+      audio.onended = null;
+      audio.pause();
+      interviewerAudioRef.current = null;
+    }
+    setState((current) => (current === "speaking" ? "listening" : current));
+  }
+
   /** Streams the persisted interviewer message for providers that support it. */
   async function playInterviewerAudio(sequenceNumber: number) {
+    interruptInterviewer();
     const playbackToken = ++playbackTokenRef.current;
-    stopStreamingAudio();
     try {
       const response = await fetch(
         `/api/v1/interviews/invitations/${encodeURIComponent(token)}/tts/stream`,
@@ -436,6 +462,8 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
     draftRevisionRef.current += 1;
     // A reply is applied once; the caller clears the key that owns it so a
     // failed typed/voice retry keeps its own independent key.
+    // Replace any previous interviewer voice before playing this reply.
+    interruptInterviewer();
     const playbackToken = ++playbackTokenRef.current;
     if (body.audioBase64) {
       try {
@@ -443,10 +471,12 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
         // keeps older responses (which had no mime field) playing unchanged.
         const mimeType = body.audioMimeType ?? "audio/mpeg";
         const audio = new Audio(`data:${mimeType};base64,${body.audioBase64}`);
+        interviewerAudioRef.current = audio;
         // Only this reply's callbacks may change the speaking state; a newer
         // answer or a late-finishing older audio element is ignored (PR #13).
         audio.onended = () => {
           if (playbackTokenRef.current !== playbackToken || endedRef.current) return;
+          if (interviewerAudioRef.current === audio) interviewerAudioRef.current = null;
           setState((current) => (current === "speaking" ? "listening" : current));
         };
         // Autoplay can be rejected asynchronously: stay "listening" until the
@@ -465,6 +495,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
       if (interviewer) void playInterviewerAudio(interviewer.sequenceNumber);
     }
     if (body.endCall) {
+      interruptInterviewer();
       releaseRecording(true);
       markEnded();
     }
@@ -814,8 +845,13 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
           // Keep the bridge open: it must keep delivering transcripts.
           resolve("opened");
         } else if (data.type === "partial" && data.text) {
+          // Barge-in: the candidate started speaking. The interviewer yields
+          // immediately and listens while the semantic gate decides whether
+          // this is a complete answer.
+          interruptInterviewer();
           setLiveCaption(data.text);
         } else if (data.type === "transcript" && data.text) {
+          interruptInterviewer();
           setLiveCaption(data.text);
           void submitLiveTranscript(data.text, generation);
         } else if (data.type === "error") {

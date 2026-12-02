@@ -4,8 +4,11 @@ import {
   openLiveTranscription,
   type LiveTranscriptionSession,
 } from "@/lib/ai/live-transcribe";
+import { db } from "@/lib/db";
+import { getDecisionsApiKey } from "@/lib/interview/decisions-env";
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
 import { createStreamOrder } from "@/lib/interview/stream-order";
+import { decideTurnCompletion } from "@/lib/interview/turn-decision";
 import { resolveForOutboundCall } from "@/lib/providers/config";
 import { ASR_STREAM_MAX_AGE_MS } from "@/lib/utils/constants";
 import { z } from "zod";
@@ -35,6 +38,21 @@ interface StreamSession {
   /** PCM windows keyed by server arrival order, drained ascending. */
   queued: Map<number, string>;
   drainInFlight: Promise<void> | null;
+  /** Latest cumulative provider text for the current segment. */
+  segmentTranscript: string;
+  /** The answer accumulated across provider segments until complete. */
+  turnTranscript: string;
+  /** PCM for the current answer, bounded to the last 8 s. */
+  audioChunks: Buffer[];
+  audioBytes: number;
+  /** Increments on each provider boundary so a stale decision is discarded. */
+  revision: number;
+  decisionInFlight: boolean;
+  decisionPending: boolean;
+  turnDecisionEnabled: boolean;
+  decisionApiKey: string;
+  /** Short settle window for a final transcript that follows turnComplete. */
+  finalTimer?: ReturnType<typeof setTimeout>;
 }
 
 const streams = new Map<string, StreamSession>();
@@ -45,6 +63,9 @@ const MAX_STREAMS_PER_INTERVIEW = 2;
 const FINALIZE_TIMEOUT_MS = 2000;
 const CLIENT_CLOSE_GRACE_MS = 5000;
 const MAX_AUDIO_BASE64_CHARS = 128 * 1024;
+/** 8 s of 16 kHz mono 16-bit PCM (32,000 bytes/s). */
+const MAX_TURN_PCM_BYTES = 8 * 16_000 * 2;
+const TURN_DECISION_MIME_TYPE = "audio/l16";
 let arrivalCounter = 0;
 /**
  * Ranks are assigned synchronously at request entry (no lock), and the stream
@@ -85,12 +106,141 @@ function clearCloseTimer(entry: StreamSession) {
   }
 }
 
+function clearFinalTimer(entry: StreamSession) {
+  if (entry.finalTimer) {
+    clearTimeout(entry.finalTimer);
+    entry.finalTimer = undefined;
+  }
+}
+
+/** Drop the audio/transcript held for one semantic decision. */
+function clearTurnBuffer(entry: StreamSession) {
+  entry.audioChunks.length = 0;
+  entry.audioBytes = 0;
+  entry.segmentTranscript = "";
+  entry.turnTranscript = "";
+}
+
+/** Keep only the last <=8 s of PCM so one stream's memory stays bounded. */
+function appendPcm(entry: StreamSession, base64: string) {
+  const chunk = Buffer.from(base64, "base64");
+  entry.audioChunks.push(chunk);
+  entry.audioBytes += chunk.length;
+  while (entry.audioBytes > MAX_TURN_PCM_BYTES && entry.audioChunks.length > 1) {
+    entry.audioBytes -= entry.audioChunks.shift()!.length;
+  }
+}
+
+/**
+ * Combine a new provider segment with the answer accumulated so far. A
+ * cumulative chunk that already includes the prefix replaces it; a fresh
+ * segment is appended. This is what makes resumed speech one answer.
+ */
+function combineTranscript(previous: string, next: string): string {
+  const before = previous.trim();
+  const incoming = next.trim();
+  if (!before) return incoming;
+  if (!incoming) return before;
+  if (incoming === before || incoming.startsWith(`${before} `)) return incoming;
+  return `${before} ${incoming}`;
+}
+
+function emitTranscript(entry: StreamSession, text: string): void {
+  const trimmed = text.trim();
+  if (!trimmed) return;
+  entry.push(`data: ${JSON.stringify({ type: "transcript", text: trimmed })}\n\n`);
+}
+
+/**
+ * A provider final is only a candidate boundary. The semantic gate decides
+ * whether the candidate actually finished; when it says no, the accumulated
+ * answer and audio stay open and the next segment is combined into the same
+ * turn.
+ */
+function handleProviderFinal(entry: StreamSession): void {
+  const segment = entry.segmentTranscript.trim();
+  entry.segmentTranscript = "";
+  entry.turnTranscript = combineTranscript(entry.turnTranscript, segment);
+  if (!entry.turnTranscript.trim()) return;
+  entry.revision += 1;
+  if (entry.decisionInFlight) {
+    entry.decisionPending = true;
+    return;
+  }
+  void maybeFinishTurn(entry);
+}
+
+async function maybeFinishTurn(entry: StreamSession): Promise<void> {
+  if (streams.get(entry.id) !== entry) return;
+  if (entry.decisionInFlight) {
+    entry.decisionPending = true;
+    return;
+  }
+  const text = entry.turnTranscript.trim();
+  if (!text) return;
+
+  // No semantic gate: keep the provider boundary as the documented fallback.
+  if (!entry.turnDecisionEnabled || entry.audioBytes === 0) {
+    emitTranscript(entry, text);
+    clearTurnBuffer(entry);
+    return;
+  }
+
+  entry.decisionInFlight = true;
+  const revision = entry.revision;
+  try {
+    const decision = await decideTurnCompletion({
+      apiKey: entry.decisionApiKey,
+      pcmBase64: Buffer.concat(entry.audioChunks).toString("base64"),
+      mimeType: TURN_DECISION_MIME_TYPE,
+      transcript: text,
+    });
+    // Teardown may have removed the stream while the decision was in flight.
+    if (streams.get(entry.id) !== entry) return;
+    // A newer final arrived: its own decision will run with the updated text
+    // and audio, so this stale result must not commit a partial answer.
+    if (entry.revision !== revision) return;
+    if (!decision || decision.complete) {
+      emitTranscript(entry, entry.turnTranscript.trim());
+      clearTurnBuffer(entry);
+      return;
+    }
+    // Still in progress: show the combined answer and keep listening.
+    entry.push(
+      `data: ${JSON.stringify({ type: "partial", text: entry.turnTranscript.trim() })}\n\n`,
+    );
+  } finally {
+    entry.decisionInFlight = false;
+    if (entry.decisionPending) {
+      entry.decisionPending = false;
+      void maybeFinishTurn(entry);
+    }
+  }
+}
+
+/** Server-side consent lookup for the semantic gate; failure keeps the fallback. */
+async function hasAudioProcessingConsent(userId: string): Promise<boolean> {
+  try {
+    const account = await db.userAccount.findUnique({
+      where: { userId },
+      select: { audioProcessingConsentAt: true },
+    });
+    return Boolean(account?.audioProcessingConsentAt);
+  } catch {
+    return false;
+  }
+}
+
 /** One idempotent teardown path for every exit (close, error, cancel, abort, expiry). */
 function cleanup(id: string) {
   const entry = streams.get(id);
   if (!entry) return;
   streams.delete(id);
   clearCloseTimer(entry);
+  clearFinalTimer(entry);
+  clearTurnBuffer(entry);
+  entry.decisionInFlight = false;
+  entry.decisionPending = false;
   entry.removeAbort();
   entry.session.close();
   // Stop EventSource from silently opening a replacement bridge after a
@@ -166,6 +316,12 @@ export async function GET(
         "The configured speech-recognition provider does not support live transcription.",
       );
     }
+    // The semantic gate uses the admin-configured Decisions key, never the
+    // candidate's ASR credential. No key or no audio consent keeps the
+    // provider-boundary fallback.
+    const decisionsApiKey = getDecisionsApiKey();
+    const turnDecisionEnabled =
+      Boolean(decisionsApiKey) && (await hasAudioProcessingConsent(interview.userId));
     // Admission and insertion run without an intervening await, so concurrent
     // requests in this process cannot both pass the check.
     const active = [...streams.values()].filter(
@@ -200,33 +356,7 @@ export async function GET(
             /* already closed */
           }
         };
-        // Google emits several cumulative inputTranscription chunks per
-        // utterance. Keep the latest and emit ONE transcript at the turn
-        // boundary; the browser must not persist each chunk as a new answer.
-        let latestTranscript = "";
-        let finalTimer: ReturnType<typeof setTimeout> | null = null;
-        let finalPending = false;
-        const flushFinal = () => {
-          finalTimer = null;
-          finalPending = false;
-          const text = latestTranscript.trim();
-          latestTranscript = "";
-          if (text) {
-            push(`data: ${JSON.stringify({ type: "transcript", text })}\n\n`);
-          }
-        };
-        const scheduleFinal = () => {
-          finalPending = true;
-          if (finalTimer) clearTimeout(finalTimer);
-          // A short settle window absorbs a final inputTranscription chunk
-          // that arrives just after finished/turnComplete.
-          finalTimer = setTimeout(flushFinal, 150);
-        };
-        const clearFinalTimer = () => {
-          if (finalTimer) clearTimeout(finalTimer);
-          finalTimer = null;
-          finalPending = false;
-        };
+        let entry: StreamSession | null = null;
         const session = openLiveTranscription(
           {
             providerName: resolved.providerName,
@@ -239,32 +369,62 @@ export async function GET(
             // Ready is only announced after Gemini's setupComplete, so the
             // first PCM window is never sent into an unready socket.
             onReady: () => push(`data: ${JSON.stringify({ type: "ready", streamId: id })}\n\n`),
-            onPartial: (text) => push(`data: ${JSON.stringify({ type: "partial", text })}\n\n`),
-            // Cumulative chunks are a live caption only. The final transcript
-            // is emitted once, on the provider's finished/turnComplete marker.
-            onTranscript: (text) => {
-              latestTranscript = text;
-              push(`data: ${JSON.stringify({ type: "partial", text })}\n\n`);
-              if (finalPending) scheduleFinal();
+            onPartial: (text) => {
+              if (!entry) return;
+              // Interim hypotheses are cumulative for the current segment.
+              // Show them with the already-accumulated answer.
+              entry.push(
+                `data: ${JSON.stringify({ type: "partial", text: combineTranscript(entry.turnTranscript, text) })}\n\n`,
+              );
             },
-            onFinal: () => scheduleFinal(),
+            // Cumulative chunks are a live caption only. The semantic gate
+            // decides whether the candidate actually finished; only then is a
+            // single transcript emitted for the browser to persist.
+            onTranscript: (text) => {
+              if (!entry) return;
+              entry.segmentTranscript = text;
+              entry.push(
+                `data: ${JSON.stringify({ type: "partial", text: combineTranscript(entry.turnTranscript, text) })}\n\n`,
+              );
+            },
+            onFinal: () => {
+              if (!entry) return;
+              const current = entry;
+              if (current.finalTimer) clearTimeout(current.finalTimer);
+              // A final transcript can arrive just after turnComplete; wait
+              // briefly before asking the semantic gate about the answer.
+              current.finalTimer = setTimeout(() => {
+                current.finalTimer = undefined;
+                if (streams.get(current.id) === current) handleProviderFinal(current);
+              }, 100);
+            },
             // `turnComplete` is not a teardown signal: the provider can emit it
             // before the last transcript segment is delivered. Keep the bridge
             // open for the final transcript; DELETE's bounded timeout is the
             // fallback that closes the session and SSE.
             onError: (message) => {
-              clearFinalTimer();
+              if (entry) {
+                clearFinalTimer(entry);
+                clearTurnBuffer(entry);
+                entry.decisionInFlight = false;
+                entry.decisionPending = false;
+              }
               push(`data: ${JSON.stringify({ type: "error", message })}\n\n`);
               cleanup(id);
             },
             onClose: () => {
-              clearFinalTimer();
+              if (entry) {
+                clearFinalTimer(entry);
+                clearTurnBuffer(entry);
+                entry.decisionInFlight = false;
+                entry.decisionPending = false;
+              }
               cleanup(id);
             },
           },
         );
         const onAbort = () => cleanup(id);
-        streams.set(id, {
+        entry = {
           id,
           session,
           sessionId: interview.sessionId,
@@ -275,7 +435,17 @@ export async function GET(
           endRequested: false,
           queued: new Map(),
           drainInFlight: null,
-        });
+          segmentTranscript: "",
+          turnTranscript: "",
+          audioChunks: [],
+          audioBytes: 0,
+          revision: 0,
+          decisionInFlight: false,
+          decisionPending: false,
+          turnDecisionEnabled,
+          decisionApiKey: decisionsApiKey ?? "",
+        };
+        streams.set(id, entry);
         // An already-aborted signal never fires the listener, so close the
         // bridge explicitly instead of leaving it to occupy a stream slot.
         if (request.signal.aborted) {
@@ -361,6 +531,7 @@ export async function POST(
       return jsonError(409, "stream_finalizing", "The live transcription is being finalized.");
     }
     entry.queued.set(sequence, parsed.data.audioBase64);
+    if (entry.turnDecisionEnabled) appendPcm(entry, parsed.data.audioBase64);
     await drain(entry);
     return Response.json({ ok: true });
   } catch {
