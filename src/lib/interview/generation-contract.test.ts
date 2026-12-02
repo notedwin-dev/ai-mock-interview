@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildComposedInstructions,
   buildInstructions,
   closingLine,
   GENERATION_FIELDS,
@@ -25,6 +26,19 @@ describe("voice generation contract", () => {
     expect(instructions).toContain("You are NOT conducting the interview itself");
     expect(instructions).toContain("Never skip a question, never reorder them");
     expect(instructions).toContain("Never repeat the candidate's answer back to them");
+  });
+
+  it("gives the composed planner a JSON contract instead of the realtime tool call", () => {
+    const instructions = buildComposedInstructions("Adrian");
+    GENERATION_FIELDS.forEach((field, index) => {
+      expect(instructions).toContain(`${index + 1}. ${field.description}`);
+    });
+    expect(instructions).toContain("Return exactly ONE JSON object");
+    expect(instructions).toContain("missingFields");
+    expect(instructions).toContain("Do not call a tool");
+    expect(instructions).not.toContain("submit_interview_config");
+    expect(instructions).not.toContain("tool_args");
+    expect(instructions).not.toContain("call the submit_interview_config tool");
   });
 
   it("exposes all six tool fields as required", () => {

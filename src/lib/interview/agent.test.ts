@@ -9,6 +9,7 @@ import {
   type AgentLlmOutput,
 } from "./agent";
 import {
+  buildComposedInstructions,
   buildInstructions,
   GENERATION_FIELDS,
   mapAnswersToConfig,
@@ -87,11 +88,14 @@ describe("planner prompt and schema alignment", () => {
 });
 
 describe("runAgentTurn", () => {
-  it("uses the same prompt as the live planner and returns the validated conversational reply", async () => {
+  it("uses the composed JSON prompt and returns the validated conversational reply", async () => {
     const resolveRoute = vi.fn(async () => route);
     const generate = vi.fn(async (_route: LlmRoute, options: { instructions: string; prompt: string }) => {
-      expect(options.instructions).toBe(buildInstructions());
+      expect(options.instructions).toBe(buildComposedInstructions());
       expect(options.instructions).toContain("Ask the following six questions IN ORDER");
+      expect(options.instructions).toContain("missingFields");
+      expect(options.instructions).not.toContain("submit_interview_config");
+      expect(options.instructions).not.toContain("tool_args");
       expect(options.prompt).toContain("I want interview practice");
       return llmOutput;
     });

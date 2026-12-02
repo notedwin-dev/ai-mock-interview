@@ -2,7 +2,7 @@ import { generateStructured, type LlmRoute, type StructuredOptions } from "@/lib
 import { db } from "@/lib/db";
 import { resolveForOutboundCall } from "@/lib/providers/config";
 import {
-  buildInstructions as buildPlannerInstructions,
+  buildComposedInstructions,
   mapAnswersToConfig,
   questionForField,
 } from "@/lib/interview/generation-contract.mjs";
@@ -163,9 +163,10 @@ export async function runAgentTurn(
 
   const options: StructuredOptions<AgentLlmOutput> = {
     schema: agentLlmOutputSchema,
-    // One prompt for both runtimes: the composed planner uses exactly the same
-    // six-field instructions as the Gemini Live planner in the worker.
-    instructions: buildPlannerInstructions(),
+    // The composed planner returns structured JSON, not the realtime worker's
+    // submit_interview_config tool call. Sharing the tool prompt here makes the
+    // final turn return { action, tool_name, tool_args } and fail the schema.
+    instructions: buildComposedInstructions(),
     prompt: parsed.messages
       .map((message) => `${message.role}: ${message.content}`)
       .join("\n"),
