@@ -2,7 +2,8 @@
 /**
  * Local development seed: one candidate account plus the owner's provider
  * configurations. Safe to rerun: an existing account is reused and existing
- * capability rows are left untouched.
+ * provider rows keep their credentials and enabled/disabled selections. A
+ * reused Google LLM row gains the scorer capability if it is missing.
  *
  * Credentials are read from .env and encrypted with the same AES-256-GCM
  * envelope the application uses. Nothing secret is printed.
@@ -220,16 +221,53 @@ try {
 
   for (const config of CONFIGS) {
     const found = await client.query(
-      `SELECT user_provider_configuration_id
+      `SELECT user_provider_configuration_id, capabilities_json, is_enabled
          FROM user_provider_configuration
         WHERE user_id = $1 AND provider_name = $2 AND capabilities_json ? $3
         LIMIT 1`,
       [userId, config.providerName, config.capability],
     );
     if (found.rows.length > 0) {
-      console.log(`Exists: ${config.providerName}/${config.capability}`);
+      const row = found.rows[0];
+      const existingCapabilities = row.capabilities_json ?? {};
+      // Older seed versions created the Google LLM row without a scorer. Add
+      // the missing capability, reusing that row's exact LLM model, but never
+      // change its credential or enablement.
+      if (config.capabilities.scorer && !existingCapabilities.scorer) {
+        const scorerModelId =
+          existingCapabilities.llm?.modelId ?? config.capabilities.scorer.modelId;
+        await client.query(
+          `UPDATE user_provider_configuration
+              SET capabilities_json = capabilities_json || $2::jsonb,
+                  updated_at = now()
+            WHERE user_provider_configuration_id = $1`,
+          [
+            row.user_provider_configuration_id,
+            JSON.stringify({ scorer: { modelId: scorerModelId } }),
+          ],
+        );
+        console.log(
+          `Updated: ${config.providerName}/${config.capability} (added scorer: ${scorerModelId})${
+            row.is_enabled ? "" : " (row remains inactive)"
+          }`,
+        );
+      } else {
+        console.log(`Exists: ${config.providerName}/${config.capability}`);
+      }
       continue;
     }
+
+    // Defaults apply only to rows this seed inserts. If an enabled row already
+    // serves the capability (for example ElevenLabs instead of Fish), store
+    // the new row inactive so the developer's selection is preserved.
+    const active = await client.query(
+      `SELECT 1
+         FROM user_provider_configuration
+        WHERE user_id = $1 AND is_enabled AND capabilities_json ? $2
+        LIMIT 1`,
+      [userId, config.capability],
+    );
+    const enabled = config.enabled && active.rows.length === 0;
     const envelope = encryptApiKey(config.apiKey);
     await client.query(
       `INSERT INTO user_provider_configuration
@@ -244,46 +282,49 @@ try {
         Buffer.from(envelope, "utf8"),
         KEY_VERSION,
         JSON.stringify(config.capabilities),
-        config.enabled,
+        enabled,
       ],
     );
     console.log(
-      `Created: ${config.providerName}/${config.capability}${config.enabled ? "" : " (stored, inactive)"}`,
+      `Created: ${config.providerName}/${config.capability}${enabled ? "" : " (stored, inactive)"}`,
     );
   }
 
-  // Exactly one active TTS: Fish Audio. ElevenLabs stays stored for switching.
-  await client.query(
-    `UPDATE user_provider_configuration
-        SET is_enabled = (provider_name = 'fish-audio'), updated_at = now()
-      WHERE user_id = $1 AND capabilities_json ? 'tts'`,
-    [userId],
-  );
-  // Google serves ASR, LLM/scorer and the stored realtime row.
-  await client.query(
-    `UPDATE user_provider_configuration
-        SET is_enabled = true, updated_at = now()
+  // Enablement is set only when a row is inserted. Rerunning the seed must not
+  // overwrite which configured providers the developer has switched on.
+
+  const finalRows = await client.query(
+    `SELECT provider_name, capabilities_json, is_enabled
+       FROM user_provider_configuration
       WHERE user_id = $1
-        AND provider_name = 'google'
-        AND (capabilities_json ? 'asr' OR capabilities_json ? 'llm' OR capabilities_json ? 'realtime')`,
+      ORDER BY provider_name, created_at`,
     [userId],
   );
 
   await client.query("COMMIT");
 
   console.log("\nSeed complete.");
-  if (createdAccount) {
-    console.log(`  Sign in: ${EMAIL}`);
-    console.log(`  Password: ${PASSWORD}`);
+  console.log(
+    `  Account: ${EMAIL}${createdAccount ? " (created)" : " (existing, password unchanged)"}`,
+  );
+  console.log("  Runtime: custom");
+  console.log("  Existing enablement choices were preserved; defaults apply only to new rows.");
+  const enabledRows = finalRows.rows.filter((row) => row.is_enabled);
+  if (enabledRows.length === 0) {
+    console.log("  Enabled providers: none");
   } else {
-    console.log(`  Sign in: ${EMAIL} (existing password unchanged)`);
+    console.log("  Enabled providers:");
+    for (const row of enabledRows) {
+      const details = Object.entries(row.capabilities_json ?? {})
+        .map(([capability, settings]) => `${capability}=${settings?.modelId ?? "?"}`)
+        .join(", ");
+      console.log(`    ${row.provider_name}: ${details}`);
+    }
   }
-  console.log("  Runtime: custom (Gemini Live realtime row stored)");
-  console.log("  Active TTS: fish-audio / s2.1-pro-free / Sarah");
-  console.log("  Stored TTS: elevenlabs / eleven_v3 / Sarah (inactive)");
-  console.log("  ASR: google / gemini-3.5-transcribe-live");
-  console.log("  LLM + scorer: google / gemini-3.5-flash-lite");
-  console.log("  Realtime: google / gemini-3.8-live-extended-thinking");
+  const inactiveCount = finalRows.rows.length - enabledRows.length;
+  if (inactiveCount > 0) {
+    console.log(`  Inactive provider rows stored: ${inactiveCount}`);
+  }
   console.log("\nChange the password or set SEED_PASSWORD before running this on a shared database.");
 } catch (error) {
   await client.query("ROLLBACK").catch(() => {});

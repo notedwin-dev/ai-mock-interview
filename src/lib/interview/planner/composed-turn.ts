@@ -68,6 +68,13 @@ async function readJsonResult<T>(
       code: parsed?.error?.code,
     };
   }
+  // Headers can arrive before the body; an abort or stalled read rejects the
+  // parse even though the status is successful. Callers immediately read
+  // fields such as `result` or `sessionId`, so report the unreadable body as a
+  // failed request instead of returning `null` behind `ok: true`.
+  if (parsed === null) {
+    return { ok: false, message: fallbackMessage };
+  }
   return { ok: true, data: parsed as T };
 }
 

@@ -185,33 +185,80 @@ export async function ensureEvaluation(userId: string, sessionId: string) {
   });
 }
 
+/** Five-minute worker lease; a terminated worker's claim becomes recoverable after it. */
+export const EVALUATION_LEASE_MS = 5 * 60 * 1000;
+
+export interface EvaluationClaim {
+  evaluationId: string;
+  attemptCount: number;
+}
+
 /**
- * Claims and runs one evaluation. Safe to call from multiple requests: the
- * conditional update lets one worker own the row for the lease period.
+ * Atomically claims the session's evaluation for one worker pass. The update
+ * matches the state observed inside the same transaction, so concurrent
+ * readers cannot both claim the row: PostgreSQL re-checks the WHERE clause
+ * after a competing claimant commits, and a changed status/attempt/lock makes
+ * the second update affect zero rows.
  */
-export async function runEvaluation(sessionId: string): Promise<void> {
-  const claimed = await db.$transaction(async (tx) => {
-    const current = await tx.interviewEvaluation.findUnique({ where: { sessionId } });
-    if (!current || current.evaluationStatus === "completed" || current.evaluationStatus === "failed") {
+export async function claimEvaluation(sessionId: string): Promise<EvaluationClaim | null> {
+  return db.$transaction(async (tx) => {
+    const current = await tx.interviewEvaluation.findUnique({
+      where: { sessionId },
+      select: {
+        evaluationId: true,
+        evaluationStatus: true,
+        attemptCount: true,
+        lockedAt: true,
+        nextRetryAt: true,
+        startedAt: true,
+      },
+    });
+    if (
+      !current ||
+      current.evaluationStatus === "completed" ||
+      current.evaluationStatus === "failed"
+    ) {
       return null;
     }
     if (current.nextRetryAt && current.nextRetryAt.getTime() > Date.now()) return null;
     const leaseLive =
       current.evaluationStatus === "processing" &&
       current.lockedAt !== null &&
-      Date.now() - current.lockedAt.getTime() < 5 * 60 * 1000;
+      Date.now() - current.lockedAt.getTime() < EVALUATION_LEASE_MS;
     if (leaseLive) return null;
-    return tx.interviewEvaluation.update({
-      where: { sessionId },
+
+    const now = new Date();
+    const claimed = await tx.interviewEvaluation.updateMany({
+      // Every observed field a competing claim could change is part of the
+      // predicate; matching only sessionId would let a second reader that saw
+      // the same queued row overwrite the first claimant's lease.
+      where: {
+        sessionId,
+        evaluationStatus: current.evaluationStatus,
+        attemptCount: current.attemptCount,
+        lockedAt: current.lockedAt,
+        nextRetryAt: current.nextRetryAt,
+      },
       data: {
         evaluationStatus: "processing",
-        lockedAt: new Date(),
-        startedAt: current.startedAt ?? new Date(),
+        lockedAt: now,
+        startedAt: current.startedAt ?? now,
         attemptCount: { increment: 1 },
         lastErrorCode: null,
       },
     });
+    if (claimed.count !== 1) return null;
+    return { evaluationId: current.evaluationId, attemptCount: current.attemptCount + 1 };
   });
+}
+
+/**
+ * Claims and runs one evaluation. Safe to call from multiple requests: only
+ * one worker owns the row per attempt, and a worker whose lease was superseded
+ * cannot publish or fail the newer attempt.
+ */
+export async function runEvaluation(sessionId: string): Promise<void> {
+  const claimed = await claimEvaluation(sessionId);
   if (!claimed) return;
 
   let errorCode: EvaluationErrorCode = "provider_failed";
@@ -253,7 +300,32 @@ export async function runEvaluation(sessionId: string): Promise<void> {
     );
     const total = overallScore(report.units, session.evaluationMode);
 
-    await db.$transaction(async (tx) => {
+    const finalized = await db.$transaction(async (tx) => {
+      // Claim the final transition before touching answer rows. A worker whose
+      // lease was superseded (or that lost the race to another finisher) must
+      // not delete or replace the newer report.
+      const owned = await tx.interviewEvaluation.updateMany({
+        where: {
+          sessionId,
+          evaluationStatus: "processing",
+          attemptCount: claimed.attemptCount,
+        },
+        data: {
+          scorerProviderNameSnapshot: scorer.providerName,
+          scorerModelId: scorer.modelId,
+          evaluationStatus: "completed",
+          interviewSummary: report.interviewSummary,
+          overallScore: total,
+          strengthsJson: report.strengths as unknown as Prisma.InputJsonValue,
+          improvementAreasJson: report.improvementAreas as unknown as Prisma.InputJsonValue,
+          completedAt: new Date(),
+          lockedAt: null,
+          nextRetryAt: null,
+          lastErrorCode: null,
+        },
+      });
+      if (owned.count !== 1) return false;
+
       await tx.answerEvaluation.deleteMany({ where: { evaluationId: claimed.evaluationId } });
       for (const unit of report.units) {
         const source = units.find((candidate) => candidate.unitNumber === unit.unitNumber)!;
@@ -282,23 +354,11 @@ export async function runEvaluation(sessionId: string): Promise<void> {
           })),
         });
       }
-      await tx.interviewEvaluation.update({
-        where: { sessionId },
-        data: {
-          scorerProviderNameSnapshot: scorer.providerName,
-          scorerModelId: scorer.modelId,
-          evaluationStatus: "completed",
-          interviewSummary: report.interviewSummary,
-          overallScore: total,
-          strengthsJson: report.strengths as unknown as Prisma.InputJsonValue,
-          improvementAreasJson: report.improvementAreas as unknown as Prisma.InputJsonValue,
-          completedAt: new Date(),
-          lockedAt: null,
-          nextRetryAt: null,
-          lastErrorCode: null,
-        },
-      });
+      return true;
     });
+    if (!finalized) {
+      console.warn("evaluation result discarded; another attempt owns the row", sessionId, claimed.attemptCount);
+    }
     return;
   } catch (error) {
     if (error instanceof EvaluationError) {
@@ -310,9 +370,15 @@ export async function runEvaluation(sessionId: string): Promise<void> {
     }
     const attempt = claimed.attemptCount;
     const terminal = attempt >= 3 || errorCode === "no_assessable_units" || errorCode === "scorer_not_configured";
-    await db.interviewEvaluation
-      .update({
-        where: { sessionId },
+    // Release only this attempt's lease. If another worker has since claimed
+    // the row (or completed it), leave that newer state untouched.
+    const released = await db.interviewEvaluation
+      .updateMany({
+        where: {
+          sessionId,
+          evaluationStatus: "processing",
+          attemptCount: claimed.attemptCount,
+        },
         data: {
           evaluationStatus: terminal ? "failed" : "queued",
           lastErrorCode: errorCode,
@@ -320,7 +386,11 @@ export async function runEvaluation(sessionId: string): Promise<void> {
           nextRetryAt: terminal ? null : new Date(Date.now() + attempt * 30_000),
         },
       })
-      .catch(() => undefined);
+      .catch(() => null);
+    if (!released || released.count === 0) {
+      console.warn("evaluation failure discarded; another attempt owns the row", sessionId, claimed.attemptCount);
+      return;
+    }
     console.error("evaluation failed", sessionId, errorCode);
   }
 }
@@ -474,10 +544,14 @@ async function buildReport(
   };
 }
 
-/** Resets a failed evaluation so the feedback page can retry it. */
-export async function retryEvaluation(userId: string, sessionId: string): Promise<void> {
+/**
+ * Resets a failed evaluation so the feedback page can retry it. Returns
+ * whether this call actually transitioned the row: a stale retry aimed at an
+ * already queued/completed evaluation must not be reported as queued.
+ */
+export async function retryEvaluation(userId: string, sessionId: string): Promise<boolean> {
   await loadSession(userId, sessionId);
-  await db.interviewEvaluation.updateMany({
+  const retried = await db.interviewEvaluation.updateMany({
     where: { sessionId, evaluationStatus: "failed" },
     data: {
       evaluationStatus: "queued",
@@ -486,4 +560,5 @@ export async function retryEvaluation(userId: string, sessionId: string): Promis
       nextRetryAt: null,
     },
   });
+  return retried.count === 1;
 }

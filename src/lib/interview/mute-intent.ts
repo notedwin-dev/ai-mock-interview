@@ -42,3 +42,13 @@ export async function applyLatestMuteIntent(
 export function acquisitionTrackEnabled(readIntent: () => boolean): boolean {
   return !readIntent();
 }
+
+/**
+ * True when the microphone publication that just failed still owns the newest
+ * mute intent. Every Mute/Unmute click takes a new toggle number, so a click
+ * that lands while publication is pending owns the UI and error state; the
+ * stale failure must not force mute again or claim the microphone is gone.
+ */
+export function micFailureIsCurrent(capturedToggle: number, currentToggle: number): boolean {
+  return capturedToggle === currentToggle;
+}

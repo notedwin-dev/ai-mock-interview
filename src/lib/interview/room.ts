@@ -71,10 +71,15 @@ export interface RoomStore {
     messageKind: string,
     assessmentUnitId: string | null,
   ): Promise<TranscriptEntry>;
-  /** Opens the next unit and stores its first message in ONE locked transaction. */
+  /**
+   * Opens the next unit and stores its first message in ONE locked transaction.
+   * `expectedPrimaryCount` is the caller's snapshot: when another turn stored a
+   * primary question first, the write is rejected instead of duplicating it.
+   */
   appendInterviewerWithNewUnit(
     sessionId: string,
     contentText: string,
+    expectedPrimaryCount?: number,
   ): Promise<TranscriptEntry>;
   activeUnit(sessionId: string): Promise<string | null>;
   // Both sides combined: the atomic open+append used by the runtime batch for
@@ -194,6 +199,32 @@ const TURN_CLAIM_TTL_MS = 120_000;
 const turnClaims = new Map<string, { token: number; startedAt: number }>();
 let turnClaimSequence = 0;
 
+/**
+ * In-process per-session admission for NEW turns. The client releases its own
+ * turn gate when a POST hits its deadline while this handler may still be
+ * running; without this claim the later answer could append before the earlier
+ * one and invert the transcript. A live claim makes a second turn retryable
+ * (`turn_pending`); an expired one is taken over like `turnClaims`.
+ * Multi-process deployments still need a DB/advisory-lock ordering guard.
+ */
+const sessionTurnClaims = new Map<string, { token: number; startedAt: number }>();
+let sessionTurnClaimSequence = 0;
+
+function claimSessionTurn(sessionId: string): number | null {
+  const existing = sessionTurnClaims.get(sessionId);
+  if (existing) {
+    if (Date.now() - existing.startedAt < TURN_CLAIM_TTL_MS) return null;
+    // A crashed or abandoned owner's lease expired: take it over.
+  }
+  const token = ++sessionTurnClaimSequence;
+  sessionTurnClaims.set(sessionId, { token, startedAt: Date.now() });
+  return token;
+}
+
+function releaseSessionTurn(sessionId: string, token: number): void {
+  if (sessionTurnClaims.get(sessionId)?.token === token) sessionTurnClaims.delete(sessionId);
+}
+
 function claimTurn(sessionId: string, idempotencyKey: string): number | null {
   const key = `${sessionId}:${idempotencyKey}`;
   const existing = turnClaims.get(key);
@@ -269,6 +300,13 @@ export function buildLiveInterviewInstructions(context: RoomContext): string {
   ].join(" ");
 }
 
+function hasPrimaryQuestion(messages: TranscriptEntry[]): boolean {
+  return messages.some(
+    (message) =>
+      message.speakerType === "interviewer" && message.messageKind === "primary_question",
+  );
+}
+
 /**
  * Recovers a turn whose candidate message AND interviewer reply already
  * persisted but whose response was lost (e.g. a network drop at completion).
@@ -289,13 +327,15 @@ async function replayStoredReply(
   // Use the original turn's completion decision, not the total question count:
   // a retry that only asked the final question stays open, while a retry of a
   // turn that finished the interview stays completed even if the completion
-  // write failed after the closing reply persisted.
+  // write failed after the closing reply persisted. Budget-ending replies are
+  // stored as acknowledgements (a terminal follow-up is reclassified), so a
+  // non-terminal follow-up here is a real probe that stays answerable.
   const primaryCount = history.filter(
     (message) => message.messageKind === "primary_question",
   ).length;
   const closing =
     context.status === "completed" ||
-    (primaryCount >= primaryQuestionLimit(context) && next.messageKind === "follow_up_question");
+    (primaryCount >= primaryQuestionLimit(context) && next.messageKind === "acknowledgement");
   if (closing) await store.complete(context.sessionId);
   return {
     messages: await store.messages(context.sessionId),
@@ -380,23 +420,38 @@ export async function runRoomTurn(
     throw new RoomError("invalid_state", "This interview is not accepting turns.");
   }
 
-  const existing = parsed.idempotencyKey
-    ? await store.findCandidateByKey(context.sessionId, parsed.idempotencyKey)
-    : null;
-
-  // Claim this turn before generating. A concurrent request with the same key
-  // must wait (retryable pending) instead of producing a duplicate reply.
-  const claim = parsed.idempotencyKey
-    ? claimTurn(context.sessionId, parsed.idempotencyKey)
-    : null;
-  if (parsed.idempotencyKey && claim === null) {
+  // Admit one NEW turn per interview at a time. The client releases its own
+  // turn gate when a POST hits its deadline while this handler may still be
+  // running; without this claim the later answer could append before the earlier
+  // one and invert the transcript. The claim is in-process for now (the same
+  // limitation as turnClaims): multi-instance deployments still need a
+  // DB/advisory-lock ordering guard.
+  const sessionClaim = claimSessionTurn(context.sessionId);
+  if (sessionClaim === null) {
     throw new RoomError(
       "turn_pending",
-      "Another response for this answer is still being generated. Try again in a moment.",
+      "Another answer is still being processed. Try again in a moment.",
     );
   }
+  let claim: number | null = null;
 
   try {
+    const existing = parsed.idempotencyKey
+      ? await store.findCandidateByKey(context.sessionId, parsed.idempotencyKey)
+      : null;
+
+    // Claim this turn before generating. A concurrent request with the same key
+    // must wait (retryable pending) instead of producing a duplicate reply.
+    claim = parsed.idempotencyKey
+      ? claimTurn(context.sessionId, parsed.idempotencyKey)
+      : null;
+    if (parsed.idempotencyKey && claim === null) {
+      throw new RoomError(
+        "turn_pending",
+        "Another response for this answer is still being generated. Try again in a moment.",
+      );
+    }
+
     // A prior attempt may have persisted both the candidate message and the
     // interviewer reply before the response was lost. Recover that stored
     // transcript BEFORE the TTS pre-flight: in custom mode TTS is required for
@@ -473,6 +528,7 @@ export async function runRoomTurn(
     if (parsed.idempotencyKey && claim !== null) {
       releaseTurnClaim(context.sessionId, parsed.idempotencyKey, claim);
     }
+    releaseSessionTurn(context.sessionId, sessionClaim);
   }
 }
 
@@ -496,10 +552,7 @@ export async function runOpeningTurn(
   if (!context) throw new RoomError("invitation_not_found", "This interview link is not available.");
 
   const history = await store.messages(context.sessionId);
-  const hasOpening = history.some(
-    (message) => message.speakerType === "interviewer" && message.messageKind === "primary_question",
-  );
-  if (hasOpening) {
+  if (hasPrimaryQuestion(history)) {
     return {
       messages: history,
       endCall: false,
@@ -524,12 +577,7 @@ export async function runOpeningTurn(
     // Re-check under the claim: a previous opening may have persisted while
     // this request was resolving voice/activation.
     const current = await store.messages(context.sessionId);
-    if (
-      current.some(
-        (message) =>
-          message.speakerType === "interviewer" && message.messageKind === "primary_question",
-      )
-    ) {
+    if (hasPrimaryQuestion(current)) {
       return {
         messages: current,
         endCall: false,
@@ -538,22 +586,42 @@ export async function runOpeningTurn(
         audioMimeType: null,
       };
     }
-    const firstPlanned = context.plannedQuestions?.[0];
-    return await completeTurn(context, {
-      store,
-      deps,
-      // No candidate row exists for the opening; completeTurn only uses the
-      // idempotency key for rollback on a failed primary-question write.
-      parsed: { contentText: "", idempotencyKey: undefined },
-      activeUnitId: null,
-      created: false,
-      ttsRoute,
-      // The fixed first question needs no model call: greet deterministically
-      // and ask the exact confirmed question.
-      plannedPrimaryText: firstPlanned
-        ? `Welcome to your ${context.jobRole} mock interview. We'll use ${context.evaluationMode} evaluation mode. ${firstPlanned}`
-        : undefined,
-    });
+    // Details stay editable until the interview starts, so an edit can replace
+    // the plan between our first read and activation. Reload after activation
+    // (edits are blocked from here on) and take the opening from the final plan.
+    const finalContext = (await store.context(token)) ?? context;
+    const firstPlanned = finalContext.plannedQuestions?.[0];
+    try {
+      return await completeTurn(finalContext, {
+        store,
+        deps,
+        // No candidate row exists for the opening; completeTurn only uses the
+        // idempotency key for rollback on a failed primary-question write.
+        parsed: { contentText: "", idempotencyKey: undefined },
+        activeUnitId: null,
+        created: false,
+        ttsRoute,
+        // The fixed first question needs no model call: greet deterministically
+        // and ask the exact confirmed question.
+        plannedPrimaryText: firstPlanned
+          ? `Welcome to your ${finalContext.jobRole} mock interview. We'll use ${finalContext.evaluationMode} evaluation mode. ${firstPlanned}`
+          : undefined,
+      });
+    } catch (error) {
+      // A concurrent typed turn can store the first question after our re-check.
+      // The store's conditional append rejects the duplicate; return the stored
+      // opening instead of persisting a second copy.
+      if (!(error instanceof UnitConflictError)) throw error;
+      const stored = await store.messages(finalContext.sessionId);
+      if (!hasPrimaryQuestion(stored)) throw error;
+      return {
+        messages: stored,
+        endCall: false,
+        created: false,
+        audioBase64: null,
+        audioMimeType: null,
+      };
+    }
   } finally {
     openingClaims.delete(context.sessionId);
   }
@@ -618,6 +686,13 @@ async function completeTurn(
   // Runtime-batch kind mapping plus our rollback guarantees, combined.
   let persistedKind: "primary_question" | "follow_up_question" | "acknowledgement" =
     output.messageKind === "transition" ? "acknowledgement" : output.messageKind;
+  // A follow-up the model marks terminal is a closing remark, not a question
+  // the candidate can answer: store it as an acknowledgement so it is never
+  // independently evaluated (FR-TRANSCRIPT-004) and a retry can recognise the
+  // terminal decision.
+  if (persistedKind === "follow_up_question" && output.endCall) {
+    persistedKind = "acknowledgement";
+  }
   // A follow-up needs an active unit to join; without one the question opens a
   // unit so no question ends up unassessable.
   if (persistedKind === "follow_up_question" && !unitId) persistedKind = "primary_question";
@@ -650,11 +725,14 @@ async function completeTurn(
 
   if (persistedKind === "primary_question") {
     // One locked write (appendInterviewerWithNewUnit): a concurrent realtime
-    // line cannot close the unit between opening it and attaching the question.
+    // line cannot close the unit between opening it and attaching the question,
+    // and the write is conditional on the primary-question count this turn
+    // generated from, so no two turns can persist the same planned question.
     try {
       const entry = await store.appendInterviewerWithNewUnit(
         context.sessionId,
         interviewerText,
+        primaryCount,
       );
       unitId = entry.assessmentUnitId;
     } catch (error) {
@@ -663,8 +741,9 @@ async function completeTurn(
       if (error instanceof InterviewError && error.code === "invalid_state") {
         throw new RoomError("invalid_state", error.message);
       }
-      // Only a unit-number collision is a concurrency conflict. Other failures
-      // propagate untouched and must NOT roll the candidate row back.
+      // Only a lost race for the observed state (unit number or primary-question
+      // slot) is a concurrency conflict. Other failures propagate untouched and
+      // must NOT roll the candidate row back.
       if (!(error instanceof UnitConflictError) || !parsed.idempotencyKey) throw error;
       const rolledBack = await store.rollbackCandidate(context.sessionId, parsed.idempotencyKey);
       if (!rolledBack) throw error;
@@ -704,8 +783,14 @@ async function completeTurn(
 
   // The final planned question completes the interview once ANSWERED: when
   // the model asks the last primary and endCall arrives with that answer's
-  // turn, both the reply and the completion land atomically here.
-  const endCall = overBudgetPrimary || output.endCall || primaryCount + 1 > primaryLimit;
+  // turn, both the reply and the completion land atomically here. A
+  // non-terminal follow-up after the final answer is a real probe, so it is
+  // kept answerable; a closing acknowledgement still completes without an
+  // explicit endCall from the model.
+  const endCall =
+    overBudgetPrimary ||
+    output.endCall ||
+    (primaryCount + 1 > primaryLimit && persistedKind !== "follow_up_question");
   if (endCall) await store.complete(context.sessionId);
   return {
     messages: await store.messages(context.sessionId),

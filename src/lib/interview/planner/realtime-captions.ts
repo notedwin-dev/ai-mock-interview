@@ -86,7 +86,9 @@ export function applyTrackedCaption(
   current: Record<string, TrackedCaption>,
   frame: CaptionFrameInput,
 ): Record<string, TrackedCaption> {
-  const previous = current[frame.itemId];
+  // Own-property lookup: an item id such as "constructor" must start as a
+  // draft instead of resolving to an inherited Object member.
+  const previous = Object.hasOwn(current, frame.itemId) ? current[frame.itemId] : undefined;
   if (previous) {
     if (previous.isFinal && !frame.isFinal) return current;
     if (

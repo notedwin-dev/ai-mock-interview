@@ -13,7 +13,14 @@ export async function POST(
 
   try {
     const { sessionId } = await ctx.params;
-    await retryEvaluation(account.account.userId, sessionId);
+    const retried = await retryEvaluation(account.account.userId, sessionId);
+    if (!retried) {
+      return jsonError(
+        409,
+        "invalid_state",
+        "This evaluation is not in a failed state to retry.",
+      );
+    }
     after(() => runEvaluation(sessionId));
     return Response.json({ queued: true });
   } catch (error) {

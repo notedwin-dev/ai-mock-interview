@@ -29,6 +29,22 @@ export const editableDetailsSchema = z
 
 export type EditableDetails = z.infer<typeof editableDetailsSchema>;
 
+/**
+ * Topics a regenerated plan must reflect. A submitted list wins (including an
+ * explicit empty list); an omitted one keeps the session's stored topics,
+ * normalised exactly like the session readers do, because the edit writes
+ * nothing for that field.
+ */
+export function effectiveTechStack(
+  submitted: string[] | undefined,
+  stored: unknown,
+): string[] {
+  if (submitted) return submitted;
+  return Array.isArray(stored)
+    ? stored.filter((value): value is string => typeof value === "string")
+    : [];
+}
+
 export interface ScheduledInterview {
   sessionId: string;
   scheduledAt: string | null;
@@ -167,13 +183,14 @@ export async function editInterviewDetails(
   // from, so regenerate it before the write. A custom runtime must not keep a
   // stale plan; a realtime runtime may have no text LLM route and can fall
   // back to its own agent (in which case the stale plan is removed).
+  const techStack = effectiveTechStack(details.techStack, session.techStack);
   let plannedQuestions: string[] | null = null;
   try {
     plannedQuestions = await generateQuestionPlanForUser(userId, {
       jobRole: details.jobRole,
       jobDescription: details.jobDescription,
       experienceLevel: details.experienceLevel,
-      techStack: details.techStack,
+      techStack,
       questionCount: details.questionCount,
       evaluationMode: details.evaluationMode,
       category: details.category,

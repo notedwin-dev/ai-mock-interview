@@ -31,7 +31,8 @@ import { withDeadline } from "@/lib/utils/deadline";
 /** Exact Decisions model id. Never substitute or append an `s`. */
 export const DECISIONS_MODEL_ID = "gemini-decision-1";
 const DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions";
-const DECISION_TIMEOUT_MS = 10_000;
+/** Exported so stream teardown can bound how long it waits for a decision. */
+export const DECISION_TIMEOUT_MS = 10_000;
 
 /** Complete only when all three signals agree. Named so reviews can tune them. */
 export const TURN_COMPLETE_MIN = 0.7;

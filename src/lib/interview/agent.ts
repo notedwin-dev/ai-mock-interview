@@ -219,10 +219,13 @@ export async function runAgentTurn(
   // A model may acknowledge an answer without asking for the field that is
   // still missing (the classic "Got it!" dead end). Append a deterministic
   // question for the first outstanding field unless the reply already asks one.
-  const needsQuestion = missingFields.length > 0 && !output.reply.includes("?");
+  // Take that field from AGENT_FIELDS, not the model-ordered array, so the six
+  // questions stay in the shared required order.
+  const firstOutstanding = AGENT_FIELDS.find((field) => missingFields.includes(field));
+  const needsQuestion = firstOutstanding !== undefined && !output.reply.includes("?");
   return {
     reply: needsQuestion
-      ? `${output.reply.trim()} ${questionForField(missingFields[0]!)}`
+      ? `${output.reply.trim()} ${questionForField(firstOutstanding)}`
       : output.reply,
     missingFields,
     config,

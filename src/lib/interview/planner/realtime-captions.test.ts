@@ -124,6 +124,41 @@ describe("realtime planner tracked captions", () => {
     expect(latestPlannerCaption(items)).toBe("new");
     expect(latestPlannerCaption({ i1: frame({ text: "", sequence: 1 }) })).toBeNull();
   });
+
+  it("tracks an item whose id shadows an Object prototype property", () => {
+    // "constructor" resolves to the inherited Object member on a plain record;
+    // an unguarded lookup throws while reading its text length.
+    const draft = applyTrackedCaption({}, {
+      speaker: "agent",
+      itemId: "constructor",
+      text: "Hel",
+      isFinal: false,
+      revision: 1,
+      sequence: 1,
+    });
+    expect(draft.constructor).toMatchObject({ text: "Hel", isFinal: false });
+
+    const stale = applyTrackedCaption(draft, {
+      speaker: "agent",
+      itemId: "constructor",
+      text: "Hello there",
+      isFinal: false,
+      revision: 0,
+      sequence: 2,
+    });
+    expect(stale).toBe(draft);
+
+    const final = applyTrackedCaption(draft, {
+      speaker: "agent",
+      itemId: "constructor",
+      text: "Hello",
+      isFinal: true,
+      revision: 2,
+      sequence: 3,
+    });
+    expect(final.constructor).toMatchObject({ text: "Hello", isFinal: true });
+    expect(latestPlannerCaption(final)).toBe("Hello");
+  });
 });
 
 describe("realtime planner live caption selection", () => {
@@ -144,10 +179,27 @@ describe("realtime planner live caption selection", () => {
     });
   });
 
-  it("falls back to the newest item when the owning item was retracted", () => {
+  it("falls back to the newest remaining item after an empty final retracts the owner", () => {
+    // The room's worker retracts an abandoned draft by sending an empty final
+    // for an item that already exists, so apply it through the reducer first.
+    const withDraft: Record<string, TrackedCaption> = {
+      i1: frame({ speaker: "agent", text: "item line", sequence: 1 }),
+      draft: frame({ speaker: "agent", text: "abandoned draft", sequence: 2 }),
+    };
+    const retracted = applyTrackedCaption(withDraft, {
+      speaker: "agent",
+      itemId: "draft",
+      text: "",
+      isFinal: true,
+      sequence: 3,
+    });
+    expect(retracted.draft?.text).toBe("");
+    // A reducer that ignores the retraction would let the abandoned draft win.
+    expect(latestPlannerCaption(retracted)).toBe("item line");
+
     const selection = selectLiveCaption({
-      items,
-      liveOwner: "item:missing",
+      items: retracted,
+      liveOwner: "item:draft",
       nativeCaption: { owner: "native:1", speaker: "agent", text: "native" },
       legacyCaption: null,
     });

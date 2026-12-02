@@ -40,7 +40,14 @@ export function plannedQuestionCount(input: QuestionPlanInput): number {
 export function questionPlanSchema(count: number) {
   return z
     .object({
-      questions: z.array(z.string().trim().min(1).max(2000)).length(count),
+      questions: z
+        .array(z.string().trim().min(1).max(2000))
+        .length(count)
+        // The prompt requires distinct questions; a duplicate would otherwise
+        // persist the same question under two question numbers.
+        .refine((questions) => new Set(questions).size === questions.length, {
+          message: "Primary questions must be distinct.",
+        }),
     })
     .strict();
 }

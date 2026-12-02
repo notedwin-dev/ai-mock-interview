@@ -62,8 +62,3 @@ export function selectRepeatText(input: {
   const persisted = input.persistedCaption?.speaker === "agent" ? input.persistedCaption.text : null;
   return input.lastPlannerCaption ?? streamText ?? persisted;
 }
-
-/** Normalised key used to discard a duplicate decisive utterance within 10s. */
-export function spokenAnswerKey(text: string): string {
-  return text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-}

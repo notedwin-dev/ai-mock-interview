@@ -145,6 +145,7 @@ export function openLiveTranscription(
             inputTranscription?: { text?: string; finished?: boolean };
             interimInputTranscription?: { text?: string };
             turnComplete?: boolean;
+            generationComplete?: boolean;
           };
         };
         if (!ready && message.setupComplete !== undefined) {
@@ -157,10 +158,16 @@ export function openLiveTranscription(
         if (partial?.trim()) callbacks.onPartial?.(partial.trim());
         const transcription = message.serverContent?.inputTranscription;
         if (transcription?.text?.trim()) callbacks.onTranscript(transcription.text.trim());
-        // `finished` is the input-side utterance boundary; `turnComplete` is
-        // the fallback for provider frames that do not carry it. The bridge
-        // debounces both so one utterance produces one final transcript.
-        if (transcription?.finished === true || message.serverContent?.turnComplete) {
+        // `finished` is the input-side utterance boundary; `turnComplete` and
+        // `generationComplete` are the fallbacks for provider frames that do
+        // not carry it (the Live Transcription guide treats
+        // `generationComplete` as the turn-completion signal). The bridge
+        // debounces all of them so one utterance produces one final transcript.
+        if (
+          transcription?.finished === true ||
+          message.serverContent?.turnComplete ||
+          message.serverContent?.generationComplete
+        ) {
           callbacks.onFinal?.();
         }
       } catch {

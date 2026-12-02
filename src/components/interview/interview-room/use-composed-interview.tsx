@@ -12,21 +12,35 @@ import { evaluationModeLabel, ASR_SETUP_REQUIRED, ASR_UNAVAILABLE } from "@/lib/
 import type { TranscriptEntry } from "@/lib/interview/room";
 import {
   abandonAcquiredStream,
+  CLOSING_REPLY_TIMEOUT_MS,
   isCancelledRecordingWindow,
   LIVE_BRIDGE_READY_TIMEOUT_MS,
   RECORDING_WINDOW_MS,
   STREAM_FINALIZE_TIMEOUT_MS,
   startPcmRelay,
   toBase64,
+  waitForSettlement,
   withDeadline,
   type BridgeOpenResult,
 } from "@/lib/interview/interview-room/capture";
+import {
+  canAcceptLiveBridgeEvent,
+  canPostLiveTranscript,
+  loadedTranscriptStillApplies,
+  shouldClearSpeakingAfterPlaybackFailure,
+  typedAnswerForm,
+} from "@/lib/interview/interview-room/room-guards";
+import {
+  createBoundedPcmUploader,
+  type PcmUploadFailure,
+} from "@/lib/interview/interview-room/pcm-upload";
 import {
   LIVE_BRIDGE_CANCELLED_MESSAGE,
   LIVE_BRIDGE_CONNECT_FAILED_MESSAGE,
   LIVE_BRIDGE_FAILED_MESSAGE,
   LIVE_BRIDGE_LOST_MESSAGE,
   LIVE_BRIDGE_TIMEOUT_MESSAGE,
+  liveBridgeStreamToRelease,
   nextLiveBridgeStream,
   parseLiveBridgeEvent,
 } from "@/lib/interview/interview-room/live-bridge";
@@ -58,6 +72,16 @@ type LiveRetry = {
    *  attach the answer to a different unit if the original one has closed. */
   unitId: string | null;
   lastSequence: number;
+};
+
+/** One bridge's captured teardown identity, so a failure after a mic restart
+ *  finalizes the old bridge instead of the newer one. */
+type LiveBridgeFinalizeScope = {
+  generation: number;
+  streamId: string | null;
+  eventSource: EventSource | null;
+  stream: MediaStream | null;
+  retarget: ((streamId: string) => void) | null;
 };
 
 /**
@@ -170,8 +194,17 @@ export function useComposedInterview({
   const eventSourceRef = useRef<EventSource | null>(null);
   const streamIdRef = useRef<string | null>(null);
   // A typed answer owns the "thinking" lock until its own request settles;
-  // a voice reply must not unlock the form early.
+  // a voice reply must not unlock the form early. The rendered flag keeps the
+  // form disabled while playback moves the room indicator to "speaking".
   const typedRequestPendingRef = useRef(false);
+  const [typedPending, setTypedPending] = useState(false);
+  // Request identity for the TTS stream currently playing. Aborted by
+  // barge-in/teardown so a stalled header wait cannot outlive the reply.
+  const ttsAbortRef = useRef<AbortController | null>(null);
+  // A bridge whose mic session is draining after mic-off may still deliver the
+  // provider's terminal transcript after a new capture generation has started.
+  // Counted because more than one finalizer can overlap for the same bridge.
+  const drainingGenerationsRef = useRef<Map<number, number>>(new Map());
   // Results are applied in capture order, never in response order. The queue's
   // consumer starts at the first issued sequence (1), not at 0.
   const applyTurnResultRef = useRef<(body: TurnBody) => boolean>(() => true);
@@ -203,6 +236,11 @@ export function useComposedInterview({
   // The bridge whose DELETE is finalizing. Its expected server-close error must
   // not be reported as an unexpected connection loss.
   const finalizingBridgeRef = useRef<EventSource | null>(null);
+  // A mic restart must not let a newer answer POST before the draining bridge
+  // has had its chance to submit the terminal transcript captured before
+  // mic-off. New live captures wait for this barrier; the draining transcript
+  // itself does not.
+  const bridgeDrainRef = useRef<Promise<void> | null>(null);
 
   /** Releases a track; an already-ended track is a no-op. */
   const stopCaptureTrack = useCallback((track: MediaStreamTrack) => {
@@ -212,6 +250,10 @@ export function useComposedInterview({
   /** Stops every interviewer voice path and invalidates older playbacks. */
   const stopInterviewerPlayback = useCallback(() => {
     playbackTokenRef.current += 1;
+    // A TTS request that has not delivered its headers yet must not keep a
+    // closing reply pending; abort it alongside the playback it would start.
+    ttsAbortRef.current?.abort();
+    ttsAbortRef.current = null;
     stopStreamingAudio();
     const interviewerAudio = interviewerAudioRef.current;
     if (interviewerAudio) {
@@ -248,7 +290,10 @@ export function useComposedInterview({
       }
     }
     const stream = streamRef.current;
-    void (stream as (MediaStream & { __stopRelay?: () => Promise<void> }) | null)?.__stopRelay?.();
+    // End/unmount discard pending PCM: no queued window may start a POST after
+    // teardown, and the active upload is aborted. Mic-off uses the default
+    // drain path through finalizeLiveBridge instead.
+    void (stream as (MediaStream & { __stopRelay?: (drain?: boolean) => Promise<void> }) | null)?.__stopRelay?.(false);
     // Ask the server to finalize before closing SSE; the provider's last
     // transcript may still be in flight. End/unmount use immediate teardown
     // rather than the mic-off grace wait.
@@ -299,6 +344,18 @@ export function useComposedInterview({
         const response = await fetch(`/api/v1/interviews/invitations/${encodeURIComponent(token)}/turns`, { cache: "no-store" });
         if (!response.ok || !active || appliedTurnsRef.current !== loadGeneration) return;
         const data = (await response.json()) as { messages: TranscriptEntry[] };
+        // Decoding the body is another await: a typed or voice turn may have
+        // applied while it was pending. Recheck immediately before replacing
+        // both the rendered and ref copies so this load cannot overwrite it.
+        if (!loadedTranscriptStillApplies({
+          active,
+          ended: endedRef.current,
+          mounted: roomMountedRef.current,
+          appliedTurns: appliedTurnsRef.current,
+          loadGeneration,
+        })) {
+          return;
+        }
         messagesRef.current = data.messages;
         setMessages(data.messages);
 
@@ -318,8 +375,18 @@ export function useComposedInterview({
           if (!active) return;
           if (opening.ok && appliedTurnsRef.current === loadGeneration) {
             const body = (await opening.json()) as TurnBody;
-            applyTurnResult(body);
-          } else if (!opening.ok) {
+            // The same guard after decoding: navigation, End or an applied
+            // turn during the body read owns the room, not this opening reply.
+            if (loadedTranscriptStillApplies({
+              active,
+              ended: endedRef.current,
+              mounted: roomMountedRef.current,
+              appliedTurns: appliedTurnsRef.current,
+              loadGeneration,
+            })) {
+              applyTurnResult(body);
+            }
+          } else if (!opening.ok && roomMountedRef.current && !endedRef.current) {
             const body = (await opening.json().catch(() => null)) as
               | { error?: { message?: string } }
               | null;
@@ -383,6 +450,8 @@ export function useComposedInterview({
    */
   function interruptInterviewer() {
     playbackTokenRef.current += 1;
+    ttsAbortRef.current?.abort();
+    ttsAbortRef.current = null;
     stopStreamingAudio();
     const audio = interviewerAudioRef.current;
     if (audio) {
@@ -397,6 +466,8 @@ export function useComposedInterview({
   async function playInterviewerAudio(sequenceNumber: number) {
     interruptInterviewer();
     const playbackToken = ++playbackTokenRef.current;
+    const controller = new AbortController();
+    ttsAbortRef.current = controller;
     try {
       const response = await fetch(
         `/api/v1/interviews/invitations/${encodeURIComponent(token)}/tts/stream`,
@@ -404,11 +475,13 @@ export function useComposedInterview({
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ sequenceNumber }),
+          signal: controller.signal,
         },
       );
       const contentType = response.headers.get("content-type") ?? "";
       if (!response.ok || !response.body || !contentType.startsWith("audio/L16")) return;
       if (
+        controller.signal.aborted ||
         endedRef.current ||
         !roomMountedRef.current ||
         playbackToken !== playbackTokenRef.current
@@ -418,6 +491,7 @@ export function useComposedInterview({
       setState("speaking");
       await playPcmStream(response.body);
       if (
+        !controller.signal.aborted &&
         !endedRef.current &&
         roomMountedRef.current &&
         playbackToken === playbackTokenRef.current
@@ -425,7 +499,20 @@ export function useComposedInterview({
         setState("listening");
       }
     } catch {
-      // Text remains visible; the voice is a per-turn enhancement.
+      // Text remains visible; the voice is a per-turn enhancement. An aborted
+      // request is a deliberate barge-in/teardown, not a candidate-facing error.
+      // A current-generation playback failure is different: the reply will not
+      // finish, so release the "speaking" indicator instead of leaving it stuck.
+      if (shouldClearSpeakingAfterPlaybackFailure({
+        aborted: controller.signal.aborted,
+        ended: endedRef.current,
+        mounted: roomMountedRef.current,
+        playbackCurrent: playbackToken === playbackTokenRef.current,
+      })) {
+        setState((current) => (current === "speaking" ? "listening" : current));
+      }
+    } finally {
+      if (ttsAbortRef.current === controller) ttsAbortRef.current = null;
     }
   }
 
@@ -455,7 +542,14 @@ export function useComposedInterview({
       finish();
       return;
     }
-    void replyPlayback.then(finish, finish);
+    // A closing reply is bounded: a TTS request that stalls before headers, or
+    // playback that never ends, must not keep the room in its ending state
+    // forever. Successful audio still plays to completion; on timeout the
+    // request/playback is cancelled and the ending continues.
+    void waitForSettlement(replyPlayback, CLOSING_REPLY_TIMEOUT_MS).then((outcome) => {
+      if (outcome === "timed-out") stopInterviewerPlayback();
+      finish();
+    });
   }
 
   /** Applies a turn result to the transcript, playback and lifecycle.
@@ -549,10 +643,18 @@ export function useComposedInterview({
 
   async function send() {
     const contentText = draft.trim();
-    if (!contentText || state === "thinking" || serverEndingRef.current) return;
+    if (
+      !contentText ||
+      typedRequestPendingRef.current ||
+      state === "thinking" ||
+      serverEndingRef.current
+    ) {
+      return;
+    }
     unlockAudio();
     setError(null);
     typedRequestPendingRef.current = true;
+    setTypedPending(true);
     setState("thinking");
     const idempotencyKey = idempotencyKeyFor(contentText);
     // Typed turns share the capture-order queue and POST ordering with voice
@@ -606,8 +708,10 @@ export function useComposedInterview({
       // Only THIS request releases the typed-form lock; a concurrent voice
       // turn cannot unlock the form while the typed answer is still pending.
       typedRequestPendingRef.current = false;
+      setTypedPending(false);
       if (roomMountedRef.current && !serverEndingRef.current && !endedRef.current) {
-        setState("listening");
+        // Playback of an earlier reply may still own the "speaking" indicator.
+        setState((current) => (current === "thinking" ? "listening" : current));
       }
     }
   }
@@ -744,30 +848,86 @@ export function useComposedInterview({
   }
 
   /** Feed a live-transcription result into the interview as a candidate turn. */
-  async function submitLiveTranscript(text: string, generation: number, retryKey?: string) {
+  async function submitLiveTranscript(
+    text: string,
+    generation: number,
+    options: {
+      /** Explicit user retry; replays the stored key and its original unit. */
+      retry?: LiveRetry;
+      /** Terminal transcript from a bridge draining after mic-off. */
+      draining?: boolean;
+    } = {},
+  ) {
     const contentText = text.trim();
-    if (!contentText || endedRef.current || serverEndingRef.current) return;
-    // An explicit retry is a fresh, user-initiated submission, not a stale
-    // capture; only a room close blocks it. New transcripts still reject a
-    // mic session that has since been replaced before they POST.
-    const isRetry = retryKey !== undefined;
-    if (!isRetry && generation !== recordingGenerationRef.current) return;
+    const retry = options.retry;
+    const isRetry = retry !== undefined;
+    const isDraining = options.draining === true;
+    if (!contentText) return;
+    if (!canPostLiveTranscript({
+      mounted: roomMountedRef.current,
+      ended: endedRef.current,
+      serverEnding: serverEndingRef.current,
+      generation,
+      currentGeneration: recordingGenerationRef.current,
+      isRetry,
+      isDraining,
+    })) {
+      return;
+    }
+    // A new capture must not overtake the terminal transcript of a bridge that
+    // is still draining from the previous microphone session. The draining
+    // transcript itself skips this barrier.
+    const drain = bridgeDrainRef.current;
+    if (drain && !isRetry && !isDraining) {
+      await drain.catch(() => undefined);
+      if (!canPostLiveTranscript({
+        mounted: roomMountedRef.current,
+        ended: endedRef.current,
+        serverEnding: serverEndingRef.current,
+        generation,
+        currentGeneration: recordingGenerationRef.current,
+        isRetry,
+        isDraining,
+      })) {
+        return;
+      }
+    }
     // A retry replays the exact key of the answer it is retrying.
-    const idempotencyKey = retryKey ?? newVoiceKey();
+    const idempotencyKey = retry?.key ?? newVoiceKey();
     // A retry is a new submission: it takes a new capture-order slot. Its
     // result, like a typed turn's, is room-lifetime state and must not be
     // dropped by a mic restart that happened after the answer was submitted.
-    // The slot is declared before the settle helpers so they never close over a
-    // binding that is still in its temporal dead zone.
     const sequence = turnOrderRef.current.issue();
     const gate = capturePostGate();
     let result: TurnResult<TurnBody> = capturedTurnResult<TurnBody>(generation, null);
     let posted = false;
     try {
       await gate.wait();
-      if (endedRef.current || serverEndingRef.current) return;
-      // Only a new transcript can be stale; an explicit retry is user-initiated.
-      if (!isRetry && generation !== recordingGenerationRef.current) return;
+      // The wait may have outlived the room or applied a later turn. Recheck
+      // both the room and the microphone generation immediately before POST.
+      if (!canPostLiveTranscript({
+        mounted: roomMountedRef.current,
+        ended: endedRef.current,
+        serverEnding: serverEndingRef.current,
+        generation,
+        currentGeneration: recordingGenerationRef.current,
+        isRetry,
+        isDraining,
+      })) {
+        return;
+      }
+      // The retry may have been queued behind a turn that moved the interview
+      // to a new question. Recheck eligibility against the authoritative
+      // transcript right before sending; otherwise the old answer would attach
+      // to the newer unit. An unchanged question still uses the original key.
+      if (retry && !canRetryLiveAnswer(messagesRef.current, retry)) {
+        setLiveRetries((current) => current.filter((item) => item.key !== retry.key));
+        setLiveCaption("");
+        setVoiceNotice(
+          "That answer can no longer be retried because the interview has moved to a new question.",
+        );
+        return;
+      }
       posted = true;
       const { response, body } = await withRequestDeadline(
         TURN_REQUEST_TIMEOUT_MS,
@@ -790,6 +950,7 @@ export function useComposedInterview({
       // This answer was already submitted: a mic restart during the fetch must
       // not throw away its response. Only a closed room may discard it.
       if (endedRef.current) return;
+      if (!roomMountedRef.current) return;
       if (!response.ok || !body) {
         // Keep the recognised answer and its key: the server may have rolled
         // the candidate back, so replaying the same key is safe.
@@ -805,7 +966,7 @@ export function useComposedInterview({
       setLiveRetries((current) => current.filter((item) => item.key !== idempotencyKey));
       result = submittedTurnResult<TurnBody>(body);
     } catch {
-      if (endedRef.current) return;
+      if (endedRef.current || !roomMountedRef.current) return;
       setLiveCaption("");
       keepLiveAnswerForRetry(
         contentText,
@@ -871,20 +1032,30 @@ export function useComposedInterview({
         LIVE_BRIDGE_READY_TIMEOUT_MS,
       );
       es.onmessage = (event) => {
-        if (generation !== recordingGenerationRef.current || ended) {
+        const isCurrent = generation === recordingGenerationRef.current;
+        const draining = drainingGenerationsRef.current.has(generation);
+        if (!canAcceptLiveBridgeEvent({
+          ended: endedRef.current,
+          generation,
+          currentGeneration: recordingGenerationRef.current,
+          draining,
+        })) {
           fail(LIVE_BRIDGE_CANCELLED_MESSAGE);
           return;
         }
         const data = parseLiveBridgeEvent(event.data);
         if (data.type === "ready") {
+          // Only the active bridge may own the global stream id/retarget. A
+          // draining bridge's late reconnect must not redirect new PCM.
+          if (!isCurrent) return;
           const transition = nextLiveBridgeStream(streamIdRef.current, ready, data.streamId);
           if (transition.reconnected) {
             // The bridge reconnected: retarget queued PCM posts and release the
             // superseded server stream instead of posting into a closed one.
             streamIdRef.current = transition.streamId;
             bridgeRetargetRef.current?.(transition.streamId);
-            const previous = transition.previousStreamId;
-            if (previous && previous !== transition.streamId) {
+            const previous = liveBridgeStreamToRelease(transition);
+            if (previous) {
               void fetch(`/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/stream?streamId=${encodeURIComponent(previous)}`, { method: "DELETE" }).catch(() => undefined);
             }
             return;
@@ -898,6 +1069,9 @@ export function useComposedInterview({
           // Keep the bridge open: it must keep delivering transcripts.
           resolve("opened");
         } else if (data.type === "partial") {
+          // A draining bridge must not publish a stale draft over the new mic
+          // session's caption. Only its terminal transcript is still useful.
+          if (!isCurrent) return;
           // Barge-in: the candidate started speaking. The interviewer yields
           // immediately and listens while the semantic gate decides whether
           // this is a complete answer.
@@ -906,8 +1080,14 @@ export function useComposedInterview({
         } else if (data.type === "transcript") {
           interruptInterviewer();
           setLiveCaption(data.text);
-          void submitLiveTranscript(data.text, generation);
+          // The final answer may arrive after the candidate restarted the mic;
+          // the old bridge is draining, so submit it as room-lifetime work
+          // without accepting its later drafts.
+          void submitLiveTranscript(data.text, generation, {
+            draining: !isCurrent && draining,
+          });
         } else if (data.type === "error") {
+          if (!isCurrent) return;
           const message = data.message ?? LIVE_BRIDGE_FAILED_MESSAGE;
           if (!ready) fail(message);
           else setVoiceNotice(message);
@@ -1056,37 +1236,75 @@ export function useComposedInterview({
         }
         const retarget = (newId: string) => { activeId = newId; };
         bridgeRetargetRef.current = retarget;
+        // Capture this bridge's SSE object: a mic restart may install a newer
+        // one before a relay failure is reported.
+        const relayEventSource = eventSourceRef.current;
         let relayStopped = false;
-        let pcmChain: Promise<unknown> = Promise.resolve();
-        const stopRelay = startPcmRelay(stream, (base64) => {
-          if (relayStopped) return;
-          pcmChain = pcmChain.then(() => {
-            // Queued windows must still drain after a mute click so the final
-            // audio reaches the provider before DELETE finalizes the stream.
+        const handlePcmFailure = (reason: PcmUploadFailure) => {
+          // A failure from an old bridge must not mute or notify the newer mic
+          // session that replaced it. The bridge itself is still finalized.
+          const stillCurrent =
+            generation === recordingGenerationRef.current &&
+            streamRef.current === stream;
+          if (stillCurrent) {
+            setVoiceNotice(
+              reason === "overflow"
+                ? "Live transcription fell behind, so the microphone was turned off. Turn it on again to continue."
+                : "Live audio upload took too long, so the microphone was turned off. Turn it on again to continue.",
+            );
+            setMuteIntent(true);
+          }
+          // Finalize THIS bridge only; by the time an upload fails the
+          // candidate may already have started a newer mic session.
+          void startLiveBridgeDrain({
+            generation,
+            streamId: activeId,
+            eventSource: relayEventSource,
+            stream,
+            retarget,
+          });
+        };
+        const uploader = createBoundedPcmUploader({
+          upload: (base64, signal) => {
             // The stream id travels in the URL so the server can key this
             // window's arrival rank before reading the PCM body.
             const streamId = activeId;
-            if (!streamId) return; // no bridge to receive this window
+            if (!streamId) return Promise.resolve(); // no bridge to receive it
             return fetch(
               `/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/stream?streamId=${encodeURIComponent(streamId)}`,
               {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ streamId, audioBase64: base64 }),
+                signal,
               },
-            ).catch(() => undefined);
-          }).catch(() => undefined);
+            );
+          },
+          onFailure: handlePcmFailure,
+        });
+        const stopRelay = startPcmRelay(stream, (base64) => {
+          if (relayStopped) return;
+          // Healthy uploads stay strictly ordered; the uploader bounds both the
+          // pending-window count and each request's lifetime.
+          uploader.push(base64);
         }, { isActive: () => !endedRef.current });
-        (stream as MediaStream & { __stopRelay?: () => Promise<void> }).__stopRelay = async () => {
+        (stream as MediaStream & { __stopRelay?: (drain?: boolean) => Promise<void> }).__stopRelay = async (drain = true) => {
           relayStopped = true;
           if (bridgeRetargetRef.current === retarget) bridgeRetargetRef.current = null;
           stopRelay();
-          // Wait for already-queued PCM posts, but accept no new audio.
-          await pcmChain;
+          // Mic-off drains already-queued windows before DELETE. Room teardown
+          // discards them and aborts the active upload instead.
+          await uploader.stop({ discard: !drain });
         };
         if (mutedRef.current) {
           // A Mute click arrived while the bridge was opening: honour it.
-          void finalizeLiveBridge();
+          void startLiveBridgeDrain({
+            generation,
+            streamId: activeId,
+            eventSource: eventSourceRef.current,
+            stream,
+            retarget,
+          });
           return;
         }
         streamModeRef.current = true;
@@ -1206,7 +1424,7 @@ export function useComposedInterview({
       // A failure anywhere after acquisition (including PCM relay setup) must
       // tear down the bridge and the tracks, not merely show a notice.
       const stream = streamRef.current;
-      void (stream as (MediaStream & { __stopRelay?: () => Promise<void> }) | null)?.__stopRelay?.();
+      void (stream as (MediaStream & { __stopRelay?: (drain?: boolean) => Promise<void> }) | null)?.__stopRelay?.(false);
       if (streamModeRef.current) {
         const id = streamIdRef.current;
         if (id) {
@@ -1253,56 +1471,90 @@ export function useComposedInterview({
    * server ends the stream on its terminal event; a bounded wait covers a
    * provider that never reports completion.
    */
-  async function finalizeLiveBridge() {
-    const id = streamIdRef.current;
-    const es = eventSourceRef.current;
-    const stream = streamRef.current;
-    const retarget = bridgeRetargetRef.current;
-    // Mark BEFORE the first await/DELETE: the server closes SSE on finalize and
-    // that expected error must not surface as "connection lost".
-    if (es) finalizingBridgeRef.current = es;
-    // Stop generating PCM but let queued posts reach the server before DELETE
-    // finalizes the stream; a stalled relay cannot block mic-off indefinitely.
-    await withDeadline(
-      (stream as (MediaStream & { __stopRelay?: () => Promise<void> }) | null)?.__stopRelay?.(),
-      STREAM_FINALIZE_TIMEOUT_MS,
+  /**
+   * Start finalizing one bridge and expose a barrier new live captures wait
+   * for. This preserves capture order when the candidate turns the mic back on
+   * before the old provider's terminal transcript arrives.
+   */
+  function startLiveBridgeDrain(scope?: LiveBridgeFinalizeScope): Promise<void> {
+    const drain = finalizeLiveBridge(scope);
+    const prior = bridgeDrainRef.current;
+    const barrier = prior ? prior.then(() => drain, () => drain) : drain;
+    bridgeDrainRef.current = barrier;
+    void barrier.then(
+      () => {
+        if (bridgeDrainRef.current === barrier) bridgeDrainRef.current = null;
+      },
+      () => {
+        if (bridgeDrainRef.current === barrier) bridgeDrainRef.current = null;
+      },
     );
-    // A mic-on during the waits may have installed a newer bridge. Clear only
-    // state that still belongs to the bridge being finalized, so toggleMic can
-    // still finalize the newer one; DELETE/SSE below use this bridge's saved
-    // id and object regardless of what replaced it.
-    if (streamIdRef.current === id) {
-      streamModeRef.current = false;
-      streamIdRef.current = null;
-    }
-    if (bridgeRetargetRef.current === retarget) bridgeRetargetRef.current = null;
-    if (id) {
+    return barrier;
+  }
+
+  async function finalizeLiveBridge(scope?: LiveBridgeFinalizeScope) {
+    // The generation whose bridge is draining. It stays accepted for its
+    // terminal transcript even if a new mic session has already started.
+    const generation = scope?.generation ?? recordingGenerationRef.current;
+    drainingGenerationsRef.current.set(
+      generation,
+      (drainingGenerationsRef.current.get(generation) ?? 0) + 1,
+    );
+    const id = scope ? scope.streamId : streamIdRef.current;
+    const es = scope ? scope.eventSource : eventSourceRef.current;
+    const stream = scope ? scope.stream : streamRef.current;
+    const retarget = scope ? scope.retarget : bridgeRetargetRef.current;
+    try {
+      // Mark BEFORE the first await/DELETE: the server closes SSE on finalize and
+      // that expected error must not surface as "connection lost".
+      if (es) finalizingBridgeRef.current = es;
+      // Stop generating PCM but let queued posts reach the server before DELETE
+      // finalizes the stream; a stalled relay cannot block mic-off indefinitely.
       await withDeadline(
-        fetch(`/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/stream?streamId=${encodeURIComponent(id)}`, { method: "DELETE" }).catch(() => undefined),
+        (stream as (MediaStream & { __stopRelay?: (drain?: boolean) => Promise<void> }) | null)?.__stopRelay?.(true),
         STREAM_FINALIZE_TIMEOUT_MS,
       );
+      // A mic-on during the waits may have installed a newer bridge. Clear only
+      // state that still belongs to the bridge being finalized, so toggleMic can
+      // still finalize the newer one; DELETE/SSE below use this bridge's saved
+      // id and object regardless of what replaced it.
+      if (streamIdRef.current === id) {
+        streamModeRef.current = false;
+        streamIdRef.current = null;
+      }
+      if (bridgeRetargetRef.current === retarget) bridgeRetargetRef.current = null;
+      if (id) {
+        await withDeadline(
+          fetch(`/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/stream?streamId=${encodeURIComponent(id)}`, { method: "DELETE" }).catch(() => undefined),
+          STREAM_FINALIZE_TIMEOUT_MS,
+        );
+      }
+      if (es) {
+        await new Promise<void>((resolve) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            es.removeEventListener("error", finish);
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(finish, STREAM_FINALIZE_TIMEOUT_MS);
+          es.addEventListener("error", finish);
+        });
+      }
+      es?.close();
+      if (eventSourceRef.current === es) eventSourceRef.current = null;
+      if (finalizingBridgeRef.current === es) finalizingBridgeRef.current = null;
+      // Stop and clear only this capture; a mic-on during the finalize wait may
+      // already have installed a newer stream.
+      stream?.getTracks().forEach((track) => stopCaptureTrack(track));
+      if (streamRef.current === stream) streamRef.current = null;
+    } finally {
+      const remaining = (drainingGenerationsRef.current.get(generation) ?? 1) - 1;
+      if (remaining <= 0) drainingGenerationsRef.current.delete(generation);
+      else drainingGenerationsRef.current.set(generation, remaining);
     }
-    if (es) {
-      await new Promise<void>((resolve) => {
-        let done = false;
-        const finish = () => {
-          if (done) return;
-          done = true;
-          es.removeEventListener("error", finish);
-          clearTimeout(timer);
-          resolve();
-        };
-        const timer = setTimeout(finish, STREAM_FINALIZE_TIMEOUT_MS);
-        es.addEventListener("error", finish);
-      });
-    }
-    es?.close();
-    if (eventSourceRef.current === es) eventSourceRef.current = null;
-    if (finalizingBridgeRef.current === es) finalizingBridgeRef.current = null;
-    // Stop and clear only this capture; a mic-on during the finalize wait may
-    // already have installed a newer stream.
-    stream?.getTracks().forEach((track) => stopCaptureTrack(track));
-    if (streamRef.current === stream) streamRef.current = null;
   }
 
   /** Candidate-initiated End stops playback and capture immediately. */
@@ -1337,7 +1589,7 @@ export function useComposedInterview({
       if (streamModeRef.current) {
         // An earlier, already-open bridge still drains so its final transcript
         // can reach the UI before DELETE finalizes the stream.
-        void finalizeLiveBridge();
+        void startLiveBridgeDrain();
       } else if (batchLoopRef.current) {
         // onstop flushes the final complete window before releasing the tracks.
         batchLoopRef.current.stop(true);
@@ -1356,6 +1608,15 @@ export function useComposedInterview({
   }
 
   const transcriptLines = interviewTranscriptLines(messages, liveCaption);
+  // Playback of an earlier reply can move `state` to "speaking" while this
+  // typed request is still pending. The form lock must follow the request, not
+  // only the room indicator.
+  const typedForm = typedAnswerForm({
+    thinking: state === "thinking",
+    typedPending,
+    draft,
+    serverEnding: serverEndingRef.current,
+  });
 
   return {
     title: `Mock Interview for ${interview.jobRole}`,
@@ -1379,9 +1640,9 @@ export function useComposedInterview({
       onSubmit: () => void send(),
       maxLength: 5000,
       ariaLabel: "Your interview answer",
-      inputDisabled: state === "thinking",
-      submitDisabled: !draft.trim() || state === "thinking",
-      submitPending: state === "thinking",
+      inputDisabled: typedForm.locked,
+      submitDisabled: !typedForm.canSubmit,
+      submitPending: typedForm.submitPending,
       submitVariant: "primary",
     },
     footerBelow: ended ? undefined : (
@@ -1411,7 +1672,7 @@ export function useComposedInterview({
                 setVoiceNotice("That answer can no longer be retried because the interview has moved to a new question.");
                 return;
               }
-              void submitLiveTranscript(retry.text, retry.generation, retry.key);
+              void submitLiveTranscript(retry.text, retry.generation, { retry });
             }}
           >
             Retry answer

@@ -180,6 +180,71 @@ describe("runAgentTurn", () => {
     expect(result.reply).toContain("How many questions");
   });
 
+  it("asks the first outstanding field in the required order, not the model's order", async () => {
+    const generate = vi.fn(async () => ({
+      reply: "Got it!",
+      missingFields: ["strictness"],
+      ...fullAnswers,
+      amount: "not-a-number",
+    }));
+    const result = await runAgentTurn(
+      USER_ID,
+      { messages: [{ role: "candidate", content: "five, I think" }] },
+      {
+        resolveRoute: async () => route,
+        resolveUserName: async () => "Adrian",
+        generate: generate as never,
+      },
+    );
+
+    expect(result.ready).toBe(false);
+    expect(result.missingFields).toEqual(expect.arrayContaining(["amount", "strictness"]));
+    // Amount is behind strictness in the model's array but comes first in the
+    // shared required field order.
+    expect(result.reply).toContain("How many questions");
+    expect(result.reply).not.toContain("feedback mode");
+  });
+
+  it("lets the opening turn record setup details already present in the first message", async () => {
+    const generate = vi.fn(
+      async (_route: LlmRoute, options: { instructions: string }) => {
+        expect(options.instructions).toContain("This is the first turn");
+        expect(options.instructions).not.toContain("not an interview answer");
+        expect(options.instructions).toContain("ask only for the fields that are still missing");
+        return {
+          reply: "Which feedback mode would you prefer?",
+          missingFields: ["strictness"],
+          role: "Frontend Engineer",
+          type: "technical",
+          level: "Mid",
+          techstack: "React, TypeScript",
+          amount: "5",
+        };
+      },
+    );
+
+    const result = await runAgentTurn(
+      USER_ID,
+      {
+        messages: [
+          {
+            role: "candidate",
+            content:
+              "I'm a mid-level frontend engineer; give me 5 technical React and TypeScript questions.",
+          },
+        ],
+      },
+      {
+        resolveRoute: async () => route,
+        resolveUserName: async () => "Adrian",
+        generate: generate as never,
+      },
+    );
+
+    expect(result.missingFields).toEqual(["strictness"]);
+    expect(result.reply).toBe("Which feedback mode would you prefer?");
+  });
+
   it("treats an unnormalized strictness answer as missing and asks again", async () => {
     const generate = vi.fn(async () => ({
       reply: "Got it!",

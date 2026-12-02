@@ -214,4 +214,49 @@ d("voice interview generation (integration)", () => {
 
     await db.userAccount.delete({ where: { userId } });
   });
+
+  it("replays a concurrent confirmation whose plan generation failed here", async () => {
+    const userId = await makeUser();
+    await configureCustomRuntime(userId);
+    await setActiveRuntimeMode(userId, "custom");
+    await db.interviewCategory.upsert({
+      where: { categoryCode: "technical" },
+      create: { categoryCode: "technical", categoryName: "Technical" },
+      update: { isActive: true },
+    });
+
+    dispatchMock.mockClear();
+    const started = await startGeneration(userId);
+    const meta = dispatchMock.mock.calls[0]?.[0] as { workerToken: string };
+    await completeGeneration(started.id, meta.workerToken, {
+      role: "Backend Engineer",
+      type: "technical",
+      level: "Senior",
+      techstack: "Node.js",
+      amount: "5",
+      strictness: "Balanced",
+    });
+    const done = await getGeneration(userId, started.id);
+    const input = { ...done.config!, techStack: ["Node.js"] };
+    const first = await confirmGeneration(userId, started.id, input);
+
+    // This request read the row before the winner confirmed, then its own
+    // question generation failed. The re-read must replay the confirmation
+    // instead of reporting a provider error.
+    const confirmedRow = await db.interviewGeneration.findUniqueOrThrow({
+      where: { id: started.id },
+    });
+    const findFirst = vi.spyOn(db.interviewGeneration, "findFirst")
+      .mockResolvedValueOnce({ ...confirmedRow, status: "completed" });
+    planMock.mockRejectedValueOnce(new Error("simulated provider failure"));
+    try {
+      const replayed = await confirmGeneration(userId, started.id, input);
+      expect(replayed.invitationPath).toBe(first.invitationPath);
+      expect(replayed.sessionId).toBe(first.sessionId);
+    } finally {
+      findFirst.mockRestore();
+    }
+
+    await db.userAccount.delete({ where: { userId } });
+  });
 });

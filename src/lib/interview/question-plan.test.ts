@@ -70,4 +70,14 @@ describe("question plan", () => {
       generateQuestionPlan(route, input, { generate: generate as never }),
     ).rejects.toMatchObject<Partial<LlmError>>({ code: "invalid_output" });
   });
+
+  it("rejects duplicate primary questions instead of repeating a question number", async () => {
+    const generate = vi.fn(async () => ({
+      questions: ["  Explain closures.  ", "Explain closures."],
+    }));
+
+    await expect(
+      generateQuestionPlan(route, input, { generate: generate as never }),
+    ).rejects.toMatchObject<Partial<LlmError>>({ code: "invalid_output" });
+  });
 });

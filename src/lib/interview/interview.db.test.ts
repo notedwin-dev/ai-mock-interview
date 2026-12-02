@@ -20,11 +20,15 @@ import {
 import { UnitConflictError } from "./unit-conflict";
 
 const planMock = vi.hoisted(() =>
-  vi.fn(async (_userId: string, input: { questionCount?: number | null }) =>
-    Array.from(
-      { length: input.questionCount ?? 6 },
-      (_, index) => `Planned ${index + 1}?`,
-    ),
+  vi.fn(
+    async (
+      _userId: string,
+      input: { questionCount?: number | null; techStack?: string[] | null },
+    ) =>
+      Array.from(
+        { length: input.questionCount ?? 6 },
+        (_, index) => `Planned ${index + 1}?`,
+      ),
   ),
 );
 vi.mock("./question-plan", async (importOriginal) => {
@@ -247,6 +251,25 @@ d("interview session service (integration)", () => {
     });
     expect(stored.jobRole).toBe("Platform Engineer");
     expect(stored.questionCount).toBe(2);
+
+    // A later edit that omits techStack keeps the stored topics, so the
+    // regenerated plan must be generated from those same topics.
+    await editInterviewDetails(userId, session.sessionId, {
+      jobRole: "Platform Engineer",
+      jobDescription: "Operate reliable services.",
+      experienceLevel: "Senior",
+      questionCount: 3,
+      evaluationMode: "balanced",
+      category: "general",
+    });
+    expect(planMock.mock.calls.at(-1)?.[1]).toMatchObject({
+      techStack: ["Go"],
+      questionCount: 3,
+    });
+    const afterSecondEdit = await db.interviewSession.findUniqueOrThrow({
+      where: { sessionId: session.sessionId },
+    });
+    expect(afterSecondEdit.techStack).toEqual(["Go"]);
   });
 
   // Kept from the runtime batch: realtime-only sessions are still supported.
@@ -377,6 +400,28 @@ d("interview session service (integration)", () => {
     expect(
       await db.interviewAssessmentUnit.count({ where: { sessionId, status: "open" } }),
     ).toBe(1);
+  });
+
+  it("rejects a primary question generated from a stale primary-question count", async () => {
+    const userId = await createUser();
+    const { sessionId } = await createStartedSession(userId);
+    const store = createRoomStore();
+
+    const first = await store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0);
+    expect(first.messageKind).toBe("primary_question");
+    expect(first.assessmentUnitId).not.toBeNull();
+
+    // The second turn generated from a zero-primary snapshot: another question
+    // already exists, so it must not open a second first unit.
+    await expect(
+      store.appendInterviewerWithNewUnit(sessionId, "Q1 again?", 0),
+    ).rejects.toBeInstanceOf(UnitConflictError);
+    expect(
+      await db.conversationMessage.count({
+        where: { sessionId, messageKind: "primary_question" },
+      }),
+    ).toBe(1);
+    expect(await db.interviewAssessmentUnit.count({ where: { sessionId } })).toBe(1);
   });
 
   it("runs the lifecycle scheduled → active → completed with timestamps", async () => {

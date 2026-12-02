@@ -78,6 +78,7 @@ vi.mock("@/lib/interview/decisions-env", () => ({
 }));
 vi.mock("@/lib/interview/turn-decision", () => ({
   decideTurnCompletion: mocks.decideTurnCompletion,
+  DECISION_TIMEOUT_MS: 10_000,
 }));
 vi.mock("@/lib/db", () => ({
   db: { userAccount: { findUnique: mocks.findUnique } },
@@ -380,6 +381,146 @@ describe("ASR live-stream route", () => {
       2,
       expect.objectContaining({ transcript: "I was saying and then I finished" }),
     );
+  });
+
+  it("keeps a final that arrives while the previous decision is pending", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+
+    let releaseFirst!: (value: unknown) => void;
+    mocks.decideTurnCompletion.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        releaseFirst = resolve;
+      }),
+    );
+    mocks.decideTurnCompletion.mockResolvedValueOnce({
+      complete: true,
+      scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
+      decidedAt: 2,
+    });
+
+    callbacks.onTranscript?.("first answer");
+    callbacks.onFinal?.();
+    await delay(undefined, 150); // decision A is now waiting on the provider
+
+    expect((await POST(postRequest(streamId, B), ctx)).status).toBe(200);
+    callbacks.onTranscript?.("second answer");
+    callbacks.onFinal?.();
+    // Decision A completes inside B's 100 ms settle window. B's text and PCM
+    // must survive A's commit and still reach the gate as their own answer.
+    releaseFirst({
+      complete: true,
+      scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
+      decidedAt: 1,
+    });
+    await delay(undefined, 250);
+
+    expect(mocks.decideTurnCompletion).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ transcript: "second answer", pcmBase64: B }),
+    );
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: "first answer" });
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "first answer second answer",
+    });
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "first answer",
+    });
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "second answer",
+    });
+  });
+
+  it("defers finalize cleanup until a late final answer is decided", async () => {
+    vi.useFakeTimers();
+    try {
+      const { streamId, session, reader, decoder } = await startBridge();
+      expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+      expect((await DELETE(deleteRequest(streamId), ctx)).status).toBe(200);
+      const callbacks = mocks.opened[0]!.callbacks;
+
+      let release!: (value: unknown) => void;
+      mocks.decideTurnCompletion.mockImplementationOnce(
+        () => new Promise((resolve) => {
+          release = resolve;
+        }),
+      );
+
+      callbacks.onTranscript?.("late answer");
+      callbacks.onFinal?.();
+      await vi.advanceTimersByTimeAsync(100); // settle window -> decision starts
+
+      // DELETE's 2 s fallback would otherwise clear the buffered answer here.
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(session.close).not.toHaveBeenCalled();
+
+      release({
+        complete: true,
+        scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
+        decidedAt: 1,
+      });
+      await vi.advanceTimersByTimeAsync(100);
+
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "partial",
+        text: "late answer",
+      });
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "transcript",
+        text: "late answer",
+      });
+      expect(session.close).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("lets a final decision finish when the provider closes during it", async () => {
+    vi.useFakeTimers();
+    try {
+      const { streamId, session, reader, decoder } = await startBridge();
+      expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+      const callbacks = mocks.opened[0]!.callbacks;
+
+      let release!: (value: unknown) => void;
+      mocks.decideTurnCompletion.mockImplementationOnce(
+        () => new Promise((resolve) => {
+          release = resolve;
+        }),
+      );
+
+      callbacks.onTranscript?.("closing answer");
+      callbacks.onFinal?.();
+      await vi.advanceTimersByTimeAsync(100); // settle window -> decision starts
+
+      // The provider's close follows its final frame by a few milliseconds.
+      callbacks.onClose?.();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(session.close).not.toHaveBeenCalled();
+
+      release({
+        complete: true,
+        scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
+        decidedAt: 1,
+      });
+      await vi.advanceTimersByTimeAsync(100);
+
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "partial",
+        text: "closing answer",
+      });
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "transcript",
+        text: "closing answer",
+      });
+      expect(session.close).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps same-stream order when the earlier body read is stalled", async () => {

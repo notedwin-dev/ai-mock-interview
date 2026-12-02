@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   abandonAcquiredStream,
   isCancelledRecordingWindow,
+  waitForSettlement,
   withDeadline,
 } from "./capture";
 
@@ -39,6 +40,29 @@ describe("withDeadline", () => {
   it("resolves undefined for missing work and failed work", async () => {
     await expect(withDeadline(undefined, 5)).resolves.toBeUndefined();
     await expect(withDeadline(Promise.reject(new Error("no")), 50)).resolves.toBeUndefined();
+  });
+});
+
+describe("waitForSettlement", () => {
+  it("reports settled when a reply finishes before the deadline", async () => {
+    await expect(waitForSettlement(Promise.resolve(), 50)).resolves.toBe("settled");
+  });
+
+  it("reports settled when a reply fails, because the wait is over", async () => {
+    await expect(
+      waitForSettlement(Promise.reject(new Error("playback failed")), 50),
+    ).resolves.toBe("settled");
+  });
+
+  it("reports a timeout when closing speech never settles", async () => {
+    await expect(
+      waitForSettlement(new Promise<void>(() => undefined), 5),
+    ).resolves.toBe("timed-out");
+  });
+
+  it("treats a missing reply as already settled", async () => {
+    await expect(waitForSettlement(null, 5)).resolves.toBe("settled");
+    await expect(waitForSettlement(undefined, 5)).resolves.toBe("settled");
   });
 });
 

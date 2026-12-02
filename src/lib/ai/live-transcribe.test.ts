@@ -178,4 +178,35 @@ describe("openLiveTranscription", () => {
     expect(onFinal).toHaveBeenCalledTimes(2);
     session.close();
   });
+
+  it("reports a completion-only turn with generationComplete", async () => {
+    const onFinal = vi.fn();
+    const transcripts: string[] = [];
+    const session = openLiveTranscription(route, {
+      onTranscript: (text) => transcripts.push(text),
+      onFinal,
+      onError: () => undefined,
+      onClose: () => undefined,
+    });
+    const socket = FakeSocket.instances[0]!;
+    socket.emit("open");
+
+    // Live Transcription can send the authoritative text without
+    // `finished: true`, then close the turn with `generationComplete`.
+    socket.emit("message", {
+      data: JSON.stringify({
+        serverContent: { inputTranscription: { text: "completion only" } },
+      }),
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(transcripts).toEqual(["completion only"]);
+    expect(onFinal).not.toHaveBeenCalled();
+
+    socket.emit("message", {
+      data: JSON.stringify({ serverContent: { generationComplete: true } }),
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(onFinal).toHaveBeenCalledTimes(1);
+    session.close();
+  });
 });

@@ -109,7 +109,7 @@ export function buildComposedInstructions(userName, options = {}) {
   return [
     ...plannerBaseInstructions(userName, { includeGreeting: options.opening === true }),
     options.opening
-      ? "This is the first turn. The candidate's opening message is not an interview answer. Begin your reply with the exact greeting above, then ask the first question."
+      ? "This is the first turn. Begin your reply with the exact greeting above, then ask the first question. If the candidate's opening message already contains answers, such as the role, interview type, level, topics, question count or feedback mode, record every answer it contains and ask only for the fields that are still missing; never ask again for a detail they already gave."
       : "",
     "Return exactly ONE JSON object with this shape: {\"reply\": string, \"missingFields\": string[], \"role\"?: string, \"type\"?: string, \"level\"?: string, \"techstack\"?: string, \"amount\"?: string, \"strictness\"?: string}. Do not wrap it in markdown fences and do not add commentary.",
     "`reply` is the next short conversational turn: acknowledge the answer and ask the next outstanding question, or briefly say the plan is ready to review when all six are complete. Never return only an acknowledgement while a field is still outstanding.",

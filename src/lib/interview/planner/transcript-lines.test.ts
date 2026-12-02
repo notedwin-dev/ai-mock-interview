@@ -3,7 +3,6 @@ import {
   plannerConversationLines,
   plannerTranscriptLines,
   selectRepeatText,
-  spokenAnswerKey,
 } from "./transcript-lines";
 
 describe("planner rolling transcript", () => {
@@ -101,13 +100,5 @@ describe("planner repeat line selection", () => {
         persistedCaption: { speaker: "candidate", text: "my answer" },
       }),
     ).toBeNull();
-  });
-});
-
-describe("spokenAnswerKey", () => {
-  it("normalises case and punctuation for duplicate detection", () => {
-    expect(spokenAnswerKey("Hello, World!")).toBe("hello world");
-    expect(spokenAnswerKey("  Hello   world  ")).toBe("hello world");
-    expect(spokenAnswerKey("café — déjà vu")).toBe("café déjà vu");
   });
 });

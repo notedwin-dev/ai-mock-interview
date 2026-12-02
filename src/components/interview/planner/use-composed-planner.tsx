@@ -37,8 +37,17 @@ import {
 import {
   plannerConversationLines,
   plannerTranscriptLines,
-  spokenAnswerKey,
 } from "@/lib/interview/planner/transcript-lines";
+import {
+  keepFailedAnswer,
+  shouldSubmitBatchWindow,
+} from "@/lib/interview/planner/composed-planner-state";
+import {
+  playComposedStream,
+  releaseUnaryPlayback,
+  requestComposedSpeech,
+} from "@/lib/interview/planner/composed-speech";
+import { shouldReloadRestoredPlanner } from "@/lib/interview/planner/page-restore";
 
 /**
  * Composed-mode planner adapter. It uses only the caller's custom providers:
@@ -52,7 +61,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
   const [mode, setMode] = useState<ComposedAsrMode | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [candidateCaption, setCandidateCaption] = useState("");
-  const [typedDraft, setTypedDraft] = useState("");
+  const [typedDraft, setTypedDraftState] = useState("");
   const [micOn, setMicOn] = useState(false);
   // A mic click that is waiting for permission or the SSE handshake: the shell
   // disables the button and shows a pending state instead of "Mic off".
@@ -64,6 +73,9 @@ export function useComposedPlanner(): VoiceRoomShellProps {
   // A failed completion keeps its ready result here so the candidate can retry
   // the same idempotent save directly, even at the message cap.
   const [completionRetry, setCompletionRetry] = useState<AgentResult | null>(null);
+  // A spoken answer that failed while the candidate was already typing a newer
+  // answer is kept here so the newer draft is never overwritten or dropped.
+  const [failedSpoken, setFailedSpoken] = useState<string | null>(null);
   const [transcriptOpen, setTranscriptOpen] = useState(false);
   const {
     unlock: unlockAudio,
@@ -94,7 +106,12 @@ export function useComposedPlanner(): VoiceRoomShellProps {
   const quietRef = useRef<QuietCommitter | null>(null);
   const finalRevisionRef = useRef<FinalRevisionTracker | null>(null);
   const pendingRevisionRef = useRef<number | null>(null);
-  const lastSpokenRef = useRef<{ key: string; at: number } | null>(null);
+  // Mirrors `typedDraft` synchronously so an async failure can tell whether
+  // restoring its answer would overwrite text the candidate just typed.
+  const typedDraftRef = useRef("");
+  // Terminal client state for the bfcache restore check; a ref because the
+  // pageshow listener is installed once.
+  const finalConfigRef = useRef<ConfirmableConfig | null>(null);
   // True only after the ASR provider marks the transcript final. Interim
   // partials may be displayed but never committed as a turn.
   const draftFinalRef = useRef(false);
@@ -126,13 +143,28 @@ export function useComposedPlanner(): VoiceRoomShellProps {
   // and unmount abandon the handshake immediately.
   const micHandshakeCancelRef = useRef<(() => void) | null>(null);
 
+  /** Single typed-draft setter that keeps the synchronous retry check fresh. */
+  const setTypedDraft = useCallback((value: string) => {
+    typedDraftRef.current = value;
+    setTypedDraftState(value);
+  }, []);
+
+  /** Stop and release unary audio before another reply owns the speaker. */
+  const stopUnaryPlayback = useCallback(() => {
+    releaseUnaryPlayback(audioElementRef.current, audioUrlRef.current, (url) =>
+      URL.revokeObjectURL(url),
+    );
+    audioElementRef.current = null;
+    audioUrlRef.current = null;
+  }, []);
+
   const stopMic = useCallback((preservePending = false) => {
     // Muting is not a submit gesture. If the automatic finalization has not
-    // completed yet, keep the pending words in the typed field instead of
+    // completed yet, keep the pending words in an empty typed field instead of
     // deleting them; the candidate can edit and send explicitly.
     if (preservePending) {
       const pending = (quietRef.current?.armedText() || partialRef.current).trim();
-      if (pending) setTypedDraft((current) => (current === "" ? pending : current));
+      if (pending && typedDraftRef.current === "") setTypedDraft(pending);
     }
     // Invalidate any startup between the first click and getUserMedia: when the
     // permission promise resolves its tracks must be stopped, not captured.
@@ -145,58 +177,47 @@ export function useComposedPlanner(): VoiceRoomShellProps {
     boundaryPrefixRef.current = null;
     finalRevisionRef.current?.reset();
     pendingRevisionRef.current = null;
-    lastSpokenRef.current = null;
     draftFinalRef.current = false;
     teardownRef.current?.();
     teardownRef.current = null;
     setMicOn(false);
     setCandidateCaption("");
     partialRef.current = "";
-  }, []);
+  }, [setTypedDraft]);
 
   /** TTS is a per-turn enhancement: a failure never blocks the planning flow. */
   const speak = useCallback(async (id: string, text: string) => {
     const token = ++playbackTokenRef.current;
     stopStreamingAudio();
-    const streamUrl = `/api/v1/interviews/composed-generation/${encodeURIComponent(id)}/tts/stream`;
+    // The fetch may resolve after unmount or after a newer turn replaced this
+    // one; never start audio or flip the speaking state for a superseded reply.
+    const isCurrent = () => mountedRef.current && token === playbackTokenRef.current;
     try {
-      const response = await fetch(streamUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text }),
-      });
-      const contentType = response.headers.get("content-type") ?? "";
-      if (response.ok && response.body && contentType.startsWith("audio/L16")) {
-        // The fetch may resolve after unmount or after a newer turn replaced
-        // this one; do not start streamed audio or flip the speaking state.
-        if (!mountedRef.current || token !== playbackTokenRef.current) return;
-        setIsAgentSpeaking(true);
-        await playPcmStream(response.body);
-        if (mountedRef.current && token === playbackTokenRef.current) setIsAgentSpeaking(false);
+      const speech = await requestComposedSpeech(id, text, isCurrent);
+      if (!speech || !isCurrent()) return;
+      if (speech.mode === "stream") {
+        // A previous reply may still be playing through a unary element; stop
+        // it before PCM takes over so its `onended` cannot clear this
+        // utterance's speaking indicator. (A rejected stream request already
+        // fell back to a unary response inside requestComposedSpeech.)
+        stopUnaryPlayback();
+        // `playPcmStream` rejects a current-generation transport failure; the
+        // helper clears the speaking indicator in both the success and failure
+        // paths without touching a newer token's state.
+        await playComposedStream({
+          body: speech.body,
+          isCurrent,
+          play: playPcmStream,
+          setSpeaking: setIsAgentSpeaking,
+        });
         return;
       }
 
-      // Non-Fish providers keep the unary blob wire. A failed stream request
-      // (for example a provider without a live socket) also lands here.
-      const fallback = response.ok
-        ? response
-        : await fetch(`/api/v1/interviews/composed-generation/${encodeURIComponent(id)}/tts`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ text }),
-          });
-      if (!fallback.ok) return;
-      const blob = await fallback.blob();
-      if (!mountedRef.current || token !== playbackTokenRef.current) return;
+      const blob = await speech.response.blob();
+      if (!isCurrent()) return;
       // Stop the previous turn before replacing it: an old `onended` must not
       // later mark a newer utterance as finished.
-      const previous = audioElementRef.current;
-      if (previous) {
-        previous.onended = null;
-        previous.pause();
-        audioElementRef.current = null;
-      }
-      if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+      stopUnaryPlayback();
       const url = URL.createObjectURL(blob);
       audioUrlRef.current = url;
       const audio = new Audio(url);
@@ -217,7 +238,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
     } catch {
       // The planner text remains visible; only the voice is lost.
     }
-  }, [playPcmStream, stopStreamingAudio]);
+  }, [playPcmStream, stopStreamingAudio, stopUnaryPlayback]);
 
   const complete = useCallback(async (id: string, result: AgentResult) => {
     if (completedRef.current || !result.ready || !result.config) return;
@@ -238,6 +259,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
     }
     setCompletionRetry(null);
     stopMic();
+    finalConfigRef.current = result.config;
     setFinalConfig(result.config);
   }, [stopMic]);
 
@@ -277,7 +299,11 @@ export function useComposedPlanner(): VoiceRoomShellProps {
           ? "The interviewer could not respond. Your answer was kept — try again or edit it."
           : response.message,
       );
-      setTypedDraft((current) => (current === "" ? text : current));
+      // Restore into an empty field, but never overwrite a newer typed draft:
+      // retain the failed answer for its own retry control instead.
+      const kept = keepFailedAnswer({ failedText: text, typedDraft: typedDraftRef.current });
+      setTypedDraft(kept.typedDraft);
+      setFailedSpoken(kept.retryText);
       const queued = pendingTurnsRef.current.shift();
       if (queued) queueMicrotask(() => void runTurnRef.current(queued));
       return false;
@@ -287,6 +313,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
     // (a failed turn above rolls the answer back and keeps the retry instead).
     // When the message cap is reached without a new ready result, no retry
     // remains — the candidate cannot save a config from an old conversation.
+    setFailedSpoken(null);
     setCompletionRetry(null);
     const result = response.data.result;
     const withReply: ChatMessage[] = [...messagesRef.current, { role: "agent", content: result.reply }];
@@ -300,7 +327,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
     const queued = pendingTurnsRef.current.shift();
     if (queued) queueMicrotask(() => void runTurnRef.current(queued));
     return true;
-  }, [complete, speak]);
+  }, [complete, setTypedDraft, speak]);
 
   // Keep the latest turn callback for async/EventSource paths without touching
   // a ref during render.
@@ -309,11 +336,14 @@ export function useComposedPlanner(): VoiceRoomShellProps {
   }, [runTurn]);
 
   // Browser back/forward can restore a finished planner from bfcache with its
-  // confirmation state intact. A reload creates a new generation instead of
-  // trapping the candidate on the previous one.
+  // confirmation state intact. Only a finished planner reloads into a new
+  // generation; an unfinished one keeps its transcript and typed draft.
   useEffect(() => {
     const onPageShow = (event: PageTransitionEvent) => {
-      if (event.persisted) window.location.reload();
+      const finished = finalConfigRef.current !== null;
+      if (shouldReloadRestoredPlanner({ persisted: event.persisted, finished })) {
+        window.location.reload();
+      }
     };
     window.addEventListener("pageshow", onPageShow);
     return () => window.removeEventListener("pageshow", onPageShow);
@@ -377,18 +407,9 @@ export function useComposedPlanner(): VoiceRoomShellProps {
       quietRef.current?.cancel();
       teardownRef.current?.();
       teardownRef.current = null;
-      const audio = audioElementRef.current;
-      if (audio) {
-        audio.onended = null;
-        audio.pause();
-        audioElementRef.current = null;
-      }
-      if (audioUrlRef.current) {
-        URL.revokeObjectURL(audioUrlRef.current);
-        audioUrlRef.current = null;
-      }
+      stopUnaryPlayback();
     };
-  }, []);
+  }, [stopUnaryPlayback]);
 
   async function startMic() {
     const id = idRef.current;
@@ -669,7 +690,18 @@ export function useComposedPlanner(): VoiceRoomShellProps {
           clearTimeout(timer);
           timer = null;
         }
-        void submitWindow();
+        if (
+          shouldSubmitBatchWindow({
+            stopped,
+            hasAudio: pending.length > 0,
+          })
+        ) {
+          void submitWindow();
+        } else if (stopped) {
+          // Mic-off/unmount stopped this window early: discard its partial
+          // audio instead of submitting a shortened planner answer.
+          pending = [];
+        }
         if (stopped) {
           stream.getTracks().forEach((track) => track.stop());
           return;
@@ -713,23 +745,15 @@ export function useComposedPlanner(): VoiceRoomShellProps {
   /**
    * The decisive-server commit path. The ASR transcript's own quiet timer is
    * the normal path; this handles the server's semantic end-of-turn signal.
+   *
+   * Duplicate protection uses the stream revision (the utterance identity),
+   * which the caller checks before calling here. Answer text is never an
+   * identity: the same word ("Yes") can legitimately answer two questions.
    */
   function submitSpoken(raw: string): boolean {
     const id = idRef.current;
     const text = raw.trim();
     if (!id || completedRef.current || !text) return false;
-    const now = Date.now();
-    const key = spokenAnswerKey(text);
-    const last = lastSpokenRef.current;
-    if (last && last.key === key && now - last.at < 10_000) {
-      partialRef.current = "";
-      boundaryPrefixRef.current = null;
-      draftFinalRef.current = false;
-      quietRef.current?.cancel();
-      setCandidateCaption("");
-      return true;
-    }
-    lastSpokenRef.current = { key, at: now };
     const pendingRevision = pendingRevisionRef.current;
     if (pendingRevision !== null) {
       // A transcript-final commit can beat the server's decisive reply.
@@ -769,8 +793,17 @@ export function useComposedPlanner(): VoiceRoomShellProps {
     // that text unless the candidate typed something newer in the meantime.
     void runTurn(text).then((accepted) => {
       if (accepted || !mountedRef.current) return;
-      setTypedDraft((current) => (current === "" ? text : current));
+      if (typedDraftRef.current === "") setTypedDraft(text);
     });
+  }
+
+  /** Retry a spoken answer that failed while the typed field held a new draft. */
+  function retryFailedSpoken() {
+    const text = failedSpoken;
+    if (!text || busyRef.current || finalConfig) return;
+    unlockAudio();
+    setFailedSpoken(null);
+    void runTurn(text);
   }
 
   function leave() {
@@ -876,21 +909,35 @@ export function useComposedPlanner(): VoiceRoomShellProps {
     },
     error,
     extraAfterError:
-      completionRetry && !finalConfig ? (
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => {
-            const id = idRef.current;
-            if (!id || !completionRetry) return;
-            // Retry the same idempotent save with the same generation and
-            // config, without spending another planner turn.
-            void complete(id, completionRetry);
-          }}
-          className="inline-flex h-10 items-center justify-center rounded-full border border-line px-5 text-sm text-ink-soft hover:bg-surface disabled:cursor-not-allowed disabled:opacity-60"
-        >
-          Retry finishing setup
-        </button>
+      (completionRetry && !finalConfig) || (failedSpoken && !finalConfig) ? (
+        <div className="flex flex-wrap gap-2">
+          {completionRetry && !finalConfig ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                const id = idRef.current;
+                if (!id || !completionRetry) return;
+                // Retry the same idempotent save with the same generation and
+                // config, without spending another planner turn.
+                void complete(id, completionRetry);
+              }}
+              className="inline-flex h-10 items-center justify-center rounded-full border border-line px-5 text-sm text-ink-soft hover:bg-surface disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              Retry finishing setup
+            </button>
+          ) : null}
+          {failedSpoken && !finalConfig ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={retryFailedSpoken}
+              className="inline-flex h-10 items-center justify-center rounded-full border border-line px-5 text-sm text-ink-soft hover:bg-surface disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              Retry your answer
+            </button>
+          ) : null}
+        </div>
       ) : undefined,
   };
 }

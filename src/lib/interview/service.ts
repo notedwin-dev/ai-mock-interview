@@ -788,7 +788,7 @@ export function createRoomStore(): RoomStore {
     },
 
     /** Opens the next assessment unit and stores its first question atomically. */
-    async appendInterviewerWithNewUnit(sessionId, contentText) {
+    async appendInterviewerWithNewUnit(sessionId, contentText, expectedPrimaryCount) {
       return db.$transaction(async (tx) => {
         await tx.$queryRaw`SELECT session_id FROM interview_session WHERE session_id = ${sessionId}::uuid FOR UPDATE`;
         // Re-check status under the same row lock as appendRealtimeMessage: a
@@ -800,6 +800,16 @@ export function createRoomStore(): RoomStore {
         });
         if (session?.status !== "active") {
           throw new InterviewError("invalid_state", "This interview is not accepting turns.");
+        }
+        // The caller generated its reply from a snapshot of the primary-question
+        // count. Re-check it under the lock: an opening and a typed turn (or two
+        // concurrent turns) that both saw zero primaries must not both persist
+        // the first planned question.
+        if (expectedPrimaryCount !== undefined) {
+          const storedPrimaryCount = await tx.conversationMessage.count({
+            where: { sessionId, messageKind: "primary_question" },
+          });
+          if (storedPrimaryCount !== expectedPrimaryCount) throw new UnitConflictError();
         }
         await tx.interviewAssessmentUnit.updateMany({
           where: { sessionId, status: "open" },

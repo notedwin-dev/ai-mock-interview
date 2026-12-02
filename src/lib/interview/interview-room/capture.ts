@@ -21,6 +21,34 @@ export function withDeadline<T>(work: Promise<T> | undefined, ms: number): Promi
   });
 }
 
+export type Settlement = "settled" | "timed-out";
+
+/**
+ * Wait for a reply to finish, reporting whether the deadline won. Unlike
+ * `withDeadline`, the caller needs to distinguish a completed reply from one
+ * that must be cancelled, and a failed reply still counts as settled.
+ */
+export function waitForSettlement(
+  work: Promise<unknown> | null | undefined,
+  ms: number,
+): Promise<Settlement> {
+  if (!work) return Promise.resolve("settled");
+  return new Promise((resolve) => {
+    let done = false;
+    const timer = setTimeout(() => {
+      done = true;
+      resolve("timed-out");
+    }, ms);
+    const settle = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve("settled");
+    };
+    work.then(settle, settle);
+  });
+}
+
 /** Handshake outcome. A deliberate mic-off cancellation is NOT a failure. */
 export type BridgeOpenResult = "opened" | "cancelled" | "failed";
 
@@ -61,3 +89,9 @@ export function isCancelledRecordingWindow(input: {
 export const LIVE_BRIDGE_READY_TIMEOUT_MS = 12_000;
 export const STREAM_FINALIZE_TIMEOUT_MS = 2_500;
 export const RECORDING_WINDOW_MS = 4_000;
+/**
+ * The closing reply after a server endCall must eventually release the room.
+ * Long enough for normal closing speech, short enough that a stalled TTS
+ * request or playback cannot leave the room ending forever.
+ */
+export const CLOSING_REPLY_TIMEOUT_MS = 20_000;

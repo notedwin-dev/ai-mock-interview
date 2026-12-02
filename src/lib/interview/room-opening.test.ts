@@ -1,6 +1,22 @@
 import { describe, expect, it, vi } from "vitest";
 import type { RoomDeps, RoomStore, TranscriptEntry } from "./room";
 import { runOpeningTurn } from "./room";
+import { UnitConflictError } from "./unit-conflict";
+
+function openingContext(overrides: Record<string, unknown> = {}) {
+  return {
+    sessionId: "00000000-0000-4000-8000-000000000001",
+    userId: "00000000-0000-4000-8000-000000000002",
+    jobRole: "Developer",
+    jobDescription: null,
+    experienceLevel: "Junior",
+    techStack: ["React"],
+    questionCount: 2,
+    evaluationMode: "balanced",
+    status: "scheduled",
+    ...overrides,
+  };
+}
 
 function transcript(contentText: string): TranscriptEntry {
   return {
@@ -167,5 +183,74 @@ describe("interview opening turn", () => {
     expect(generate).not.toHaveBeenCalled();
     expect(result.messages).toEqual(messages);
     expect(result.created).toBe(false);
+  });
+
+  it("takes the opening from the plan that is final after activation", async () => {
+    const messages: TranscriptEntry[] = [];
+    let contextCalls = 0;
+    const store = {
+      async context() {
+        contextCalls += 1;
+        // An edit replaces the plan between the first read and activation.
+        return openingContext({
+          plannedQuestions:
+            contextCalls === 1
+              ? ["Stale first question?", "Stale second question?"]
+              : ["Current first question?", "Current second question?"],
+        });
+      },
+      async messages() {
+        return messages;
+      },
+      async activate() {
+        return "activated";
+      },
+      async appendInterviewerWithNewUnit(
+        _sessionId: string,
+        contentText: string,
+        expectedPrimaryCount?: number,
+      ) {
+        if (expectedPrimaryCount !== 0) throw new UnitConflictError();
+        const entry = transcript(contentText);
+        messages.push(entry);
+        return entry;
+      },
+      async complete() {},
+    } as unknown as RoomStore;
+
+    const result = await runOpeningTurn("token", { store });
+
+    expect(contextCalls).toBe(2);
+    expect(result.messages).toHaveLength(1);
+    expect(result.messages[0]?.contentText).toContain("Current first question?");
+    expect(result.messages[0]?.contentText).not.toContain("Stale first question?");
+  });
+
+  it("returns the stored question when a typed turn wins the first-question race", async () => {
+    const messages: TranscriptEntry[] = [];
+    const store = {
+      async context() {
+        return openingContext({ plannedQuestions: ["Planned first question?"] });
+      },
+      async messages() {
+        return [...messages];
+      },
+      async activate() {
+        return "activated";
+      },
+      async appendInterviewerWithNewUnit() {
+        // The typed turn persisted its primary question after our re-check but
+        // before this conditional write, so the store rejects the duplicate.
+        messages.push(transcript("Concurrent first question?"));
+        throw new UnitConflictError();
+      },
+      async complete() {},
+    } as unknown as RoomStore;
+
+    const result = await runOpeningTurn("token", { store });
+
+    expect(result.created).toBe(false);
+    expect(result.messages).toHaveLength(1);
+    expect(result.messages[0]?.contentText).toBe("Concurrent first question?");
   });
 });

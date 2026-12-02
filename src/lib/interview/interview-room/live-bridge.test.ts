@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  liveBridgeStreamToRelease,
   nextLiveBridgeStream,
   parseLiveBridgeEvent,
 } from "./live-bridge";
@@ -51,18 +52,26 @@ describe("live bridge stream transitions", () => {
   });
 
   it("releases the superseded stream on reconnect", () => {
-    expect(nextLiveBridgeStream("s1", true, "s2")).toEqual({
+    const transition = nextLiveBridgeStream("s1", true, "s2");
+    expect(transition).toEqual({
       previousStreamId: "s1",
       streamId: "s2",
       reconnected: true,
     });
+    // The caller's DELETE decision: exactly s1 is released once.
+    expect(liveBridgeStreamToRelease(transition)).toBe("s1");
+    // The opening handshake never releases a stream.
+    expect(liveBridgeStreamToRelease(nextLiveBridgeStream(null, false, "s1"))).toBeNull();
   });
 
   it("does not release a stream when the reconnect reuses the same id", () => {
-    expect(nextLiveBridgeStream("s1", true, "s1")).toEqual({
+    const transition = nextLiveBridgeStream("s1", true, "s1");
+    expect(transition).toEqual({
       previousStreamId: "s1",
       streamId: "s1",
       reconnected: true,
     });
+    // No DELETE: s1 is still the active microphone stream.
+    expect(liveBridgeStreamToRelease(transition)).toBeNull();
   });
 });

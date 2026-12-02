@@ -132,8 +132,12 @@ export function useStreamingAudio(): StreamingAudio {
           source.start(startAt);
           nextTimeRef.current = startAt + buffer.duration;
         }
-      } catch {
-        // A cancelled/replaced turn is not an error the candidate needs to see.
+      } catch (error) {
+        // A replaced/stopped playback is expected: stop() bumps the generation
+        // and cancels the reader. Anything else is a real truncated-stream
+        // failure, and the caller must be able to tell it apart from success.
+        if (generation !== generationRef.current) return;
+        throw error;
       } finally {
         if (activeReaderRef.current === reader) activeReaderRef.current = null;
         try {

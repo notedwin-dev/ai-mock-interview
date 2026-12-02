@@ -24,6 +24,16 @@ describe("decisive final revision binding", () => {
     expect(tracker.canCommit(1)).toBe(false);
   });
 
+  it("accepts a later utterance even when it repeats the previous answer", () => {
+    // Utterance identity is the stream revision, never the answer text: a
+    // second "Yes" answering a different question must commit.
+    const tracker = createFinalRevisionTracker();
+    tracker.observe(1);
+    tracker.markSubmitted(1);
+    tracker.observe(2);
+    expect(tracker.canCommit(2)).toBe(true);
+  });
+
   it("starts clean when a new server stream resets revisions", () => {
     const tracker = createFinalRevisionTracker();
     tracker.observe(4);

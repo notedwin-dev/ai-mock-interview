@@ -66,6 +66,20 @@ export function nextLiveBridgeStream(
   };
 }
 
+/**
+ * The server stream a reconnect must release, or null when nothing is
+ * superseded. Reusing the current id means the bridge recovered on the same
+ * stream: deleting it would interrupt the active microphone relay.
+ */
+export function liveBridgeStreamToRelease(
+  transition: LiveBridgeStreamTransition,
+): string | null {
+  if (!transition.reconnected) return null;
+  const previous = transition.previousStreamId;
+  if (!previous || previous === transition.streamId) return null;
+  return previous;
+}
+
 /** Messages surfaced when the opening handshake cannot complete. */
 export const LIVE_BRIDGE_CANCELLED_MESSAGE = "Live transcription was cancelled.";
 export const LIVE_BRIDGE_TIMEOUT_MESSAGE =

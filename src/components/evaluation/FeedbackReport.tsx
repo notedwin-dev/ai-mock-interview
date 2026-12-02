@@ -14,9 +14,11 @@ function modeLabel(mode: string): string {
 
 function StatusNote({
   state,
+  retryError,
   onRetry,
 }: {
   state: EvaluationState;
+  retryError: string | null;
   onRetry: () => void;
 }) {
   if (state.status === "failed") {
@@ -27,6 +29,11 @@ function StatusNote({
           Your interview and transcript are safe. Retry the evaluation, or check the
           feedback scorer in AI configuration.
         </p>
+        {retryError ? (
+          <p className="mt-2 text-sm text-red-300" role="alert">
+            {retryError}
+          </p>
+        ) : null}
         <div className="mt-4 flex flex-wrap gap-2">
           <button type="button" onClick={onRetry} className="btn-primary">
             <RefreshCw className="h-4 w-4" aria-hidden /> Retry feedback
@@ -194,6 +201,7 @@ export function FeedbackReport({
 }) {
   const [state, setState] = useState(initial);
   const [retrying, setRetrying] = useState(false);
+  const [retryError, setRetryError] = useState<string | null>(null);
 
   useEffect(() => {
     if (state.status !== "queued" && state.status !== "processing") return;
@@ -222,11 +230,21 @@ export function FeedbackReport({
 
   async function retry() {
     setRetrying(true);
+    setRetryError(null);
     try {
-      await fetch(`/api/v1/interviews/${encodeURIComponent(sessionId)}/evaluation/retry`, {
+      const response = await fetch(`/api/v1/interviews/${encodeURIComponent(sessionId)}/evaluation/retry`, {
         method: "POST",
       });
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => null)) as {
+          error?: { message?: string };
+        } | null;
+        setRetryError(payload?.error?.message ?? "Feedback could not be retried. Try again.");
+        return;
+      }
       setState({ status: "queued", errorCode: null, retryable: false, report: null, updatedAt: null });
+    } catch {
+      setRetryError("Feedback could not be retried. Check your connection and try again.");
     } finally {
       setRetrying(false);
     }
@@ -236,6 +254,7 @@ export function FeedbackReport({
   return (
     <StatusNote
       state={state}
+      retryError={retryError}
       onRetry={() => {
         if (!retrying) void retry();
       }}

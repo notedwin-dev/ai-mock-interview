@@ -26,9 +26,10 @@ export default async function FeedbackPage(
     throw error;
   }
 
-  if (state.status === "queued") {
-    // The page itself schedules the first worker pass; the client polls the
-    // persisted row and survives a navigation away from this page.
+  if (state.status === "queued" || state.status === "processing") {
+    // The page schedules a worker pass; runEvaluation verifies the lease, so an
+    // expired processing claim is recovered and a live one is left alone. The
+    // client polls the persisted row and survives a navigation away.
     after(() => runEvaluation(sessionId));
   }
 

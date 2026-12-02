@@ -385,6 +385,20 @@ export async function confirmGeneration(
     });
   } catch {
     if (session.runtimeMode === "custom") {
+      // A concurrent request may have confirmed this exact configuration while
+      // our question generation was running. Re-read before reporting a
+      // provider failure: the confirmation already succeeded, so its retry must
+      // replay the stored invitation instead of turning into a setup error.
+      const confirmed = await db.interviewGeneration.findFirst({ where: { id, userId } });
+      if (
+        confirmed?.status === "confirmed" &&
+        confirmed.sessionId &&
+        confirmed.invitationPath &&
+        confirmed.configJson != null &&
+        stableJson(confirmed.configJson) === stableJson(config)
+      ) {
+        return { invitationPath: confirmed.invitationPath, sessionId: confirmed.sessionId };
+      }
       throw new GenerationError(
         "not_configured",
         "The interview questions could not be generated. Check your AI configuration and try again.",

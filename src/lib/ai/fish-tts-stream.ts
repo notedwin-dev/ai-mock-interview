@@ -1,6 +1,6 @@
 import WebSocket from "ws";
 import { decodeMsgpack, encodeMsgpack } from "@/lib/providers/msgpack";
-import { TtsError, withFishStyle, type TtsRoute } from "./tts";
+import { assertTtsWireSupported, TtsError, withFishStyle, type TtsRoute } from "./tts";
 
 /**
  * Fish Audio live TTS (`wss://api.fish.audio/v1/tts/live`).
@@ -41,10 +41,39 @@ export interface FishTtsStreamOptions {
  * cap keeps the first TextEvent small enough for low time-to-first-audio while
  * preserving sentence punctuation for prosody.
  */
+const SENTENCE_TERMINATORS = new Set([".", "!", "?", "。", "！", "？"]);
+
+/**
+ * A run of terminators belongs to the sentence (`Wait...`, `Really?!`). An
+ * ASCII terminator only ends the sentence when whitespace or the end of the
+ * text follows, so operator-heavy or dotted tokens (`!!value`, `foo.bar`,
+ * `3.14`) are never cut in half. CJK terminators do not need whitespace.
+ */
+function splitSentences(text: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    if (!SENTENCE_TERMINATORS.has(text[index]!)) continue;
+    let end = index + 1;
+    while (end < text.length && SENTENCE_TERMINATORS.has(text[end]!)) end += 1;
+    const next = text[end];
+    const cjk = /[。！？]/.test(text.slice(index, end));
+    if (cjk || next === undefined || /\s/.test(next)) {
+      const piece = text.slice(start, end).trim();
+      if (piece) parts.push(piece);
+      start = end;
+    }
+    index = end - 1;
+  }
+  const tail = text.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
 export function splitSpeechChunks(text: string, maxChars = 180): string[] {
   const trimmed = text.trim();
   if (!trimmed) return [];
-  const sentences = trimmed.match(/[^.!?。！？]+[.!?。！？]?/g) ?? [trimmed];
+  const sentences = splitSentences(trimmed);
   const chunks: string[] = [];
   for (const sentence of sentences) {
     let remaining = sentence.trim();
@@ -76,9 +105,19 @@ export async function streamFishTts(
   text: string,
   options: FishTtsStreamOptions,
 ): Promise<void> {
+  // The streamed wire must enforce the same catalogue gate as unary synthesis:
+  // an unrecognised Fish model would otherwise open a live paid session and
+  // could be silently served by a different model than the configured one.
+  assertTtsWireSupported(route);
   const chunks = splitSpeechChunks(withFishStyle(text, route.modelId));
   if (chunks.length === 0) {
     throw new TtsError("invalid_audio", "There is no text to synthesize.");
+  }
+  // Abort events are not replayed to listeners registered later, so a request
+  // that was cancelled while the route resolved its provider must never open a
+  // socket at all.
+  if (options.signal?.aborted) {
+    throw new TtsError("generation_failed", "The voice stream was cancelled.");
   }
 
   const url = fishTtsUrl(route);
@@ -96,30 +135,47 @@ export async function streamFishTts(
   let abortListener: (() => void) | null = null;
 
   return await new Promise<void>((resolve, reject) => {
-    const cleanup = () => {
+    /** Clear the deadline and abort hook; socket listeners are handled below. */
+    const clearPending = () => {
       if (timer) clearTimeout(timer);
       timer = null;
       if (abortListener && options.signal) {
         options.signal.removeEventListener("abort", abortListener);
       }
       abortListener = null;
-      socket.removeAllListeners?.();
     };
-    const fail = (message: string) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
+    /**
+     * Drop the stream handlers but keep a terminal `error` listener until the
+     * socket reports `close`: `ws` schedules an asynchronous `error` when a
+     * CONNECTING socket is closed (and a reset can error after `finish`), and
+     * an unhandled `error` event would terminate the server worker.
+     */
+    const detachUntilClose = () => {
+      socket.removeAllListeners?.();
+      socket.on("error", () => undefined);
+      socket.on("close", () => socket.removeAllListeners?.());
+    };
+    const closeSocket = () => {
+      detachUntilClose();
       try {
         socket.close();
       } catch {
         // Already closed.
+        socket.removeAllListeners?.();
       }
+    };
+    const fail = (message: string) => {
+      if (settled) return;
+      settled = true;
+      clearPending();
+      closeSocket();
       reject(new TtsError("generation_failed", message));
     };
     const finish = () => {
       if (settled) return;
       settled = true;
-      cleanup();
+      clearPending();
+      detachUntilClose();
       resolve();
     };
 

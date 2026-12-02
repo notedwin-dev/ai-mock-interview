@@ -18,9 +18,10 @@ export async function GET(
   try {
     const { sessionId } = await ctx.params;
     const state = await getEvaluationState(account.account.userId, sessionId);
-    if (state.status === "queued") {
-      // The first viewer schedules the worker; the feedback client polls the
-      // persisted status and never depends on this request staying open.
+    if (state.status === "queued" || state.status === "processing") {
+      // The viewer schedules a worker pass. runEvaluation itself decides
+      // whether the row is claimable, so a processing row whose worker died is
+      // recovered once its five-minute lease expires; a live lease is a no-op.
       after(() => runEvaluation(sessionId));
     }
     return Response.json(state, { headers: { "cache-control": "no-store" } });

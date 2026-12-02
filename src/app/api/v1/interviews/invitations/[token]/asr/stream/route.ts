@@ -8,7 +8,7 @@ import { db } from "@/lib/db";
 import { getDecisionsApiKey } from "@/lib/interview/decisions-env";
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
 import { createStreamOrder } from "@/lib/interview/stream-order";
-import { decideTurnCompletion } from "@/lib/interview/turn-decision";
+import { DECISION_TIMEOUT_MS, decideTurnCompletion } from "@/lib/interview/turn-decision";
 import { resolveForOutboundCall } from "@/lib/providers/config";
 import { ASR_STREAM_MAX_AGE_MS } from "@/lib/utils/constants";
 import { z } from "zod";
@@ -62,6 +62,8 @@ const streams = new Map<string, StreamSession>();
 const MAX_STREAMS_PER_INTERVIEW = 2;
 const FINALIZE_TIMEOUT_MS = 2000;
 const CLIENT_CLOSE_GRACE_MS = 5000;
+/** How often a deferred teardown rechecks for an in-flight final/decision. */
+const CLEANUP_RECHECK_MS = 100;
 const MAX_AUDIO_BASE64_CHARS = 128 * 1024;
 /** 8 s of 16 kHz mono 16-bit PCM (32,000 bytes/s). */
 const MAX_TURN_PCM_BYTES = 8 * 16_000 * 2;
@@ -118,6 +120,19 @@ function clearTurnBuffer(entry: StreamSession) {
   entry.audioChunks.length = 0;
   entry.audioBytes = 0;
   entry.segmentTranscript = "";
+  entry.turnTranscript = "";
+}
+
+/**
+ * Commit the answer a decision just heard without discarding text or PCM that
+ * arrived while the decision was in flight. A provider final can land inside
+ * its 100 ms settle window while the previous decision is still running; that
+ * next answer must stay buffered so its own decision still evaluates it.
+ */
+function commitTurnBuffer(entry: StreamSession, committed: readonly Buffer[]) {
+  const heard = new Set(committed);
+  entry.audioChunks = entry.audioChunks.filter((chunk) => !heard.has(chunk));
+  entry.audioBytes = entry.audioChunks.reduce((total, chunk) => total + chunk.length, 0);
   entry.turnTranscript = "";
 }
 
@@ -188,10 +203,13 @@ async function maybeFinishTurn(entry: StreamSession): Promise<void> {
 
   entry.decisionInFlight = true;
   const revision = entry.revision;
+  // The frames this decision hears. Anything appended while it runs belongs
+  // to a later provider final and must survive a commit.
+  const committedAudio = entry.audioChunks.slice();
   try {
     const decision = await decideTurnCompletion({
       apiKey: entry.decisionApiKey,
-      pcmBase64: Buffer.concat(entry.audioChunks).toString("base64"),
+      pcmBase64: Buffer.concat(committedAudio).toString("base64"),
       mimeType: TURN_DECISION_MIME_TYPE,
       transcript: text,
     });
@@ -202,7 +220,7 @@ async function maybeFinishTurn(entry: StreamSession): Promise<void> {
     if (entry.revision !== revision) return;
     if (!decision || decision.complete) {
       emitTranscript(entry, entry.turnTranscript.trim());
-      clearTurnBuffer(entry);
+      commitTurnBuffer(entry, committedAudio);
       return;
     }
     // Still in progress: show the combined answer and keep listening.
@@ -247,6 +265,27 @@ function cleanup(id: string) {
   // terminal close; an hour is effectively "never" for the browser client.
   entry.push("retry: 3600000\n\n");
   entry.closeSse();
+}
+
+/**
+ * Schedule the bounded teardown of a bridge. A provider final or its semantic
+ * decision may still be settling when DELETE's timer (or the client-close
+ * grace) expires; tearing down now would clear the answer before it is
+ * committed. Defer while that work is in flight, but never beyond the
+ * decision's own deadline so a stuck provider cannot hold the bridge open.
+ */
+function scheduleCleanup(entry: StreamSession, delayMs: number) {
+  clearCloseTimer(entry);
+  const deadline = Date.now() + delayMs + DECISION_TIMEOUT_MS;
+  const attempt = () => {
+    entry.closeTimer = undefined;
+    if ((entry.decisionInFlight || entry.finalTimer) && Date.now() < deadline) {
+      entry.closeTimer = setTimeout(attempt, CLEANUP_RECHECK_MS);
+      return;
+    }
+    cleanup(entry.id);
+  };
+  entry.closeTimer = setTimeout(attempt, delayMs);
 }
 
 function reap() {
@@ -413,12 +452,21 @@ export async function GET(
               cleanup(id);
             },
             onClose: () => {
-              if (entry) {
-                clearFinalTimer(entry);
-                clearTurnBuffer(entry);
-                entry.decisionInFlight = false;
-                entry.decisionPending = false;
+              if (!entry) {
+                cleanup(id);
+                return;
               }
+              // A clean provider close can follow the final transcript by a
+              // few milliseconds. Let that final (and its bounded decision)
+              // settle before teardown clears it.
+              if (entry.finalTimer || entry.decisionInFlight) {
+                scheduleCleanup(entry, 0);
+                return;
+              }
+              clearFinalTimer(entry);
+              clearTurnBuffer(entry);
+              entry.decisionInFlight = false;
+              entry.decisionPending = false;
               cleanup(id);
             },
           },
@@ -459,8 +507,7 @@ export async function GET(
         if (!entry) return;
         // A mic-off closes SSE before DELETE. Keep the provider session for a
         // bounded grace period so that DELETE can finalize the last utterance.
-        clearCloseTimer(entry);
-        entry.closeTimer = setTimeout(() => cleanup(id), CLIENT_CLOSE_GRACE_MS);
+        scheduleCleanup(entry, CLIENT_CLOSE_GRACE_MS);
       },
     });
     return new Response(body, {
@@ -596,8 +643,7 @@ export async function DELETE(
       );
     }
     entry.session.endAudioStream();
-    clearCloseTimer(entry);
-    entry.closeTimer = setTimeout(() => cleanup(entry.id), FINALIZE_TIMEOUT_MS);
+    scheduleCleanup(entry, FINALIZE_TIMEOUT_MS);
     return Response.json({ ok: true });
   } catch {
     return jsonError(500, "internal_error", "Something went wrong. Try again.");

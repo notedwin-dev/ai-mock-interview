@@ -12,7 +12,8 @@ import type { VoiceRoomShellProps } from "@/components/interview/VoiceRoomShell"
 import { setBrowserMicEnabled } from "@/lib/interview/livekit-mic";
 import { CAPTION_TOPIC } from "@/lib/interview/generation-contract.mjs";
 import { LK_TRANSCRIPTION_TOPIC, TYPED_TURN_TOPIC } from "@/lib/utils/constants";
-import { applyLatestMuteIntent } from "@/lib/interview/mute-intent";
+import { applyLatestMuteIntent, micFailureIsCurrent } from "@/lib/interview/mute-intent";
+import { shouldReloadRestoredPlanner } from "@/lib/interview/planner/page-restore";
 import {
   applyTrackedCaption,
   latestPlannerCaption,
@@ -305,6 +306,11 @@ export function useRealtimePlanner(): VoiceRoomShellProps {
         // then re-reads the intent after each async boundary, so a Mute click
         // while publication is pending cannot leave audio flowing.
         setBrowserMicEnabled(room, !mutedRef.current);
+        // A Mute/Unmute click can land while this startup publication is
+        // pending. That newer toggle owns the microphone state and its own
+        // error handling; a stale failure must not force mute or claim the
+        // microphone is unavailable after a successful Unmute.
+        const startupToggle = muteToggleRef.current;
         const published = await applyLatestMuteIntent(
           room.localParticipant,
           () => mutedRef.current,
@@ -313,7 +319,7 @@ export function useRealtimePlanner(): VoiceRoomShellProps {
           void room.disconnect();
           return;
         }
-        if (!published && active) {
+        if (!published && micFailureIsCurrent(startupToggle, muteToggleRef.current)) {
           mutedRef.current = true;
           setMuted(true);
           setError("Microphone unavailable — the AI interviewer cannot hear you.");
@@ -338,9 +344,17 @@ export function useRealtimePlanner(): VoiceRoomShellProps {
   }, [finishGeneration]);
 
   // A finished planner restored from bfcache would keep the old confirmation.
+  // An unfinished planner keeps its typed draft and in-flight generation.
   useEffect(() => {
     const onPageShow = (event: PageTransitionEvent) => {
-      if (event.persisted) window.location.reload();
+      if (
+        shouldReloadRestoredPlanner({
+          persisted: event.persisted,
+          finished: finishedRef.current || callFinishedRef.current,
+        })
+      ) {
+        window.location.reload();
+      }
     };
     window.addEventListener("pageshow", onPageShow);
     return () => window.removeEventListener("pageshow", onPageShow);

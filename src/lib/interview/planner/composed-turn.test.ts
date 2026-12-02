@@ -96,6 +96,26 @@ describe("composed planner turn client", () => {
     expect(result).toEqual({ ok: false, message: "The request could not be completed.", code: undefined });
   });
 
+  it("fails a successful response whose body cannot be read", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ ok: true, json: async () => { throw new Error("body stalled"); } } as unknown as Response)),
+    );
+    const result = await postJson("/api/test", {});
+    expect(result).toEqual({ ok: false, message: "The request could not be completed.", code: undefined });
+  });
+
+  it("uses the planner-specific fallback when an unreadable body follows a successful start", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ ok: true, json: async () => { throw new Error("body stalled"); } } as unknown as Response)),
+    );
+    await expect(startComposedGeneration()).resolves.toEqual({
+      ok: false,
+      message: "Interview generation could not start.",
+    });
+  });
+
   it("reports an unreachable server", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("offline"); }));
     const result = await postJson("/api/test", {});
