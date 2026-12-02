@@ -8,7 +8,12 @@ import { db } from "@/lib/db";
 import { getDecisionsApiKey } from "@/lib/interview/decisions-env";
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
 import { createStreamOrder } from "@/lib/interview/stream-order";
-import { DECISION_TIMEOUT_MS, decideTurnCompletion } from "@/lib/interview/turn-decision";
+import { subtractCommittedText } from "@/lib/interview/cumulative-transcript";
+import {
+  DECISION_TIMEOUT_MS,
+  decideBargeIn,
+  decideTurnCompletion,
+} from "@/lib/interview/turn-decision";
 import { resolveForOutboundCall } from "@/lib/providers/config";
 import { ASR_STREAM_MAX_AGE_MS } from "@/lib/utils/constants";
 import { z } from "zod";
@@ -48,6 +53,13 @@ interface StreamSession {
   drainInFlight: Promise<void> | null;
   /** Latest cumulative provider text for the current segment. */
   segmentTranscript: string;
+  /**
+   * Raw SMART final for the current segment and the raw final already seen
+   * earlier in this provider session. SMART is cumulative across the whole
+   * socket, so a new final is reduced to its tail before it becomes an answer.
+   */
+  segmentCumulative: string;
+  providerBaseline: string;
   /** PCM captured since the last provider boundary (the active segment). */
   segmentAudio: Buffer[];
   /**
@@ -69,6 +81,22 @@ interface StreamSession {
   decisionApiKey: string;
   /** Short settle window for a final transcript that follows turnComplete. */
   finalTimer?: ReturnType<typeof setTimeout>;
+  /** True while the interviewer's TTS is playing, set by the soft PUT control. */
+  agentSpeaking: boolean;
+  /** An early barge-in classification is currently running. */
+  bargeDecisionInFlight: boolean;
+  /** Pending 450 ms / 1200 ms early barge-in timer. */
+  bargeDecisionTimer?: ReturnType<typeof setTimeout>;
+  /** No more early decisions for this speech segment (yield emitted or retries spent). */
+  bargeDecisionDone: boolean;
+  /** Decisions API calls made for the current segment (hard cap of two). */
+  bargeDecisionCalls: number;
+  /** Latest partial transcript the early decision should classify. */
+  bargeDecisionText: string;
+  /** Transcript used by the most recent completed early decision. */
+  bargeDecisionAttemptedText: string;
+  /** Increments when a segment ends, so a stale early result cannot yield. */
+  bargeDecisionGeneration: number;
 }
 
 const streams = new Map<string, StreamSession>();
@@ -84,6 +112,16 @@ const MAX_AUDIO_BASE64_CHARS = 128 * 1024;
 /** 8 s of 16 kHz mono 16-bit PCM (32,000 bytes/s). */
 const MAX_TURN_PCM_BYTES = 8 * 16_000 * 2;
 const TURN_DECISION_MIME_TYPE = "audio/l16";
+/** Wait this long after the first partial before classifying an interruption. */
+const BARGE_DECISION_DELAY_MS = 450;
+/** One retry is allowed if the partial grew and the first call did not yield. */
+const BARGE_DECISION_RETRY_MS = 1200;
+/** Do not classify less than this much PCM (~300 ms at 32,000 bytes/s). */
+const BARGE_MIN_PCM_BYTES = 300 * 32;
+/** Only the last 2 s of speech matters to an early barge-in decision. */
+const BARGE_WINDOW_PCM_BYTES = 2 * 16_000 * 2;
+/** Hard cap on Decisions API calls per speech segment. */
+const BARGE_MAX_CALLS = 2;
 let arrivalCounter = 0;
 /**
  * Ranks are assigned synchronously at request entry (no lock), and the stream
@@ -117,6 +155,10 @@ const audioBase64Schema = z
 // only when the URL already provided one, and must then match it.
 const audioPostSchema = z.object({ streamId: z.uuid().optional(), audioBase64: audioBase64Schema });
 
+// Soft control from the custom client: the interviewer's TTS just started or
+// stopped, so early barge-in classification is only relevant while it plays.
+const speakingSchema = z.object({ streamId: z.uuid(), speaking: z.boolean() });
+
 function clearCloseTimer(entry: StreamSession) {
   if (entry.closeTimer) {
     clearTimeout(entry.closeTimer);
@@ -131,14 +173,38 @@ function clearFinalTimer(entry: StreamSession) {
   }
 }
 
+function clearBargeTimer(entry: StreamSession) {
+  if (entry.bargeDecisionTimer) {
+    clearTimeout(entry.bargeDecisionTimer);
+    entry.bargeDecisionTimer = undefined;
+  }
+}
+
+/**
+ * Begin a new speech segment for the early barge-in classifier. Any pending
+ * timer is cleared and an in-flight result for the previous segment is fenced
+ * off by the generation counter, so it can never emit a late yield.
+ */
+function resetBargeDecision(entry: StreamSession) {
+  clearBargeTimer(entry);
+  entry.bargeDecisionInFlight = false;
+  entry.bargeDecisionDone = false;
+  entry.bargeDecisionCalls = 0;
+  entry.bargeDecisionText = "";
+  entry.bargeDecisionAttemptedText = "";
+  entry.bargeDecisionGeneration += 1;
+}
+
 /** Drop every segment buffer held for this bridge. */
 function clearTurnBuffer(entry: StreamSession) {
   entry.segmentTranscript = "";
+  entry.segmentCumulative = "";
   entry.segmentAudio = [];
   entry.finalizingAudio = null;
   entry.turnSegments = [];
   entry.pendingSegments = [];
   entry.audioBytes = 0;
+  resetBargeDecision(entry);
 }
 
 /** Combined text of a segment list, in capture order. */
@@ -197,6 +263,118 @@ function appendPcm(entry: StreamSession, base64: string) {
   entry.segmentAudio.push(chunk);
   entry.audioBytes += chunk.length;
   trimAudio(entry);
+  // Barge-in wants the earliest usable window, not the first timer tick: once
+  // ~300 ms exists it can replace the pending 450 ms wait.
+  triggerBargeDecisionIfReady(entry);
+}
+
+/** PCM buffered for the active provider segment only (not the whole answer). */
+function segmentAudioBytes(entry: StreamSession): number {
+  return entry.segmentAudio.reduce((total, chunk) => total + chunk.length, 0);
+}
+
+/** The last `maxBytes` of the active segment, in capture order. */
+function recentAudioBase64(entry: StreamSession, maxBytes: number): string {
+  const chunks: Buffer[] = [];
+  let remaining = maxBytes;
+  for (let index = entry.segmentAudio.length - 1; index >= 0 && remaining > 0; index -= 1) {
+    const chunk = entry.segmentAudio[index];
+    if (chunk.length <= remaining) {
+      chunks.unshift(chunk);
+      remaining -= chunk.length;
+      continue;
+    }
+    // Keep the tail, aligned to a whole 16-bit sample.
+    const take = remaining - (remaining % 2);
+    chunks.unshift(chunk.subarray(chunk.length - take));
+    remaining = 0;
+  }
+  return Buffer.concat(chunks).toString("base64");
+}
+
+/**
+ * Classify the current partial as a real turn-taking interruption, or as a
+ * backchannel that must not stop the interviewer. Called at most twice per
+ * speech segment (attempt plus one retry after the partial grows).
+ */
+async function runBargeDecision(entry: StreamSession): Promise<void> {
+  clearBargeTimer(entry);
+  if (streams.get(entry.id) !== entry) return;
+  if (!entry.turnDecisionEnabled || !entry.agentSpeaking) return;
+  if (entry.bargeDecisionDone || entry.bargeDecisionInFlight) return;
+  if (entry.bargeDecisionCalls >= BARGE_MAX_CALLS) {
+    entry.bargeDecisionDone = true;
+    return;
+  }
+  const transcript = entry.bargeDecisionText.trim();
+  if (!transcript) return;
+  // Too little audio to judge: a later PCM window re-triggers this.
+  if (segmentAudioBytes(entry) < BARGE_MIN_PCM_BYTES) return;
+  // A retry only makes sense when the partial actually grew.
+  if (entry.bargeDecisionCalls > 0 && transcript === entry.bargeDecisionAttemptedText) {
+    entry.bargeDecisionDone = true;
+    return;
+  }
+
+  const generation = entry.bargeDecisionGeneration;
+  entry.bargeDecisionInFlight = true;
+  entry.bargeDecisionCalls += 1;
+  entry.bargeDecisionAttemptedText = transcript;
+  try {
+    let decision = null as Awaited<ReturnType<typeof decideBargeIn>>;
+    try {
+      decision = await decideBargeIn({
+        apiKey: entry.decisionApiKey,
+        pcmBase64: recentAudioBase64(entry, BARGE_WINDOW_PCM_BYTES),
+        mimeType: TURN_DECISION_MIME_TYPE,
+        transcript,
+      });
+    } catch {
+      decision = null;
+    }
+    // Teardown or a new speech segment makes this result stale.
+    if (streams.get(entry.id) !== entry || entry.bargeDecisionGeneration !== generation) return;
+    if (decision?.yield === true) {
+      entry.push(`data: {"type":"yield"}\n\n`);
+      entry.bargeDecisionDone = true;
+      return;
+    }
+    if (entry.bargeDecisionCalls < BARGE_MAX_CALLS) {
+      // Exactly one retry, and only if the partial has grown by then.
+      entry.bargeDecisionTimer = setTimeout(() => {
+        void runBargeDecision(entry);
+      }, BARGE_DECISION_RETRY_MS);
+      return;
+    }
+    entry.bargeDecisionDone = true;
+  } finally {
+    if (entry.bargeDecisionGeneration === generation) entry.bargeDecisionInFlight = false;
+  }
+}
+
+/** Arm the 450 ms window for a qualifying partial, or fire once PCM is ready. */
+function scheduleBargeDecision(entry: StreamSession): void {
+  if (!entry.turnDecisionEnabled || !entry.agentSpeaking) return;
+  if (entry.bargeDecisionDone || entry.bargeDecisionInFlight) return;
+  if (entry.bargeDecisionTimer) return;
+  if (entry.bargeDecisionCalls >= BARGE_MAX_CALLS) return;
+  if (!entry.bargeDecisionText.trim()) return;
+  if (segmentAudioBytes(entry) >= BARGE_MIN_PCM_BYTES) {
+    void runBargeDecision(entry);
+    return;
+  }
+  entry.bargeDecisionTimer = setTimeout(() => {
+    void runBargeDecision(entry);
+  }, BARGE_DECISION_DELAY_MS);
+}
+
+/** Replace the pending 450 ms wait as soon as ~300 ms of PCM is buffered. */
+function triggerBargeDecisionIfReady(entry: StreamSession): void {
+  if (!entry.bargeDecisionTimer) return;
+  if (!entry.bargeDecisionText.trim()) return;
+  if (segmentAudioBytes(entry) < BARGE_MIN_PCM_BYTES) return;
+  clearBargeTimer(entry);
+  void runBargeDecision(entry);
 }
 
 /**
@@ -240,8 +418,15 @@ function emitTranscript(entry: StreamSession, text: string): void {
  * invalidate the earlier result and evaluate two answers as one.
  */
 function handleProviderFinal(entry: StreamSession): void {
+  // A provider boundary ends this speech segment for early barge-in purposes.
+  resetBargeDecision(entry);
   const text = entry.segmentTranscript.trim();
   entry.segmentTranscript = "";
+  // SMART's final is cumulative for the whole provider session. Remember this
+  // raw final so the next one can be reduced to only its new tail.
+  const cumulative = entry.segmentCumulative.trim();
+  entry.segmentCumulative = "";
+  if (cumulative) entry.providerBaseline = cumulative;
   // The audio frozen at the provider final is this segment's only PCM. Windows
   // relayed after the signal stay in `segmentAudio` for the next segment.
   let audio: Buffer[];
@@ -320,10 +505,11 @@ async function maybeFinishTurn(entry: StreamSession): Promise<void> {
       if (startPendingAnswer(entry)) entry.decisionPending = true;
       return;
     }
-    // Still in progress: show the answer and keep listening.
-    entry.push(
-      `data: ${JSON.stringify({ type: "partial", text: segmentsText(entry.turnSegments) })}\n\n`,
-    );
+    // Still in progress: no transcript. The newest caption already contains
+    // this answer plus any queued segment, so re-emitting a partial from
+    // `turnSegments` would make the caption regress when a newer segment has
+    // already been shown. Incomplete decisions never change the candidate's
+    // text.
     // A later final already settled: combine it into this still-open answer,
     // then let the semantic gate judge the combined text and audio.
     if (startPendingAnswer(entry)) entry.decisionPending = true;
@@ -536,26 +722,41 @@ export async function GET(
               entry.push(
                 `data: ${JSON.stringify({ type: "partial", text: combineTranscript(captionText(entry), text) })}\n\n`,
               );
+              // Only classify once the interviewer is actually speaking; a
+              // backchannel must never stop them.
+              if (entry.turnDecisionEnabled && entry.agentSpeaking) {
+                entry.bargeDecisionText = text;
+                scheduleBargeDecision(entry);
+              }
             },
             // Cumulative chunks are a live caption only. The semantic gate
             // decides whether the candidate actually finished; only then is a
             // single transcript emitted for the browser to persist.
             onTranscript: (text) => {
               if (!entry) return;
-              entry.segmentTranscript = text;
+              // SMART returns the cumulative session transcript. Only its new
+              // tail belongs to this answer; the rest was already committed
+              // (or is already part of the open answer).
+              const raw = text.trim();
+              entry.segmentCumulative = raw;
+              const delta = subtractCommittedText(entry.providerBaseline, raw);
+              entry.segmentTranscript = delta;
+              if (!delta) return;
               entry.push(
-                `data: ${JSON.stringify({ type: "partial", text: combineTranscript(captionText(entry), text) })}\n\n`,
+                `data: ${JSON.stringify({ type: "partial", text: combineTranscript(captionText(entry), delta) })}\n\n`,
               );
             },
             onFinal: () => {
               if (!entry) return;
               const current = entry;
-              // Freeze this segment's PCM at the provider boundary. Windows
-              // relayed during the settle window belong to the next segment
-              // and must not join this segment's decision.
-              if (current.finalizingAudio) current.finalizingAudio.push(...current.segmentAudio);
-              else current.finalizingAudio = current.segmentAudio;
-              current.segmentAudio = [];
+              // Freeze this segment's PCM at the first provider boundary of
+              // the settle window. Windows relayed afterwards belong to the
+              // next segment; a later final in the same window must not join
+              // them to this answer or clear them.
+              if (!current.finalizingAudio) {
+                current.finalizingAudio = current.segmentAudio;
+                current.segmentAudio = [];
+              }
               if (current.finalTimer) clearTimeout(current.finalTimer);
               // A final transcript can arrive just after turnComplete; wait
               // briefly before asking the semantic gate about the answer.
@@ -609,6 +810,8 @@ export async function GET(
           queued: new Map(),
           drainInFlight: null,
           segmentTranscript: "",
+          segmentCumulative: "",
+          providerBaseline: "",
           segmentAudio: [],
           finalizingAudio: null,
           turnSegments: [],
@@ -619,6 +822,13 @@ export async function GET(
           decisionPending: false,
           turnDecisionEnabled,
           decisionApiKey: decisionsApiKey ?? "",
+          agentSpeaking: false,
+          bargeDecisionInFlight: false,
+          bargeDecisionDone: false,
+          bargeDecisionCalls: 0,
+          bargeDecisionText: "",
+          bargeDecisionAttemptedText: "",
+          bargeDecisionGeneration: 0,
         };
         streams.set(id, entry);
         // An already-aborted signal never fires the listener, so close the
@@ -718,6 +928,37 @@ export async function POST(
   }
 }
 
+/**
+ * Soft control: the interviewer's TTS started (`speaking: true`) or stopped.
+ * This never touches the PCM arrival-order chain; it only gates the early
+ * barge-in classifier so a candidate's backchannel during silence is ignored.
+ */
+export async function PUT(
+  request: Request,
+  ctx: RouteContext<"/api/v1/interviews/invitations/[token]/asr/stream">,
+): Promise<Response> {
+  try {
+    const parsed = speakingSchema.safeParse(await request.json().catch(() => null));
+    if (!parsed.success) {
+      return jsonError(400, "invalid_input", "Invalid speaking control payload.");
+    }
+    const { token } = await ctx.params;
+    const interview = await resolveToken(token);
+    if (!interview) return jsonError(404, "invitation_not_found", "This interview link is not available.");
+    const entry = streams.get(parsed.data.streamId);
+    if (!entry || entry.sessionId !== interview.sessionId) {
+      return jsonError(404, "invitation_not_found", "This interview link is not available.");
+    }
+    // A fresh interviewer turn deserves a fresh early-decision budget, but an
+    // idempotent repeat of `true` must not clear a decision already in flight.
+    if (parsed.data.speaking && !entry.agentSpeaking) resetBargeDecision(entry);
+    entry.agentSpeaking = parsed.data.speaking;
+    return new Response(null, { status: 204 });
+  } catch {
+    return jsonError(500, "internal_error", "Something went wrong. Try again.");
+  }
+}
+
 export async function DELETE(
   request: Request,
   ctx: RouteContext<"/api/v1/interviews/invitations/[token]/asr/stream">,
@@ -760,6 +1001,8 @@ export async function DELETE(
     // a concurrent POST cannot admit new PCM after the end frame. The provider
     // flushes its final transcript while the SSE stays open; only the timer
     // closes the bridge, bounding a provider that never reports completion.
+    // The candidate has finished speaking: no early yield is needed anymore.
+    resetBargeDecision(entry);
     entry.endRequested = true;
     await drain(entry);
     if (streams.get(streamId) !== entry || entry.session.closed) {

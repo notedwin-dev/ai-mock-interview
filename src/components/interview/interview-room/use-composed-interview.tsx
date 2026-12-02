@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EndInterviewButton } from "@/components/interview/EndInterviewButton";
 import type { VoiceRoomShellProps } from "@/components/interview/VoiceRoomShell";
 import { useStreamingAudio } from "@/components/interview/use-streaming-audio";
@@ -88,6 +88,268 @@ type LiveBridgeFinalizeScope = {
 };
 
 /**
+ * How long a `partial` keeps the interviewer ducked before the gain returns to
+ * normal. A backchannel ("uh-huh") is not a barge-in, so it must only lower the
+ * interviewer briefly instead of cutting the reply off.
+ */
+export const PARTIAL_RESTORE_DELAY_MS = 1_200;
+
+export interface BargeInActions {
+  duck: () => void;
+  restore: () => void;
+  interrupt: () => void;
+}
+
+type DuckActions = Pick<BargeInActions, "duck" | "restore">;
+
+export interface BargeInController {
+  /** Interim speech: duck briefly, never interrupt the interviewer. */
+  partial: (actions: DuckActions) => void;
+  /** Server semantic decision: the candidate is taking the turn. */
+  yield: (actions: BargeInActions) => void;
+  /** Final transcript: safety-net barge-in. */
+  transcript: (actions: BargeInActions) => void;
+  /** Mic/bridge teardown: drop pending timers and restore normal gain. */
+  reset: (actions: DuckActions) => void;
+}
+
+/**
+ * Client half of server-driven barge-in. The server only emits `yield` when a
+ * semantic decision says the candidate is taking the turn; until then a
+ * partial merely ducks the interviewer so backchannels stay audible.
+ *
+ * Actions are passed per call rather than captured so the controller can live
+ * for the whole room while always using the current playback handlers.
+ */
+export function createBargeInController(
+  delayMs = PARTIAL_RESTORE_DELAY_MS,
+): BargeInController {
+  let restoreTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearRestoreTimer = () => {
+    if (restoreTimer === null) return;
+    clearTimeout(restoreTimer);
+    restoreTimer = null;
+  };
+  return {
+    partial(actions) {
+      actions.duck();
+      // Every partial refreshes the window, so continuous speech stays ducked
+      // until either the yield/transcript arrives or the timer restores it.
+      clearRestoreTimer();
+      restoreTimer = setTimeout(() => {
+        restoreTimer = null;
+        actions.restore();
+      }, delayMs);
+    },
+    yield(actions) {
+      clearRestoreTimer();
+      actions.restore();
+      actions.interrupt();
+    },
+    transcript(actions) {
+      clearRestoreTimer();
+      actions.restore();
+      actions.interrupt();
+    },
+    reset(actions) {
+      clearRestoreTimer();
+      actions.restore();
+    },
+  };
+}
+
+/** True for the server's semantic barge-in event `{"type":"yield"}`. Parsed
+ *  here so the room does not depend on the bridge parser exposing the variant. */
+export function isLiveBridgeYield(raw: string): boolean {
+  try {
+    const data = JSON.parse(raw) as { type?: unknown } | null;
+    return data?.type === "yield";
+  } catch {
+    return false;
+  }
+}
+
+/** One typed answer's stable idempotency key and the assessment unit bound when
+ *  its first POST is dispatched. Retries replay both. */
+export type TypedAnswerKey = {
+  text: string;
+  key: string;
+  unitId: string | null;
+  reused: boolean;
+};
+
+/**
+ * Bind a typed answer's key/unit at dispatch time. A queued answer may be
+ * written while unit A is open but dispatched after a spoken answer opened unit
+ * B; binding after the drain/POST gate keeps the first attempt and its retries
+ * on the same unit instead of letting the retry replay a stale unit.
+ */
+export function typedAnswerKeyForDispatch(input: {
+  contentText: string;
+  pending: { text: string; key: string; unitId: string | null } | null;
+  unitId: string | null;
+  createKey?: () => string;
+}): TypedAnswerKey {
+  if (input.pending?.text === input.contentText) {
+    return { ...input.pending, reused: true };
+  }
+  return {
+    text: input.contentText,
+    key: (input.createKey ?? (() => crypto.randomUUID()))(),
+    unitId: input.unitId,
+    reused: false,
+  };
+}
+
+/** One reservation in the capture-order POST chain. */
+export type CapturePostGate = {
+  wait: () => Promise<void>;
+  release: () => void;
+};
+
+/** Serializes POSTs in reservation order. A reservation waits for the previous
+ *  one's whole chain, including its response/apply step. */
+export function createCapturePostGateQueue() {
+  let previous: Promise<void> = Promise.resolve();
+  return {
+    reserve(): CapturePostGate {
+      const wait = previous;
+      let release!: () => void;
+      const current = new Promise<void>((resolve) => { release = resolve; });
+      previous = Promise.all([wait, current]).then(() => {});
+      return { wait: () => wait, release };
+    },
+  };
+}
+
+export type TerminalAnswerSlot = {
+  generation: number;
+  sequence: number;
+  gate: CapturePostGate;
+  claimed: boolean;
+  settled: boolean;
+};
+
+/**
+ * Capture-order slots for a bridge's terminal answer. A mic-off drain reserves
+ * its slot when the drain starts, before the provider's final transcript can
+ * arrive. Two bridges can then finalize out of order (A's transcript after
+ * B's) while A still owns the earlier sequence and B's POST waits behind it.
+ * An unclaimed slot is abandoned when the bridge closes so a silent capture
+ * cannot block later answers.
+ */
+export function createTerminalAnswerSlots(options: {
+  issueSequence: () => number;
+  reserveGate: () => CapturePostGate;
+}) {
+  const slots = new Map<number, TerminalAnswerSlot>();
+  function reserve(generation: number): TerminalAnswerSlot {
+    const existing = slots.get(generation);
+    if (existing && !existing.settled) return existing;
+    const slot: TerminalAnswerSlot = {
+      generation,
+      sequence: options.issueSequence(),
+      gate: options.reserveGate(),
+      claimed: false,
+      settled: false,
+    };
+    slots.set(generation, slot);
+    return slot;
+  }
+  function complete(slot: TerminalAnswerSlot, apply: () => void): boolean {
+    if (slot.settled) return false;
+    slot.settled = true;
+    if (slots.get(slot.generation) === slot) slots.delete(slot.generation);
+    // Apply before releasing the gate: the next terminal answer may only post
+    // after this one's result has reached the turn-order queue.
+    apply();
+    slot.gate.release();
+    return true;
+  }
+  return {
+    reserve,
+    claim(generation: number): TerminalAnswerSlot {
+      const slot = reserve(generation);
+      slot.claimed = true;
+      return slot;
+    },
+    complete,
+    abandon(generation: number, apply: (slot: TerminalAnswerSlot) => void): boolean {
+      const slot = slots.get(generation);
+      if (!slot || slot.claimed) return false;
+      return complete(slot, () => apply(slot));
+    },
+  };
+}
+
+/** Caption ownership must be rechecked when a live answer fails: the event may
+ *  have owned the UI when it arrived, but a newer microphone generation may own
+ *  the caption by the time the failed POST settles. */
+export function liveAnswerFailureOwnsCaption(input: {
+  generation: number;
+  currentGeneration: number;
+  serverEnding: boolean;
+}): boolean {
+  return liveBridgeEventOwnsUi({
+    current: input.generation === input.currentGeneration,
+    serverEnding: input.serverEnding,
+  });
+}
+
+export interface SpeakingReporter {
+  /** The interviewer's audio actually started. */
+  speak: () => void;
+  /** Playback ended, failed, was interrupted, or the room tore down. */
+  silence: () => void;
+  /** Forget the last reported state for the next bridge session. */
+  reset: () => void;
+}
+
+/**
+ * Reports the interviewer playback state to the ASR bridge so the server only
+ * runs early barge-in decisions while the interviewer is speaking. Deduplicated
+ * per stream and strictly advisory: a failed PUT never affects playback.
+ */
+export function createSpeakingReporter({
+  token,
+  getStreamId,
+  fetchImpl = fetch,
+}: {
+  token: string;
+  getStreamId: () => string | null;
+  fetchImpl?: typeof fetch;
+}): SpeakingReporter {
+  let last: { streamId: string; speaking: boolean } | null = null;
+  const send = (speaking: boolean) => {
+    const streamId = getStreamId();
+    // No open bridge: nothing can act on the state yet.
+    if (!streamId) return;
+    if (last?.streamId === streamId && last.speaking === speaking) return;
+    last = { streamId, speaking };
+    try {
+      const request = fetchImpl(
+        `/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/stream`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ streamId, speaking }),
+        },
+      );
+      void request.catch(() => undefined);
+    } catch {
+      // Reporting is advisory; never let it break playback.
+    }
+  };
+  return {
+    speak: () => send(true),
+    silence: () => send(false),
+    reset: () => {
+      last = null;
+    },
+  };
+}
+
+/**
  * Live interview room adapter for the composed (custom-provider) runtime: two
  * participant panels with AI states and a chronological transcript in an
  * independently openable overlay. All turns go through the token-scoped API;
@@ -114,6 +376,8 @@ export function useComposedInterview({
   const {
     unlock: unlockAudio,
     playPcmStream,
+    duck: duckStreamingAudio,
+    restore: restoreStreamingAudio,
     stop: stopStreamingAudio,
   } = useStreamingAudio();
   const [overlayOpen, setOverlayOpen] = useState(false);
@@ -194,6 +458,27 @@ export function useComposedInterview({
   // Unary (non-streamed) interviewer audio. The streamed Fish path is owned by
   // useStreamingAudio; this ref lets barge-in stop either one.
   const interviewerAudioRef = useRef<HTMLAudioElement | null>(null);
+  // Server-driven barge-in: partials duck briefly, the server's `yield` cuts
+  // the interviewer off. One controller lives for the whole room.
+  const bargeIn = useMemo(() => createBargeInController(), []);
+  // Playback state is reported to the ASR bridge so the server only runs early
+  // barge-in decisions while the interviewer is actually speaking.
+  const speakingReporter = useMemo(
+    () => createSpeakingReporter({
+      token,
+      getStreamId: () => streamIdRef.current,
+    }),
+    [token],
+  );
+  // Duck both voice paths: the streamed PCM master gain and the unary element.
+  const duckInterviewer = useCallback(() => {
+    duckStreamingAudio();
+    if (interviewerAudioRef.current) interviewerAudioRef.current.volume = 0.2;
+  }, [duckStreamingAudio]);
+  const restoreInterviewer = useCallback(() => {
+    restoreStreamingAudio();
+    if (interviewerAudioRef.current) interviewerAudioRef.current.volume = 1;
+  }, [restoreStreamingAudio]);
   // The batch recorder is stopped/restarted at each window boundary so every
   // submitted window is a complete, independently decodable recording.
   const batchLoopRef = useRef<{ stop: (finalFlush: boolean) => void } | null>(null);
@@ -233,7 +518,16 @@ export function useComposedInterview({
   // Turn POSTs are issued in capture order: a later window may transcribe
   // first, but its answer belongs to a later question and must not reach the
   // server before the earlier answer.
-  const turnPostChainRef = useRef<Promise<void>>(Promise.resolve());
+  const turnPostQueueRef = useRef(createCapturePostGateQueue());
+  // Terminal answers reserve their slot when a bridge starts draining, so two
+  // bridges finalizing out of order still post in capture/mic-generation order.
+  const terminalAnswerSlots = useMemo(
+    () => createTerminalAnswerSlots({
+      issueSequence: () => turnOrderRef.current.issue(),
+      reserveGate: () => turnPostQueueRef.current.reserve(),
+    }),
+    [],
+  );
   // Reconnects emit a new stream id; queued PCM posts must be retargeted to it.
   const bridgeRetargetRef = useRef<((streamId: string) => void) | null>(null);
   // Last live-bridge failure, reported when the configured bridge cannot start.
@@ -267,6 +561,7 @@ export function useComposedInterview({
     ttsAbortRef.current?.abort();
     ttsAbortRef.current = null;
     stopStreamingAudio();
+    speakingReporter.silence();
     const interviewerAudio = interviewerAudioRef.current;
     if (interviewerAudio) {
       interviewerAudio.onended = null;
@@ -274,11 +569,16 @@ export function useComposedInterview({
       interviewerAudio.pause();
       interviewerAudioRef.current = null;
     }
-  }, [stopStreamingAudio]);
+  }, [speakingReporter, stopStreamingAudio]);
 
   /** Stops capture and invalidates every pending result. Used on end/unmount
    *  so no microphone audio can outlive the room or post a late turn. */
   const releaseCapture = useCallback((cancelled: boolean) => {
+    // Mic/bridge teardown drops any pending duck restore and returns the
+    // interviewer to normal gain; playback state is no longer reportable.
+    bargeIn.reset({ duck: duckInterviewer, restore: restoreInterviewer });
+    speakingReporter.silence();
+    speakingReporter.reset();
     // End/unmount discards pending audio and prevents a batch-window restart.
     batchLoopRef.current?.stop(false);
     cancelledRecorderRef.current = cancelled ? recorderRef.current : null;
@@ -328,7 +628,7 @@ export function useComposedInterview({
     streamIdRef.current = null;
     stream?.getTracks().forEach((track) => stopCaptureTrack(track));
     if (streamRef.current === stream) streamRef.current = null;
-  }, [stopCaptureTrack, token]);
+  }, [bargeIn, duckInterviewer, restoreInterviewer, speakingReporter, stopCaptureTrack, token]);
 
   /** Full teardown (capture + playback) for user End and unmount. */
   const releaseRecording = useCallback((cancelled: boolean) => {
@@ -424,21 +724,22 @@ export function useComposedInterview({
   }, [token]);
 
   /** Retains one key per typed answer so retries deduplicate server-side, and
-   *  the assessment unit captured with the first attempt so a retry cannot
-   *  attach to a newer question. */
-  function idempotencyFor(contentText: string): {
-    key: string;
-    unitId: string | null;
-    reused: boolean;
-  } {
-    const pending = pendingKeyRef.current;
-    if (pending?.text === contentText) {
-      return { key: pending.key, unitId: pending.unitId, reused: true };
-    }
-    const key = crypto.randomUUID();
-    const unitId = latestUnitId(messagesRef.current);
-    pendingKeyRef.current = { text: contentText, key, unitId };
-    return { key, unitId, reused: false };
+   *  the assessment unit captured when the answer is actually dispatched so a
+   *  retry cannot attach to a newer question. Callers must invoke this only
+   *  after the drain/POST gate: a queued typed answer must bind the question
+   *  that is open when its POST goes out, not the one open when it was typed. */
+  function idempotencyFor(contentText: string): TypedAnswerKey {
+    const typedKey = typedAnswerKeyForDispatch({
+      contentText,
+      pending: pendingKeyRef.current,
+      unitId: latestUnitId(messagesRef.current),
+    });
+    pendingKeyRef.current = {
+      text: typedKey.text,
+      key: typedKey.key,
+      unitId: typedKey.unitId,
+    };
+    return typedKey;
   }
 
   /** Every spoken answer gets its own key. Only an explicit retry — which
@@ -458,15 +759,7 @@ export function useComposedInterview({
    *  turn fetch and release() in finally so a failed or stale answer still lets
    *  later captures through. */
   function capturePostGate() {
-    const prior = turnPostChainRef.current;
-    let release!: () => void;
-    const current = new Promise<void>((resolve) => { release = resolve; });
-    // The next gate waits for BOTH its predecessor's whole chain and its own
-    // release. A silent/cancelled window releases its own gate without a POST;
-    // linking the predecessor too stops a later answer from overtaking an
-    // earlier window that is still transcribing.
-    turnPostChainRef.current = Promise.all([prior, current]).then(() => {});
-    return { wait: () => prior, release };
+    return turnPostQueueRef.current.reserve();
   }
 
   /**
@@ -479,6 +772,7 @@ export function useComposedInterview({
     ttsAbortRef.current?.abort();
     ttsAbortRef.current = null;
     stopStreamingAudio();
+    speakingReporter.silence();
     const audio = interviewerAudioRef.current;
     if (audio) {
       audio.onended = null;
@@ -515,7 +809,9 @@ export function useComposedInterview({
         return;
       }
       setState("speaking");
-      await playPcmStream(response.body);
+      // Report playback once the first PCM chunk is scheduled; the server only
+      // ducks/makes early decisions while the interviewer is truly speaking.
+      await playPcmStream(response.body, { onStart: () => speakingReporter.speak() });
       if (
         !controller.signal.aborted &&
         !endedRef.current &&
@@ -539,6 +835,9 @@ export function useComposedInterview({
       }
     } finally {
       if (ttsAbortRef.current === controller) ttsAbortRef.current = null;
+      // Only the current playback may report silence: a superseded reply's
+      // finally must not mark a newer reply as stopped.
+      if (playbackToken === playbackTokenRef.current) speakingReporter.silence();
     }
   }
 
@@ -608,15 +907,25 @@ export function useComposedInterview({
         audio.onended = () => {
           releasePlayback();
           if (playbackTokenRef.current !== playbackToken || endedRef.current) return;
+          speakingReporter.silence();
           if (interviewerAudioRef.current === audio) interviewerAudioRef.current = null;
           setState((current) => (current === "speaking" ? "listening" : current));
         };
-        audio.onerror = () => releasePlayback();
+        audio.onerror = () => {
+          if (playbackTokenRef.current === playbackToken) speakingReporter.silence();
+          releasePlayback();
+        };
         // Autoplay can be rejected asynchronously: stay "listening" until the
         // browser confirms playback actually started (PR #14 voice path).
         void audio.play().then(() => {
-          if (playbackTokenRef.current === playbackToken && !endedRef.current) setState("speaking");
-        }).catch(() => releasePlayback());
+          if (playbackTokenRef.current === playbackToken && !endedRef.current) {
+            setState("speaking");
+            speakingReporter.speak();
+          }
+        }).catch(() => {
+          if (playbackTokenRef.current === playbackToken) speakingReporter.silence();
+          releasePlayback();
+        });
       } catch {
         // Autoplay blocked — the transcript reply is still visible.
         replyPlayback = null;
@@ -682,7 +991,6 @@ export function useComposedInterview({
     typedRequestPendingRef.current = true;
     setTypedPending(true);
     setState("thinking");
-    const typedKey = idempotencyFor(contentText);
     let sequence: number | null = null;
     let gate: ReturnType<typeof capturePostGate> | null = null;
     // A settled slot is guaranteed in finally: a stalled POST must not leave the
@@ -691,7 +999,7 @@ export function useComposedInterview({
     try {
       // A typed answer captured after mic-off must wait behind the draining
       // bridge's terminal answer. Wait before taking a turn slot; the terminal
-      // transcript reserves its slot first.
+      // answer reserved its slot when the drain started.
       const drain = bridgeDrainRef.current;
       if (drain) {
         await drain.catch(() => undefined);
@@ -710,6 +1018,10 @@ export function useComposedInterview({
         // have unmounted) while this answer waited for its POST slot.
         return;
       }
+      // Bind the key/unit only once this answer is at the front of the POST
+      // queue: a spoken answer ahead of it may have opened a new unit. Retries
+      // then replay the unit this first attempt actually dispatched against.
+      const typedKey = idempotencyFor(contentText);
       const { response, body } = await withRequestDeadline(
         TURN_REQUEST_TIMEOUT_MS,
         async (signal) => {
@@ -904,15 +1216,12 @@ export function useComposedInterview({
       retry?: LiveRetry;
       /** Terminal transcript from a bridge draining after mic-off. */
       draining?: boolean;
-      /** False when this event does not own the current session's caption UI. */
-      ownsUi?: boolean;
     } = {},
   ) {
     const contentText = text.trim();
     const retry = options.retry;
     const isRetry = retry !== undefined;
     const isDraining = options.draining === true;
-    const ownsUi = options.ownsUi !== false;
     const canPost = () => canPostLiveTranscript({
       mounted: roomMountedRef.current,
       ended: endedRef.current,
@@ -924,9 +1233,11 @@ export function useComposedInterview({
     });
     if (!contentText || !canPost()) return;
     // A draining terminal transcript is older than any typed/retried/later
-    // live answer. Reserve its capture-order slot BEFORE waiting on the drain
-    // barrier so later admissions queue behind it. Typed answers and retries
-    // wait for the barrier before taking a slot.
+    // live answer. Its slot was reserved when the drain started, BEFORE the
+    // provider's final transcript arrived, so two bridges finalizing out of
+    // order still POST in mic-generation order. Typed answers and retries wait
+    // for the barrier before taking their own later slot.
+    const terminalSlot = isDraining ? terminalAnswerSlots.claim(generation) : null;
     let sequence: number | null = null;
     let gate: ReturnType<typeof capturePostGate> | null = null;
     const idempotencyKey = retry?.key ?? newVoiceKey();
@@ -934,9 +1245,9 @@ export function useComposedInterview({
     let posted = false;
     const admission = liveTranscriptAdmission({ draining: isDraining });
     try {
-      if (admission === "reserve-before-drain") {
-        sequence = turnOrderRef.current.issue();
-        gate = capturePostGate();
+      if (admission === "reserve-before-drain" && terminalSlot) {
+        sequence = terminalSlot.sequence;
+        gate = terminalSlot.gate;
       }
       const drain = bridgeDrainRef.current;
       if (drain) {
@@ -1009,8 +1320,16 @@ export function useComposedInterview({
           return;
         }
         // Keep the recognised answer and its key: the server may have rolled
-        // the candidate back, so replaying the same key is safe.
-        if (ownsUi) setLiveCaption("");
+        // the candidate back, so replaying the same key is safe. Recheck
+        // caption ownership now: a newer microphone generation may own it even
+        // though this event owned it when it arrived.
+        if (liveAnswerFailureOwnsCaption({
+          generation,
+          currentGeneration: recordingGenerationRef.current,
+          serverEnding: serverEndingRef.current,
+        })) {
+          setLiveCaption("");
+        }
         keepLiveAnswerForRetry(
           contentText,
           idempotencyKey,
@@ -1023,7 +1342,15 @@ export function useComposedInterview({
       result = submittedTurnResult<TurnBody>(body);
     } catch {
       if (endedRef.current || !roomMountedRef.current) return;
-      if (ownsUi) setLiveCaption("");
+      // Same recheck as the HTTP-failure path: never clear a newer session's
+      // caption with a stale owner's transport failure.
+      if (liveAnswerFailureOwnsCaption({
+        generation,
+        currentGeneration: recordingGenerationRef.current,
+        serverEnding: serverEndingRef.current,
+      })) {
+        setLiveCaption("");
+      }
       keepLiveAnswerForRetry(
         contentText,
         idempotencyKey,
@@ -1036,7 +1363,13 @@ export function useComposedInterview({
         // restart cannot mis-scope it to a dead generation.
         result = submittedTurnResult<TurnBody>(result.body);
       }
-      if (gate && sequence !== null) {
+      if (terminalSlot) {
+        // Settle the pre-reserved terminal slot exactly once and release the
+        // next bridge's gate only after this answer reached the turn queue.
+        terminalAnswerSlots.complete(terminalSlot, () => {
+          applyOrderedTurn(terminalSlot.sequence, result);
+        });
+      } else if (gate && sequence !== null) {
         applyOrderedTurn(sequence, result);
         gate.release();
       }
@@ -1135,11 +1468,27 @@ export function useComposedInterview({
           })) {
             return;
           }
-          // Barge-in: the candidate started speaking. The interviewer yields
-          // immediately and listens while the semantic gate decides whether
-          // this is a complete answer.
-          interruptInterviewer();
+          // A partial is not a barge-in: it may be a backchannel. Duck the
+          // interviewer briefly and let the server's semantic decision emit a
+          // `yield` if the candidate is really taking the turn.
+          bargeIn.partial({
+            duck: duckInterviewer,
+            restore: restoreInterviewer,
+          });
           setLiveCaption(data.text);
+        } else if (isLiveBridgeYield(event.data)) {
+          // Server semantic barge-in: the candidate is taking the turn.
+          if (!liveBridgeEventOwnsUi({
+            current: isCurrent,
+            serverEnding: serverEndingRef.current,
+          })) {
+            return;
+          }
+          bargeIn.yield({
+            duck: duckInterviewer,
+            restore: restoreInterviewer,
+            interrupt: interruptInterviewer,
+          });
         } else if (data.type === "transcript") {
           // A draining bridge may still submit its terminal answer, but it must
           // not interrupt the closing reply or steal the new session's caption.
@@ -1148,7 +1497,11 @@ export function useComposedInterview({
             serverEnding: serverEndingRef.current,
           });
           if (ownsUi) {
-            interruptInterviewer();
+            bargeIn.transcript({
+              duck: duckInterviewer,
+              restore: restoreInterviewer,
+              interrupt: interruptInterviewer,
+            });
             setLiveCaption(data.text);
           }
           // The final answer may arrive after the candidate restarted the mic;
@@ -1156,7 +1509,6 @@ export function useComposedInterview({
           // without accepting its later drafts.
           void submitLiveTranscript(data.text, generation, {
             draining,
-            ownsUi,
           });
         } else if (data.type === "error") {
           if (!liveBridgeEventOwnsUi({
@@ -1580,6 +1932,11 @@ export function useComposedInterview({
    * before the old provider's terminal transcript arrives.
    */
   function startLiveBridgeDrain(scope?: LiveBridgeFinalizeScope): Promise<void> {
+    // Reserve the terminal answer's POST slot synchronously, before any await
+    // and before the provider's final transcript can arrive. A mic restart may
+    // finalize a second bridge (and receive its transcript) first; the earlier
+    // generation's slot still owns the earlier sequence.
+    terminalAnswerSlots.reserve(scope?.generation ?? recordingGenerationRef.current);
     const drain = finalizeLiveBridge(scope);
     const prior = bridgeDrainRef.current;
     const barrier = prior ? prior.then(() => drain, () => drain) : drain;
@@ -1613,6 +1970,10 @@ export function useComposedInterview({
     const es = scope ? scope.eventSource : eventSourceRef.current;
     const stream = scope ? scope.stream : streamRef.current;
     const retarget = scope ? scope.retarget : bridgeRetargetRef.current;
+    // The bridge is closing: drop any pending duck restore and stop reporting
+    // playback, which the server can no longer associate with this stream.
+    bargeIn.reset({ duck: duckInterviewer, restore: restoreInterviewer });
+    speakingReporter.silence();
     try {
       // Mark BEFORE the first await/DELETE: the server closes SSE on finalize and
       // that expected error must not surface as "connection lost".
@@ -1668,8 +2029,17 @@ export function useComposedInterview({
       if (streamRef.current === stream) streamRef.current = null;
     } finally {
       const remaining = (drainingGenerationsRef.current.get(generation) ?? 1) - 1;
-      if (remaining <= 0) drainingGenerationsRef.current.delete(generation);
-      else drainingGenerationsRef.current.set(generation, remaining);
+      if (remaining <= 0) {
+        drainingGenerationsRef.current.delete(generation);
+        // The bridge can no longer emit a terminal transcript. If none arrived,
+        // settle its pre-reserved slot as a no-op so later answers are not
+        // blocked by a silent capture; a claimed slot settles in its own POST.
+        terminalAnswerSlots.abandon(generation, (slot) => {
+          applyOrderedTurn(slot.sequence, capturedTurnResult<TurnBody>(generation, null));
+        });
+      } else {
+        drainingGenerationsRef.current.set(generation, remaining);
+      }
     }
   }
 
@@ -1691,6 +2061,9 @@ export function useComposedInterview({
       // drains and the tracks are released asynchronously.
       mutedRef.current = true;
       setMuted(true);
+      // Mic-off ends any duck window/timer and stops playback reporting.
+      bargeIn.reset({ duck: duckInterviewer, restore: restoreInterviewer });
+      speakingReporter.silence();
       // An opening handshake is never allowed to linger on mic-off: cancel it
       // and release the tracks startMic already acquired, regardless of an
       // earlier bridge's stream mode or a stale recorder. Otherwise the 12s

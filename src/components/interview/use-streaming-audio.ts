@@ -12,12 +12,25 @@ import { useCallback, useEffect, useRef } from "react";
  */
 
 const SAMPLE_RATE = 24_000;
+/** Interviewer gain while the candidate may be starting to speak. */
+const DUCKED_GAIN = 0.2;
+/** Short ramp avoids a click when the candidate's voice starts or stops. */
+const GAIN_RAMP_SECONDS = 0.03;
 
 export interface StreamingAudio {
   /** Resume/create the context from a user gesture. */
   unlock: () => void;
-  /** Reads a PCM stream and schedules every chunk as it arrives. */
-  playPcmStream: (body: ReadableStream<Uint8Array>) => Promise<void>;
+  /** Reads a PCM stream and schedules every chunk as it arrives. The optional
+   *  `onStart` fires once the first chunk is actually scheduled, so callers can
+   *  report playback without claiming audio that never started. */
+  playPcmStream: (
+    body: ReadableStream<Uint8Array>,
+    options?: { onStart?: () => void },
+  ) => Promise<void>;
+  /** Lowers the master gain while the candidate may be taking the turn. */
+  duck: () => void;
+  /** Restores the master gain to normal playback volume. */
+  restore: () => void;
   /** Stops scheduled audio and resets the queue. */
   stop: () => void;
   /** Releases the AudioContext on unmount. */
@@ -26,6 +39,12 @@ export interface StreamingAudio {
 
 export function useStreamingAudio(): StreamingAudio {
   const contextRef = useRef<AudioContext | null>(null);
+  // One master gain between every source and the destination. Ducking is a
+  // volume ramp on this node; individual playback sources stay untouched.
+  const gainRef = useRef<GainNode | null>(null);
+  // Desired gain even before the context exists, so a duck that precedes
+  // unlock/playback is not lost when the node is created.
+  const gainValueRef = useRef(1);
   const nextTimeRef = useRef(0);
   const sourcesRef = useRef<AudioBufferSourceNode[]>([]);
   // One playback generation owns the context at a time. A replaced stream must
@@ -41,10 +60,36 @@ export function useStreamingAudio(): StreamingAudio {
         window.AudioContext ??
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!Ctor) return null;
-      contextRef.current = new Ctor();
+      const context = new Ctor();
+      contextRef.current = context;
+      // Sources connect here instead of straight to the destination so the
+      // room can duck the interviewer without re-scheduling playback.
+      const gain = context.createGain();
+      gain.gain.value = gainValueRef.current;
+      gain.connect(context.destination);
+      gainRef.current = gain;
     }
     return contextRef.current;
   }, []);
+
+  const setGain = useCallback((value: number) => {
+    gainValueRef.current = value;
+    const context = contextRef.current;
+    const gain = gainRef.current;
+    if (!context || !gain) return;
+    const param = gain.gain;
+    if (typeof param.cancelScheduledValues === "function") {
+      param.cancelScheduledValues(context.currentTime);
+    }
+    if (typeof param.setTargetAtTime === "function") {
+      param.setTargetAtTime(value, context.currentTime, GAIN_RAMP_SECONDS);
+    } else {
+      param.value = value;
+    }
+  }, []);
+
+  const duck = useCallback(() => setGain(DUCKED_GAIN), [setGain]);
+  const restore = useCallback(() => setGain(1), [setGain]);
 
   const unlock = useCallback(() => {
     const context = ensureContext();
@@ -65,10 +110,15 @@ export function useStreamingAudio(): StreamingAudio {
     }
     sourcesRef.current = [];
     nextTimeRef.current = 0;
-  }, []);
+    // A stop ends any duck: the next reply must not start at 0.2 gain.
+    setGain(1);
+  }, [setGain]);
 
   const playPcmStream = useCallback(
-    async (body: ReadableStream<Uint8Array>) => {
+    async (
+      body: ReadableStream<Uint8Array>,
+      options?: { onStart?: () => void },
+    ) => {
       // A new reply owns the context: hard-stop and cancel the previous
       // reader before scheduling this one.
       stop();
@@ -81,6 +131,7 @@ export function useStreamingAudio(): StreamingAudio {
       const reader = body.getReader();
       activeReaderRef.current = reader;
       let leftover: Uint8Array | null = null;
+      let reportedStart = false;
       try {
         for (;;) {
           if (generation !== generationRef.current) {
@@ -123,7 +174,8 @@ export function useStreamingAudio(): StreamingAudio {
           }
           const source = context.createBufferSource();
           source.buffer = buffer;
-          source.connect(context.destination);
+          const gain = gainRef.current;
+          source.connect(gain ?? context.destination);
           sourcesRef.current.push(source);
           source.onended = () => {
             sourcesRef.current = sourcesRef.current.filter((item) => item !== source);
@@ -131,6 +183,12 @@ export function useStreamingAudio(): StreamingAudio {
           const startAt = Math.max(context.currentTime + 0.03, nextTimeRef.current);
           source.start(startAt);
           nextTimeRef.current = startAt + buffer.duration;
+          if (!reportedStart) {
+            // Report playback only once real audio is scheduled, so a caller
+            // never tells the bridge the interviewer is speaking on silence.
+            reportedStart = true;
+            options?.onStart?.();
+          }
         }
       } catch (error) {
         // A replaced/stopped playback is expected: stop() bumps the generation
@@ -162,6 +220,16 @@ export function useStreamingAudio(): StreamingAudio {
 
   const dispose = useCallback(() => {
     stop();
+    const gain = gainRef.current;
+    gainRef.current = null;
+    gainValueRef.current = 1;
+    if (gain) {
+      try {
+        gain.disconnect();
+      } catch {
+        // Already disconnected.
+      }
+    }
     const context = contextRef.current;
     contextRef.current = null;
     if (context) void context.close().catch(() => undefined);
@@ -169,5 +237,5 @@ export function useStreamingAudio(): StreamingAudio {
 
   useEffect(() => () => dispose(), [dispose]);
 
-  return { unlock, playPcmStream, stop, dispose };
+  return { unlock, playPcmStream, duck, restore, stop, dispose };
 }

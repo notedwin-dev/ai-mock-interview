@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { generateStructured, type StructuredOptions } from "@/lib/ai/llm";
 import { assertTtsWireSupported, isFishAudio, TtsError, type SynthesizedSpeech } from "@/lib/ai/tts";
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
@@ -385,8 +386,14 @@ async function replayStoredReply(
 ): Promise<RoomTurnResult | null> {
   const history = await store.messages(context.sessionId);
   const index = history.findIndex((m) => m.sequenceNumber === candidate.sequenceNumber);
-  const next = index >= 0 ? history[index + 1] : undefined;
+  const replyIndex = index + 1;
+  const next = index >= 0 ? history[replyIndex] : undefined;
   if (!next || next.speakerType !== "interviewer") return null;
+  // A reply only belongs to this turn when nothing follows it. If a later turn
+  // already stored a candidate answer or question, the room has moved on:
+  // replaying the old terminal decision must not close an interview with a
+  // newer question still unanswered.
+  const hasLaterMessages = history.length > replyIndex + 1;
 
   // Replay the decision stored when this reply was generated. If none survives
   // (another process or a restart), infer only from the count AT the reply, not
@@ -405,18 +412,72 @@ async function replayStoredReply(
     : null;
   const closing =
     context.status === "completed" || (recordedDecision ?? inferredClosing);
-  if (closing) {
+
+  // Re-assert completion only for a turn that is still the tail of the
+  // transcript. A superseded terminal turn returns its stored reply without
+  // completing; the newer turn owns the room now.
+  const completeNow = closing && !hasLaterMessages;
+  if (completeNow) {
     // The replay can re-assert completion; it must still own the session.
     assertSessionTurn(context.sessionId, sessionTurnToken);
     await store.complete(context.sessionId);
   }
   return {
     messages: await store.messages(context.sessionId),
-    endCall: closing,
+    endCall: context.status === "completed" || completeNow,
     created: false,
     audioBase64: null,
     audioMimeType: null,
   };
+}
+
+/**
+ * A stored candidate turn may only be resumed when it is still the tail of the
+ * transcript and its original assessment unit is still the open one. If a newer
+ * turn has appended anything in the meantime, generating a reply now would
+ * attach it to the wrong question/unit and leave the newer question unanswered.
+ */
+async function assertStoredCandidateResumable(
+  store: RoomStore,
+  sessionId: string,
+  candidate: TranscriptEntry,
+  activeUnitId: string | null,
+): Promise<void> {
+  const history = await store.messages(sessionId);
+  const index = history.findIndex((m) => m.sequenceNumber === candidate.sequenceNumber);
+  const isTail = index >= 0 && index === history.length - 1;
+  const unitStillOpen =
+    candidate.assessmentUnitId === null || candidate.assessmentUnitId === activeUnitId;
+  if (!isTail || !unitStillOpen) {
+    throw new RoomError(
+      "invalid_state",
+      "That answer belongs to an earlier question and can no longer be answered. Send your latest answer instead.",
+    );
+  }
+}
+
+/**
+ * The expected unit is read before the candidate insert; another writer can open
+ * a new unit in between. Unit opening and the candidate insert both serialise on
+ * the session row, so ordering is decidable from sequence numbers: a primary
+ * question from a different unit stored BEFORE this answer means the interview
+ * had already moved on when the answer was persisted. A question stored AFTER
+ * the answer is not a conflict (the answer legitimately preceded it).
+ */
+async function candidateUnitWasSuperseded(
+  store: RoomStore,
+  sessionId: string,
+  candidate: TranscriptEntry,
+  expectedUnitId: string | null,
+): Promise<boolean> {
+  if ((await store.activeUnit(sessionId)) === expectedUnitId) return false;
+  const history = await store.messages(sessionId);
+  return history.some(
+    (message) =>
+      message.messageKind === "primary_question" &&
+      message.sequenceNumber < candidate.sequenceNumber &&
+      (message.assessmentUnitId ?? null) !== expectedUnitId,
+  );
 }
 
 /**
@@ -590,11 +651,16 @@ export async function runRoomTurn(
         "That answer no longer belongs to the current question and was not saved.",
       );
     }
+    // A keyless turn still needs an identity so a failed conditional write can
+    // remove exactly the row this attempt inserted. The client-visible
+    // idempotency semantics are unchanged: the generated key is never reused by
+    // a later request, so a keyless retry still starts a new turn.
+    const candidateKey = parsed.idempotencyKey ?? `room-${randomUUID()}`;
     const candidate = await store
       .appendCandidate(
         context.sessionId,
         parsed.contentText,
-        parsed.idempotencyKey,
+        candidateKey,
         activeUnitId,
       )
       .catch((error: unknown) => {
@@ -618,6 +684,32 @@ export async function runRoomTurn(
         sessionClaim,
       );
       if (replayed) return replayed;
+      // Only resume a stored answer that is still the latest message in its
+      // original unit. A newer turn has superseded it otherwise, and a reply
+      // generated now would attach to the wrong question.
+      await assertStoredCandidateResumable(
+        store,
+        context.sessionId,
+        candidate.entry,
+        activeUnitId,
+      );
+    } else if (
+      parsed.expectedUnitId !== undefined &&
+      (await candidateUnitWasSuperseded(
+        store,
+        context.sessionId,
+        candidate.entry,
+        parsed.expectedUnitId,
+      ))
+    ) {
+      // A unit opened between the pre-insert read and the locked insert. Remove
+      // this attempt's candidate row (keyed or keyless) instead of leaving an
+      // answer attached to a closed unit.
+      await store.rollbackCandidate(context.sessionId, candidateKey);
+      throw new RoomError(
+        "invalid_state",
+        "That answer no longer belongs to the current question and was not saved.",
+      );
     }
 
     return await completeTurn(context, {
@@ -628,6 +720,7 @@ export async function runRoomTurn(
       created: candidate.created,
       ttsRoute,
       sessionTurnToken: sessionClaim,
+      candidateKey,
     });
   } finally {
     if (parsed.idempotencyKey && claim !== null) {
@@ -751,11 +844,29 @@ async function completeTurn(
     plannedPrimaryText?: string;
     /** Session-turn token for NEW typed turns; absent for the opening turn. */
     sessionTurnToken?: number;
+    /**
+     * Identity of the candidate row this turn inserted (the client's key or a
+     * per-request generated one). Absent for the opening turn, which has no
+     * candidate row to roll back.
+     */
+    candidateKey?: string;
   },
 ): Promise<RoomTurnResult> {
   const { store, deps, parsed, activeUnitId, created, ttsRoute } = parts;
   const history = await store.messages(context.sessionId);
   const primaryCount = history.filter((message) => message.messageKind === "primary_question").length;
+  // The opening may only persist the first question into a still-empty history.
+  // A typed turn can store Q1 after the opening's last transcript check but
+  // before this read; return that stored opening instead of duplicating it.
+  if (parts.plannedPrimaryText && primaryCount > 0) {
+    return {
+      messages: history,
+      endCall: false,
+      created: false,
+      audioBase64: null,
+      audioMimeType: null,
+    };
+  }
   const planned = context.plannedQuestions ?? [];
   const nextPlanned = primaryCount < planned.length ? planned[primaryCount] : null;
 
@@ -821,22 +932,35 @@ async function completeTurn(
       persistedKind = "acknowledgement";
     }
   }
-  if (persistedKind === "primary_question" && primaryCount >= primaryLimit && !output.endCall) {
+  if (persistedKind === "primary_question" && primaryCount >= primaryLimit) {
+    // No primary slot is left, even if the model marked the question terminal:
+    // close with an acknowledgement instead of storing an unanswerable question.
     overBudgetPrimary = true;
     interviewerText = "Thank you for your time. That concludes the interview.";
     persistedKind = "acknowledgement";
   }
 
   // Fix the terminal decision for THIS reply now: the question count at the
-  // reply is immutable even if a later turn asks another question.
+  // reply is immutable even if a later turn asks another question. A stored
+  // primary question is always answerable, so it can never also complete the
+  // session on the same turn; the next turn closes instead.
   const endCall =
-    overBudgetPrimary ||
-    output.endCall ||
-    (primaryCount + 1 > primaryLimit && persistedKind !== "follow_up_question");
+    persistedKind === "primary_question"
+      ? false
+      : overBudgetPrimary ||
+        output.endCall ||
+        (primaryCount + 1 > primaryLimit && persistedKind !== "follow_up_question");
 
   // A stale turn whose lease was taken over must not append its reply.
   if (parts.sessionTurnToken !== undefined) {
     assertSessionTurn(context.sessionId, parts.sessionTurnToken);
+  }
+
+  // Record the decision BEFORE the reply write. If the process stops between the
+  // write and completion, a retry that finds the stored reply still knows it was
+  // terminal instead of recomputing from the now-current transcript.
+  if (parsed.idempotencyKey) {
+    recordReplyDecision(context.sessionId, parsed.idempotencyKey, endCall);
   }
 
   if (persistedKind === "primary_question") {
@@ -844,11 +968,12 @@ async function completeTurn(
     // line cannot close the unit between opening it and attaching the question,
     // and the write is conditional on the primary-question count this turn
     // generated from, so no two turns can persist the same planned question.
+    // An opening turn always binds to zero: it may only store the first question.
     try {
       const entry = await store.appendInterviewerWithNewUnit(
         context.sessionId,
         interviewerText,
-        primaryCount,
+        parts.plannedPrimaryText ? 0 : primaryCount,
       );
       unitId = entry.assessmentUnitId;
     } catch (error) {
@@ -859,9 +984,10 @@ async function completeTurn(
       }
       // Only a lost race for the observed state (unit number or primary-question
       // slot) is a concurrency conflict. Other failures propagate untouched and
-      // must NOT roll the candidate row back.
-      if (!(error instanceof UnitConflictError) || !parsed.idempotencyKey) throw error;
-      const rolledBack = await store.rollbackCandidate(context.sessionId, parsed.idempotencyKey);
+      // must NOT roll the candidate row back. The cleanup uses the identity of
+      // the row this turn inserted, so keyless turns are cleaned up too.
+      if (!(error instanceof UnitConflictError) || parts.candidateKey === undefined) throw error;
+      const rolledBack = await store.rollbackCandidate(context.sessionId, parts.candidateKey);
       if (!rolledBack) throw error;
       throw new RoomError(
         "invalid_state",
@@ -876,12 +1002,6 @@ async function completeTurn(
       persistedKind,
       unitId,
     );
-  }
-
-  // Tie the decision to the candidate turn so a retry replays it even if a
-  // later question has changed the current count.
-  if (parsed.idempotencyKey) {
-    recordReplyDecision(context.sessionId, parsed.idempotencyKey, endCall);
   }
 
   // The wire was pre-checked above (and is mandatory in custom mode). Once a

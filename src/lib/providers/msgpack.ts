@@ -2,8 +2,8 @@
  * Minimal MessagePack codec for Fish Audio's WebSocket TTS/ASR frames.
  *
  * Fish documents `application/msgpack` frames, so a JSON string is not
- * accepted. No MessagePack package is installed; only the small map/string/
- * integer/bool/nil/bin/float forms the provider uses are supported. An
+ * accepted. No MessagePack package is installed; only the small map/array/
+ * string/integer/bool/nil/bin/float forms the provider uses are supported. An
  * unsupported or truncated frame throws so a partial decode can never be read
  * as a successful response.
  *
@@ -21,9 +21,37 @@ export function encodeMsgpack(value: string | Record<string, unknown>): Uint8Arr
       else bytes.push(0xda, (utf8.length >> 8) & 0xff, utf8.length & 0xff);
       for (const byte of utf8) bytes.push(byte);
     } else if (item instanceof Uint8Array) {
-      if (item.length >= 256) throw new Error("Binary frame too large for the minimal codec.");
-      bytes.push(0xc4, item.length);
+      if (item.length < 256) {
+        bytes.push(0xc4, item.length);
+      } else if (item.length <= 0xffff) {
+        bytes.push(0xc5, (item.length >> 8) & 0xff, item.length & 0xff);
+      } else if (item.length <= 0xffffffff) {
+        bytes.push(
+          0xc6,
+          (item.length >>> 24) & 0xff,
+          (item.length >>> 16) & 0xff,
+          (item.length >>> 8) & 0xff,
+          item.length & 0xff,
+        );
+      } else {
+        throw new Error("Binary frame too large for the minimal codec.");
+      }
       for (const byte of item) bytes.push(byte);
+    } else if (Array.isArray(item)) {
+      if (item.length < 16) {
+        bytes.push(0x90 | item.length);
+      } else if (item.length <= 0xffff) {
+        bytes.push(0xdc, (item.length >> 8) & 0xff, item.length & 0xff);
+      } else {
+        bytes.push(
+          0xdd,
+          (item.length >>> 24) & 0xff,
+          (item.length >>> 16) & 0xff,
+          (item.length >>> 8) & 0xff,
+          item.length & 0xff,
+        );
+      }
+      for (const child of item) encode(child);
     } else if (item && typeof item === "object" && !Array.isArray(item)) {
       const entries = Object.entries(item);
       // fixmap is enough for these tiny frames (<16 keys).

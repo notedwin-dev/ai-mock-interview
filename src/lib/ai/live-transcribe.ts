@@ -117,6 +117,10 @@ export function openLiveTranscription(
         model: modelName(route.modelId),
         generationConfig: { responseModalities: ["TEXT"] },
         realtimeInputConfig: LIVE_REALTIME_INPUT_CONFIG,
+        // SMART returns the cumulative transcript for the whole session, not
+        // one utterance. The route subtracts the already-seen prefix before a
+        // final becomes an answer; without that, the second committed answer
+        // repeats the first. See the two-answer probe in scripts/probes.
         inputAudioTranscription: { mode: "SMART" },
       },
     });

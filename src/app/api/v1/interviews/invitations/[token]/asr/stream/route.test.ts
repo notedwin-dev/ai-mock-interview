@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 interface FakeCallbacks {
   onReady?: () => void;
+  onPartial?: (text: string) => void;
   onTranscript?: (text: string) => void;
   onFinal?: () => void;
   onError?: (message: string) => void;
@@ -32,6 +33,7 @@ const mocks = vi.hoisted(() => {
     resolveForOutboundCall: vi.fn(),
     getDecisionsApiKey: vi.fn(),
     decideTurnCompletion: vi.fn(),
+    decideBargeIn: vi.fn(),
     findUnique: vi.fn(),
     sessions,
     opened,
@@ -78,13 +80,14 @@ vi.mock("@/lib/interview/decisions-env", () => ({
 }));
 vi.mock("@/lib/interview/turn-decision", () => ({
   decideTurnCompletion: mocks.decideTurnCompletion,
+  decideBargeIn: mocks.decideBargeIn,
   DECISION_TIMEOUT_MS: 10_000,
 }));
 vi.mock("@/lib/db", () => ({
   db: { userAccount: { findUnique: mocks.findUnique } },
 }));
 
-import { DELETE, GET, POST } from "./route";
+import { DELETE, GET, POST, PUT } from "./route";
 
 const TOKEN = "t".repeat(43);
 const STREAM_URL = "http://localhost/api/v1/interviews/invitations/tok/asr/stream";
@@ -113,6 +116,15 @@ function postRequest(streamId: string, audioBase64: string, options?: { urlStrea
 function deleteRequest(streamId: string) {
   return new Request(`${STREAM_URL}?streamId=${encodeURIComponent(streamId)}`, { method: "DELETE" });
 }
+function putRequest(streamId: string, speaking: boolean) {
+  return new Request(STREAM_URL, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ streamId, speaking }),
+  });
+}
+/** ~300 ms of 16 kHz mono s16le PCM, enough for an early barge-in decision. */
+const BARGE_PCM = Buffer.alloc(9_600, 1).toString("base64");
 function delay<T>(value: T, ms: number) {
   return new Promise<T>((resolve) => setTimeout(() => resolve(value), ms));
 }
@@ -157,6 +169,7 @@ describe("ASR live-stream route", () => {
       scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
       decidedAt: 1,
     });
+    mocks.decideBargeIn.mockResolvedValue(null);
   });
 
   afterEach(() => {
@@ -334,6 +347,42 @@ describe("ASR live-stream route", () => {
     });
   });
 
+  it("strips the already-committed prefix from a cumulative SMART final", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+
+    callbacks.onTranscript?.("I used Vue for the frontend.");
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "I used Vue for the frontend.",
+    });
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "I used Vue for the frontend.",
+    });
+
+    expect((await POST(postRequest(streamId, B), ctx)).status).toBe(200);
+    callbacks.onTranscript?.(
+      "I used Vue for the frontend. I wrote tests for the components.",
+    );
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+
+    // The provider repeats the whole session on the second final. Only its new
+    // tail may become the second answer.
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "I wrote tests for the components.",
+    });
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "I wrote tests for the components.",
+    });
+  });
+
   it("keeps an incomplete answer open and combines the next segment", async () => {
     const { streamId, reader, decoder } = await startBridge();
     expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
@@ -354,11 +403,9 @@ describe("ASR live-stream route", () => {
     callbacks.onFinal?.();
     await delay(undefined, 200);
 
-    // The semantic gate says the answer is still in progress: caption only.
-    expect(await readEvent(reader, decoder)).toEqual({
-      type: "partial",
-      text: "I was saying",
-    });
+    // The semantic gate says the answer is still in progress. The only
+    // caption is the one the provider partial already showed; an incomplete
+    // decision must not re-emit it.
     expect(await readEvent(reader, decoder)).toEqual({
       type: "partial",
       text: "I was saying",
@@ -445,6 +492,45 @@ describe("ASR live-stream route", () => {
     // B's first PCM window arrives inside A's 100 ms settle window, before A's
     // decision snapshot is taken. It belongs to B and must not be committed.
     expect((await POST(postRequest(streamId, B), ctx)).status).toBe(200);
+    await delay(undefined, 150);
+
+    expect(mocks.decideTurnCompletion).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ transcript: "first answer", pcmBase64: A }),
+    );
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: "first answer" });
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "first answer",
+    });
+
+    callbacks.onTranscript?.("second answer");
+    callbacks.onFinal?.();
+    await delay(undefined, 150);
+
+    expect(mocks.decideTurnCompletion).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ transcript: "second answer", pcmBase64: B }),
+    );
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: "second answer" });
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "second answer",
+    });
+  });
+
+  it("does not let a second final steal the next segment's PCM", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+
+    callbacks.onTranscript?.("first answer");
+    callbacks.onFinal?.();
+    // B's PCM arrives inside A's settle window and belongs to B.
+    expect((await POST(postRequest(streamId, B), ctx)).status).toBe(200);
+    // A second final arrives before the settle timer fires. Only the first
+    // boundary may freeze PCM; this one must not pull B into A or clear it.
+    callbacks.onFinal?.();
     await delay(undefined, 150);
 
     expect(mocks.decideTurnCompletion).toHaveBeenNthCalledWith(
@@ -570,7 +656,8 @@ describe("ASR live-stream route", () => {
       type: "partial",
       text: "first answer second answer",
     });
-    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: "first answer" });
+    // A's incomplete result must not replace the newest caption (which already
+    // includes B) with one built from A alone.
     expect(await readEvent(reader, decoder)).toEqual({
       type: "transcript",
       text: "first answer second answer",
@@ -646,10 +733,6 @@ describe("ASR live-stream route", () => {
       expect((await DELETE(deleteRequest(streamId), ctx)).status).toBe(200);
       await vi.advanceTimersByTimeAsync(2_000); // finalize timer
 
-      expect(await readEvent(reader, decoder)).toEqual({
-        type: "partial",
-        text: "unfinished answer",
-      });
       expect(await readEvent(reader, decoder)).toEqual({
         type: "partial",
         text: "unfinished answer",
@@ -900,5 +983,128 @@ describe("ASR live-stream route", () => {
     const response = await POST(postRequest(streamId, A, { urlStreamId: false }), ctx);
     expect(response.status).toBe(200);
     expect(session.events).toEqual(["audio:AQI="]);
+  });
+
+  it("emits a yield when the interviewer is speaking and the partial takes the turn", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await PUT(putRequest(streamId, true), ctx)).status).toBe(204);
+    expect((await POST(postRequest(streamId, BARGE_PCM), ctx)).status).toBe(200);
+    mocks.decideBargeIn.mockResolvedValueOnce({
+      yield: true,
+      scores: { is_backchannel: 0.1, is_taking_turn: 0.9 },
+      decidedAt: 1,
+    });
+
+    mocks.opened[0]!.callbacks.onPartial?.("I actually think that...");
+    await delay(undefined, 50);
+
+    expect(mocks.decideBargeIn).toHaveBeenCalledTimes(1);
+    expect(mocks.decideBargeIn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        apiKey: "decision-key",
+        mimeType: "audio/l16",
+        transcript: "I actually think that...",
+      }),
+    );
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "I actually think that...",
+    });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "yield" });
+  });
+
+  it("does not emit yield for a backchannel", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await PUT(putRequest(streamId, true), ctx)).status).toBe(204);
+    expect((await POST(postRequest(streamId, BARGE_PCM), ctx)).status).toBe(200);
+    mocks.decideBargeIn.mockResolvedValueOnce({
+      yield: false,
+      scores: { is_backchannel: 0.9, is_taking_turn: 0.1 },
+      decidedAt: 1,
+    });
+
+    const callbacks = mocks.opened[0]!.callbacks;
+    callbacks.onPartial?.("mm-hmm");
+    await delay(undefined, 50);
+    expect(mocks.decideBargeIn).toHaveBeenCalledTimes(1);
+
+    // Nothing precedes the next segment's caption: no yield was queued.
+    callbacks.onTranscript?.("next answer");
+    callbacks.onFinal?.();
+    await delay(undefined, 250);
+
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: "mm-hmm" });
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "next answer",
+    });
+  });
+
+  it("makes no early decision while the interviewer is not speaking", async () => {
+    const { streamId } = await startBridge();
+    expect((await POST(postRequest(streamId, BARGE_PCM), ctx)).status).toBe(200);
+
+    mocks.opened[0]!.callbacks.onPartial?.("I was saying something");
+    await delay(undefined, 600);
+
+    expect(mocks.decideBargeIn).not.toHaveBeenCalled();
+  });
+
+  it("makes no early decision when the Decisions key or consent gate is disabled", async () => {
+    mocks.getDecisionsApiKey.mockReturnValue(null);
+    const { streamId } = await startBridge();
+    expect((await PUT(putRequest(streamId, true), ctx)).status).toBe(204);
+    expect((await POST(postRequest(streamId, BARGE_PCM), ctx)).status).toBe(200);
+
+    mocks.opened[0]!.callbacks.onPartial?.("I was saying something");
+    await delay(undefined, 600);
+
+    expect(mocks.decideBargeIn).not.toHaveBeenCalled();
+  });
+
+  it("updates speaking state through PUT and rejects unknown or mismatched streams", async () => {
+    const { streamId } = await startBridge();
+
+    const unknown = await PUT(putRequest(crypto.randomUUID(), true), ctx);
+    expect(unknown.status).toBe(404);
+    expect(await unknown.json()).toMatchObject({
+      error: { code: "invitation_not_found" },
+    });
+
+    // Another interview's token must not control this bridge.
+    mocks.context.mockResolvedValueOnce({ ...interview, sessionId: "other" });
+    const mismatched = await PUT(putRequest(streamId, true), ctx);
+    expect(mismatched.status).toBe(404);
+
+    const invalid = await PUT(
+      new Request(STREAM_URL, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ streamId, speaking: "yes" }),
+      }),
+      ctx,
+    );
+    expect(invalid.status).toBe(400);
+    expect(await invalid.json()).toMatchObject({ error: { code: "invalid_input" } });
+
+    // A soft control message: only the state changes, never PCM ordering.
+    expect((await PUT(putRequest(streamId, false), ctx)).status).toBe(204);
+    expect((await POST(postRequest(streamId, BARGE_PCM), ctx)).status).toBe(200);
+    mocks.opened[0]!.callbacks.onPartial?.("ignored while silent");
+    await delay(undefined, 500);
+    expect(mocks.decideBargeIn).not.toHaveBeenCalled();
+
+    mocks.decideBargeIn.mockResolvedValueOnce({
+      yield: true,
+      scores: { is_backchannel: 0.1, is_taking_turn: 0.9 },
+      decidedAt: 2,
+    });
+    expect((await PUT(putRequest(streamId, true), ctx)).status).toBe(204);
+    mocks.opened[0]!.callbacks.onPartial?.("now I am taking the turn");
+    await delay(undefined, 50);
+    expect(mocks.decideBargeIn).toHaveBeenCalledTimes(1);
+    expect(mocks.decideBargeIn).toHaveBeenCalledWith(
+      expect.objectContaining({ transcript: "now I am taking the turn" }),
+    );
   });
 });

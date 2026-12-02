@@ -53,6 +53,46 @@ import {
 } from "@/lib/interview/planner/composed-speech";
 import { shouldReloadRestoredPlanner } from "@/lib/interview/planner/page-restore";
 
+export interface DecisiveDraftSplit {
+  /** Text this decision evaluated; never includes post-boundary speech. */
+  commit: string;
+  /** Words spoken after the boundary; they belong to the next utterance. */
+  leftover: string;
+}
+
+/**
+ * Bind a decisive reply to the draft snapshot captured at its revision's
+ * boundary. The provider can push a `transcript` for the candidate's next
+ * segment while the decision is still pending; those newer words must not be
+ * submitted as the earlier answer. Split them off so they stay available for
+ * the next revision.
+ */
+export function splitDecisiveDraft(
+  currentDraft: string,
+  snapshot: string | null,
+): DecisiveDraftSplit {
+  const current = currentDraft.trim();
+  // No boundary snapshot means the decision has no draft it may claim.
+  if (snapshot === null) return { commit: "", leftover: current };
+  const decided = snapshot.trim();
+  if (!decided) return { commit: "", leftover: current };
+  if (current === decided) return { commit: decided, leftover: "" };
+  if (current.startsWith(decided)) {
+    const rest = current.slice(decided.length);
+    if (rest === "" || /^[\s\p{P}]/u.test(rest)) {
+      const leftover = rest.replace(/^[\s\p{P}]+/u, "").trim();
+      // A punctuation-only refinement is still the same answer, not new words.
+      return {
+        commit: decided,
+        leftover: /[\p{L}\p{N}]/u.test(leftover) ? leftover : "",
+      };
+    }
+  }
+  // The draft no longer starts with the snapshot: keep all of it for the next
+  // utterance instead of submitting unrelated text under this decision.
+  return { commit: decided, leftover: current };
+}
+
 /**
  * Composed-mode planner adapter. It uses only the caller's custom providers:
  * speech recognition for candidate speech, the interviewer model for turns and
@@ -110,6 +150,10 @@ export function useComposedPlanner(): VoiceRoomShellProps {
   const quietRef = useRef<QuietCommitter | null>(null);
   const finalRevisionRef = useRef<FinalRevisionTracker | null>(null);
   const pendingRevisionRef = useRef<number | null>(null);
+  // The exact draft the pending revision's decision evaluated, fixed at its
+  // provider boundary. A decisive reply commits this snapshot, never words the
+  // candidate spoke into the next segment while the decision was in flight.
+  const pendingRevisionDraftRef = useRef<string | null>(null);
   // Mirrors `typedDraft` synchronously so an async failure can tell whether
   // restoring its answer would overwrite text the candidate just typed.
   const typedDraftRef = useRef("");
@@ -128,6 +172,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
       // whatever newer interim text arrives after this answer was committed.
       finalRevisionRef.current?.markCurrentSubmitted();
       pendingRevisionRef.current = null;
+      pendingRevisionDraftRef.current = null;
       partialRef.current = "";
       boundaryPrefixRef.current = null;
       draftFinalRef.current = false;
@@ -186,6 +231,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
     boundaryPrefixRef.current = null;
     finalRevisionRef.current?.reset();
     pendingRevisionRef.current = null;
+    pendingRevisionDraftRef.current = null;
     draftFinalRef.current = false;
     teardownRef.current?.();
     teardownRef.current = null;
@@ -582,16 +628,35 @@ export function useComposedPlanner(): VoiceRoomShellProps {
                 ) {
                   return;
                 }
+                // Submit only the draft this revision's decision evaluated. A
+                // transcript for the candidate's next segment may have landed
+                // while the decision was pending; it must not become this
+                // answer (the provider does not order it against server events).
+                const { commit, leftover } = splitDecisiveDraft(
+                  partialRef.current,
+                  pendingRevisionDraftRef.current,
+                );
                 tracker.markSubmitted(revision);
                 pendingRevisionRef.current = null;
+                pendingRevisionDraftRef.current = null;
                 boundaryPrefixRef.current = null;
-                submitSpoken(partialRef.current);
+                submitSpoken(commit);
+                // Keep the newer words for their own revision instead of
+                // dropping them with the committed snapshot.
+                if (leftover) {
+                  partialRef.current = leftover;
+                  draftFinalRef.current = true;
+                  setCandidateCaption(leftover);
+                  quietRef.current?.arm(leftover, idRef.current ?? "");
+                }
               } else {
-                // Provider boundary only. Record the revision whose grace is
-                // now armed; a later decisive reply must match it to commit.
+                // Provider boundary only. Record the revision and the exact
+                // draft it evaluated; a later decisive reply must commit that
+                // snapshot, not text from the candidate's next segment.
                 finalRevisionRef.current?.observe(revision);
                 pendingRevisionRef.current = revision;
                 const spoken = partialRef.current.trim();
+                pendingRevisionDraftRef.current = spoken;
                 if (spoken) {
                   // Fix the prefix here, once. Later provider updates carry only
                   // the new cumulative segment and must not extend the prefix.
@@ -778,6 +843,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
       // from committing the same utterance again.
       finalRevisionRef.current?.markSubmitted(pendingRevision);
       pendingRevisionRef.current = null;
+      pendingRevisionDraftRef.current = null;
     }
     partialRef.current = "";
     boundaryPrefixRef.current = null;
