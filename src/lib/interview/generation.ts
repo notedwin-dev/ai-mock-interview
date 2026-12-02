@@ -12,6 +12,7 @@ import {
   type AgentConfig,
 } from "./agent";
 import type { CreatedInterview } from "./service";
+import { candidateDisplayName } from "./candidate-name";
 import {
   mapAnswersToConfig,
   type MappedGenerationConfig,
@@ -236,14 +237,9 @@ export async function startGeneration(userId: string) {
     throw new GenerationError("not_configured", "Voice generation is not configured on this server.");
   }
 
-  const account = await db.userAccount.findUnique({
-    where: { userId },
-    select: {
-      email: true,
-      candidateProfile: { select: { displayName: true } },
-    },
-  });
-  const userName = account?.candidateProfile?.displayName || account?.email.split("@")[0] || "there";
+  // Shared with the composed planner so both pipelines greet with the same
+  // name.
+  const userName = await candidateDisplayName(userId);
 
   const id = randomUUID();
   const roomName = `gen-${id}`;

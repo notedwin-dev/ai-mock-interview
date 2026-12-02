@@ -41,6 +41,16 @@ describe("voice generation contract", () => {
     expect(instructions).not.toContain("call the submit_interview_config tool");
   });
 
+  it("starts the composed planner with the same greeting as the realtime planner", () => {
+    const opening = buildComposedInstructions("Adrian", { opening: true });
+    expect(opening).toContain(`Start the call by saying exactly: ${greeting("Adrian")}`);
+    expect(opening).toContain("Begin your reply with the exact greeting above");
+    // Later turns must not repeat the opening greeting.
+    expect(buildComposedInstructions("Adrian")).not.toContain(
+      "Start the call by saying exactly",
+    );
+  });
+
   it("exposes all six tool fields as required", () => {
     expect(TOOL_PARAMETERS.required).toEqual(GENERATION_FIELDS.map((field) => field.name));
   });

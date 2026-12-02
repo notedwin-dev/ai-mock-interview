@@ -31,6 +31,9 @@ export const TOOL_PARAMETERS: Record<string, unknown>;
 export function greeting(userName?: string): string;
 export function closingLine(): string;
 export function buildInstructions(userName?: string): string;
-export function buildComposedInstructions(userName?: string): string;
+export function buildComposedInstructions(
+  userName?: string,
+  options?: { opening?: boolean },
+): string;
 export function questionForField(field: string): string;
 export function mapAnswersToConfig(answers: GenerationAnswers): MappedGenerationConfig;

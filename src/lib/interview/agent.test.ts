@@ -91,8 +91,11 @@ describe("runAgentTurn", () => {
   it("uses the composed JSON prompt and returns the validated conversational reply", async () => {
     const resolveRoute = vi.fn(async () => route);
     const generate = vi.fn(async (_route: LlmRoute, options: { instructions: string; prompt: string }) => {
-      expect(options.instructions).toBe(buildComposedInstructions());
+      expect(options.instructions).toBe(
+        buildComposedInstructions("Adrian", { opening: true }),
+      );
       expect(options.instructions).toContain("Ask the following six questions IN ORDER");
+      expect(options.instructions).toContain("Begin your reply with the exact greeting above");
       expect(options.instructions).toContain("missingFields");
       expect(options.instructions).not.toContain("submit_interview_config");
       expect(options.instructions).not.toContain("tool_args");
@@ -103,7 +106,11 @@ describe("runAgentTurn", () => {
     const result = await runAgentTurn(
       USER_ID,
       { messages: [{ role: "candidate", content: "I want interview practice" }] },
-      { resolveRoute, generate: generate as never },
+      {
+        resolveRoute,
+        resolveUserName: async () => "Adrian",
+        generate: generate as never,
+      },
     );
 
     expect(resolveRoute).toHaveBeenCalledWith(USER_ID);
@@ -117,6 +124,7 @@ describe("runAgentTurn", () => {
     const generate = vi.fn(async () => ({ reply: "Your plan is ready.", missingFields: [], ...fullAnswers }));
     const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "done" }] }, {
       resolveRoute: async () => route,
+      resolveUserName: async () => "Adrian",
       generate: generate as never,
     });
 
@@ -139,6 +147,7 @@ describe("runAgentTurn", () => {
     }));
     const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "done" }] }, {
       resolveRoute: async () => route,
+      resolveUserName: async () => "Adrian",
       generate: generate as never,
     });
 
@@ -162,6 +171,7 @@ describe("runAgentTurn", () => {
     }));
     const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "five" }] }, {
       resolveRoute: async () => route,
+      resolveUserName: async () => "Adrian",
       generate: generate as never,
     });
 
@@ -179,6 +189,7 @@ describe("runAgentTurn", () => {
     }));
     const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "supportive" }] }, {
       resolveRoute: async () => route,
+      resolveUserName: async () => "Adrian",
       generate: generate as never,
     });
 
@@ -196,6 +207,7 @@ describe("runAgentTurn", () => {
     }));
     const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "go" }] }, {
       resolveRoute: async () => route,
+      resolveUserName: async () => "Adrian",
       generate: generate as never,
     });
 
@@ -215,6 +227,7 @@ describe("runAgentTurn", () => {
 
     const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "hi" }] }, {
       resolveRoute: async () => route,
+      resolveUserName: async () => "Adrian",
       generate: generate as never,
     });
 
@@ -226,7 +239,11 @@ describe("runAgentTurn", () => {
   it("rejects malformed conversation input before calling the provider", async () => {
     const resolveRoute = vi.fn(async () => route);
     const generate = vi.fn(async () => llmOutput);
-    const base = { resolveRoute, generate: generate as never };
+    const base = {
+      resolveRoute,
+      resolveUserName: async () => "Adrian",
+      generate: generate as never,
+    };
 
     expect(() => agentTurnInputSchema.parse({ messages: [] })).toThrow();
     // Follow-up questions are allowed: no conversation-length cap.

@@ -6,6 +6,7 @@ import {
   mapAnswersToConfig,
   questionForField,
 } from "@/lib/interview/generation-contract.mjs";
+import { candidateDisplayName } from "@/lib/interview/candidate-name";
 import { z } from "zod";
 // Both sides combined: creation idempotency replay from our review fixes plus
 // the generation fields/created-interview shape from the runtime batch.
@@ -129,6 +130,8 @@ export interface AgentResult {
 
 export interface AgentDeps {
   resolveRoute?: (userId: string) => Promise<LlmRoute>;
+  /** Same greeting name the realtime planner receives in dispatch metadata. */
+  resolveUserName?: (userId: string) => Promise<string>;
   generate?: (
     route: LlmRoute,
     options: StructuredOptions<AgentLlmOutput>,
@@ -161,12 +164,16 @@ export async function runAgentTurn(
     );
   }
 
+  // Use the same display name and opening greeting as the realtime planner.
+  const userName = await (deps.resolveUserName ?? candidateDisplayName)(userId);
   const options: StructuredOptions<AgentLlmOutput> = {
     schema: agentLlmOutputSchema,
     // The composed planner returns structured JSON, not the realtime worker's
-    // submit_interview_config tool call. Sharing the tool prompt here makes the
-    // final turn return { action, tool_name, tool_args } and fail the schema.
-    instructions: buildComposedInstructions(),
+    // submit_interview_config tool call. The shared conversational base keeps
+    // the greeting, question order and strictness wording identical.
+    instructions: buildComposedInstructions(userName, {
+      opening: parsed.messages.length === 1,
+    }),
     prompt: parsed.messages
       .map((message) => `${message.role}: ${message.content}`)
       .join("\n"),
