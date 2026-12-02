@@ -116,6 +116,14 @@ async function startBridge() {
   return { streamId, session: mocks.sessions.at(-1)!, reader, decoder };
 }
 
+async function readEvent(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  decoder: TextDecoder,
+): Promise<unknown> {
+  const { value } = await reader.read();
+  return JSON.parse(decoder.decode(value).replace(/^data: /, "").trim());
+}
+
 describe("ASR live-stream route", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -270,9 +278,38 @@ describe("ASR live-stream route", () => {
     // The final transcript can still reach the client on the open SSE; the
     // DELETE timeout remains the bounded fallback.
     mocks.opened[0]?.callbacks.onTranscript?.("final words");
-    const { value } = await reader.read();
-    expect(decoder.decode(value)).toContain("final words");
+    await delay(undefined, 200);
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "final words",
+    });
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "final words",
+    });
     expect(session.close).not.toHaveBeenCalled();
+  });
+
+  it("emits one transcript for cumulative input chunks", async () => {
+    const { reader, decoder } = await startBridge();
+    const callbacks = mocks.opened[0]!.callbacks;
+
+    // Google emits several cumulative inputTranscription chunks per
+    // utterance. They are captions until the provider closes the turn.
+    callbacks.onTranscript?.("Hello");
+    callbacks.onTranscript?.("Hello world");
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: "Hello" });
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "Hello world",
+    });
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "Hello world",
+    });
   });
 
   it("keeps same-stream order when the earlier body read is stalled", async () => {

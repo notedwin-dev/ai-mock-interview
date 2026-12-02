@@ -200,6 +200,33 @@ export async function GET(
             /* already closed */
           }
         };
+        // Google emits several cumulative inputTranscription chunks per
+        // utterance. Keep the latest and emit ONE transcript at the turn
+        // boundary; the browser must not persist each chunk as a new answer.
+        let latestTranscript = "";
+        let finalTimer: ReturnType<typeof setTimeout> | null = null;
+        let finalPending = false;
+        const flushFinal = () => {
+          finalTimer = null;
+          finalPending = false;
+          const text = latestTranscript.trim();
+          latestTranscript = "";
+          if (text) {
+            push(`data: ${JSON.stringify({ type: "transcript", text })}\n\n`);
+          }
+        };
+        const scheduleFinal = () => {
+          finalPending = true;
+          if (finalTimer) clearTimeout(finalTimer);
+          // A short settle window absorbs a final inputTranscription chunk
+          // that arrives just after finished/turnComplete.
+          finalTimer = setTimeout(flushFinal, 150);
+        };
+        const clearFinalTimer = () => {
+          if (finalTimer) clearTimeout(finalTimer);
+          finalTimer = null;
+          finalPending = false;
+        };
         const session = openLiveTranscription(
           {
             providerName: resolved.providerName,
@@ -213,16 +240,27 @@ export async function GET(
             // first PCM window is never sent into an unready socket.
             onReady: () => push(`data: ${JSON.stringify({ type: "ready", streamId: id })}\n\n`),
             onPartial: (text) => push(`data: ${JSON.stringify({ type: "partial", text })}\n\n`),
-            onTranscript: (text) => push(`data: ${JSON.stringify({ type: "transcript", text })}\n\n`),
+            // Cumulative chunks are a live caption only. The final transcript
+            // is emitted once, on the provider's finished/turnComplete marker.
+            onTranscript: (text) => {
+              latestTranscript = text;
+              push(`data: ${JSON.stringify({ type: "partial", text })}\n\n`);
+              if (finalPending) scheduleFinal();
+            },
+            onFinal: () => scheduleFinal(),
             // `turnComplete` is not a teardown signal: the provider can emit it
             // before the last transcript segment is delivered. Keep the bridge
             // open for the final transcript; DELETE's bounded timeout is the
             // fallback that closes the session and SSE.
             onError: (message) => {
+              clearFinalTimer();
               push(`data: ${JSON.stringify({ type: "error", message })}\n\n`);
               cleanup(id);
             },
-            onClose: () => cleanup(id),
+            onClose: () => {
+              clearFinalTimer();
+              cleanup(id);
+            },
           },
         );
         const onAbort = () => cleanup(id);

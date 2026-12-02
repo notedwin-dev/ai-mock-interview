@@ -40,16 +40,16 @@ const LIVE_ENDPOINT =
   "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 /**
- * Slightly more patient than the provider default before treating a spoken
- * answer as complete. END_SENSITIVITY_LOW ends speech less often and
- * silenceDurationMs gives Chinese/Malay/English speakers room to pause. This
- * is the composed/custom ASR path's equivalent of the agent's turn patience —
- * no language is pinned; the provider still auto-detects.
+ * Patient turn detection for the custom interview path. END_SENSITIVITY_LOW
+ * ends speech less often, and 2000 ms of silence gives a candidate room to
+ * think between sentences instead of being cut off mid-answer. This is the
+ * provider's own VAD, not a client-side silence detector; no language is
+ * pinned, so the provider still auto-detects.
  */
 const LIVE_REALTIME_INPUT_CONFIG = {
   automaticActivityDetection: {
     endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
-    silenceDurationMs: 800,
+    silenceDurationMs: 2000,
   },
 };
 
@@ -142,7 +142,7 @@ export function openLiveTranscription(
         const message = JSON.parse(typeof raw === "string" ? raw : "") as {
           setupComplete?: unknown;
           serverContent?: {
-            inputTranscription?: { text?: string };
+            inputTranscription?: { text?: string; finished?: boolean };
             interimInputTranscription?: { text?: string };
             turnComplete?: boolean;
           };
@@ -155,9 +155,14 @@ export function openLiveTranscription(
         // them as a live draft that replaces the previous one, not as lines.
         const partial = message.serverContent?.interimInputTranscription?.text;
         if (partial?.trim()) callbacks.onPartial?.(partial.trim());
-        const text = message.serverContent?.inputTranscription?.text;
-        if (text?.trim()) callbacks.onTranscript(text.trim());
-        if (message.serverContent?.turnComplete) callbacks.onFinal?.();
+        const transcription = message.serverContent?.inputTranscription;
+        if (transcription?.text?.trim()) callbacks.onTranscript(transcription.text.trim());
+        // `finished` is the input-side utterance boundary; `turnComplete` is
+        // the fallback for provider frames that do not carry it. The bridge
+        // debounces both so one utterance produces one final transcript.
+        if (transcription?.finished === true || message.serverContent?.turnComplete) {
+          callbacks.onFinal?.();
+        }
       } catch {
         // Ignore malformed provider frames; the session stays usable.
       }
