@@ -81,6 +81,30 @@ function encryptApiKey(plaintext) {
   return `v${KEY_VERSION}:${iv.toString("base64")}:${tag.toString("base64")}:${ciphertext.toString("base64")}`;
 }
 
+// The approved reference categories (FR-SETUP-003). The test suite truncates
+// this table, so a local seed must restore it for the planner to create an
+// interview ("mixed" maps to "general").
+const CATEGORIES = [
+  {
+    code: "general",
+    name: "General",
+    description: "General interview questions covering motivation, background and fit.",
+    order: 1,
+  },
+  {
+    code: "technical",
+    name: "Technical",
+    description: "Technical interview questions probing role-relevant skills and knowledge.",
+    order: 2,
+  },
+  {
+    code: "behavioral",
+    name: "Behavioral",
+    description: "Behavioral interview questions about past situations and conduct.",
+    order: 3,
+  },
+];
+
 const CONFIGS = [
   {
     providerName: "google",
@@ -143,6 +167,18 @@ await client.connect();
 
 try {
   await client.query("BEGIN");
+
+  for (const category of CATEGORIES) {
+    await client.query(
+      `INSERT INTO interview_category
+         (category_id, category_code, category_name, description, is_active,
+          display_order, created_by_user_id, updated_by_user_id, created_at, updated_at)
+       VALUES (gen_random_uuid(), $1, $2, $3, true, $4, NULL, NULL, now(), now())
+       ON CONFLICT (category_code) DO NOTHING`,
+      [category.code, category.name, category.description, category.order],
+    );
+  }
+  console.log("Ensured interview categories: general, technical, behavioral");
 
   const existing = await client.query(
     "SELECT user_id FROM user_account WHERE email = $1",
