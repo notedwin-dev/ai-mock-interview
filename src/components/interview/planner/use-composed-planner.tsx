@@ -1,268 +1,62 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { MessageSquare, PhoneOff, Send, X } from "lucide-react";
-import { MicButton } from "@/components/interview/MicButton";
+import { PhoneOff } from "lucide-react";
 import {
   GenerationConfirmation,
   type ConfirmableConfig,
 } from "@/components/interview/GenerationConfirmation";
-import { VoiceRoomPanels, type TranscriptLine } from "@/components/interview/VoiceRoomPanels";
+import type { VoiceRoomShellProps } from "@/components/interview/VoiceRoomShell";
 import { useStreamingAudio } from "@/components/interview/use-streaming-audio";
-import type { AgentConfig } from "@/lib/interview/agent";
 import { ASR_SETUP_REQUIRED } from "@/lib/interview/labels";
+import {
+  createOrderedWindowDeliverer,
+  recorderWindowMime,
+  startPcmRelay,
+  toBase64,
+} from "@/lib/interview/planner/audio-capture";
+import {
+  completeComposedGeneration,
+  OPENING,
+  postComposedTurn,
+  postJson,
+  startComposedGeneration,
+  type AgentResult,
+  type ApiError,
+  type ChatMessage,
+  type ComposedAsrMode,
+} from "@/lib/interview/planner/composed-turn";
+import { createFinalRevisionTracker, type FinalRevisionTracker } from "@/lib/interview/planner/final-revision";
+import {
+  clearPendingQuietGrace,
+  createQuietCommitter,
+  nextDraftText,
+  type QuietCommitter,
+} from "@/lib/interview/planner/quiet-committer";
+import {
+  plannerConversationLines,
+  plannerTranscriptLines,
+  spokenAnswerKey,
+} from "@/lib/interview/planner/transcript-lines";
 
 /**
- * Composed-mode interview generation room. It uses only the caller's custom
- * providers: speech recognition for candidate speech, the interviewer model
- * for turns and speech output for the interviewer's voice. No LiveKit room,
- * token or realtime provider is involved.
+ * Composed-mode planner adapter. It uses only the caller's custom providers:
+ * speech recognition for candidate speech, the interviewer model for turns and
+ * speech output for the interviewer's voice. No LiveKit room, token or
+ * realtime provider is involved.
  */
-interface ChatMessage {
-  role: "agent" | "candidate";
-  content: string;
-}
-
-interface AgentResult {
-  reply: string;
-  missingFields: string[];
-  config: AgentConfig | null;
-  ready: boolean;
-}
-
-interface ApiError {
-  error?: { code: string; message: string };
-}
-
-type Mode = "stream" | "batch";
-
-// Six planner fields need the opening answer plus six answers: the final turn
-// POSTs 13 messages. Completion retries reuse the saved config and spend no
-// extra turn, so no larger budget is needed.
-const OPENING = "Let's start planning my interview.";
-type JsonResult<T> = { ok: true; data: T } | { ok: false; message: string; code?: string };
-
-async function postJson<T>(url: string, body: unknown): Promise<JsonResult<T>> {
-  try {
-    const response = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    const parsed = (await response.json().catch(() => null)) as (T & ApiError) | null;
-    if (!response.ok) {
-      return { ok: false, message: parsed?.error?.message ?? "The request could not be completed.", code: parsed?.error?.code };
-    }
-    return { ok: true, data: parsed as T };
-  } catch {
-    return { ok: false, message: "The request could not reach the server." };
-  }
-}
-
-/** Capture 16 kHz 16-bit mono PCM windows from the live microphone stream. */
-function startPcmRelay(stream: MediaStream, onPcm: (base64: string) => void): () => void {
-  const ctx = new AudioContext({ sampleRate: 16000 });
-  const source = ctx.createMediaStreamSource(stream);
-  const processor = ctx.createScriptProcessor(4096, 1, 1);
-  processor.onaudioprocess = (event) => {
-    const input = event.inputBuffer.getChannelData(0);
-    const pcm = new Int16Array(input.length);
-    for (let i = 0; i < input.length; i += 1) {
-      pcm[i] = Math.max(-1, Math.min(1, input[i])) * 32767;
-    }
-    const bytes = new Uint8Array(pcm.buffer);
-    let binary = "";
-    for (let i = 0; i < bytes.length; i += 0x8000) {
-      binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-    }
-    onPcm(btoa(binary));
-  };
-  source.connect(processor);
-  processor.connect(ctx.destination);
-  return () => {
-    processor.disconnect();
-    source.disconnect();
-    void ctx.close();
-  };
-}
-
-function toBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  }
-  return btoa(binary);
-}
-
-/**
- * Quiet-commit grace for streamed speech. A plain
- * provider `final` is NOT decisive: it arms a short timer, any newer draft
- * cancels and re-arms it, and only expiry (or an explicit "Done speaking")
- * submits. A decisive completion from the server's Decisions gate calls
- * `commitNow` directly and cancels the same timer.
- *
- * Exported so the timer/guard rules can be tested without a DOM renderer.
- */
-export const QUIET_COMMIT_MS = 900;
-
-export interface QuietCommitter {
-  /** Start (or replace) the grace window for one generation's draft. */
-  arm(text: string, id: string): void;
-  /** A newer interim/final draft restarts the window with the NEW text. */
-  refresh(text: string): void;
-  /** Cancel without submitting (mic-off, unmount, provider error). */
-  cancel(): void;
-  /** Immediate commit (decisive event or manual button); cancels the timer. */
-  commitNow(text?: string, id?: string): void;
-  isArmed(): boolean;
-  armedText(): string;
-}
-
-/**
- * Binds a decisive Decisions reply to the provider final it evaluated. The
- * server increments `revision` once per final and echoes it on both the plain
- * and decisive events. A decisive reply for an older utterance or one already
- * submitted must never commit again.
- */
-export interface FinalRevisionTracker {
-  /** A non-decisive final marks the utterance whose grace is now armed. */
-  observe(revision: number): void;
-  /** A decisive reply may commit only for the current, unsubmitted revision. */
-  canCommit(revision: number): boolean;
-  markSubmitted(revision: number): void;
-  /** A new server stream restarts revisions at zero. */
-  reset(): void;
-}
-
-export function createFinalRevisionTracker(): FinalRevisionTracker {
-  let current = -1;
-  let submitted: number | null = null;
-  return {
-    observe(revision) {
-      current = revision;
-    },
-    canCommit(revision) {
-      return revision === current && submitted !== revision;
-    },
-    markSubmitted(revision) {
-      submitted = revision;
-    },
-    reset() {
-      current = -1;
-      submitted = null;
-    },
-  };
-}
-
-/**
- * After a non-decisive provider boundary the quiet timer holds the earlier
- * segment. Google's next interim/final may contain ONLY the new segment, so
- * append it instead of replacing the armed draft. A cumulative transcript that
- * already starts with the armed text is used as-is. With no timer armed this
- * is the normal same-turn cumulative replacement.
- *
- * `boundaryPrefix` must be the text captured AT the boundary and must not be
- * replaced by the combined result: the provider keeps sending cumulative text
- * for the new segment ("Second", "Second segment"), so feeding the combination
- * back would repeat that segment ("First Second Second segment").
- *
- * Post-boundary text never repeats the prefix: the stream route clears its
- * transcript buffer on every provider final, so the provider's next turn starts
- * from empty and only the new segment is cumulative.
- */
-export function nextDraftText(incoming: string, boundaryPrefix: string | null): string {
-  const next = incoming.trim();
-  if (boundaryPrefix === null) return next;
-  const prefix = boundaryPrefix.trim();
-  if (!prefix || !next) return next || prefix;
-  if (next === prefix || next.startsWith(`${prefix} `)) return next;
-  return `${prefix} ${next}`;
-}
-
-/** Any replacement answer (typed/queued/another path) disarms a pending grace. */
-export function clearPendingQuietGrace(committer: QuietCommitter | null): void {
-  committer?.cancel();
-}
-
-export function createQuietCommitter(
-  onCommit: (text: string, id: string) => void,
-  options: {
-    delayMs?: number;
-    schedule?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
-    cancelTimer?: (handle: ReturnType<typeof setTimeout>) => void;
-  } = {},
-): QuietCommitter {
-  const delayMs = options.delayMs ?? QUIET_COMMIT_MS;
-  const schedule = options.schedule ?? ((fn, ms) => setTimeout(fn, ms));
-  const cancelTimer = options.cancelTimer ?? ((handle) => clearTimeout(handle));
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let text = "";
-  let id = "";
-  let token = 0;
-
-  function stop() {
-    if (timer !== null) cancelTimer(timer);
-    timer = null;
-    text = "";
-    id = "";
-    // Invalidates any already-queued timer callback.
-    token += 1;
-  }
-
-  function arm(nextText: string, nextId: string) {
-    stop();
-    const trimmed = nextText.trim();
-    if (!trimmed || !nextId) return;
-    text = trimmed;
-    id = nextId;
-    const armed = ++token;
-    timer = schedule(() => {
-      // A cancelled/re-armed generation must never submit twice or submit
-      // text that a newer draft replaced.
-      if (timer === null || token !== armed) return;
-      const committedText = text;
-      const committedId = id;
-      timer = null;
-      text = "";
-      id = "";
-      onCommit(committedText, committedId);
-    }, delayMs);
-  }
-
-  return {
-    arm,
-    refresh(nextText) {
-      if (timer === null) return;
-      arm(nextText, id);
-    },
-    cancel() {
-      stop();
-    },
-    commitNow(overrideText, overrideId) {
-      const nextText = (overrideText ?? text).trim();
-      const nextId = overrideId ?? id;
-      stop();
-      if (nextText && nextId) onCommit(nextText, nextId);
-    },
-    isArmed() {
-      return timer !== null;
-    },
-    armedText() {
-      return text;
-    },
-  };
-}
-
-export function ComposedVoiceGenerationRoom() {
+export function useComposedPlanner(): VoiceRoomShellProps {
   const router = useRouter();
   const [generationId, setGenerationId] = useState<string | null>(null);
-  const [mode, setMode] = useState<Mode | null>(null);
+  const [mode, setMode] = useState<ComposedAsrMode | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [candidateCaption, setCandidateCaption] = useState("");
   const [typedDraft, setTypedDraft] = useState("");
   const [micOn, setMicOn] = useState(false);
+  // A mic click that is waiting for permission or the SSE handshake: the shell
+  // disables the button and shows a pending state instead of "Mic off".
+  const [micStarting, setMicStarting] = useState(false);
   const [busy, setBusy] = useState(false);
   const [isAgentSpeaking, setIsAgentSpeaking] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -279,7 +73,7 @@ export function ComposedVoiceGenerationRoom() {
 
   const mountedRef = useRef(false);
   const idRef = useRef<string | null>(null);
-  const modeRef = useRef<Mode | null>(null);
+  const modeRef = useRef<ComposedAsrMode | null>(null);
   const messagesRef = useRef<ChatMessage[]>([]);
   const busyRef = useRef(false);
   const completedRef = useRef(false);
@@ -327,6 +121,10 @@ export function ComposedVoiceGenerationRoom() {
   // bumped on stop/unmount to invalidate an in-flight startup.
   const micStartingRef = useRef(false);
   const micStartupEpochRef = useRef(0);
+  // Resolves/cancels the SSE "ready" wait. Clearing only its timer would leave
+  // startMic awaiting a promise that can never settle; this also lets stopMic
+  // and unmount abandon the handshake immediately.
+  const micHandshakeCancelRef = useRef<(() => void) | null>(null);
 
   const stopMic = useCallback((preservePending = false) => {
     // Muting is not a submit gesture. If the automatic finalization has not
@@ -340,6 +138,9 @@ export function ComposedVoiceGenerationRoom() {
     // permission promise resolves its tracks must be stopped, not captured.
     micStartupEpochRef.current += 1;
     micStartingRef.current = false;
+    micHandshakeCancelRef.current?.();
+    micHandshakeCancelRef.current = null;
+    setMicStarting(false);
     quietRef.current?.cancel();
     boundaryPrefixRef.current = null;
     finalRevisionRef.current?.reset();
@@ -366,6 +167,9 @@ export function ComposedVoiceGenerationRoom() {
       });
       const contentType = response.headers.get("content-type") ?? "";
       if (response.ok && response.body && contentType.startsWith("audio/L16")) {
+        // The fetch may resolve after unmount or after a newer turn replaced
+        // this one; do not start streamed audio or flip the speaking state.
+        if (!mountedRef.current || token !== playbackTokenRef.current) return;
         setIsAgentSpeaking(true);
         await playPcmStream(response.body);
         if (mountedRef.current && token === playbackTokenRef.current) setIsAgentSpeaking(false);
@@ -420,10 +224,7 @@ export function ComposedVoiceGenerationRoom() {
     completedRef.current = true;
     busyRef.current = true;
     setBusy(true);
-    const response = await postJson<{ invitationPath: string }>(
-      `/api/v1/interviews/composed-generation/${encodeURIComponent(id)}/complete`,
-      { config: result.config, missingFields: result.missingFields },
-    );
+    const response = await completeComposedGeneration(id, result);
     busyRef.current = false;
     setBusy(false);
     if (!mountedRef.current) return;
@@ -461,10 +262,7 @@ export function ComposedVoiceGenerationRoom() {
     busyRef.current = true;
     setBusy(true);
     setError(null);
-    const response = await postJson<{ result: AgentResult }>(
-      `/api/v1/interviews/composed-generation/${encodeURIComponent(id)}/turn`,
-      { messages: next },
-    );
+    const response = await postComposedTurn(id, next);
     busyRef.current = false;
     setBusy(false);
     if (!mountedRef.current) return false;
@@ -529,14 +327,10 @@ export function ComposedVoiceGenerationRoom() {
         // Strict Mode replays setup; one in-flight start is shared by both
         // setups so a remount cannot create two generation records.
         if (!startedRef.current) {
-          startedRef.current = fetch("/api/v1/interviews/composed-generation", {
-            method: "POST",
-          }).then(async (response) => {
-            const body = (await response.json().catch(() => null)) as (ApiError & { id?: string }) | null;
-            if (!response.ok || !body?.id) {
-              throw new Error(body?.error?.message ?? "Interview generation could not start.");
-            }
-            return body.id;
+          startedRef.current = startComposedGeneration().then((started) => {
+            if (!started.ok) throw new Error(started.message);
+            if (!started.data.id) throw new Error("Interview generation could not start.");
+            return started.data.id;
           });
         }
         const id = await startedRef.current;
@@ -575,6 +369,11 @@ export function ComposedVoiceGenerationRoom() {
       mountedRef.current = false;
       micStartupEpochRef.current += 1;
       micStartingRef.current = false;
+      micHandshakeCancelRef.current?.();
+      micHandshakeCancelRef.current = null;
+      // Invalidate every in-flight TTS callback; a fetch that resolves after
+      // unmount must not start streamed or unary playback.
+      playbackTokenRef.current += 1;
       quietRef.current?.cancel();
       teardownRef.current?.();
       teardownRef.current = null;
@@ -598,6 +397,7 @@ export function ComposedVoiceGenerationRoom() {
     // Lock before the first await: a second click while readiness/permission is
     // pending must never open a second capture.
     micStartingRef.current = true;
+    setMicStarting(true);
     const epoch = micStartupEpochRef.current;
     const isStale = () => epoch !== micStartupEpochRef.current || !mountedRef.current;
     setError(null);
@@ -631,11 +431,29 @@ export function ComposedVoiceGenerationRoom() {
         let relayStop: (() => void) | null = null;
         let pcmChain: Promise<unknown> = Promise.resolve();
         let settled = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
         const ready = await new Promise<boolean>((resolve) => {
+          // Abandoning the handshake must settle the promise: clearing only the
+          // timeout would leave startMic awaiting forever and the mic button
+          // stuck in its starting state.
+          let cancelHandshake: () => void = () => {};
+          const clearHandshake = () => {
+            if (timer !== null) clearTimeout(timer);
+            timer = null;
+            if (micHandshakeCancelRef.current === cancelHandshake) {
+              micHandshakeCancelRef.current = null;
+            }
+          };
           const fail = (message: string) => {
             if (settled) return;
             settled = true;
-            clearTimeout(timer);
+            clearHandshake();
+            // A timer from a superseded startup (mic-off/unmount or a newer
+            // start) must not cancel the live committer or show a false error.
+            if (isStale()) {
+              resolve(false);
+              return;
+            }
             quietRef.current?.cancel();
             boundaryPrefixRef.current = null;
             finalRevisionRef.current?.reset();
@@ -646,7 +464,14 @@ export function ComposedVoiceGenerationRoom() {
             setError(message);
             resolve(false);
           };
-          const timer = setTimeout(() => fail("Live transcription did not start. Try again."), 12000);
+          cancelHandshake = () => {
+            if (settled) return;
+            settled = true;
+            clearHandshake();
+            resolve(false);
+          };
+          micHandshakeCancelRef.current = cancelHandshake;
+          timer = setTimeout(() => fail("Live transcription did not start. Try again."), 12000);
           // A draft after a non-decisive boundary may carry only the newest
           // segment, so append it to the fixed boundary prefix instead of
           // losing it.
@@ -702,7 +527,11 @@ export function ComposedVoiceGenerationRoom() {
               finalRevisionRef.current?.reset();
               if (!settled) {
                 settled = true;
-                clearTimeout(timer);
+                if (timer !== null) clearTimeout(timer);
+                timer = null;
+                if (micHandshakeCancelRef.current === cancelHandshake) {
+                  micHandshakeCancelRef.current = null;
+                }
                 resolve(true);
               }
             } else if (data.type === "partial" && data.text) {
@@ -791,25 +620,17 @@ export function ComposedVoiceGenerationRoom() {
       // Transcription is not awaited in `onstop`, so two windows can finish
       // out of recording order. Buffer by sequence and deliver in capture
       // order without ever blocking the recorder.
-      let lastWindowSequence = 0;
-      let nextWindowToDeliver = 1;
-      const windowResults = new Map<number, string>();
-      const deliverReadyWindows = () => {
-        while (windowResults.has(nextWindowToDeliver)) {
-          const text = windowResults.get(nextWindowToDeliver)!;
-          windowResults.delete(nextWindowToDeliver);
-          nextWindowToDeliver += 1;
-          if (text) void runTurnRef.current(text);
-        }
-      };
+      const windows = createOrderedWindowDeliverer<string>((text) => {
+        if (text) void runTurnRef.current(text);
+      });
       const submitWindow = async () => {
         if (pending.length === 0) return;
-        const sequence = ++lastWindowSequence;
+        const sequence = windows.issue();
         const blob = new Blob(pending, { type: recorder.mimeType || "audio/webm" });
         pending = [];
         let text = "";
         try {
-          const mimeType = (blob.type || "audio/webm").split(";")[0]!;
+          const mimeType = recorderWindowMime(recorder.mimeType, blob.type);
           const response = await postJson<{ text: string }>(
             `/api/v1/interviews/composed-generation/${encodeURIComponent(id)}/asr/batch`,
             { audioBase64: toBase64(await blob.arrayBuffer()), mimeType },
@@ -823,8 +644,7 @@ export function ComposedVoiceGenerationRoom() {
           setError("The speech provider could not transcribe that recording.");
         } finally {
           // A failed window is an empty slot: later windows still flow.
-          windowResults.set(sequence, text);
-          deliverReadyWindows();
+          windows.settle(sequence, text);
         }
       };
       const schedule = () => {
@@ -883,7 +703,10 @@ export function ComposedVoiceGenerationRoom() {
       teardownRef.current = null;
       setError("Microphone access was denied. Type your answer below instead.");
     } finally {
-      if (epoch === micStartupEpochRef.current) micStartingRef.current = false;
+      if (epoch === micStartupEpochRef.current) {
+        micStartingRef.current = false;
+        setMicStarting(false);
+      }
     }
   }
 
@@ -896,7 +719,7 @@ export function ComposedVoiceGenerationRoom() {
     const text = raw.trim();
     if (!id || completedRef.current || !text) return false;
     const now = Date.now();
-    const key = text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+    const key = spokenAnswerKey(text);
     const last = lastSpokenRef.current;
     if (last && last.key === key && now - last.at < 10_000) {
       partialRef.current = "";
@@ -937,8 +760,7 @@ export function ComposedVoiceGenerationRoom() {
   }
 
   /** A typed answer takes the same idempotent completion path as a spoken one. */
-  function submitTyped(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  function submitTyped() {
     const text = typedDraft.trim();
     if (!text || busy || !generationId || finalConfig) return;
     unlockAudio();
@@ -980,91 +802,81 @@ export function ComposedVoiceGenerationRoom() {
 
   // Rolling two-line transcript: the live interim draft is active while the
   // candidate speaks; once the planner replies its line becomes the last one.
-  const conversationLines: TranscriptLine[] = messages.map((message) => ({
-    speaker: message.role === "agent" ? "Interviewer" : "You",
-    text: message.content,
-  }));
-  const liveDraft = candidateCaption.trim();
-  if (liveDraft && !busy) conversationLines.push({ speaker: "You", text: liveDraft });
-  const transcriptLines = conversationLines.slice(-2);
+  // The overlay renders the full conversation, including that live draft.
+  const conversationLines = plannerConversationLines(messages, candidateCaption, busy);
+  const transcriptLines = plannerTranscriptLines(messages, candidateCaption, busy);
 
-  return (
-    <div className="flex min-h-[calc(100vh-2rem)] flex-col gap-4">
-      <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-surface px-5 py-3">
-        <div>
-          <h1 className="font-display text-lg font-semibold text-ink">Interview generation</h1>
-          <p className="mt-1 text-xs text-ink-muted">
-            {finalConfig
-              ? "Your interview is ready to review."
-              : mode === "stream"
-                ? "Your AI interviewer is speaking."
-                : mode === "batch"
-                  ? "Listening through your microphone."
-                  : "Connecting your AI interviewer…"}
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <button type="button" onClick={() => setTranscriptOpen(true)} className="btn-ghost">
-            <MessageSquare className="h-4 w-4" aria-hidden /> View live transcription
-          </button>
-          <button
-            type="button"
-            onClick={leave}
-            className="inline-flex h-10 items-center gap-2 rounded-full bg-red-500 px-5 text-sm font-semibold text-white">
-            <PhoneOff className="h-4 w-4" aria-hidden /> Leave
-          </button>
-        </div>
-      </section>
-
-      {finalConfig ? (
-        <GenerationConfirmation
-          config={finalConfig}
-          onConfirm={confirm}
-          onStartOver={startOver}
-        />
-      ) : (
-        <>
-          <VoiceRoomPanels
-            isAgentSpeaking={isAgentSpeaking}
-            isUserSpeaking={Boolean(candidateCaption)}
-            muted={!micOn}
-            transcriptLines={transcriptLines}
-            onToggleMute={toggleMic}
-            showMicControl={false}
-            agentTitle="AI Interviewer"
-            agentState={isAgentSpeaking ? "Speaking" : busy ? "Thinking" : "Listening"}
-          />
-          <div className="flex items-center gap-2 rounded-2xl border border-line bg-surface p-2">
-            <MicButton
-              active={micOn}
-              onToggle={toggleMic}
-              disabled={!micOn && (mode === null || busy || !generationId)}
-            />
-            <form onSubmit={submitTyped} className="flex min-w-0 flex-1 items-center gap-2">
-              <input
-                value={typedDraft}
-                onChange={(event) => setTypedDraft(event.target.value)}
-                maxLength={5000}
-                aria-label="Type your answer to the AI interviewer"
-                placeholder="Or type your answer…"
-                className="h-11 min-w-0 flex-1 rounded-full border border-line bg-raised px-5 text-sm text-ink outline-none placeholder:text-ink-muted focus:border-emerald-400/70"
-              />
-              <button
-                type="submit"
-                disabled={!typedDraft.trim() || busy || !generationId || Boolean(finalConfig)}
-                className="inline-flex h-11 shrink-0 items-center gap-2 rounded-full border border-line px-5 text-sm text-ink-soft disabled:cursor-not-allowed disabled:opacity-60">
-                <Send className="h-4 w-4" aria-hidden /> Send
-              </button>
-            </form>
+  return {
+    title: "Interview generation",
+    subtitle: finalConfig
+      ? "Your interview is ready to review."
+      : mode === "stream"
+        ? "Your AI interviewer is speaking."
+        : mode === "batch"
+          ? "Listening through your microphone."
+          : "Connecting your AI interviewer…",
+    headerActions: (
+      <button
+        type="button"
+        onClick={leave}
+        className="inline-flex h-10 items-center gap-2 rounded-full bg-red-500 px-5 text-sm font-semibold text-white"
+      >
+        <PhoneOff className="h-4 w-4" aria-hidden /> Leave
+      </button>
+    ),
+    isAgentSpeaking,
+    isUserSpeaking: Boolean(candidateCaption),
+    muted: !micOn,
+    transcriptLines,
+    onToggleMute: toggleMic,
+    agentState: isAgentSpeaking ? "Speaking" : busy ? "Thinking" : "Listening",
+    micActive: micOn,
+    micStarting,
+    micDisabled: !micOn && (mode === null || busy || !generationId),
+    typed: {
+      value: typedDraft,
+      onChange: setTypedDraft,
+      onSubmit: submitTyped,
+      maxLength: 5000,
+      ariaLabel: "Type your answer to the AI interviewer",
+      submitDisabled: !typedDraft.trim() || busy || !generationId || Boolean(finalConfig),
+    },
+    confirmation: finalConfig ? (
+      <GenerationConfirmation
+        config={finalConfig}
+        onConfirm={confirm}
+        onStartOver={startOver}
+      />
+    ) : undefined,
+    overlay: {
+      open: transcriptOpen,
+      onToggle: () => setTranscriptOpen((open) => !open),
+      headingId: "live-transcript-heading",
+      emptyMessage: "The conversation will appear here as it happens.",
+      children:
+        conversationLines.length === 0 ? undefined : (
+          <div className="flex flex-col gap-2">
+            {conversationLines.map((line, index) => (
+              <div
+                key={`${line.speaker}-${index}`}
+                className={`max-w-[90%] rounded-2xl px-4 py-2 text-sm ${
+                  line.speaker === "You"
+                    ? "self-end bg-emerald-400/15 text-ink"
+                    : "self-start bg-raised text-ink-soft"
+                }`}
+              >
+                <span className="mb-0.5 block text-[10px] uppercase tracking-wide text-ink-muted">
+                  {line.speaker}
+                </span>
+                {line.text}
+              </div>
+            ))}
           </div>
-        </>
-      )}
-      {error ? (
-        <p className="text-sm text-red-400" role="alert">
-          {error}
-        </p>
-      ) : null}
-      {completionRetry && !finalConfig ? (
+        ),
+    },
+    error,
+    extraAfterError:
+      completionRetry && !finalConfig ? (
         <button
           type="button"
           disabled={busy}
@@ -1075,39 +887,10 @@ export function ComposedVoiceGenerationRoom() {
             // config, without spending another planner turn.
             void complete(id, completionRetry);
           }}
-          className="inline-flex h-10 items-center justify-center rounded-full border border-line px-5 text-sm text-ink-soft hover:bg-surface disabled:cursor-not-allowed disabled:opacity-60">
+          className="inline-flex h-10 items-center justify-center rounded-full border border-line px-5 text-sm text-ink-soft hover:bg-surface disabled:cursor-not-allowed disabled:opacity-60"
+        >
           Retry finishing setup
         </button>
-      ) : null}
-      {transcriptOpen ? (
-        <div className="fixed inset-0 z-50 flex justify-end bg-black/60" role="dialog" aria-modal="true" aria-labelledby="live-transcript-heading">
-          <button type="button" aria-label="Close live transcription" onClick={() => setTranscriptOpen(false)} className="absolute inset-0 cursor-default" />
-          <aside className="relative z-10 flex h-full w-full max-w-md flex-col gap-3 overflow-y-auto border-l border-line bg-surface p-5">
-            <div className="flex items-center justify-between">
-              <h2 id="live-transcript-heading" className="font-display text-lg font-semibold text-ink">Live transcription</h2>
-              <button type="button" onClick={() => setTranscriptOpen(false)} className="btn-ghost" aria-label="Close live transcription">
-                <X className="h-4 w-4" aria-hidden />
-              </button>
-            </div>
-            {conversationLines.length === 0 ? (
-              <p className="text-sm text-ink-muted">The conversation will appear here as it happens.</p>
-            ) : (
-              <div className="flex flex-col gap-2">
-                {conversationLines.map((line, index) => (
-                  <div
-                    key={`${line.speaker}-${index}`}
-                    className={`max-w-[90%] rounded-2xl px-4 py-2 text-sm ${
-                      line.speaker === "You" ? "self-end bg-emerald-400/15 text-ink" : "self-start bg-raised text-ink-soft"
-                    }`}>
-                    <span className="mb-0.5 block text-[10px] uppercase tracking-wide text-ink-muted">{line.speaker}</span>
-                    {line.text}
-                  </div>
-                ))}
-              </div>
-            )}
-          </aside>
-        </div>
-      ) : null}
-    </div>
-  );
+      ) : undefined,
+  };
 }

@@ -84,6 +84,18 @@ export function buildRealtimeLaunchInput(
   };
 }
 
+/**
+ * The planner/room UI must follow the runtime `selectRuntime` actually
+ * resolved, not the account's legacy `activeRuntimeMode` column. A legacy
+ * account can have `activeRuntimeMode = null` while its validated custom rows
+ * resolve to custom; keying the UI off the raw column would render the
+ * realtime planner and ignore those rows. `none` only reaches a caller that
+ * ignored `ready`, where realtime is the safest non-custom fallback.
+ */
+export function plannerRuntimeMode(mode: InterviewRuntimeMode): RuntimeMode {
+  return mode === "custom" ? "custom" : "realtime";
+}
+
 export function selectRuntime(
   rows: ProviderConfigSummary[],
   activeMode: RuntimeMode | null = null,

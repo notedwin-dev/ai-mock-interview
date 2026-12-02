@@ -1,6 +1,6 @@
 "use client";
 
-import { Mic, MicOff } from "lucide-react";
+import { Loader2, Mic, MicOff } from "lucide-react";
 
 /**
  * One visual contract for the candidate microphone across every room:
@@ -15,12 +15,15 @@ export function MicButton({
   active,
   onToggle,
   disabled = false,
+  starting = false,
   className = "",
 }: {
   /** True when the microphone is capturing (unmuted). */
   active: boolean;
   onToggle: () => void;
   disabled?: boolean;
+  /** Permission/bridge handshake is pending; show progress, not "Mic off". */
+  starting?: boolean;
   className?: string;
 }) {
   const stateClass = active
@@ -31,18 +34,32 @@ export function MicButton({
     <button
       type="button"
       onClick={onToggle}
-      disabled={disabled}
-      aria-label={active ? "Microphone on. Click to mute." : "Microphone off. Click to unmute."}
+      disabled={disabled || starting}
+      aria-label={
+        starting
+          ? "Starting microphone."
+          : active
+            ? "Microphone on. Click to mute."
+            : "Microphone off. Click to unmute."
+      }
       aria-pressed={active}
-      title={active ? "Microphone on - click to mute" : "Microphone off - click to unmute"}
+      title={
+        starting
+          ? "Starting microphone…"
+          : active
+            ? "Microphone on - click to mute"
+            : "Microphone off - click to unmute"
+      }
       className={`inline-flex h-11 shrink-0 items-center justify-center gap-2 rounded-full border px-3 text-xs font-semibold outline-none transition-colors focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:cursor-not-allowed disabled:opacity-50 sm:px-4 sm:text-sm ${stateClass} ${className}`}
     >
-      {active ? (
+      {starting ? (
+        <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+      ) : active ? (
         <Mic className="h-4 w-4" aria-hidden />
       ) : (
         <MicOff className="h-4 w-4" aria-hidden />
       )}
-      <span>{active ? "Mic on" : "Mic off"}</span>
+      <span>{starting ? "Mic starting…" : active ? "Mic on" : "Mic off"}</span>
     </button>
   );
 }

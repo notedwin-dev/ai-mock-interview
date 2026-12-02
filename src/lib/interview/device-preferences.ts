@@ -94,6 +94,17 @@ export function readStoredDevicePreferences(
   }
 }
 
+/**
+ * The realtime interview joins with an explicit stored choice, or with the
+ * microphone OFF. `readDevicePreferences`' `muted: false` default must never
+ * be used as consent: a direct room link has no stored decision.
+ */
+export function realtimeInterviewPreferences(
+  stored: DevicePreferences | null,
+): DevicePreferences {
+  return stored ?? { micId: null, speakerId: null, muted: true };
+}
+
 export function saveDevicePreferences(
   preferences: DevicePreferences,
   storage: PreferenceStorage | undefined = browserStorage(),

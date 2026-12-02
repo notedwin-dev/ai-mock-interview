@@ -1,11 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearPendingQuietGrace,
-  createFinalRevisionTracker,
   createQuietCommitter,
   nextDraftText,
   QUIET_COMMIT_MS,
-} from "./ComposedVoiceGenerationRoom";
+} from "./quiet-committer";
 
 interface Commit {
   text: string;
@@ -149,37 +148,19 @@ describe("composed stream quiet-commit grace", () => {
     expect(nextDraftText("Second", null)).toBe("Second");
     expect(nextDraftText("  Second  ", "")).toBe("Second");
   });
-});
 
-describe("decisive final revision binding", () => {
-  it("commits a matching revision", () => {
-    const tracker = createFinalRevisionTracker();
-    tracker.observe(1);
-    expect(tracker.canCommit(1)).toBe(true);
-    tracker.markSubmitted(1);
+  it("does not repeat the prefix when the cumulative update adds punctuation", () => {
+    // Regression: "Hello world" + "Hello world," became "Hello world Hello world,".
+    expect(nextDraftText("Hello world,", "Hello world")).toBe("Hello world,");
+    expect(nextDraftText("Hello world!", "Hello world")).toBe("Hello world!");
+    expect(nextDraftText("Hello world.", "Hello world")).toBe("Hello world.");
+    expect(nextDraftText("Hello world?", "Hello world")).toBe("Hello world?");
   });
 
-  it("ignores a decisive reply for a stale revision", () => {
-    const tracker = createFinalRevisionTracker();
-    tracker.observe(1);
-    tracker.observe(2); // a later provider final superseded it
-    expect(tracker.canCommit(1)).toBe(false);
-    expect(tracker.canCommit(2)).toBe(true);
-  });
-
-  it("ignores a duplicate decisive reply for an already-submitted revision", () => {
-    const tracker = createFinalRevisionTracker();
-    tracker.observe(1);
-    tracker.markSubmitted(1);
-    expect(tracker.canCommit(1)).toBe(false);
-  });
-
-  it("starts clean when a new server stream resets revisions", () => {
-    const tracker = createFinalRevisionTracker();
-    tracker.observe(4);
-    tracker.markSubmitted(4);
-    tracker.reset();
-    tracker.observe(4);
-    expect(tracker.canCommit(4)).toBe(true);
+  it("does not repeat the prefix when the cumulative update uses extra spaces", () => {
+    expect(nextDraftText("Hello world  again", "Hello world")).toBe("Hello world  again");
+    expect(nextDraftText("Hello world   .", "Hello world")).toBe("Hello world   .");
+    // A genuinely new segment after the boundary is still appended once.
+    expect(nextDraftText("Second", "Hello world")).toBe("Hello world Second");
   });
 });

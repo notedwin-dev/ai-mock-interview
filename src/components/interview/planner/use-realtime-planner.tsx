@@ -1,21 +1,34 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Loader2, PhoneOff, RotateCcw, Send } from "lucide-react";
-import { MicButton } from "@/components/interview/MicButton";
+import { Loader2, PhoneOff, RotateCcw } from "lucide-react";
 import { Room, RoomEvent, Track } from "livekit-client";
-import { GenerationConfirmation, type ConfirmableConfig } from "@/components/interview/GenerationConfirmation";
-import { VoiceRoomPanels } from "@/components/interview/VoiceRoomPanels";
+import {
+  GenerationConfirmation,
+  type ConfirmableConfig,
+} from "@/components/interview/GenerationConfirmation";
+import type { VoiceRoomShellProps } from "@/components/interview/VoiceRoomShell";
 import { setBrowserMicEnabled } from "@/lib/interview/livekit-mic";
 import { CAPTION_TOPIC } from "@/lib/interview/generation-contract.mjs";
 import { LK_TRANSCRIPTION_TOPIC, TYPED_TURN_TOPIC } from "@/lib/utils/constants";
 import { applyLatestMuteIntent } from "@/lib/interview/mute-intent";
+import {
+  applyTrackedCaption,
+  latestPlannerCaption,
+  parseCaptionPacket,
+  selectLiveCaption,
+  type CaptionSpeaker,
+  type LegacyCaption,
+  type NativeCaption,
+  type TrackedCaption,
+} from "@/lib/interview/planner/realtime-captions";
+import { selectRepeatText } from "@/lib/interview/planner/transcript-lines";
 
 /**
- * Voice-driven interview generation. The same two-panel shape
- * as the live room, but the conversation plans the interview instead of
- * running it. Powered by the free Gemini Live + LiveKit stack already in use.
+ * Realtime planner adapter: the same two-panel shape as the live room, but the
+ * conversation plans the interview instead of running it. Powered by the
+ * Gemini Live + LiveKit stack already in use.
  */
 type Status = "starting" | "connecting" | "connected" | "reconnecting" | "completed" | "error";
 
@@ -31,11 +44,6 @@ const TYPED_NOT_READY_NOTICE =
 
 /** Browser-side bound for a typed answer; the worker re-validates every packet. */
 const TYPED_TURN_MAX_CHARS = 2000;
-
-// The startup gate moved to the effect's `active` flag plus server-side
-// deduplication (PR #13), and setBrowserMicEnabled is now the shared helper in
-// `@/lib/interview/livekit-mic` (PR #14, imported above): both old definitions
-// are superseded.
 
 interface GenerationConfig {
   jobRole: string;
@@ -55,19 +63,7 @@ interface GenerationState {
   invitationPath: string | null;
 }
 
-type CaptionSpeaker = "agent" | "candidate";
-
-/** One data-channel caption, keyed by the worker's stable `itemId`. */
-interface TrackedCaption {
-  speaker: CaptionSpeaker;
-  text: string;
-  isFinal: boolean;
-  /** Producer content order for this item (not transport arrival order). */
-  revision?: number;
-  sequence: number;
-}
-
-export function VoiceGenerationRoom() {
+export function useRealtimePlanner(): VoiceRoomShellProps {
   const router = useRouter();
   const roomRef = useRef<Room | null>(null);
   const audioRef = useRef<HTMLDivElement | null>(null);
@@ -80,8 +76,15 @@ export function VoiceGenerationRoom() {
   const [generation, setGeneration] = useState<GenerationState | null>(null);
   const finishedRef = useRef(false);
   const [callFinished, setCallFinished] = useState(false);
+  const callFinishedRef = useRef(false);
+  // The 12s safety wait for the closing line is owned here so Leave/unmount can
+  // cancel it and it can never fire twice.
+  const finishTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [muted, setMuted] = useState(false);
   const mutedRef = useRef(false);
+  // Sequence of mute toggles, so a stale rejection cannot overwrite a newer
+  // successful intent.
+  const muteToggleRef = useRef(0);
   const [isAgentSpeaking, setIsAgentSpeaking] = useState(false);
   const [isUserSpeaking, setIsUserSpeaking] = useState(false);
   const [liveCaption, setLiveCaption] = useState<{ speaker: "agent" | "candidate"; text: string } | null>(null);
@@ -96,6 +99,14 @@ export function VoiceGenerationRoom() {
    *  Declared before the data-channel handler that calls it: the rule forbids
    *  reading a later function declaration from an effect closure. */
   const finishGeneration = useCallback(() => {
+    if (finishTimerRef.current !== null) {
+      clearTimeout(finishTimerRef.current);
+      finishTimerRef.current = null;
+    }
+    // The done caption and the safety timer can race; only the first one owns
+    // the terminal transition.
+    if (callFinishedRef.current) return;
+    callFinishedRef.current = true;
     void roomRef.current?.disconnect();
     setCallFinished(true);
   }, []);
@@ -166,72 +177,34 @@ export function VoiceGenerationRoom() {
         // Data-channel captions are keyed by the worker's stable `itemId` so a
         // retraction (empty final) clears only that abandoned draft and its
         // cached planner text — never an unrelated draft or spoken line.
-        const captionsByItem: Record<string, TrackedCaption> = {};
+        let captionsByItem: Record<string, TrackedCaption> = {};
         let captionSequence = 0;
         // Ownership is tracked across BOTH caption sources. The native LiveKit
         // text stream and legacy (item-less) frames write `liveCaption` without
         // entering `captionsByItem`, so a retraction must never recompute the
         // panel from items alone and wipe an unrelated line.
-        let nativeCaption: { owner: string; speaker: CaptionSpeaker; text: string } | null = null;
-        let legacyCaption: { speaker: CaptionSpeaker; text: string } | null = null;
+        let nativeCaption: NativeCaption | null = null;
+        let legacyCaption: LegacyCaption | null = null;
         let liveOwner: string | null = null;
         const refreshCaptions = () => {
-          let latest: TrackedCaption | null = null;
-          let latestId: string | null = null;
-          let latestPlanner: TrackedCaption | null = null;
-          for (const [itemId, frame] of Object.entries(captionsByItem)) {
-            if (frame.text.length === 0) continue;
-            if (!latest || frame.sequence > latest.sequence) {
-              latest = frame;
-              latestId = itemId;
-            }
-            if (
-              frame.speaker === "agent" &&
-              (!latestPlanner || frame.sequence > latestPlanner.sequence)
-            ) {
-              latestPlanner = frame;
-            }
-          }
-          setLastPlannerCaption(latestPlanner ? latestPlanner.text : null);
-
-          // A caption owned by the native stream is unaffected by item traffic:
-          // only that stream's next delta (or its cancellation) replaces it.
-          if (liveOwner && nativeCaption && liveOwner === nativeCaption.owner) {
-            setLiveCaption({ speaker: nativeCaption.speaker, text: nativeCaption.text });
-            return;
-          }
-          if (liveOwner === "legacy" && legacyCaption) {
-            setLiveCaption(legacyCaption);
-            return;
-          }
-          if (liveOwner?.startsWith("item:")) {
-            const owned = captionsByItem[liveOwner.slice("item:".length)];
-            if (owned && owned.text.length > 0) {
-              setLiveCaption({ speaker: owned.speaker, text: owned.text });
-              return;
-            }
-          }
-          // The owner was retracted (or never keyed): fall back to the newest
-          // remaining item, then the native stream, then nothing.
-          if (latest && latestId) {
-            liveOwner = `item:${latestId}`;
-            setLiveCaption({ speaker: latest.speaker, text: latest.text });
-            return;
-          }
-          if (nativeCaption && nativeCaption.text.length > 0) {
-            liveOwner = nativeCaption.owner;
-            setLiveCaption({ speaker: nativeCaption.speaker, text: nativeCaption.text });
-            return;
-          }
-          liveOwner = null;
-          setLiveCaption(null);
+          setLastPlannerCaption(latestPlannerCaption(captionsByItem));
+          const selection = selectLiveCaption({
+            items: captionsByItem,
+            liveOwner,
+            nativeCaption,
+            legacyCaption,
+          });
+          liveOwner = selection.owner;
+          setLiveCaption(selection.caption);
         };
 
         // LiveKit Agents publishes transcriptions on the `lk.transcription`
         // text stream, synchronised with audio playback. Consume the deltas so
         // the candidate sees words as they are spoken, not only final lines.
         room.registerTextStreamHandler(LK_TRANSCRIPTION_TOPIC, async (reader, info) => {
-          const speaker = (info.identity || "").startsWith("candidate") ? "candidate" : "agent";
+          const speaker: CaptionSpeaker = (info.identity || "").startsWith("candidate")
+            ? "candidate"
+            : "agent";
           const owner = `native:${info.identity || "unknown"}:${++captionSequence}`;
           // Keep this stream's text local: the data-channel handler may write a
           // complete caption between deltas, and appending to that caption
@@ -253,79 +226,41 @@ export function VoiceGenerationRoom() {
         room.on(RoomEvent.DataReceived, (payload, _participant, _kind, topic) => {
           if (!active || topic !== CAPTION_TOPIC) return;
           try {
-            const parsed = JSON.parse(new TextDecoder().decode(payload)) as {
-              speaker?: string;
-              itemId?: string;
-              text?: string;
-              isFinal?: boolean;
-              revision?: number;
-              done?: boolean;
-            };
+            const parsed = parseCaptionPacket(
+              JSON.parse(new TextDecoder().decode(payload)),
+            );
             // PR #14 closes the call only after the worker's done caption;
             // PR #13's type guard keeps malformed packets out of the panel.
-            if (parsed.done) {
+            if (parsed.kind === "done") {
               finishGeneration();
               return;
             }
-            if (
-              (parsed.speaker !== "agent" && parsed.speaker !== "candidate") ||
-              typeof parsed.text !== "string"
-            ) return;
-            const speaker = parsed.speaker;
-            const text = parsed.text;
-            // A missing/invalid revision is "no ordering signal", never an
-            // invitation to trust transport arrival order for a correction.
-            const revision =
-              typeof parsed.revision === "number" &&
-              Number.isSafeInteger(parsed.revision) &&
-              parsed.revision >= 0
-                ? parsed.revision
-                : undefined;
-            const itemId =
-              typeof parsed.itemId === "string" && parsed.itemId.length > 0
-                ? parsed.itemId
-                : null;
-            const isFinal = parsed.isFinal === true;
+            if (parsed.kind === "invalid") return;
+            const { packet } = parsed;
 
             // Older workers omit itemId: keep their original display behaviour.
-            if (!itemId) {
-              if (text.length > 0) {
-                legacyCaption = { speaker, text };
+            if (!packet.itemId) {
+              if (packet.text.length > 0) {
+                legacyCaption = { speaker: packet.speaker, text: packet.text };
                 liveOwner = "legacy";
-                setLiveCaption({ speaker, text });
-                if (speaker === "agent") setLastPlannerCaption(text);
+                setLiveCaption({ speaker: packet.speaker, text: packet.text });
+                if (packet.speaker === "agent") setLastPlannerCaption(packet.text);
               }
               return;
             }
 
-            const previous = captionsByItem[itemId];
-            if (previous) {
-              // A late draft must never overwrite a final or a retraction.
-              if (previous.isFinal && !isFinal) return;
-              if (
-                revision !== undefined &&
-                previous.revision !== undefined &&
-                revision < previous.revision
-              ) return; // stale content order
-              if (
-                !isFinal &&
-                text.length < previous.text.length &&
-                !(
-                  revision !== undefined &&
-                  previous.revision !== undefined &&
-                  revision > previous.revision
-                )
-              ) return; // shorter correction without a newer revision
-            }
-
-            captionsByItem[itemId] = {
-              speaker,
-              text,
-              isFinal,
-              revision,
+            const next = applyTrackedCaption(captionsByItem, {
+              speaker: packet.speaker,
+              itemId: packet.itemId,
+              text: packet.text,
+              isFinal: packet.isFinal,
+              revision: packet.revision,
               sequence: ++captionSequence,
-            };
-            if (text.length > 0) liveOwner = `item:${itemId}`;
+            });
+            // A rejected frame leaves the store (and its live line) untouched.
+            if (next === captionsByItem) return;
+            captionsByItem = next;
+            if (packet.text.length > 0) liveOwner = `item:${packet.itemId}`;
             // An empty final is the worker's retraction of an abandoned draft:
             // recompute from the remaining items so only that draft and its
             // cached planner text disappear. A caption currently owned by
@@ -449,7 +384,9 @@ export function VoiceGenerationRoom() {
           // Do NOT disconnect yet: the worker posts this status BEFORE it
           // speaks the closing line. Wait for the agent's done caption (or a
           // safety timeout for older workers) so the candidate hears it.
-          setTimeout(() => finishGeneration(), 12000);
+          if (finishTimerRef.current === null) {
+            finishTimerRef.current = setTimeout(() => finishGeneration(), 12000);
+          }
         }
       } catch {
         // Transient poll failure: the next tick retries.
@@ -463,23 +400,37 @@ export function VoiceGenerationRoom() {
     return () => {
       active = false;
       if (timer !== null) clearTimeout(timer);
+      if (finishTimerRef.current !== null) {
+        clearTimeout(finishTimerRef.current);
+        finishTimerRef.current = null;
+      }
     };
   }, [generationId, router, finishGeneration]);
 
   async function toggleMute() {
     const participant = roomRef.current?.localParticipant;
+    const toggle = ++muteToggleRef.current;
     const next = !mutedRef.current;
     setBrowserMicEnabled(roomRef.current, !next);
     mutedRef.current = next;
     setMuted(next);
     if (!participant) return;
-    try {
-      await participant.setMicrophoneEnabled(!next);
-    } catch {
+    // Converge on the newest intent: each await can be overtaken by another
+    // toggle, and a stale rejection must not clobber a newer successful one.
+    const published = await applyLatestMuteIntent(participant, () => mutedRef.current);
+    if (!published) {
+      if (toggle !== muteToggleRef.current) return;
       mutedRef.current = true;
       setMuted(true);
       setBrowserMicEnabled(roomRef.current, false);
+      setError("Microphone unavailable — the AI interviewer cannot hear you.");
+      return;
     }
+    if (toggle !== muteToggleRef.current) return;
+    const actual = !participant.isMicrophoneEnabled;
+    mutedRef.current = actual;
+    setMuted(actual);
+    setBrowserMicEnabled(roomRef.current, !actual);
   }
 
   async function confirm(config: ConfirmableConfig) {
@@ -505,12 +456,11 @@ export function VoiceGenerationRoom() {
   }
 
   function repeatLast() {
-    // Repeat planner speech only. The persisted caption may be a candidate
-    // answer, and the live transcription stream can hold the only planner
-    // line before persistence catches up; never fall back to candidate text.
-    const streamText = liveCaption?.speaker === "agent" ? liveCaption.text : null;
-    const persisted = generation?.caption?.speaker === "agent" ? generation.caption.text : null;
-    const text = lastPlannerCaption ?? streamText ?? persisted;
+    const text = selectRepeatText({
+      lastPlannerCaption,
+      liveCaption,
+      persistedCaption: generation?.caption ?? null,
+    });
     if (!text || typeof window === "undefined" || !("speechSynthesis" in window)) return;
     const utterance = new SpeechSynthesisUtterance(text);
     window.speechSynthesis.cancel();
@@ -523,8 +473,7 @@ export function VoiceGenerationRoom() {
    * credential is sent. The worker validates the same packet before it feeds
    * the text to the planner session.
    */
-  function sendTyped(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  function sendTyped() {
     const submitted = typedDraft;
     const text = submitted.trim();
     if (!text || status === "completed" || callFinished) return;
@@ -550,6 +499,10 @@ export function VoiceGenerationRoom() {
   }
 
   function leave() {
+    if (finishTimerRef.current !== null) {
+      clearTimeout(finishTimerRef.current);
+      finishTimerRef.current = null;
+    }
     void roomRef.current?.disconnect();
     router.push("/dashboard");
   }
@@ -561,29 +514,58 @@ export function VoiceGenerationRoom() {
         ? "The AI interviewer is ready. It will ask the first question shortly."
         : "The AI interviewer will speak shortly. Tell it about the interview you want to practise.");
 
-  return (
-    <div className="flex min-h-[calc(100vh-2rem)] flex-col gap-4">
-      <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-surface px-5 py-3">
-        <div>
-          <h1 className="font-display text-lg font-semibold text-ink">Interview generation</h1>
-          <p className="mt-1 text-xs text-ink-muted">
-            {status === "connected"
-              ? agentPresent
-                ? "Connected — answer the interviewer's questions."
-                : "Connected — waiting for the AI interviewer to join."
-              : status === "connecting" ? "Connecting…"
-                : status === "reconnecting" ? "Reconnecting…"
-                  : status === "completed" ? "Your interview is ready."
-                    : status === "error" ? "Could not start interview generation."
-                      : "Starting interview generation…"}
-          </p>
-        </div>
-        <button type="button" onClick={leave} className="inline-flex h-10 items-center gap-2 rounded-full bg-red-500 px-5 text-sm font-semibold text-white">
-          <PhoneOff className="h-4 w-4" aria-hidden /> Leave
-        </button>
-      </section>
-
-      {status === "completed" && callFinished && generation?.config ? (
+  return {
+    title: "Interview generation",
+    subtitle:
+      status === "connected"
+        ? agentPresent
+          ? "Connected — answer the interviewer's questions."
+          : "Connected — waiting for the AI interviewer to join."
+        : status === "connecting" ? "Connecting…"
+          : status === "reconnecting" ? "Reconnecting…"
+            : status === "completed" ? "Your interview is ready."
+              : status === "error" ? "Could not start interview generation."
+                : "Starting interview generation…",
+    headerActions: (
+      <button
+        type="button"
+        onClick={leave}
+        className="inline-flex h-10 items-center gap-2 rounded-full bg-red-500 px-5 text-sm font-semibold text-white"
+      >
+        <PhoneOff className="h-4 w-4" aria-hidden /> Leave
+      </button>
+    ),
+    isAgentSpeaking,
+    isUserSpeaking,
+    muted,
+    caption,
+    onToggleMute: () => void toggleMute(),
+    agentState: isAgentSpeaking ? "Speaking" : status === "connected" ? "Listening" : "Not connected",
+    micActive: !muted,
+    typed: {
+      value: typedDraft,
+      onChange: setTypedDraft,
+      onSubmit: sendTyped,
+      maxLength: TYPED_TURN_MAX_CHARS,
+      ariaLabel: "Type your answer to the AI interviewer",
+      submitDisabled: !typedDraft.trim() || status === "completed" || callFinished,
+    },
+    controlsExtra: (
+      <button
+        type="button"
+        onClick={repeatLast}
+        aria-label="Repeat the last question"
+        className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-line text-ink-soft"
+      >
+        {status === "starting" || status === "connecting" ? (
+          <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+        ) : (
+          <RotateCcw className="h-4 w-4" aria-hidden />
+        )}
+      </button>
+    ),
+    confirmation:
+      status === "completed" && callFinished && generation?.config ? (
         <GenerationConfirmation
           config={generation.config}
           onConfirm={confirm}
@@ -592,48 +574,8 @@ export function VoiceGenerationRoom() {
             window.location.reload();
           }}
         />
-      ) : (
-        <>
-          <VoiceRoomPanels
-            isAgentSpeaking={isAgentSpeaking}
-            isUserSpeaking={isUserSpeaking}
-            muted={muted}
-            caption={caption}
-            onToggleMute={() => void toggleMute()}
-            showMicControl={false}
-            agentTitle="AI Interviewer"
-            agentState={isAgentSpeaking ? "Speaking" : status === "connected" ? "Listening" : "Not connected"}
-          />
-          <div className="flex items-center gap-2 rounded-2xl border border-line bg-surface p-2">
-            <MicButton active={!muted} onToggle={() => void toggleMute()} />
-            <form onSubmit={sendTyped} className="flex min-w-0 flex-1 items-center gap-2">
-              <input
-                value={typedDraft}
-                onChange={(event) => setTypedDraft(event.target.value)}
-                maxLength={TYPED_TURN_MAX_CHARS}
-                aria-label="Type your answer to the AI interviewer"
-                placeholder="Or type your answer…"
-                className="h-11 min-w-0 flex-1 rounded-full border border-line bg-raised px-5 text-sm text-ink outline-none placeholder:text-ink-muted focus:border-emerald-400/70"
-              />
-              <button
-                type="submit"
-                disabled={!typedDraft.trim() || status === "completed" || callFinished}
-                className="inline-flex h-11 shrink-0 items-center gap-2 rounded-full border border-line px-5 text-sm text-ink-soft disabled:cursor-not-allowed disabled:opacity-60">
-                <Send className="h-4 w-4" aria-hidden /> Send
-              </button>
-            </form>
-            <button
-              type="button"
-              onClick={repeatLast}
-              aria-label="Repeat the last question"
-              className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-line text-ink-soft">
-              {status === "starting" || status === "connecting" ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <RotateCcw className="h-4 w-4" aria-hidden />}
-            </button>
-          </div>
-        </>
-      )}
-      <div ref={audioRef} aria-hidden />
-      {error ? <p className="text-sm text-red-400" role="alert">{error}</p> : null}
-    </div>
-  );
+      ) : undefined,
+    audioHostRef: audioRef,
+    error,
+  };
 }

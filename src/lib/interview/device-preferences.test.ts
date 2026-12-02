@@ -5,6 +5,7 @@ import {
   parseDevicePreferences,
   readDevicePreferences,
   readStoredDevicePreferences,
+  realtimeInterviewPreferences,
   saveDevicePreferences,
   type PreferenceStorage,
 } from "./device-preferences";
@@ -79,5 +80,19 @@ describe("device preferences", () => {
       setItem: () => { throw new Error("blocked"); },
     };
     expect(readStoredDevicePreferences(blocked)).toBeNull();
+  });
+
+  it("defaults a realtime room with no stored choice to a muted microphone", () => {
+    // readDevicePreferences() returns muted:false when nothing is stored; that
+    // is a starting value, not consent to publish the microphone.
+    expect(realtimeInterviewPreferences(null)).toEqual({
+      micId: null,
+      speakerId: null,
+      muted: true,
+    });
+    // An explicit stored choice still wins.
+    expect(
+      realtimeInterviewPreferences({ micId: "mic-1", speakerId: "spk-1", muted: false }),
+    ).toEqual({ micId: "mic-1", speakerId: "spk-1", muted: false });
   });
 });

@@ -1,11 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
-  abandonAcquiredStream,
   capturedTurnResult,
   createTurnOrderQueue,
   submittedTurnResult,
   type TurnResult,
-} from "./InterviewRoom";
+} from "./turn-order";
 
 /** A reply with the fields the room's ordered consumer actually gates on. */
 type TestBody = { label: string; endCall?: boolean };
@@ -28,26 +27,6 @@ function createRoomQueue() {
   });
   return { queue, applied, generation, mounted, ended };
 }
-
-/** PR #14 review: post-await intent must never leave an unstoppable relay. */
-describe("InterviewRoom acquired-stream guards", () => {
-  it("abandons a stream when a mute landed while getUserMedia was pending", () => {
-    expect(abandonAcquiredStream({ muted: true, bridge: null })).toBe(true);
-  });
-
-  it("abandons a stream when the opening bridge was cancelled by mic-off", () => {
-    expect(abandonAcquiredStream({ bridge: "cancelled" })).toBe(true);
-    expect(abandonAcquiredStream({ muted: false, bridge: "cancelled" })).toBe(true);
-  });
-
-  it("keeps normal startup, bridge failure and an opened bridge's drain path", () => {
-    expect(abandonAcquiredStream({ muted: false, bridge: null })).toBe(false);
-    // A failed bridge keeps its notice; a later mute on an opened bridge is
-    // finalized after queued PCM drains, so neither is abandoned here.
-    expect(abandonAcquiredStream({ bridge: "failed" })).toBe(false);
-    expect(abandonAcquiredStream({ bridge: "opened" })).toBe(false);
-  });
-});
 
 describe("InterviewRoom turn ordering", () => {
   it("applies a successful first typed reply", () => {

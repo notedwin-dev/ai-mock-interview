@@ -57,32 +57,34 @@ describe("candidate-facing source copy", () => {
 
 /** One name per room across both runtimes. */
 describe("planner and interview room names", () => {
-  const composed = rendered("src/components/interview/ComposedVoiceGenerationRoom.tsx");
-  const realtime = rendered("src/components/interview/VoiceGenerationRoom.tsx");
-  const webrtc = rendered("src/components/interview/WebRTCRoom.tsx");
-  const typedRoom = rendered("src/components/interview/InterviewRoom.tsx");
+  const composedPlanner = rendered("src/components/interview/planner/use-composed-planner.tsx");
+  const realtimePlanner = rendered("src/components/interview/planner/use-realtime-planner.tsx");
+  const composedInterview = rendered("src/components/interview/interview-room/use-composed-interview.tsx");
+  const realtimeInterview = rendered("src/components/interview/interview-room/use-realtime-interview.tsx");
+  const shell = rendered("src/components/interview/VoiceRoomShell.tsx");
   const roomPage = rendered("src/app/interview/[token]/room/page.tsx");
   const generatePage = rendered("src/app/dashboard/interview/generate/page.tsx");
 
-  it("uses Interview generation and AI Interviewer in both planner rooms", () => {
-    expect(composed).toContain(">Interview generation</h1>");
-    expect(realtime).toContain(">Interview generation</h1>");
-    expect(composed).toContain('agentTitle="AI Interviewer"');
-    expect(realtime).toContain('agentTitle="AI Interviewer"');
+  it("uses Interview generation and AI Interviewer in both planner adapters", () => {
+    expect(composedPlanner).toContain('title: "Interview generation"');
+    expect(realtimePlanner).toContain('title: "Interview generation"');
+    // One shared default: both planners render the same shell, so the title
+    // cannot drift between runtimes.
+    expect(shell).toContain('agentTitle = "AI Interviewer"');
   });
 
-  it("uses Mock Interview for <job role> in both interview rooms and the header", () => {
-    expect(webrtc).toContain("Mock Interview for {jobRole}");
-    expect(typedRoom).toContain("Mock Interview for {interview.jobRole}");
+  it("uses Mock Interview for <job role> in both interview adapters and the header", () => {
+    expect(realtimeInterview).toContain("Mock Interview for ${jobRole}");
+    expect(composedInterview).toContain("Mock Interview for ${interview.jobRole}");
     expect(roomPage).toContain('title={`Mock Interview for ${interview.jobRole}`}');
   });
 
   it("names the planning block Interview generation", () => {
-    expect(generatePage).toContain(">Interview generation</h1>");
+    expect(generatePage).toContain("<PlannerRoom");
   });
 
   it("never renders internal runtime terms in these rooms", () => {
-    for (const source of [composed, realtime, webrtc, typedRoom, roomPage, generatePage]) {
+    for (const source of [composedPlanner, realtimePlanner, composedInterview, realtimeInterview, shell, roomPage, generatePage]) {
       expect(source).not.toMatch(/Composed planner|Composed voice planning|voice planner|AI Interview Agent|Use typed mode instead/);
     }
   });
@@ -93,9 +95,10 @@ describe("custom-mode all-three launch readiness copy", () => {
   const strip = rendered("src/components/dashboard/CapabilityStrip.tsx");
   const dashboard = rendered("src/app/dashboard/page.tsx");
   const generate = rendered("src/app/dashboard/interview/generate/page.tsx");
-  const typedRoom = rendered("src/components/interview/InterviewRoom.tsx");
-  const composedRoom = rendered("src/components/interview/ComposedVoiceGenerationRoom.tsx");
-  const realtimeRoom = rendered("src/components/interview/VoiceGenerationRoom.tsx");
+  const typedRoom = rendered("src/components/interview/interview-room/use-composed-interview.tsx");
+  const composedRoom = rendered("src/components/interview/planner/use-composed-planner.tsx");
+  const realtimeRoom = rendered("src/components/interview/planner/use-realtime-planner.tsx");
+  const shell = rendered("src/components/interview/VoiceRoomShell.tsx");
   const invitationAsrConfig = rendered(
     "src/app/api/v1/interviews/invitations/[token]/asr/config/route.ts",
   );
@@ -144,8 +147,10 @@ describe("custom-mode all-three launch readiness copy", () => {
   });
 
   it("keeps the inline typed answer in every room", () => {
+    // The shell owns the typed fallback; each adapter only supplies its state.
+    expect(shell).toContain('placeholder={typed.placeholder ?? "Or type your answer…"}');
     for (const source of [typedRoom, composedRoom, realtimeRoom]) {
-      expect(source).toContain('placeholder="Or type your answer…"');
+      expect(source).toContain("typed: {");
     }
   });
 });
