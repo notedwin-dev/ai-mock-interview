@@ -1,8 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { Loader2, MessageSquare, Mic, MicOff, Send, X } from "lucide-react";
+import { Loader2, MessageSquare, Send, X } from "lucide-react";
 import { EndInterviewButton } from "@/components/interview/EndInterviewButton";
+import { MicButton } from "@/components/interview/MicButton";
 import { VoiceRoomPanels } from "@/components/interview/VoiceRoomPanels";
 import { useStreamingAudio } from "@/components/interview/use-streaming-audio";
 import { useOverlayFocusTrap } from "@/components/interview/use-overlay-focus-trap";
@@ -1344,18 +1345,7 @@ export function InterviewRoom({ token, interview }: { token: string; interview: 
         </div>
       ) : (
         <div className="flex items-center gap-2 rounded-2xl border border-line bg-surface p-2">
-          <button
-            type="button"
-            onClick={toggleMic}
-            aria-label={muted ? "Turn on microphone" : "Turn off microphone"}
-            aria-pressed={!muted}
-            className={`inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border outline-none transition-colors focus-visible:ring-2 focus-visible:ring-emerald-400 ${
-              muted
-                ? "border-line bg-raised text-ink-soft hover:border-ink-muted"
-                : "border-emerald-400/60 bg-emerald-400/15 text-emerald-300"
-            }`}>
-            {muted ? <Mic className="h-4 w-4" aria-hidden /> : <MicOff className="h-4 w-4" aria-hidden />}
-          </button>
+          <MicButton active={!muted} onToggle={toggleMic} />
           <form onSubmit={(event) => void send(event)} className="flex min-w-0 flex-1 items-center gap-2">
             <input
               value={draft}

@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
-import { MessageSquare, Mic, MicOff, PhoneOff, Send, X } from "lucide-react";
+import { MessageSquare, PhoneOff, Send, X } from "lucide-react";
+import { MicButton } from "@/components/interview/MicButton";
 import {
   GenerationConfirmation,
   type ConfirmableConfig,
@@ -1034,19 +1035,11 @@ export function ComposedVoiceGenerationRoom() {
             agentState={isAgentSpeaking ? "Speaking" : busy ? "Thinking" : "Listening"}
           />
           <div className="flex items-center gap-2 rounded-2xl border border-line bg-surface p-2">
-            <button
-              type="button"
-              onClick={toggleMic}
-              aria-label={micOn ? "Turn off microphone" : "Turn on microphone"}
-              aria-pressed={micOn}
+            <MicButton
+              active={micOn}
+              onToggle={toggleMic}
               disabled={!micOn && (mode === null || busy || !generationId)}
-              className={`inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border outline-none transition-colors focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:cursor-not-allowed disabled:opacity-50 ${
-                micOn
-                  ? "border-emerald-400/60 bg-emerald-400/15 text-emerald-300"
-                  : "border-line bg-raised text-ink-soft hover:border-ink-muted"
-              }`}>
-              {micOn ? <Mic className="h-4 w-4" aria-hidden /> : <MicOff className="h-4 w-4" aria-hidden />}
-            </button>
+            />
             <form onSubmit={submitTyped} className="flex min-w-0 flex-1 items-center gap-2">
               <input
                 value={typedDraft}

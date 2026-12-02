@@ -1,6 +1,6 @@
 "use client";
 
-import { Mic, MicOff } from "lucide-react";
+import { MicButton } from "@/components/interview/MicButton";
 
 /** One spoken line in the rolling transcript. The last entry is active. */
 export interface TranscriptLine {
@@ -76,15 +76,9 @@ export function VoiceRoomPanels({
             {userState ?? (muted ? "Microphone muted" : isUserSpeaking ? "Speaking" : "Microphone ready")}
           </p>
           {showMicControl ? (
-            <button
-              type="button"
-              onClick={onToggleMute}
-              aria-label="Microphone"
-              aria-pressed={muted}
-              className="mt-4 inline-flex h-10 items-center gap-2 rounded-full border border-line px-4 text-sm text-ink-soft outline-none transition-colors hover:border-ink-muted focus-visible:ring-2 focus-visible:ring-emerald-400">
-              {muted ? <MicOff className="h-4 w-4" aria-hidden /> : <Mic className="h-4 w-4" aria-hidden />}
-              {muted ? "Unmute" : "Mute"}
-            </button>
+            <div className="mt-4">
+              <MicButton active={!muted} onToggle={onToggleMute} />
+            </div>
           ) : null}
         </section>
       </div>

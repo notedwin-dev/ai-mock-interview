@@ -1,7 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Loader2, MessageSquare, Mic, MicOff, X } from "lucide-react";
+import { Loader2, MessageSquare, X } from "lucide-react";
+import { MicButton } from "@/components/interview/MicButton";
 import { Room, RoomEvent, Track, type RemoteParticipant } from "livekit-client";
 import { EndInterviewButton } from "@/components/interview/EndInterviewButton";
 import { useOverlayFocusTrap } from "@/components/interview/use-overlay-focus-trap";
@@ -487,18 +488,7 @@ export function WebRTCRoom({
       />
 
       <div className="flex items-center gap-2 rounded-2xl border border-line bg-surface p-2">
-        <button
-          type="button"
-          onClick={() => void toggleMute()}
-          aria-label={muted ? "Turn on microphone" : "Turn off microphone"}
-          aria-pressed={!muted}
-          className={`inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border outline-none transition-colors focus-visible:ring-2 focus-visible:ring-emerald-400 ${
-            muted
-              ? "border-line bg-raised text-ink-soft hover:border-ink-muted"
-              : "border-emerald-400/60 bg-emerald-400/15 text-emerald-300"
-          }`}>
-          {muted ? <Mic className="h-4 w-4" aria-hidden /> : <MicOff className="h-4 w-4" aria-hidden />}
-        </button>
+        <MicButton active={!muted} onToggle={() => void toggleMute()} />
       </div>
 
       <div ref={audioRef} aria-hidden />

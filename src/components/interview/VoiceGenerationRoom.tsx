@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
-import { Loader2, Mic, MicOff, PhoneOff, RotateCcw, Send } from "lucide-react";
+import { Loader2, PhoneOff, RotateCcw, Send } from "lucide-react";
+import { MicButton } from "@/components/interview/MicButton";
 import { Room, RoomEvent, Track } from "livekit-client";
 import { GenerationConfirmation, type ConfirmableConfig } from "@/components/interview/GenerationConfirmation";
 import { VoiceRoomPanels } from "@/components/interview/VoiceRoomPanels";
@@ -604,18 +605,7 @@ export function VoiceGenerationRoom() {
             agentState={isAgentSpeaking ? "Speaking" : status === "connected" ? "Listening" : "Not connected"}
           />
           <div className="flex items-center gap-2 rounded-2xl border border-line bg-surface p-2">
-            <button
-              type="button"
-              onClick={() => void toggleMute()}
-              aria-label={muted ? "Turn on microphone" : "Turn off microphone"}
-              aria-pressed={!muted}
-              className={`inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border outline-none transition-colors focus-visible:ring-2 focus-visible:ring-emerald-400 ${
-                muted
-                  ? "border-line bg-raised text-ink-soft hover:border-ink-muted"
-                  : "border-emerald-400/60 bg-emerald-400/15 text-emerald-300"
-              }`}>
-              {muted ? <Mic className="h-4 w-4" aria-hidden /> : <MicOff className="h-4 w-4" aria-hidden />}
-            </button>
+            <MicButton active={!muted} onToggle={() => void toggleMute()} />
             <form onSubmit={sendTyped} className="flex min-w-0 flex-1 items-center gap-2">
               <input
                 value={typedDraft}
