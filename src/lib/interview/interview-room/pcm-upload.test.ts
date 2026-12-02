@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createBoundedPcmUploader } from "./pcm-upload";
+import { assertPcmUploadOk, createBoundedPcmUploader } from "./pcm-upload";
 
 function deferred() {
   let resolve!: () => void;
@@ -104,6 +104,53 @@ describe("bounded PCM uploader", () => {
     expect(activeSignal!.aborted).toBe(true);
     await Promise.resolve();
     await Promise.resolve();
+
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(onFailure).not.toHaveBeenCalled();
+  });
+
+  it("reports a delivery rejection and stops the queue", async () => {
+    const onFailure = vi.fn();
+    const upload = vi.fn(async (base64: string) => {
+      if (base64 === "one") throw new Error("network failed");
+    });
+    const uploader = createBoundedPcmUploader({ upload, onFailure, maxPending: 4 });
+
+    expect(uploader.push("one")).toBe(true);
+    expect(uploader.push("two")).toBe(true);
+    await vi.waitFor(() => expect(onFailure).toHaveBeenCalledWith("delivery"));
+    await uploader.stop();
+
+    // The failed bridge stops instead of dropping audio while the mic stays on.
+    expect(upload).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats a non-OK upload response as a rejected delivery", () => {
+    expect(() => assertPcmUploadOk({ ok: true, status: 200 })).not.toThrow();
+    expect(() => assertPcmUploadOk({ ok: false, status: 503 })).toThrow(/503/);
+  });
+
+  it("escalates a timed-out graceful drain by discarding queued windows", async () => {
+    const onFailure = vi.fn();
+    let activeSignal: AbortSignal | null = null;
+    const upload = vi.fn((_base64: string, signal: AbortSignal) => {
+      activeSignal = signal;
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    });
+    const uploader = createBoundedPcmUploader({ upload, onFailure, maxPending: 4 });
+
+    expect(uploader.push("one")).toBe(true);
+    expect(uploader.push("two")).toBe(true);
+    await Promise.resolve();
+    expect(activeSignal!.aborted).toBe(false);
+
+    // Mic-off starts a graceful drain, then its bounded wait expires.
+    const drain = uploader.stop();
+    await uploader.stop({ discard: true });
+    expect(activeSignal!.aborted).toBe(true);
+    await drain;
 
     expect(upload).toHaveBeenCalledTimes(1);
     expect(onFailure).not.toHaveBeenCalled();

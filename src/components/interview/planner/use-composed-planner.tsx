@@ -27,7 +27,11 @@ import {
   type ChatMessage,
   type ComposedAsrMode,
 } from "@/lib/interview/planner/composed-turn";
-import { createFinalRevisionTracker, type FinalRevisionTracker } from "@/lib/interview/planner/final-revision";
+import {
+  canCommitDecisiveDraft,
+  createFinalRevisionTracker,
+  type FinalRevisionTracker,
+} from "@/lib/interview/planner/final-revision";
 import {
   clearPendingQuietGrace,
   createQuietCommitter,
@@ -119,6 +123,11 @@ export function useComposedPlanner(): VoiceRoomShellProps {
     const committer = createQuietCommitter((text, id) => {
       if (id !== idRef.current || completedRef.current || !mountedRef.current) return;
       if (!draftFinalRef.current) return;
+      // The quiet timer is a commit path too: consume its observed revision
+      // now, so a late decisive reply for the same utterance cannot submit
+      // whatever newer interim text arrives after this answer was committed.
+      finalRevisionRef.current?.markCurrentSubmitted();
+      pendingRevisionRef.current = null;
       partialRef.current = "";
       boundaryPrefixRef.current = null;
       draftFinalRef.current = false;
@@ -564,9 +573,17 @@ export function useComposedPlanner(): VoiceRoomShellProps {
               if (data.decisive === true) {
                 // Commit only for the utterance this decision evaluated, and
                 // never twice for the same revision (stale/duplicate replies).
+                // A quiet-timer commit also marks its revision submitted, so a
+                // late decisive reply cannot submit newer interim text.
                 const tracker = finalRevisionRef.current;
-                if (!tracker || !tracker.canCommit(revision)) return;
+                if (
+                  !tracker ||
+                  !canCommitDecisiveDraft(tracker, revision, draftFinalRef.current)
+                ) {
+                  return;
+                }
                 tracker.markSubmitted(revision);
+                pendingRevisionRef.current = null;
                 boundaryPrefixRef.current = null;
                 submitSpoken(partialRef.current);
               } else {

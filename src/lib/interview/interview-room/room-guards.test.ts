@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   canAcceptLiveBridgeEvent,
   canPostLiveTranscript,
+  liveBridgeEventOwnsUi,
+  liveTranscriptAdmission,
   loadedTranscriptStillApplies,
   shouldClearSpeakingAfterPlaybackFailure,
   typedAnswerForm,
@@ -59,10 +61,19 @@ describe("live transcript post guards", () => {
     ).toBe(true);
   });
 
-  it("keeps a draining bridge's terminal transcript after a mic restart", () => {
+  it("admits a terminal transcript received while draining after mic-on restarts the generation", () => {
+    // Mic-off: the bridge is draining but still its own generation.
+    expect(
+      canPostLiveTranscript({ ...base, isDraining: true }),
+    ).toBe(true);
+    // Mic-on before the drain barrier settles changes the generation; the
+    // transcript was still received while its generation was draining.
     expect(
       canPostLiveTranscript({ ...base, currentGeneration: 3, isDraining: true }),
     ).toBe(true);
+    expect(
+      canPostLiveTranscript({ ...base, currentGeneration: 3, isDraining: false }),
+    ).toBe(false);
   });
 
   it("blocks retries and draining transcripts after unmount, End or server endCall", () => {
@@ -108,6 +119,28 @@ describe("live bridge event guards", () => {
     expect(
       canAcceptLiveBridgeEvent({ ...base, ended: true, currentGeneration: 2, draining: true }),
     ).toBe(false);
+  });
+});
+
+describe("live transcript admission order", () => {
+  it("reserves the draining terminal answer before the barrier", () => {
+    expect(liveTranscriptAdmission({ draining: true })).toBe("reserve-before-drain");
+  });
+
+  it("makes typed, retried and later live answers wait for the drain first", () => {
+    expect(liveTranscriptAdmission({ draining: false })).toBe("wait-for-drain");
+  });
+});
+
+describe("live bridge UI ownership", () => {
+  it("lets only the current, open microphone session change caption and playback", () => {
+    expect(liveBridgeEventOwnsUi({ current: true, serverEnding: false })).toBe(true);
+  });
+
+  it("keeps a draining bridge or a closing reply in control of the UI", () => {
+    expect(liveBridgeEventOwnsUi({ current: false, serverEnding: false })).toBe(false);
+    expect(liveBridgeEventOwnsUi({ current: true, serverEnding: true })).toBe(false);
+    expect(liveBridgeEventOwnsUi({ current: false, serverEnding: true })).toBe(false);
   });
 });
 

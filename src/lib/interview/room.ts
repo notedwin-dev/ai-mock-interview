@@ -118,6 +118,12 @@ export interface RoomStore {
 export interface RoomTurnInput {
   contentText: string;
   idempotencyKey?: string;
+  /**
+   * Assessment unit in which a retried answer was originally captured. Checked
+   * only for an unseen key so a stale retry cannot attach to a newer question;
+   * a stored key replays its existing candidate row unchanged.
+   */
+  expectedUnitId?: string | null;
 }
 
 export interface RoomTurnResult {
@@ -225,6 +231,62 @@ function releaseSessionTurn(sessionId: string, token: number): void {
   if (sessionTurnClaims.get(sessionId)?.token === token) sessionTurnClaims.delete(sessionId);
 }
 
+/**
+ * Re-checks that this turn still owns the session before a write, and renews
+ * the lease while the turn makes progress. Without this, a turn that outlives
+ * the 120-second lease can still append an acknowledgement/follow-up or
+ * complete the interview after a newer turn has taken over. Renewing at each
+ * write makes the TTL a stall guard rather than a total-time limit.
+ */
+function assertSessionTurn(sessionId: string, token: number): void {
+  const current = sessionTurnClaims.get(sessionId);
+  if (current?.token !== token) {
+    throw new RoomError(
+      "turn_pending",
+      "Another answer is still being processed. Try again in a moment.",
+    );
+  }
+  current.startedAt = Date.now();
+}
+
+/**
+ * Terminal decision made for a stored interviewer reply, keyed by the candidate
+ * turn it answers. A retry must replay that decision instead of recomputing it
+ * from the current question count: a later question must never turn an earlier
+ * nonterminal reply into a terminal one. In-process only (the same limitation as
+ * the turn claims); the durable fallback below compares the count AT the reply.
+ */
+const REPLY_DECISION_TTL_MS = 10 * 60_000;
+const replyTerminalDecisions = new Map<
+  string,
+  { terminal: boolean; recordedAt: number }
+>();
+
+function recordReplyDecision(
+  sessionId: string,
+  idempotencyKey: string,
+  terminal: boolean,
+): void {
+  const now = Date.now();
+  for (const [key, decision] of replyTerminalDecisions) {
+    if (now - decision.recordedAt >= REPLY_DECISION_TTL_MS) {
+      replyTerminalDecisions.delete(key);
+    }
+  }
+  replyTerminalDecisions.set(`${sessionId}:${idempotencyKey}`, { terminal, recordedAt: now });
+}
+
+function storedReplyDecision(sessionId: string, idempotencyKey: string): boolean | null {
+  const key = `${sessionId}:${idempotencyKey}`;
+  const decision = replyTerminalDecisions.get(key);
+  if (!decision) return null;
+  if (Date.now() - decision.recordedAt >= REPLY_DECISION_TTL_MS) {
+    replyTerminalDecisions.delete(key);
+    return null;
+  }
+  return decision.terminal;
+}
+
 function claimTurn(sessionId: string, idempotencyKey: string): number | null {
   const key = `${sessionId}:${idempotencyKey}`;
   const existing = turnClaims.get(key);
@@ -318,25 +380,36 @@ async function replayStoredReply(
   context: RoomContext,
   store: RoomStore,
   candidate: TranscriptEntry,
+  idempotencyKey: string | undefined,
+  sessionTurnToken: number,
 ): Promise<RoomTurnResult | null> {
   const history = await store.messages(context.sessionId);
   const index = history.findIndex((m) => m.sequenceNumber === candidate.sequenceNumber);
   const next = index >= 0 ? history[index + 1] : undefined;
   if (!next || next.speakerType !== "interviewer") return null;
 
-  // Use the original turn's completion decision, not the total question count:
-  // a retry that only asked the final question stays open, while a retry of a
-  // turn that finished the interview stays completed even if the completion
-  // write failed after the closing reply persisted. Budget-ending replies are
-  // stored as acknowledgements (a terminal follow-up is reclassified), so a
-  // non-terminal follow-up here is a real probe that stays answerable.
-  const primaryCount = history.filter(
-    (message) => message.messageKind === "primary_question",
-  ).length;
+  // Replay the decision stored when this reply was generated. If none survives
+  // (another process or a restart), infer only from the count AT the reply, not
+  // the current total: a later question must never turn an earlier nonterminal
+  // reply into a terminal one. Budget-ending replies are stored as
+  // acknowledgements (a terminal follow-up is reclassified), so a non-terminal
+  // follow-up here is a real probe that stays answerable.
+  const primaryCountAtReply = history
+    .slice(0, index + 2)
+    .filter((message) => message.messageKind === "primary_question").length;
+  const inferredClosing =
+    primaryCountAtReply >= primaryQuestionLimit(context) &&
+    next.messageKind === "acknowledgement";
+  const recordedDecision = idempotencyKey
+    ? storedReplyDecision(context.sessionId, idempotencyKey)
+    : null;
   const closing =
-    context.status === "completed" ||
-    (primaryCount >= primaryQuestionLimit(context) && next.messageKind === "acknowledgement");
-  if (closing) await store.complete(context.sessionId);
+    context.status === "completed" || (recordedDecision ?? inferredClosing);
+  if (closing) {
+    // The replay can re-assert completion; it must still own the session.
+    assertSessionTurn(context.sessionId, sessionTurnToken);
+    await store.complete(context.sessionId);
+  }
   return {
     messages: await store.messages(context.sessionId),
     endCall: closing,
@@ -387,6 +460,7 @@ export async function runRoomTurn(
           .string()
           .regex(IDEMPOTENCY_KEY_PATTERN)
           .optional(),
+        expectedUnitId: z.string().uuid().nullable().optional(),
       })
       .strict()
       .parse(input);
@@ -458,7 +532,13 @@ export async function runRoomTurn(
     // NEW turns, but an already-generated reply must stay replayable even if
     // the TTS configuration was removed before the retry.
     if (existing) {
-      const replayed = await replayStoredReply(context, store, existing);
+      const replayed = await replayStoredReply(
+        context,
+        store,
+        existing,
+        parsed.idempotencyKey,
+        sessionClaim,
+      );
       if (replayed) return replayed;
     }
 
@@ -491,7 +571,25 @@ export async function runRoomTurn(
       }
     }
 
+    // Renew ownership before the first write that carries this turn's content:
+    // a lease taken over while voice/config resolved must not append a stale
+    // candidate row, and a live turn keeps its lease across slow providers.
+    assertSessionTurn(context.sessionId, sessionClaim);
     const activeUnitId = await store.activeUnit(context.sessionId);
+    // A fallback retry of an unseen key carries the unit it was captured in.
+    // If the interview has moved on to another question, saving it would attach
+    // the answer to the wrong assessment unit; reject before writing anything.
+    // Stored keys replay above and keep their existing candidate row unchanged.
+    if (
+      existing === null &&
+      parsed.expectedUnitId !== undefined &&
+      activeUnitId !== parsed.expectedUnitId
+    ) {
+      throw new RoomError(
+        "invalid_state",
+        "That answer no longer belongs to the current question and was not saved.",
+      );
+    }
     const candidate = await store
       .appendCandidate(
         context.sessionId,
@@ -512,7 +610,13 @@ export async function runRoomTurn(
       // in the pre-claim snapshot). Reuse the same stored-reply recovery; when
       // no reply exists the previous attempt failed during generation, so
       // resume it and leave no candidate message dangling.
-      const replayed = await replayStoredReply(context, store, candidate.entry);
+      const replayed = await replayStoredReply(
+        context,
+        store,
+        candidate.entry,
+        parsed.idempotencyKey,
+        sessionClaim,
+      );
       if (replayed) return replayed;
     }
 
@@ -523,6 +627,7 @@ export async function runRoomTurn(
       activeUnitId,
       created: candidate.created,
       ttsRoute,
+      sessionTurnToken: sessionClaim,
     });
   } finally {
     if (parsed.idempotencyKey && claim !== null) {
@@ -644,6 +749,8 @@ async function completeTurn(
     ttsRoute: ProviderRoute | null;
     /** Exact opening text; when set, no model call is made. */
     plannedPrimaryText?: string;
+    /** Session-turn token for NEW typed turns; absent for the opening turn. */
+    sessionTurnToken?: number;
   },
 ): Promise<RoomTurnResult> {
   const { store, deps, parsed, activeUnitId, created, ttsRoute } = parts;
@@ -702,13 +809,10 @@ async function completeTurn(
 
   if (!parts.plannedPrimaryText && persistedKind === "primary_question") {
     if (nextPlanned) {
-      // Keep a short transition from the model, but never its question text:
-      // the confirmed plan is the only source of primary questions.
-      const transition = output.interviewerText.trim();
-      interviewerText =
-        transition.length > 0 && transition.length <= 160 && !transition.includes("?")
-          ? `${transition} ${nextPlanned}`
-          : nextPlanned;
+      // The confirmed plan is the only source of primary questions. Model text
+      // is never reused, not even as a prefix: a short statement without a
+      // question mark can itself be an unplanned assessment request.
+      interviewerText = nextPlanned;
     } else if (planned.length > 0) {
       // The plan is exhausted: close gracefully instead of inventing a new
       // primary question or surfacing an internal room error.
@@ -721,6 +825,18 @@ async function completeTurn(
     overBudgetPrimary = true;
     interviewerText = "Thank you for your time. That concludes the interview.";
     persistedKind = "acknowledgement";
+  }
+
+  // Fix the terminal decision for THIS reply now: the question count at the
+  // reply is immutable even if a later turn asks another question.
+  const endCall =
+    overBudgetPrimary ||
+    output.endCall ||
+    (primaryCount + 1 > primaryLimit && persistedKind !== "follow_up_question");
+
+  // A stale turn whose lease was taken over must not append its reply.
+  if (parts.sessionTurnToken !== undefined) {
+    assertSessionTurn(context.sessionId, parts.sessionTurnToken);
   }
 
   if (persistedKind === "primary_question") {
@@ -762,6 +878,12 @@ async function completeTurn(
     );
   }
 
+  // Tie the decision to the candidate turn so a retry replays it even if a
+  // later question has changed the current count.
+  if (parsed.idempotencyKey) {
+    recordReplyDecision(context.sessionId, parsed.idempotencyKey, endCall);
+  }
+
   // The wire was pre-checked above (and is mandatory in custom mode). Once a
   // valid route exists, a transport/provider failure at synthesis time still
   // does not block the persisted transcript; the exact wire MIME type is
@@ -781,17 +903,14 @@ async function completeTurn(
     }
   }
 
-  // The final planned question completes the interview once ANSWERED: when
-  // the model asks the last primary and endCall arrives with that answer's
-  // turn, both the reply and the completion land atomically here. A
-  // non-terminal follow-up after the final answer is a real probe, so it is
-  // kept answerable; a closing acknowledgement still completes without an
-  // explicit endCall from the model.
-  const endCall =
-    overBudgetPrimary ||
-    output.endCall ||
-    (primaryCount + 1 > primaryLimit && persistedKind !== "follow_up_question");
-  if (endCall) await store.complete(context.sessionId);
+  // The final planned question completes the interview once ANSWERED. A stale
+  // turn whose lease was taken over during synthesis must not complete it.
+  if (endCall) {
+    if (parts.sessionTurnToken !== undefined) {
+      assertSessionTurn(context.sessionId, parts.sessionTurnToken);
+    }
+    await store.complete(context.sessionId);
+  }
   return {
     messages: await store.messages(context.sessionId),
     endCall,

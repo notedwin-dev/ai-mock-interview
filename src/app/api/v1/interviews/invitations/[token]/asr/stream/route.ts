@@ -24,6 +24,12 @@ import { z } from "zod";
  * session map for the lifetime of one stream. Session ownership, admission,
  * readiness, ordering and teardown are all enforced here at the server edge.
  */
+/** One finalized provider segment and the PCM it was spoken over. */
+interface AnswerSegment {
+  text: string;
+  audio: Buffer[];
+}
+
 interface StreamSession {
   id: string;
   session: LiveTranscriptionSession;
@@ -34,18 +40,28 @@ interface StreamSession {
   closeSse: () => void;
   removeAbort: () => void;
   closeTimer?: ReturnType<typeof setTimeout>;
+  /** Bound for the deferred teardown `closeTimer` is rechecking toward. */
+  cleanupDeadline?: number;
   endRequested: boolean;
   /** PCM windows keyed by server arrival order, drained ascending. */
   queued: Map<number, string>;
   drainInFlight: Promise<void> | null;
   /** Latest cumulative provider text for the current segment. */
   segmentTranscript: string;
-  /** The answer accumulated across provider segments until complete. */
-  turnTranscript: string;
-  /** PCM for the current answer, bounded to the last 8 s. */
-  audioChunks: Buffer[];
+  /** PCM captured since the last provider boundary (the active segment). */
+  segmentAudio: Buffer[];
+  /**
+   * PCM frozen at the latest provider final. Any window that arrives after
+   * that signal belongs to the next segment, not to the one being settled.
+   */
+  finalizingAudio: Buffer[] | null;
+  /** Provider segments forming the answer the current decision is judging. */
+  turnSegments: AnswerSegment[];
+  /** Finalized segments that arrived while a decision was still running. */
+  pendingSegments: AnswerSegment[];
+  /** Retained PCM bytes across every segment buffer, bounded to 8 s. */
   audioBytes: number;
-  /** Increments on each provider boundary so a stale decision is discarded. */
+  /** Increments when a segment joins the answer, so stale results are dropped. */
   revision: number;
   decisionInFlight: boolean;
   decisionPending: boolean;
@@ -115,35 +131,86 @@ function clearFinalTimer(entry: StreamSession) {
   }
 }
 
-/** Drop the audio/transcript held for one semantic decision. */
+/** Drop every segment buffer held for this bridge. */
 function clearTurnBuffer(entry: StreamSession) {
-  entry.audioChunks.length = 0;
-  entry.audioBytes = 0;
   entry.segmentTranscript = "";
-  entry.turnTranscript = "";
+  entry.segmentAudio = [];
+  entry.finalizingAudio = null;
+  entry.turnSegments = [];
+  entry.pendingSegments = [];
+  entry.audioBytes = 0;
+}
+
+/** Combined text of a segment list, in capture order. */
+function segmentsText(segments: readonly AnswerSegment[]): string {
+  return segments.map((segment) => segment.text).reduce(combineTranscript, "");
 }
 
 /**
- * Commit the answer a decision just heard without discarding text or PCM that
- * arrived while the decision was in flight. A provider final can land inside
- * its 100 ms settle window while the previous decision is still running; that
- * next answer must stay buffered so its own decision still evaluates it.
+ * The text the candidate has spoken since the last commit: the answer being
+ * judged plus any finalized segments waiting behind its decision. Used for
+ * live captions only; decisions never merge a pending segment early.
  */
-function commitTurnBuffer(entry: StreamSession, committed: readonly Buffer[]) {
-  const heard = new Set(committed);
-  entry.audioChunks = entry.audioChunks.filter((chunk) => !heard.has(chunk));
-  entry.audioBytes = entry.audioChunks.reduce((total, chunk) => total + chunk.length, 0);
-  entry.turnTranscript = "";
+function captionText(entry: StreamSession): string {
+  return combineTranscript(segmentsText(entry.turnSegments), segmentsText(entry.pendingSegments));
 }
 
-/** Keep only the last <=8 s of PCM so one stream's memory stays bounded. */
+/**
+ * Release the segments a decision just committed. Their PCM references are the
+ * only copies, so subtracting exactly those chunks keeps the memory bound and
+ * cannot discard a later segment's audio.
+ */
+function commitSegments(entry: StreamSession, segments: readonly AnswerSegment[]) {
+  const committed = new Set(segments);
+  for (const segment of segments) {
+    for (const chunk of segment.audio) entry.audioBytes -= chunk.length;
+  }
+  entry.audioBytes = Math.max(0, entry.audioBytes);
+  entry.turnSegments = entry.turnSegments.filter((segment) => !committed.has(segment));
+}
+
+/** Keep the retained PCM bounded to the most recent 8 s, oldest segment first. */
+function trimAudio(entry: StreamSession) {
+  while (entry.audioBytes > MAX_TURN_PCM_BYTES) {
+    const oldest =
+      entry.turnSegments.find((segment) => segment.audio.length > 0) ??
+      entry.pendingSegments.find((segment) => segment.audio.length > 0);
+    if (oldest) {
+      entry.audioBytes -= oldest.audio.shift()!.length;
+      continue;
+    }
+    if (entry.finalizingAudio && entry.finalizingAudio.length > 0) {
+      entry.audioBytes -= entry.finalizingAudio.shift()!.length;
+      continue;
+    }
+    if (entry.segmentAudio.length > 0) {
+      entry.audioBytes -= entry.segmentAudio.shift()!.length;
+      continue;
+    }
+    break;
+  }
+}
+
+/** Append one relayed PCM window to the active provider segment. */
 function appendPcm(entry: StreamSession, base64: string) {
   const chunk = Buffer.from(base64, "base64");
-  entry.audioChunks.push(chunk);
+  entry.segmentAudio.push(chunk);
   entry.audioBytes += chunk.length;
-  while (entry.audioBytes > MAX_TURN_PCM_BYTES && entry.audioChunks.length > 1) {
-    entry.audioBytes -= entry.audioChunks.shift()!.length;
-  }
+  trimAudio(entry);
+}
+
+/**
+ * Commit the trailing finalized answer at final teardown. A semantic gate that
+ * judged the last provider final incomplete leaves its text in `turnSegments`;
+ * closing the SSE without a transcript would drop that answer, because the
+ * client only submits `transcript` events. At close there is no later decision
+ * to separate pending segments, so all uncommitted finalized segments are sent
+ * as one final turn. The client keeps the SSE open through mic-off finalize, so
+ * this event still reaches it.
+ */
+function flushFinalAnswer(entry: StreamSession) {
+  const text = combineTranscript(segmentsText(entry.turnSegments), segmentsText(entry.pendingSegments));
+  if (text.trim()) emitTranscript(entry, text);
 }
 
 /**
@@ -168,21 +235,46 @@ function emitTranscript(entry: StreamSession, text: string): void {
 
 /**
  * A provider final is only a candidate boundary. The semantic gate decides
- * whether the candidate actually finished; when it says no, the accumulated
- * answer and audio stay open and the next segment is combined into the same
- * turn.
+ * whether the candidate actually finished. A later final that settles while an
+ * earlier decision is still running is queued untouched: merging it early would
+ * invalidate the earlier result and evaluate two answers as one.
  */
 function handleProviderFinal(entry: StreamSession): void {
-  const segment = entry.segmentTranscript.trim();
+  const text = entry.segmentTranscript.trim();
   entry.segmentTranscript = "";
-  entry.turnTranscript = combineTranscript(entry.turnTranscript, segment);
-  if (!entry.turnTranscript.trim()) return;
-  entry.revision += 1;
+  // The audio frozen at the provider final is this segment's only PCM. Windows
+  // relayed after the signal stay in `segmentAudio` for the next segment.
+  let audio: Buffer[];
+  if (entry.finalizingAudio) {
+    audio = entry.finalizingAudio;
+    entry.finalizingAudio = null;
+  } else {
+    audio = entry.segmentAudio;
+    entry.segmentAudio = [];
+  }
+  if (!text) {
+    // An empty final does not advance the answer; keep its PCM with the next
+    // active segment so it is not silently discarded.
+    entry.segmentAudio = [...audio, ...entry.segmentAudio];
+    return;
+  }
   if (entry.decisionInFlight) {
+    entry.pendingSegments.push({ text, audio });
     entry.decisionPending = true;
     return;
   }
+  entry.turnSegments.push({ text, audio });
+  entry.revision += 1;
   void maybeFinishTurn(entry);
+}
+
+/** Promote the next queued provider segment into a fresh answer. */
+function startPendingAnswer(entry: StreamSession): boolean {
+  const next = entry.pendingSegments.shift();
+  if (!next) return false;
+  entry.turnSegments.push(next);
+  entry.revision += 1;
+  return true;
 }
 
 async function maybeFinishTurn(entry: StreamSession): Promise<void> {
@@ -191,42 +283,50 @@ async function maybeFinishTurn(entry: StreamSession): Promise<void> {
     entry.decisionPending = true;
     return;
   }
-  const text = entry.turnTranscript.trim();
-  if (!text) return;
+  if (entry.turnSegments.length === 0) return;
+  const text = segmentsText(entry.turnSegments);
+  if (!text.trim()) return;
+
+  const audio = entry.turnSegments.flatMap((segment) => segment.audio);
+  const audioBytes = audio.reduce((total, chunk) => total + chunk.length, 0);
 
   // No semantic gate: keep the provider boundary as the documented fallback.
-  if (!entry.turnDecisionEnabled || entry.audioBytes === 0) {
+  if (!entry.turnDecisionEnabled || audioBytes === 0) {
     emitTranscript(entry, text);
-    clearTurnBuffer(entry);
+    commitSegments(entry, entry.turnSegments.slice());
+    if (startPendingAnswer(entry)) void maybeFinishTurn(entry);
     return;
   }
 
   entry.decisionInFlight = true;
   const revision = entry.revision;
-  // The frames this decision hears. Anything appended while it runs belongs
-  // to a later provider final and must survive a commit.
-  const committedAudio = entry.audioChunks.slice();
+  const decided = entry.turnSegments.slice();
   try {
     const decision = await decideTurnCompletion({
       apiKey: entry.decisionApiKey,
-      pcmBase64: Buffer.concat(committedAudio).toString("base64"),
+      pcmBase64: Buffer.concat(audio).toString("base64"),
       mimeType: TURN_DECISION_MIME_TYPE,
       transcript: text,
     });
     // Teardown may have removed the stream while the decision was in flight.
     if (streams.get(entry.id) !== entry) return;
-    // A newer final arrived: its own decision will run with the updated text
-    // and audio, so this stale result must not commit a partial answer.
+    // A segment joined this answer while the decision ran: its own result must
+    // be recomputed from the combined answer, never committed partially.
     if (entry.revision !== revision) return;
     if (!decision || decision.complete) {
-      emitTranscript(entry, entry.turnTranscript.trim());
-      commitTurnBuffer(entry, committedAudio);
+      emitTranscript(entry, text);
+      commitSegments(entry, decided);
+      // A later final that settled during this decision is a separate answer.
+      if (startPendingAnswer(entry)) entry.decisionPending = true;
       return;
     }
-    // Still in progress: show the combined answer and keep listening.
+    // Still in progress: show the answer and keep listening.
     entry.push(
-      `data: ${JSON.stringify({ type: "partial", text: entry.turnTranscript.trim() })}\n\n`,
+      `data: ${JSON.stringify({ type: "partial", text: segmentsText(entry.turnSegments) })}\n\n`,
     );
+    // A later final already settled: combine it into this still-open answer,
+    // then let the semantic gate judge the combined text and audio.
+    if (startPendingAnswer(entry)) entry.decisionPending = true;
   } finally {
     entry.decisionInFlight = false;
     if (entry.decisionPending) {
@@ -256,6 +356,9 @@ function cleanup(id: string) {
   streams.delete(id);
   clearCloseTimer(entry);
   clearFinalTimer(entry);
+  // Finalization is server-owned: any finalized text that no decision has
+  // committed yet is published as a last transcript before the SSE closes.
+  flushFinalAnswer(entry);
   clearTurnBuffer(entry);
   entry.decisionInFlight = false;
   entry.decisionPending = false;
@@ -277,6 +380,7 @@ function cleanup(id: string) {
 function scheduleCleanup(entry: StreamSession, delayMs: number) {
   clearCloseTimer(entry);
   const deadline = Date.now() + delayMs + DECISION_TIMEOUT_MS;
+  entry.cleanupDeadline = deadline;
   const attempt = () => {
     entry.closeTimer = undefined;
     if ((entry.decisionInFlight || entry.finalTimer) && Date.now() < deadline) {
@@ -288,10 +392,27 @@ function scheduleCleanup(entry: StreamSession, delayMs: number) {
   entry.closeTimer = setTimeout(attempt, delayMs);
 }
 
+/**
+ * True while a cleanly closed bridge is still finishing bounded final work.
+ * `reap()` must leave it alone so a contemporaneous GET cannot clear the entry
+ * before its deferred decision publishes the answer.
+ */
+function isFinalizing(entry: StreamSession, now: number): boolean {
+  return (
+    entry.closeTimer !== undefined &&
+    (entry.decisionInFlight || entry.finalTimer !== undefined) &&
+    now < (entry.cleanupDeadline ?? 0)
+  );
+}
+
 function reap() {
   const now = Date.now();
   for (const [id, entry] of streams) {
-    if (now - entry.createdAt > ASR_STREAM_MAX_AGE_MS || entry.session.closed) cleanup(id);
+    if (now - entry.createdAt > ASR_STREAM_MAX_AGE_MS) {
+      cleanup(id);
+      continue;
+    }
+    if (entry.session.closed && !isFinalizing(entry, now)) cleanup(id);
   }
 }
 
@@ -413,7 +534,7 @@ export async function GET(
               // Interim hypotheses are cumulative for the current segment.
               // Show them with the already-accumulated answer.
               entry.push(
-                `data: ${JSON.stringify({ type: "partial", text: combineTranscript(entry.turnTranscript, text) })}\n\n`,
+                `data: ${JSON.stringify({ type: "partial", text: combineTranscript(captionText(entry), text) })}\n\n`,
               );
             },
             // Cumulative chunks are a live caption only. The semantic gate
@@ -423,12 +544,18 @@ export async function GET(
               if (!entry) return;
               entry.segmentTranscript = text;
               entry.push(
-                `data: ${JSON.stringify({ type: "partial", text: combineTranscript(entry.turnTranscript, text) })}\n\n`,
+                `data: ${JSON.stringify({ type: "partial", text: combineTranscript(captionText(entry), text) })}\n\n`,
               );
             },
             onFinal: () => {
               if (!entry) return;
               const current = entry;
+              // Freeze this segment's PCM at the provider boundary. Windows
+              // relayed during the settle window belong to the next segment
+              // and must not join this segment's decision.
+              if (current.finalizingAudio) current.finalizingAudio.push(...current.segmentAudio);
+              else current.finalizingAudio = current.segmentAudio;
+              current.segmentAudio = [];
               if (current.finalTimer) clearTimeout(current.finalTimer);
               // A final transcript can arrive just after turnComplete; wait
               // briefly before asking the semantic gate about the answer.
@@ -458,15 +585,13 @@ export async function GET(
               }
               // A clean provider close can follow the final transcript by a
               // few milliseconds. Let that final (and its bounded decision)
-              // settle before teardown clears it.
+              // settle before teardown commits it.
               if (entry.finalTimer || entry.decisionInFlight) {
                 scheduleCleanup(entry, 0);
                 return;
               }
-              clearFinalTimer(entry);
-              clearTurnBuffer(entry);
-              entry.decisionInFlight = false;
-              entry.decisionPending = false;
+              // No pending work: cleanup publishes any finalized segment that
+              // an incomplete decision left open, then closes the bridge.
               cleanup(id);
             },
           },
@@ -484,8 +609,10 @@ export async function GET(
           queued: new Map(),
           drainInFlight: null,
           segmentTranscript: "",
-          turnTranscript: "",
-          audioChunks: [],
+          segmentAudio: [],
+          finalizingAudio: null,
+          turnSegments: [],
+          pendingSegments: [],
           audioBytes: 0,
           revision: 0,
           decisionInFlight: false,

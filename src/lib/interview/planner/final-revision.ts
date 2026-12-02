@@ -10,8 +10,27 @@ export interface FinalRevisionTracker {
   /** A decisive reply may commit only for the current, unsubmitted revision. */
   canCommit(revision: number): boolean;
   markSubmitted(revision: number): void;
+  /**
+   * Any other commit path (the quiet timer) consumes the currently observed
+   * revision, so a late decisive reply for it cannot submit a newer draft.
+   */
+  markCurrentSubmitted(): void;
   /** A new server stream restarts revisions at zero. */
   reset(): void;
+}
+
+/**
+ * A decisive reply may commit only the provider-final draft for its exact
+ * revision. A genuine interim clears `draftFinal` without changing the
+ * revision, so its newer words must not be submitted by a late decision for
+ * the previous utterance.
+ */
+export function canCommitDecisiveDraft(
+  tracker: FinalRevisionTracker,
+  revision: number,
+  draftFinal: boolean,
+): boolean {
+  return draftFinal && tracker.canCommit(revision);
 }
 
 export function createFinalRevisionTracker(): FinalRevisionTracker {
@@ -26,6 +45,9 @@ export function createFinalRevisionTracker(): FinalRevisionTracker {
     },
     markSubmitted(revision) {
       submitted = revision;
+    },
+    markCurrentSubmitted() {
+      if (current >= 0) submitted = current;
     },
     reset() {
       current = -1;

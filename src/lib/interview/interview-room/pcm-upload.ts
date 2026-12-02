@@ -4,8 +4,9 @@
  * Capture order must be preserved: a later window is sent only after the
  * previous upload settles. A stalled upload must not retain every later window
  * forever, so the queue has both a maximum number of pending windows and a
- * per-upload deadline. Reaching either bound fails the bridge instead of
- * buffering the candidate's microphone audio without transcription.
+ * per-upload deadline. Reaching any bound — overflow, timeout or a rejected
+ * delivery — fails the bridge instead of buffering the candidate's microphone
+ * audio without transcription.
  */
 
 /** Windows are lost after this deadline because the provider cannot keep up. */
@@ -13,7 +14,14 @@ export const PCM_UPLOAD_TIMEOUT_MS = 10_000;
 /** At most this many windows (active + queued) may await the provider. */
 export const MAX_PENDING_PCM_UPLOADS = 6;
 
-export type PcmUploadFailure = "overflow" | "timeout";
+export type PcmUploadFailure = "overflow" | "timeout" | "delivery";
+
+/** Reject a provider response that did not accept this PCM window. */
+export function assertPcmUploadOk(response: { ok: boolean; status: number }): void {
+  if (!response.ok) {
+    throw new Error(`PCM upload was rejected with status ${response.status}.`);
+  }
+}
 
 export interface BoundedPcmUploader {
   /** Queue one window. Returns false once the uploader is closed. */
@@ -65,9 +73,12 @@ export function createBoundedPcmUploader(options: {
       try {
         await options.upload(base64, controller.signal);
       } catch {
-        // A deliberate teardown abort is silent; only the deadline is a voice
-        // failure the candidate must see.
+        // A deliberate teardown abort is silent. A deadline is a timeout; any
+        // other rejection (network failure or a rejected HTTP response) is a
+        // delivery failure that must stop the relay instead of losing audio
+        // silently while the microphone stays on.
         if (timedOut) fail("timeout");
+        else if (!discard) fail("delivery");
       } finally {
         clearTimeout(timer);
         if (active === controller) active = null;

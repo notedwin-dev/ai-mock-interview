@@ -71,6 +71,32 @@ export function canAcceptLiveBridgeEvent(input: {
 }
 
 /**
+ * Admission order for a live transcript relative to an active mic-off drain.
+ * A draining bridge's terminal answer was captured before any later typed,
+ * live or retried answer, so it reserves its turn slot before waiting; every
+ * other submission waits for the drain and then takes a slot. Keeping this a
+ * named decision prevents the ordering being lost in the hook's awaits.
+ */
+export function liveTranscriptAdmission(input: {
+  draining: boolean;
+}): "reserve-before-drain" | "wait-for-drain" {
+  return input.draining ? "reserve-before-drain" : "wait-for-drain";
+}
+
+/**
+ * Only the active microphone session owns the caption/playback UI. A draining
+ * bridge may still submit its terminal answer, but it must not interrupt the
+ * closing reply or replace the newer session's caption. A server endCall also
+ * owns the UI until the room finishes ending.
+ */
+export function liveBridgeEventOwnsUi(input: {
+  current: boolean;
+  serverEnding: boolean;
+}): boolean {
+  return input.current && !input.serverEnding;
+}
+
+/**
  * A current-generation playback failure must release the "speaking" indicator;
  * a deliberate barge-in/teardown or a superseded reply must not touch the newer
  * reply's state. Mirrors the playback-token guard around the success path.

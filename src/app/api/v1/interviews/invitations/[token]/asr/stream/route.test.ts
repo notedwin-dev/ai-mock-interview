@@ -435,6 +435,273 @@ describe("ASR live-stream route", () => {
     });
   });
 
+  it("keeps the next segment's PCM out of the previous answer's decision", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+
+    callbacks.onTranscript?.("first answer");
+    callbacks.onFinal?.();
+    // B's first PCM window arrives inside A's 100 ms settle window, before A's
+    // decision snapshot is taken. It belongs to B and must not be committed.
+    expect((await POST(postRequest(streamId, B), ctx)).status).toBe(200);
+    await delay(undefined, 150);
+
+    expect(mocks.decideTurnCompletion).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ transcript: "first answer", pcmBase64: A }),
+    );
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: "first answer" });
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "first answer",
+    });
+
+    callbacks.onTranscript?.("second answer");
+    callbacks.onFinal?.();
+    await delay(undefined, 150);
+
+    expect(mocks.decideTurnCompletion).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ transcript: "second answer", pcmBase64: B }),
+    );
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: "second answer" });
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "second answer",
+    });
+  });
+
+  it("keeps A's complete decision when B's final settles first", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+
+    let releaseFirst!: (value: unknown) => void;
+    mocks.decideTurnCompletion.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        releaseFirst = resolve;
+      }),
+    );
+
+    callbacks.onTranscript?.("first answer");
+    callbacks.onFinal?.();
+    await delay(undefined, 150); // A's decision is pending
+
+    expect((await POST(postRequest(streamId, B), ctx)).status).toBe(200);
+    callbacks.onTranscript?.("second answer");
+    callbacks.onFinal?.();
+    // B's settle timer fires while A is still pending. B must wait in its own
+    // segment instead of merging into and invalidating A's result.
+    await delay(undefined, 200);
+    expect(mocks.decideTurnCompletion).toHaveBeenCalledTimes(1);
+
+    releaseFirst({
+      complete: true,
+      scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
+      decidedAt: 1,
+    });
+    await delay(undefined, 200);
+
+    expect(mocks.decideTurnCompletion).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ transcript: "first answer", pcmBase64: A }),
+    );
+    expect(mocks.decideTurnCompletion).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ transcript: "second answer", pcmBase64: B }),
+    );
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: "first answer" });
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "first answer second answer",
+    });
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "first answer",
+    });
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "second answer",
+    });
+  });
+
+  it("combines a queued segment only when A's decision is incomplete", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+
+    let releaseFirst!: (value: unknown) => void;
+    mocks.decideTurnCompletion.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        releaseFirst = resolve;
+      }),
+    );
+
+    callbacks.onTranscript?.("first answer");
+    callbacks.onFinal?.();
+    await delay(undefined, 150); // A's decision is pending
+
+    expect((await POST(postRequest(streamId, B), ctx)).status).toBe(200);
+    callbacks.onTranscript?.("second answer");
+    callbacks.onFinal?.();
+    await delay(undefined, 200); // B is queued behind A
+
+    releaseFirst({
+      complete: false,
+      scores: { is_turn_complete: 0.4, is_thinking_pause: 0.8, is_filler_only: 0.1 },
+      decidedAt: 1,
+    });
+    await delay(undefined, 200);
+
+    // Incomplete A means the next segment is a continuation of the answer:
+    // the gate must hear both segments and their PCM, in capture order.
+    expect(mocks.decideTurnCompletion).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        transcript: "first answer second answer",
+        pcmBase64: Buffer.concat([Buffer.from(A, "base64"), Buffer.from(B, "base64")]).toString(
+          "base64",
+        ),
+      }),
+    );
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: "first answer" });
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "first answer second answer",
+    });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: "first answer" });
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "first answer second answer",
+    });
+  });
+
+  it("does not let reap() clear a closed bridge whose final decision is pending", async () => {
+    vi.useFakeTimers();
+    try {
+      const first = await startBridge();
+      expect((await POST(postRequest(first.streamId, A), ctx)).status).toBe(200);
+      const callbacks = mocks.opened[0]!.callbacks;
+
+      let release!: (value: unknown) => void;
+      mocks.decideTurnCompletion.mockImplementationOnce(
+        () => new Promise((resolve) => {
+          release = resolve;
+        }),
+      );
+
+      callbacks.onTranscript?.("final answer");
+      callbacks.onFinal?.();
+      await vi.advanceTimersByTimeAsync(100); // decision starts
+
+      // The provider closed cleanly before its deferred cleanup ran.
+      first.session.closed = true;
+      callbacks.onClose?.();
+
+      // Another room opens a stream; its GET calls reap().
+      const second = await startBridge();
+      expect(second.streamId).not.toBe(first.streamId);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(first.session.close).not.toHaveBeenCalled();
+
+      release({
+        complete: true,
+        scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
+        decidedAt: 1,
+      });
+      await vi.advanceTimersByTimeAsync(200);
+
+      expect(await readEvent(first.reader, first.decoder)).toEqual({
+        type: "partial",
+        text: "final answer",
+      });
+      expect(await readEvent(first.reader, first.decoder)).toEqual({
+        type: "transcript",
+        text: "final answer",
+      });
+      expect(first.session.close).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("publishes the last finalized answer when an incomplete decision is closed", async () => {
+    vi.useFakeTimers();
+    try {
+      const { streamId, session, reader, decoder } = await startBridge();
+      expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+      const callbacks = mocks.opened[0]!.callbacks;
+
+      mocks.decideTurnCompletion.mockResolvedValueOnce({
+        complete: false,
+        scores: { is_turn_complete: 0.4, is_thinking_pause: 0.8, is_filler_only: 0.1 },
+        decidedAt: 1,
+      });
+
+      callbacks.onTranscript?.("unfinished answer");
+      callbacks.onFinal?.();
+      await vi.advanceTimersByTimeAsync(200); // incomplete: partial only
+
+      expect((await DELETE(deleteRequest(streamId), ctx)).status).toBe(200);
+      await vi.advanceTimersByTimeAsync(2_000); // finalize timer
+
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "partial",
+        text: "unfinished answer",
+      });
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "partial",
+        text: "unfinished answer",
+      });
+      // The close-time commit policy: never drop the finalized answer.
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "transcript",
+        text: "unfinished answer",
+      });
+      expect(session.close).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("publishes all finalized segments when deferred finalization hits its deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const { streamId, session, reader, decoder } = await startBridge();
+      expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+      const callbacks = mocks.opened[0]!.callbacks;
+
+      mocks.decideTurnCompletion.mockImplementationOnce(() => new Promise(() => undefined));
+
+      callbacks.onTranscript?.("first part");
+      callbacks.onFinal?.();
+      await vi.advanceTimersByTimeAsync(150); // A's decision never returns
+
+      expect((await POST(postRequest(streamId, B), ctx)).status).toBe(200);
+      callbacks.onTranscript?.("second part");
+      callbacks.onFinal?.();
+      await vi.advanceTimersByTimeAsync(150); // B queued behind A
+
+      expect((await DELETE(deleteRequest(streamId), ctx)).status).toBe(200);
+      // DELETE's 2 s fallback defers until the decision deadline, then commits.
+      await vi.advanceTimersByTimeAsync(12_200);
+
+      expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: "first part" });
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "partial",
+        text: "first part second part",
+      });
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "transcript",
+        text: "first part second part",
+      });
+      expect(session.close).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("defers finalize cleanup until a late final answer is decided", async () => {
     vi.useFakeTimers();
     try {

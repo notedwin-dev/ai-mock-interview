@@ -21,6 +21,7 @@ export type EvaluationErrorCode =
   | "no_assessable_units"
   | "transcript_too_large"
   | "provider_failed"
+  | "worker_failed"
   | "invalid_output";
 
 export class EvaluationError extends Error {
@@ -188,6 +189,9 @@ export async function ensureEvaluation(userId: string, sessionId: string) {
 /** Five-minute worker lease; a terminated worker's claim becomes recoverable after it. */
 export const EVALUATION_LEASE_MS = 5 * 60 * 1000;
 
+/** Attempts include the first worker pass; the failure handler uses the same bound. */
+export const MAX_EVALUATION_ATTEMPTS = 3;
+
 export interface EvaluationClaim {
   evaluationId: string;
   attemptCount: number;
@@ -198,7 +202,8 @@ export interface EvaluationClaim {
  * matches the state observed inside the same transaction, so concurrent
  * readers cannot both claim the row: PostgreSQL re-checks the WHERE clause
  * after a competing claimant commits, and a changed status/attempt/lock makes
- * the second update affect zero rows.
+ * the second update affect zero rows. An expired processing row at the
+ * attempt limit is moved to terminal failure instead of being reclaimed.
  */
 export async function claimEvaluation(sessionId: string): Promise<EvaluationClaim | null> {
   return db.$transaction(async (tx) => {
@@ -220,12 +225,38 @@ export async function claimEvaluation(sessionId: string): Promise<EvaluationClai
     ) {
       return null;
     }
-    if (current.nextRetryAt && current.nextRetryAt.getTime() > Date.now()) return null;
     const leaseLive =
       current.evaluationStatus === "processing" &&
       current.lockedAt !== null &&
       Date.now() - current.lockedAt.getTime() < EVALUATION_LEASE_MS;
     if (leaseLive) return null;
+
+    if (
+      current.evaluationStatus === "processing" &&
+      current.attemptCount >= MAX_EVALUATION_ATTEMPTS
+    ) {
+      // The worker that owned this expired lease never reached the failure
+      // handler (process crash/termination). Without a terminal transition,
+      // every status poll could start yet another scorer call indefinitely.
+      // Queued rows skip this check so an explicit manual retry still works.
+      await tx.interviewEvaluation.updateMany({
+        where: {
+          sessionId,
+          evaluationStatus: "processing",
+          attemptCount: current.attemptCount,
+          lockedAt: current.lockedAt,
+        },
+        data: {
+          evaluationStatus: "failed",
+          lastErrorCode: "worker_failed",
+          lockedAt: null,
+          nextRetryAt: null,
+        },
+      });
+      return null;
+    }
+
+    if (current.nextRetryAt && current.nextRetryAt.getTime() > Date.now()) return null;
 
     const now = new Date();
     const claimed = await tx.interviewEvaluation.updateMany({
@@ -369,7 +400,7 @@ export async function runEvaluation(sessionId: string): Promise<void> {
       errorCode = "transcript_too_large";
     }
     const attempt = claimed.attemptCount;
-    const terminal = attempt >= 3 || errorCode === "no_assessable_units" || errorCode === "scorer_not_configured";
+    const terminal = attempt >= MAX_EVALUATION_ATTEMPTS || errorCode === "no_assessable_units" || errorCode === "scorer_not_configured";
     // Release only this attempt's lease. If another worker has since claimed
     // the row (or completed it), leave that newer state untouched.
     const released = await db.interviewEvaluation

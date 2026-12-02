@@ -13,6 +13,7 @@ import { createProviderConfiguration } from "@/lib/providers/config";
 import {
   claimEvaluation,
   EVALUATION_LEASE_MS,
+  MAX_EVALUATION_ATTEMPTS,
   retryEvaluation,
   runEvaluation,
 } from "./service";
@@ -173,23 +174,26 @@ d("evaluation worker service (integration)", () => {
     expect(row.lockedAt).not.toBeNull();
   });
 
-  it("does not claim a processing evaluation with a live lease", async () => {
-    const { sessionId } = await setupEvaluation();
-    await db.interviewEvaluation.update({
-      where: { sessionId },
-      data: {
-        evaluationStatus: "processing",
-        attemptCount: 1,
-        lockedAt: new Date(),
-      },
-    });
+  it.each([1, MAX_EVALUATION_ATTEMPTS])(
+    "does not claim a processing evaluation with a live lease at attempt %i",
+    async (attemptCount) => {
+      const { sessionId } = await setupEvaluation();
+      await db.interviewEvaluation.update({
+        where: { sessionId },
+        data: {
+          evaluationStatus: "processing",
+          attemptCount,
+          lockedAt: new Date(),
+        },
+      });
 
-    await expect(claimEvaluation(sessionId)).resolves.toBeNull();
+      await expect(claimEvaluation(sessionId)).resolves.toBeNull();
 
-    const row = await db.interviewEvaluation.findUniqueOrThrow({ where: { sessionId } });
-    expect(row.attemptCount).toBe(1);
-    expect(row.evaluationStatus).toBe("processing");
-  });
+      const row = await db.interviewEvaluation.findUniqueOrThrow({ where: { sessionId } });
+      expect(row.attemptCount).toBe(attemptCount);
+      expect(row.evaluationStatus).toBe("processing");
+    },
+  );
 
   it("recovers a processing evaluation whose lease expired", async () => {
     const { sessionId } = await setupEvaluation();
@@ -211,6 +215,51 @@ d("evaluation worker service (integration)", () => {
     expect(row.attemptCount).toBe(2);
     expect(row.evaluationStatus).toBe("failed");
     expect(row.lastErrorCode).toBe("scorer_not_configured");
+  });
+
+  it("fails an expired processing evaluation that reached the attempt limit", async () => {
+    const { sessionId } = await setupEvaluation();
+    await db.interviewEvaluation.update({
+      where: { sessionId },
+      data: {
+        evaluationStatus: "processing",
+        attemptCount: MAX_EVALUATION_ATTEMPTS,
+        lockedAt: new Date(Date.now() - EVALUATION_LEASE_MS - 1_000),
+      },
+    });
+
+    await runEvaluation(sessionId);
+
+    // No claim, so the scorer is never called and the count cannot grow.
+    expect(generateJsonMock).not.toHaveBeenCalled();
+    const row = await db.interviewEvaluation.findUniqueOrThrow({ where: { sessionId } });
+    expect(row.evaluationStatus).toBe("failed");
+    expect(row.attemptCount).toBe(MAX_EVALUATION_ATTEMPTS);
+    expect(row.lastErrorCode).toBe("worker_failed");
+    expect(row.completedAt).toBeNull();
+    expect(row.lockedAt).toBeNull();
+    expect(row.nextRetryAt).toBeNull();
+  });
+
+  it("keeps a queued evaluation claimable at the attempt limit for manual retry", async () => {
+    const { sessionId } = await setupEvaluation();
+    await db.interviewEvaluation.update({
+      where: { sessionId },
+      data: {
+        evaluationStatus: "queued",
+        attemptCount: MAX_EVALUATION_ATTEMPTS,
+        lockedAt: null,
+        nextRetryAt: null,
+      },
+    });
+
+    const claim = await claimEvaluation(sessionId);
+
+    expect(claim?.attemptCount).toBe(MAX_EVALUATION_ATTEMPTS + 1);
+    const row = await db.interviewEvaluation.findUniqueOrThrow({ where: { sessionId } });
+    expect(row.evaluationStatus).toBe("processing");
+    expect(row.attemptCount).toBe(MAX_EVALUATION_ATTEMPTS + 1);
+    expect(row.lockedAt).not.toBeNull();
   });
 
   it("does not let a superseded worker overwrite a completed evaluation", async () => {
