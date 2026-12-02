@@ -237,6 +237,7 @@ function roomInstructions(context: RoomContext, primaryCount: number): string {
       ? `The primary questions are fixed and pre-approved. Ask them in order. ${nextPlanned ? `The next planned primary question is: "${nextPlanned}".` : "There are no planned primary questions left."} When you are ready to move to the next primary question, set messageKind to primary_question; the server will use the exact planned question. Never invent, rewrite or repeat a primary question.`
       : "Use primary_question only for a new assessment area; use follow_up_question to probe the candidate's last answer. Never repeat a question or topic already in the transcript; if the candidate asks to continue an earlier answer, use a follow_up_question in that unit.",
     "Use follow_up_question only to clarify or probe the candidate's last answer; never use a follow-up to introduce a new topic or a new primary question.",
+    "If the candidate's answer is brief, vague or missing concrete evidence, ask one follow_up_question before moving to the next primary question. Do not treat a short answer as complete just because the candidate stopped speaking.",
     "Use transition only for a brief closing remark; it is stored as an acknowledgement and never independently evaluated.",
     primaryCount >= limit
       ? "The primary-question budget is exhausted. Do NOT ask another primary_question. Reply with a brief closing follow_up_question (for example, thanking the candidate) and set endCall=true."
