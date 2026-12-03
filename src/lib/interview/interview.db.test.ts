@@ -389,6 +389,75 @@ d("interview session service (integration)", () => {
     expect(await db.conversationMessage.count({ where: { sessionId } })).toBe(1);
   });
 
+  it("refuses completion when a later candidate answer exists", async () => {
+    const userId = await createUser();
+    const { sessionId } = await createStartedSession(userId);
+    const store = createRoomStore();
+
+    const first = await store.appendCandidate(sessionId, "answer 1", undefined, null);
+    await store.appendCandidate(sessionId, "answer 2", undefined, null);
+
+    expect(
+      await store.complete(sessionId, {
+        afterCandidateSequence: first.entry.sequenceNumber,
+      }),
+    ).toBe("superseded");
+    const row = await db.interviewSession.findUniqueOrThrow({ where: { sessionId } });
+    expect(row.status).toBe("active");
+  });
+
+  it("refuses a follow-up once its assessment unit is no longer open", async () => {
+    const userId = await createUser();
+    const { sessionId } = await createStartedSession(userId);
+    const store = createRoomStore();
+
+    const q1 = await store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0);
+    const unitId = q1.entry.assessmentUnitId;
+    if (!unitId) throw new Error("expected an assessment unit");
+    await store.appendCandidate(sessionId, "answer", undefined, unitId);
+    const kept = await store.appendInterviewer(
+      sessionId,
+      "kept follow-up",
+      "follow_up_question",
+      unitId,
+      "reply-keep",
+      unitId,
+    );
+    expect(kept.created).toBe(true);
+
+    // A later question closes the unit this turn answered.
+    await store.appendInterviewerWithNewUnit(sessionId, "Q2?", 1);
+
+    // An existing key is reused before the unit check, so its saved row wins.
+    const reused = await store.appendInterviewer(
+      sessionId,
+      "different text",
+      "follow_up_question",
+      unitId,
+      "reply-keep",
+      unitId,
+    );
+    expect(reused.created).toBe(false);
+    expect(reused.entry.contentText).toBe("kept follow-up");
+
+    // A new reply cannot attach to the closed unit.
+    await expect(
+      store.appendInterviewer(
+        sessionId,
+        "late follow-up",
+        "follow_up_question",
+        unitId,
+        "reply-late",
+        unitId,
+      ),
+    ).rejects.toBeInstanceOf(UnitConflictError);
+    expect(
+      await db.conversationMessage.count({
+        where: { sessionId, contentText: "late follow-up" },
+      }),
+    ).toBe(0);
+  });
+
   it("rejects a second open assessment unit for the same session", async () => {
     const userId = await createUser();
     const { sessionId } = await createStartedSession(userId);
@@ -408,8 +477,8 @@ d("interview session service (integration)", () => {
     const store = createRoomStore();
 
     const first = await store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0);
-    expect(first.messageKind).toBe("primary_question");
-    expect(first.assessmentUnitId).not.toBeNull();
+    expect(first.entry.messageKind).toBe("primary_question");
+    expect(first.entry.assessmentUnitId).not.toBeNull();
 
     // The second turn generated from a zero-primary snapshot: another question
     // already exists, so it must not open a second first unit.

@@ -55,7 +55,7 @@ describe("interview opening turn", () => {
       async appendInterviewerWithNewUnit(_sessionId: string, contentText: string) {
         const entry = transcript(contentText);
         messages.push(entry);
-        return entry;
+        return { entry, created: true };
       },
       async complete() {},
     } as unknown as RoomStore;
@@ -127,7 +127,7 @@ describe("interview opening turn", () => {
       async appendInterviewerWithNewUnit(_sessionId: string, contentText: string) {
         const entry = transcript(contentText);
         messages.push(entry);
-        return entry;
+        return { entry, created: true };
       },
       async complete() {},
     } as unknown as RoomStore;
@@ -213,7 +213,7 @@ describe("interview opening turn", () => {
         if (expectedPrimaryCount !== 0) throw new UnitConflictError();
         const entry = transcript(contentText);
         messages.push(entry);
-        return entry;
+        return { entry, created: true };
       },
       async complete() {},
     } as unknown as RoomStore;

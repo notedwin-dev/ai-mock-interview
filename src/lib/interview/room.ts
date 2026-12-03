@@ -77,26 +77,37 @@ export interface RoomStore {
     idempotencyKey: string | undefined,
     assessmentUnitId: string | null,
   ): Promise<{ entry: TranscriptEntry; created: boolean }>;
+  /**
+   * `created` is false when an interviewer reply already stored under the same
+   * durable key was reused instead of inserting this turn's generated text.
+   * `expectedOpenUnitId` is checked under the session-row lock: the follow-up is
+   * refused when that assessment unit is no longer open.
+   */
   appendInterviewer(
     sessionId: string,
     contentText: string,
     messageKind: string,
     assessmentUnitId: string | null,
     idempotencyKey?: string | null,
-  ): Promise<TranscriptEntry>;
+    expectedOpenUnitId?: string | null,
+  ): Promise<{ entry: TranscriptEntry; created: boolean }>;
   /**
    * Opens the next unit and stores its first message in ONE locked transaction.
    * `expectedPrimaryCount` is the caller's snapshot: when another turn stored a
    * primary question first, the write is rejected instead of duplicating it.
    * `idempotencyKey` durably associates the question with the candidate retry
    * key that generated it.
+   *
+   * `created` is false when another instance already stored the reply for that
+   * key: the caller must replay the stored reply instead of applying the text
+   * and terminal decision it generated.
    */
   appendInterviewerWithNewUnit(
     sessionId: string,
     contentText: string,
     expectedPrimaryCount?: number,
     idempotencyKey?: string | null,
-  ): Promise<TranscriptEntry>;
+  ): Promise<{ entry: TranscriptEntry; created: boolean }>;
   activeUnit(sessionId: string): Promise<string | null>;
   // Both sides combined: the atomic open+append used by the runtime batch for
   // primary questions, plus our explicit unit lifecycle/rollback hooks used for
@@ -112,8 +123,8 @@ export interface RoomStore {
   /**
    * Completes the session under the same row lock used by question writes.
    * With `afterCandidateSequence`, completion is refused while any primary
-   * question exists after that candidate, so a question committed during the
-   * turn can never be closed unanswered.
+   * question or candidate answer exists after that candidate, so a question or
+   * newer answer committed during the turn can never be closed unanswered.
    */
   complete(
     sessionId: string,
@@ -330,6 +341,21 @@ function storedReplyDecision(
   return decision;
 }
 
+/**
+ * Put back the decision that a keyed append found before this turn optimistically
+ * recorded its own generated text. Used when the append reused a reply another
+ * writer had already stored, so the stored reply keeps its own decision.
+ */
+function restoreReplyDecision(
+  sessionId: string,
+  idempotencyKey: string,
+  decision: ReplyTerminalDecision | null,
+): void {
+  const key = `${sessionId}:${idempotencyKey}`;
+  if (decision) replyTerminalDecisions.set(key, decision);
+  else replyTerminalDecisions.delete(key);
+}
+
 function claimTurn(sessionId: string, idempotencyKey: string): number | null {
   const key = `${sessionId}:${idempotencyKey}`;
   const existing = turnClaims.get(key);
@@ -424,7 +450,7 @@ async function replayStoredReply(
   store: RoomStore,
   candidate: TranscriptEntry,
   idempotencyKey: string | undefined,
-  sessionTurnToken: number,
+  sessionTurnToken: number | undefined,
 ): Promise<RoomTurnResult | null> {
   const history = await store.messages(context.sessionId);
   const index = history.findIndex((m) => m.sequenceNumber === candidate.sequenceNumber);
@@ -469,8 +495,23 @@ async function replayStoredReply(
     recordedDecision.replyContentText === reply.contentText;
   // Never apply a stale cached decision to an unrelated adjacent row. The
   // durable association is the only alternative identity, and it is verified by
-  // its own key rather than by position.
-  if (!associated && !decisionMatchesReply) return null;
+  // its own key rather than by position. A reply written before reply keys
+  // existed has no association: accept the adjacent interviewer row as this
+  // turn's saved follow-up only while the room has not moved on and no cached
+  // decision claims different text.
+  if (!associated) {
+    if (recordedDecision) {
+      if (!decisionMatchesReply) return null;
+    } else if (
+      next?.speakerType !== "interviewer" ||
+      // A primary question is a newer turn's opening, not this answer's saved
+      // follow-up; treating it as a replay would swallow the new question.
+      next.messageKind === "primary_question" ||
+      hasLaterMessages
+    ) {
+      return null;
+    }
+  }
   const closing =
     context.status === "completed" ||
     (decisionMatchesReply && recordedDecision ? recordedDecision.terminal : inferredClosing);
@@ -481,7 +522,9 @@ async function replayStoredReply(
   let completeNow = closing && !hasLaterMessages;
   if (completeNow) {
     // The replay can re-assert completion; it must still own the session.
-    assertSessionTurn(context.sessionId, sessionTurnToken);
+    if (sessionTurnToken !== undefined) {
+      assertSessionTurn(context.sessionId, sessionTurnToken);
+    }
     const outcome = await store.complete(context.sessionId, {
       afterCandidateSequence: candidate.sequenceNumber,
     });
@@ -490,6 +533,40 @@ async function replayStoredReply(
   return {
     messages: await store.messages(context.sessionId),
     endCall: context.status === "completed" || completeNow,
+    created: false,
+    audioBase64: null,
+    audioMimeType: null,
+  };
+}
+
+/**
+ * A keyed append can return a reply another instance already persisted under
+ * the same durable key. Reuse that stored reply and its own decision: this
+ * turn's generated text, terminal flag and audio were never saved and must not
+ * close the room.
+ */
+async function replayReusedReply(
+  context: RoomContext,
+  store: RoomStore,
+  idempotencyKey: string | undefined,
+  sessionTurnToken: number | undefined,
+  priorDecision: ReplyTerminalDecision | null,
+): Promise<RoomTurnResult> {
+  if (idempotencyKey) {
+    // Undo the optimistic decision for this turn's generated text: the reused
+    // stored reply may carry a different decision of its own.
+    restoreReplyDecision(context.sessionId, idempotencyKey, priorDecision);
+  }
+  const candidate = idempotencyKey
+    ? await store.findCandidateByKey(context.sessionId, idempotencyKey)
+    : null;
+  const replayed = candidate
+    ? await replayStoredReply(context, store, candidate, idempotencyKey, sessionTurnToken)
+    : null;
+  if (replayed) return replayed;
+  return {
+    messages: await store.messages(context.sessionId),
+    endCall: context.status === "completed",
     created: false,
     audioBase64: null,
     audioMimeType: null,
@@ -1125,7 +1202,11 @@ async function completeTurn(
   // write and completion, a retry that finds the stored reply still knows it was
   // terminal instead of recomputing from the now-current transcript. The exact
   // reply is part of the record so a different interviewer message that lands
-  // after the candidate row can never inherit this decision.
+  // after the candidate row can never inherit this decision. The previous value
+  // is restored if the append turns out to have reused another writer's reply.
+  const priorDecision = parsed.idempotencyKey
+    ? storedReplyDecision(context.sessionId, parsed.idempotencyKey)
+    : null;
   if (parsed.idempotencyKey) {
     recordReplyDecision(context.sessionId, parsed.idempotencyKey, endCall, {
       contentText: interviewerText,
@@ -1140,13 +1221,24 @@ async function completeTurn(
     // generated from, so no two turns can persist the same planned question.
     // An opening turn always binds to zero: it may only store the first question.
     try {
-      const entry = await store.appendInterviewerWithNewUnit(
+      const appended = await store.appendInterviewerWithNewUnit(
         context.sessionId,
         interviewerText,
         parts.isOpening ? 0 : primaryCount,
         replyKey,
       );
-      unitId = entry.assessmentUnitId;
+      // Another instance already stored this turn's reply under the same key.
+      // Replay that row and its decision instead of our unsaved text.
+      if (!appended.created) {
+        return replayReusedReply(
+          context,
+          store,
+          parsed.idempotencyKey,
+          parts.sessionTurnToken,
+          priorDecision,
+        );
+      }
+      unitId = appended.entry.assessmentUnitId;
     } catch (error) {
       // A completion that won the session-row lock must keep the room's stable
       // invalid_state contract, just like the candidate append path.
@@ -1167,13 +1259,40 @@ async function completeTurn(
     }
   } else {
     if (persistedKind === "acknowledgement") unitId = null;
-    await store.appendInterviewer(
-      context.sessionId,
-      interviewerText,
-      persistedKind,
-      unitId,
-      replyKey,
-    );
+    let appended: { entry: TranscriptEntry; created: boolean };
+    try {
+      appended = await store.appendInterviewer(
+        context.sessionId,
+        interviewerText,
+        persistedKind,
+        unitId,
+        replyKey,
+        // The candidate's unit is validated under the same session-row lock as
+        // the insert: a question that opened after this turn's transcript read
+        // must not receive a follow-up for the unit it just closed.
+        unitId ?? undefined,
+      );
+    } catch (error) {
+      if (error instanceof InterviewError && error.code === "invalid_state") {
+        throw new RoomError("invalid_state", error.message);
+      }
+      if (!(error instanceof UnitConflictError) || parts.candidateKey === undefined) throw error;
+      const rolledBack = await store.rollbackCandidate(context.sessionId, parts.candidateKey);
+      if (!rolledBack) throw error;
+      throw new RoomError(
+        "invalid_state",
+        "The interview moved to a new question before your answer could be processed. Send your answer for the current question again.",
+      );
+    }
+    if (!appended.created) {
+      return replayReusedReply(
+        context,
+        store,
+        parsed.idempotencyKey,
+        parts.sessionTurnToken,
+        priorDecision,
+      );
+    }
   }
 
   // The wire was pre-checked above (and is mandatory in custom mode). Once a

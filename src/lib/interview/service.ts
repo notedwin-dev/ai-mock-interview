@@ -510,7 +510,16 @@ async function appendMessage(
     idempotencyKey?: string | null;
     assessmentUnitId?: string | null;
   },
-  options: { requireActiveSession?: boolean } = {},
+  options: {
+    requireActiveSession?: boolean;
+    /**
+     * Under the same session-row lock as the insert, refuse the write unless
+     * this assessment unit is still open. A deviating id means a newer question
+     * took over while the caller was generating, so the reply must not attach
+     * to the closed unit.
+     */
+    expectedOpenUnitId?: string;
+  } = {},
 ): Promise<{ message: ConversationMessage; created: boolean }> {
   if (data.idempotencyKey) {
     const existing = await db.conversationMessage.findFirst({
@@ -542,22 +551,39 @@ async function appendMessage(
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const message = options.requireActiveSession
+      const needsLock =
+        options.requireActiveSession === true || options.expectedOpenUnitId !== undefined;
+      const message = needsLock
         ? await db.$transaction(async (tx) => {
             // Lock the parent session row so completion is ordered against this
             // insert: either the insert sees an active session and wins, or a
             // concurrent completion commits first and this is rejected without
             // writing a row.
             await tx.$queryRaw`SELECT session_id FROM interview_session WHERE session_id = ${sessionId}::uuid FOR UPDATE`;
-            const session = await tx.interviewSession.findUnique({
-              where: { sessionId },
-              select: { status: true },
-            });
-            if (session?.status !== "active") {
-              throw new InterviewError(
-                "invalid_state",
-                "This interview is not accepting turns.",
-              );
+            if (options.requireActiveSession) {
+              const session = await tx.interviewSession.findUnique({
+                where: { sessionId },
+                select: { status: true },
+              });
+              if (session?.status !== "active") {
+                throw new InterviewError(
+                  "invalid_state",
+                  "This interview is not accepting turns.",
+                );
+              }
+            }
+            if (options.expectedOpenUnitId !== undefined) {
+              // Re-read the unit inside the lock: a realtime writer may have
+              // committed the next question after the caller's transcript read.
+              const unit = await tx.interviewAssessmentUnit.findFirst({
+                where: {
+                  assessmentUnitId: options.expectedOpenUnitId,
+                  sessionId,
+                  status: "open",
+                },
+                select: { assessmentUnitId: true },
+              });
+              if (!unit) throw new UnitConflictError();
             }
             return insert(tx);
           })
@@ -798,20 +824,35 @@ export function createRoomStore(): RoomStore {
       messageKind,
       assessmentUnitId,
       idempotencyKey,
+      expectedOpenUnitId,
     ) {
-      const result = await appendMessage(sessionId, {
-        speakerType: "interviewer",
-        messageKind,
-        contentText,
-        idempotencyKey: idempotencyKey ?? null,
-        assessmentUnitId,
-      });
+      const result = await appendMessage(
+        sessionId,
+        {
+          speakerType: "interviewer",
+          messageKind,
+          contentText,
+          idempotencyKey: idempotencyKey ?? null,
+          assessmentUnitId,
+        },
+        {
+          requireActiveSession: true,
+          // A follow-up must still belong to the unit this turn answered. The
+          // check and the insert share the session-row lock, so a realtime
+          // question committed after the transcript read wins instead of
+          // receiving a follow-up on the unit it just closed.
+          expectedOpenUnitId: expectedOpenUnitId ?? undefined,
+        },
+      );
       return {
-        sequenceNumber: result.message.sequenceNumber,
-        speakerType: result.message.speakerType,
-        messageKind: result.message.messageKind,
-        contentText: result.message.contentText,
-        assessmentUnitId: result.message.assessmentUnitId,
+        entry: {
+          sequenceNumber: result.message.sequenceNumber,
+          speakerType: result.message.speakerType,
+          messageKind: result.message.messageKind,
+          contentText: result.message.contentText,
+          assessmentUnitId: result.message.assessmentUnitId,
+        },
+        created: result.created,
       };
     },
 
@@ -850,11 +891,14 @@ export function createRoomStore(): RoomStore {
           });
           if (existing) {
             return {
-              sequenceNumber: existing.sequenceNumber,
-              speakerType: existing.speakerType,
-              messageKind: existing.messageKind,
-              contentText: existing.contentText,
-              assessmentUnitId: existing.assessmentUnitId,
+              entry: {
+                sequenceNumber: existing.sequenceNumber,
+                speakerType: existing.speakerType,
+                messageKind: existing.messageKind,
+                contentText: existing.contentText,
+                assessmentUnitId: existing.assessmentUnitId,
+              },
+              created: false,
             };
           }
         }
@@ -896,11 +940,14 @@ export function createRoomStore(): RoomStore {
           },
         });
         return {
-          sequenceNumber: message.sequenceNumber,
-          speakerType: message.speakerType,
-          messageKind: message.messageKind,
-          contentText: message.contentText,
-          assessmentUnitId: message.assessmentUnitId,
+          entry: {
+            sequenceNumber: message.sequenceNumber,
+            speakerType: message.speakerType,
+            messageKind: message.messageKind,
+            contentText: message.contentText,
+            assessmentUnitId: message.assessmentUnitId,
+          },
+          created: true,
         };
       });
     },
@@ -1115,17 +1162,21 @@ export function createRoomStore(): RoomStore {
         });
         if (session?.status !== "active") return "not_active" as const;
         if (options?.afterCandidateSequence !== undefined) {
-          const newerQuestion = await tx.conversationMessage.findFirst({
+          const newerMessage = await tx.conversationMessage.findFirst({
             where: {
               sessionId,
-              messageKind: "primary_question",
               sequenceNumber: { gt: options.afterCandidateSequence },
+              OR: [
+                { messageKind: "primary_question" },
+                { speakerType: "candidate" },
+              ],
             },
             select: { messageId: true },
           });
-          // A newer question is still unanswered: leave the room active so the
-          // candidate can answer it instead of ending on a stale closing turn.
-          if (newerQuestion) return "superseded" as const;
+          // A newer question, or a newer answer from a later turn, means the
+          // room has moved on: leave it active instead of ending on a stale
+          // closing acknowledgement.
+          if (newerMessage) return "superseded" as const;
         }
         await tx.interviewSession.update({
           where: { sessionId },
