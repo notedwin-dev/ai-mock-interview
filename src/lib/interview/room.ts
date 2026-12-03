@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { generateStructured, type StructuredOptions } from "@/lib/ai/llm";
 import { assertTtsWireSupported, isFishAudio, TtsError, type SynthesizedSpeech } from "@/lib/ai/tts";
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
@@ -51,11 +51,22 @@ export interface RealtimeTranscriptMessage {
   clientId: string;
 }
 
+export type RoomCompletion = "completed" | "superseded" | "not_active";
+
 export interface RoomStore {
   context(token: string): Promise<RoomContext | null>;
   messages(sessionId: string): Promise<TranscriptEntry[]>;
   /** Finds an existing candidate message by idempotency key (replay path). */
   findCandidateByKey(
+    sessionId: string,
+    idempotencyKey: string,
+  ): Promise<TranscriptEntry | null>;
+  /**
+   * Finds the interviewer reply durably associated with a derived reply key.
+   * This survives a different instance's cached turn decision, so a retry can
+   * replay the persisted reply instead of rejecting it as a content mismatch.
+   */
+  findReplyByKey(
     sessionId: string,
     idempotencyKey: string,
   ): Promise<TranscriptEntry | null>;
@@ -71,16 +82,20 @@ export interface RoomStore {
     contentText: string,
     messageKind: string,
     assessmentUnitId: string | null,
+    idempotencyKey?: string | null,
   ): Promise<TranscriptEntry>;
   /**
    * Opens the next unit and stores its first message in ONE locked transaction.
    * `expectedPrimaryCount` is the caller's snapshot: when another turn stored a
    * primary question first, the write is rejected instead of duplicating it.
+   * `idempotencyKey` durably associates the question with the candidate retry
+   * key that generated it.
    */
   appendInterviewerWithNewUnit(
     sessionId: string,
     contentText: string,
     expectedPrimaryCount?: number,
+    idempotencyKey?: string | null,
   ): Promise<TranscriptEntry>;
   activeUnit(sessionId: string): Promise<string | null>;
   // Both sides combined: the atomic open+append used by the runtime batch for
@@ -94,7 +109,16 @@ export interface RoomStore {
    * empty orphaned unit.
    */
   rollbackUnit(unitId: string): Promise<void>;
-  complete(sessionId: string): Promise<void>;
+  /**
+   * Completes the session under the same row lock used by question writes.
+   * With `afterCandidateSequence`, completion is refused while any primary
+   * question exists after that candidate, so a question committed during the
+   * turn can never be closed unanswered.
+   */
+  complete(
+    sessionId: string,
+    options?: { afterCandidateSequence?: number },
+  ): Promise<RoomCompletion | void>;
   /**
    * Deletes the candidate message identified by (session, idempotency key)
    * when its turn could not be completed (unit conflict). Returns whether a
@@ -142,7 +166,8 @@ export type RoomErrorCode =
   | "invalid_state"
   | "invalid_input"
   | "turn_pending"
-  | "tts_unavailable";
+  | "tts_unavailable"
+  | "opening_unavailable";
 
 export class RoomError extends Error {
   readonly code: RoomErrorCode;
@@ -403,9 +428,20 @@ async function replayStoredReply(
 ): Promise<RoomTurnResult | null> {
   const history = await store.messages(context.sessionId);
   const index = history.findIndex((m) => m.sequenceNumber === candidate.sequenceNumber);
-  const replyIndex = index + 1;
-  const next = index >= 0 ? history[replyIndex] : undefined;
-  if (!next || next.speakerType !== "interviewer") return null;
+  const next = index >= 0 ? history[index + 1] : undefined;
+  const replyKey = idempotencyKey ? replyIdempotencyKey(idempotencyKey) : null;
+  const associated = replyKey
+    ? await store.findReplyByKey(context.sessionId, replyKey)
+    : null;
+  // The durable association identifies this turn's reply even when the cached
+  // decision in THIS instance describes different valid text written by another
+  // instance. Without an association, only the message immediately after the
+  // candidate can be the reply, and only when it matches the exact cached
+  // decision: an unrelated interviewer row can follow a failed reply write.
+  const reply = associated ?? (next?.speakerType === "interviewer" ? next : undefined);
+  if (!reply) return null;
+  const replyIndex = history.findIndex((m) => m.sequenceNumber === reply.sequenceNumber);
+  if (replyIndex < 0) return null;
   // A reply only belongs to this turn when nothing follows it. If a later turn
   // already stored a candidate answer or question, the room has moved on:
   // replaying the old terminal decision must not close an interview with a
@@ -419,36 +455,37 @@ async function replayStoredReply(
   // acknowledgements (a terminal follow-up is reclassified), so a non-terminal
   // follow-up here is a real probe that stays answerable.
   const primaryCountAtReply = history
-    .slice(0, index + 2)
+    .slice(0, replyIndex + 1)
     .filter((message) => message.messageKind === "primary_question").length;
   const inferredClosing =
     primaryCountAtReply >= primaryQuestionLimit(context) &&
-    next.messageKind === "acknowledgement";
+    reply.messageKind === "acknowledgement";
   const recordedDecision = idempotencyKey
     ? storedReplyDecision(context.sessionId, idempotencyKey)
     : null;
-  // A cached decision belongs only to the exact reply this turn wrote. Another
-  // writer (for example a realtime question) can land directly after the
-  // candidate row when this turn's reply write failed; treating that message as
-  // the reply would apply a stale terminal decision and close the interview
-  // with a question that was never answered.
-  if (
-    recordedDecision &&
-    (recordedDecision.replyMessageKind !== next.messageKind ||
-      recordedDecision.replyContentText !== next.contentText)
-  ) {
-    return null;
-  }
-  const closing = context.status === "completed" || (recordedDecision?.terminal ?? inferredClosing);
+  const decisionMatchesReply =
+    recordedDecision !== null &&
+    recordedDecision.replyMessageKind === reply.messageKind &&
+    recordedDecision.replyContentText === reply.contentText;
+  // Never apply a stale cached decision to an unrelated adjacent row. The
+  // durable association is the only alternative identity, and it is verified by
+  // its own key rather than by position.
+  if (!associated && !decisionMatchesReply) return null;
+  const closing =
+    context.status === "completed" ||
+    (decisionMatchesReply && recordedDecision ? recordedDecision.terminal : inferredClosing);
 
   // Re-assert completion only for a turn that is still the tail of the
   // transcript. A superseded terminal turn returns its stored reply without
   // completing; the newer turn owns the room now.
-  const completeNow = closing && !hasLaterMessages;
+  let completeNow = closing && !hasLaterMessages;
   if (completeNow) {
     // The replay can re-assert completion; it must still own the session.
     assertSessionTurn(context.sessionId, sessionTurnToken);
-    await store.complete(context.sessionId);
+    const outcome = await store.complete(context.sessionId, {
+      afterCandidateSequence: candidate.sequenceNumber,
+    });
+    completeNow = outcome === "completed";
   }
   return {
     messages: await store.messages(context.sessionId),
@@ -512,6 +549,16 @@ async function candidateUnitWasSuperseded(
   }
   if (!latestPrimary) return false;
   return (latestPrimary.assessmentUnitId ?? null) !== expectedUnitId;
+}
+
+/**
+ * Derives the durable key that associates one interviewer reply with the
+ * candidate retry key that generated it. The 64-character digest stays inside
+ * the message idempotencyKey column limit (100) for every valid candidate key,
+ * and the prefix keeps it distinct from the candidate's own key.
+ */
+function replyIdempotencyKey(idempotencyKey: string): string {
+  return createHash("sha256").update(`room-reply:${idempotencyKey}`).digest("hex");
 }
 
 /**
@@ -1014,6 +1061,22 @@ async function completeTurn(
     persistedKind = "acknowledgement";
   }
 
+  // An opening exists to ask the candidate something. A legacy room without a
+  // planned first question can otherwise accept a model "transition" (or a
+  // terminal follow-up reclassified above) and close before asking anything.
+  // Reject before any reply is stored or the room completes; the empty opening
+  // remains retryable.
+  if (parts.isOpening && persistedKind !== "primary_question") {
+    throw new RoomError(
+      "opening_unavailable",
+      "The interviewer could not ask the first question. Try again.",
+    );
+  }
+
+  const replyKey = parsed.idempotencyKey
+    ? replyIdempotencyKey(parsed.idempotencyKey)
+    : undefined;
+
   // Fix the terminal decision for THIS reply now: the question count at the
   // reply is immutable even if a later turn asks another question. A stored
   // primary question is always answerable, so it can never also complete the
@@ -1081,6 +1144,7 @@ async function completeTurn(
         context.sessionId,
         interviewerText,
         parts.isOpening ? 0 : primaryCount,
+        replyKey,
       );
       unitId = entry.assessmentUnitId;
     } catch (error) {
@@ -1108,6 +1172,7 @@ async function completeTurn(
       interviewerText,
       persistedKind,
       unitId,
+      replyKey,
     );
   }
 
@@ -1139,22 +1204,16 @@ async function completeTurn(
     if (parts.sessionTurnToken !== undefined) {
       assertSessionTurn(context.sessionId, parts.sessionTurnToken);
     }
-    const superseded =
-      parts.candidateSequenceNumber !== undefined &&
-      (await hasNewerPrimaryQuestion(
-        store,
-        context.sessionId,
-        parts.candidateSequenceNumber,
-      ));
-    // Re-assert ownership after the transcript read: a turn that lost its claim
-    // while the read ran must not complete the room for the newer turn.
-    if (parts.sessionTurnToken !== undefined) {
-      assertSessionTurn(context.sessionId, parts.sessionTurnToken);
-    }
-    if (!superseded) {
-      await store.complete(context.sessionId);
-      completed = true;
-    }
+    // The newer-question check and the status write are ONE locked store
+    // operation. A question committed by another instance after the transcript
+    // read above can no longer slip between the check and completion.
+    const outcome = await store.complete(
+      context.sessionId,
+      parts.candidateSequenceNumber !== undefined
+        ? { afterCandidateSequence: parts.candidateSequenceNumber }
+        : undefined,
+    );
+    completed = outcome === "completed";
   }
   if (endCall && !completed) {
     // A newer question superseded this acknowledgement, so the room did not

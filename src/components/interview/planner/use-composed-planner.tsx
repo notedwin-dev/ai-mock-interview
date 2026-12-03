@@ -97,8 +97,12 @@ export function shouldPreserveNewerDraft(
 }
 
 export interface DeferredQueuedTurn {
-  /** The accepted answer to start now, ahead of the newer turn. */
-  head: QueuedTurnSnapshot;
+  /**
+   * The accepted answer to start now, ahead of the newer turn, or null when an
+   * earlier delivery already reserved a head and this turn only extends the
+   * queue behind it.
+   */
+  head: QueuedTurnSnapshot | null;
   /** The queue that remains, with the newer turn at its end. */
   remaining: QueuedTurnSnapshot[];
 }
@@ -107,11 +111,18 @@ export interface DeferredQueuedTurn {
  * Accepted answers must be delivered in order. A setup-save failure can leave
  * one queued while the planner is idle again; when a newer turn arrives it
  * takes its place behind the accepted answer instead of running first.
+ *
+ * `scheduledHead` is the head an earlier delivery already handed to a start.
+ * Consecutive batch windows can drain in one tick, so later deliveries arrive
+ * before that start runs. They must extend the queue instead of deferring the
+ * same head again, which would put them ahead of answers accepted earlier.
  */
 export function deferBehindQueuedTurns(
   pending: QueuedTurnSnapshot[],
   incoming: QueuedTurnSnapshot,
+  scheduledHead: QueuedTurnSnapshot | null = null,
 ): DeferredQueuedTurn | null {
+  if (scheduledHead) return { head: null, remaining: [...pending, incoming] };
   if (pending.length === 0) return null;
   return { head: pending[0], remaining: [...pending.slice(1), incoming] };
 }
@@ -260,6 +271,10 @@ export function useComposedPlanner(): VoiceRoomShellProps {
   // Each entry remembers the draft capture it saw when queued so a later start
   // cannot consume speech that arrived while it waited.
   const pendingTurnsRef = useRef<QueuedTurnSnapshot[]>([]);
+  // The answer an idle delivery already handed to a start. Batch windows can
+  // drain in one tick, so later deliveries must queue behind this head instead
+  // of deferring it again.
+  const scheduledHeadRef = useRef<QueuedTurnSnapshot | null>(null);
   const teardownRef = useRef<(() => void) | null>(null);
   const playbackTokenRef = useRef(0);
   const audioUrlRef = useRef<string | null>(null);
@@ -475,13 +490,28 @@ export function useComposedPlanner(): VoiceRoomShellProps {
       }
       // A setup-save failure can leave an accepted answer queued while the
       // planner is idle again. A newer turn must not jump ahead of it: start the
-      // queued answer now and keep the newer one behind it, in order. Retries
-      // are an explicit action on an earlier answer and are not deferred.
+      // queued answer now and keep the newer one behind it, in order. While that
+      // head is already scheduled, later deliveries (e.g. several batch windows
+      // draining in one tick) only extend the queue. Retries are an explicit
+      // action on an earlier answer and are not deferred.
       if (queuedSnapshot === null && retryId === null) {
-        const deferred = deferBehindQueuedTurns(pendingTurnsRef.current, snapshot);
+        const deferred = deferBehindQueuedTurns(
+          pendingTurnsRef.current,
+          snapshot,
+          scheduledHeadRef.current,
+        );
         if (deferred) {
           pendingTurnsRef.current = deferred.remaining;
-          queueMicrotask(() => void runTurnRef.current(deferred.head.text, deferred.head));
+          const head = deferred.head;
+          if (head) {
+            scheduledHeadRef.current = head;
+            queueMicrotask(() => {
+              // The reserved head is starting now; a delivery after this point
+              // may defer behind the next queued answer again.
+              scheduledHeadRef.current = null;
+              void runTurnRef.current(head.text, head);
+            });
+          }
           return true;
         }
       }

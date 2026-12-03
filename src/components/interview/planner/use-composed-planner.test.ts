@@ -202,6 +202,35 @@ describe("resume after a setup-save failure", () => {
   it("does not defer when nothing was left queued", () => {
     expect(deferBehindQueuedTurns([], newer)).toBeNull();
   });
+
+  it("keeps the reserved head when several batch windows drain in one tick", () => {
+    // The planner is idle with accepted answer X still queued after a
+    // setup-save failure. Windows B, C and D settle together, so all three are
+    // delivered before X's scheduled start can run.
+    const x: QueuedTurnSnapshot = { text: "tell me about the migration", captureAtQueue: null };
+    const b: QueuedTurnSnapshot = { text: "we cut p95 by 40%", captureAtQueue: 1 };
+    const c: QueuedTurnSnapshot = { text: "then I owned the rollout", captureAtQueue: 2 };
+    const d: QueuedTurnSnapshot = { text: "and mentored two engineers", captureAtQueue: 3 };
+
+    // The first delivery reserves X as the head to start and queues B behind it.
+    const first = deferBehindQueuedTurns([x], b);
+    expect(first).toEqual({ head: x, remaining: [b] });
+
+    // C and D drain before X starts. They must extend the queue behind it
+    // instead of deferring X again (which would dispatch X, D, B, C).
+    const second = deferBehindQueuedTurns(first!.remaining, c, first!.head);
+    expect(second).toEqual({ head: null, remaining: [b, c] });
+    const third = deferBehindQueuedTurns(second!.remaining, d, first!.head);
+    expect(third).toEqual({ head: null, remaining: [b, c, d] });
+
+    // Dispatch is the reserved head first, then the queue in capture order.
+    expect([first!.head!.text, ...third!.remaining.map((turn) => turn.text)]).toEqual([
+      x.text,
+      b.text,
+      c.text,
+      d.text,
+    ]);
+  });
 });
 
 describe("failed spoken answer retention", () => {

@@ -40,14 +40,20 @@ function fakeStore(initial: RoomContext = context) {
   let unitSeq = 0;
   const messages: TranscriptEntry[] = [];
   const units: Array<{ id: string; status: string }> = [];
-  // Idempotency ledger keyed by (session, key) — mirrors the DB's partial
+  // Idempotency ledger keyed by (session, key) â€” mirrors the DB's partial
   // unique index: the KEY deduplicates, not the message text.
   const byKey = new Map<string, TranscriptEntry>();
+  // Interviewer replies keyed by their derived durable reply key, mirroring the
+  // message idempotencyKey association persisted by the real store.
+  const repliesByKey = new Map<string, TranscriptEntry>();
   const store: RoomStore = {
     async context() { return { ...current }; },
     async messages() { return [...messages]; },
     async findCandidateByKey(sessionId, idempotencyKey) {
       return byKey.get(`${sessionId}:${idempotencyKey}`) ?? null;
+    },
+    async findReplyByKey(sessionId, idempotencyKey) {
+      return repliesByKey.get(`${sessionId}:${idempotencyKey}`) ?? null;
     },
     async activate() {
       if (current.status === "completed") return "rejected" as const;
@@ -71,7 +77,12 @@ function fakeStore(initial: RoomContext = context) {
       if (idempotencyKey) byKey.set(`${sessionId}:${idempotencyKey}`, entry);
       return { entry, created: true };
     },
-    async appendInterviewer(_sessionId, contentText, messageKind, assessmentUnitId) {
+    async appendInterviewer(sessionId, contentText, messageKind, assessmentUnitId, idempotencyKey) {
+      const key = idempotencyKey ? `${sessionId}:${idempotencyKey}` : null;
+      if (key) {
+        const found = repliesByKey.get(key);
+        if (found) return found;
+      }
       const entry = {
         sequenceNumber: ++seq,
         speakerType: "interviewer",
@@ -80,9 +91,20 @@ function fakeStore(initial: RoomContext = context) {
         assessmentUnitId,
       };
       messages.push(entry);
+      if (key) repliesByKey.set(key, entry);
       return entry;
     },
-    async appendInterviewerWithNewUnit(_sessionId, contentText, expectedPrimaryCount) {
+    async appendInterviewerWithNewUnit(
+      sessionId,
+      contentText,
+      expectedPrimaryCount,
+      idempotencyKey,
+    ) {
+      const key = idempotencyKey ? `${sessionId}:${idempotencyKey}` : null;
+      if (key) {
+        const found = repliesByKey.get(key);
+        if (found) return found;
+      }
       // Mirror the store's conditional write: a caller that generated from a
       // stale primary-question snapshot loses the race instead of duplicating.
       const storedPrimaryCount = messages.filter(
@@ -102,6 +124,7 @@ function fakeStore(initial: RoomContext = context) {
         assessmentUnitId: id,
       };
       messages.push(entry);
+      if (key) repliesByKey.set(key, entry);
       return entry;
     },
     async activeUnit() { return units.find((u) => u.status === "open")?.id ?? null; },
@@ -115,7 +138,19 @@ function fakeStore(initial: RoomContext = context) {
     },
     async closeUnit(id) { const unit = units.find((u) => u.id === id); if (unit) unit.status = "closed"; },
     async rollbackUnit(id) { const index = units.findIndex((u) => u.id === id); if (index >= 0) units.splice(index, 1); },
-    async complete() { current.status = "completed"; },
+    async complete(_sessionId, options) {
+      if (current.status !== "active") return "not_active" as const;
+      if (options?.afterCandidateSequence !== undefined) {
+        const newerQuestion = messages.some(
+          (message) =>
+            message.messageKind === "primary_question" &&
+            message.sequenceNumber > options.afterCandidateSequence!,
+        );
+        if (newerQuestion) return "superseded" as const;
+      }
+      current.status = "completed";
+      return "completed" as const;
+    },
     async rollbackCandidate(sessionId, idempotencyKey) {
       const key = `${sessionId}:${idempotencyKey}`;
       const entry = byKey.get(key);
@@ -283,7 +318,7 @@ describe("runRoomTurn", () => {
     await expect(
       runRoomTurn(TOKEN, { contentText: "answer", idempotencyKey: "turn-1" }, deps),
     ).rejects.toMatchObject({ code: "invalid_state" });
-    // The persisted candidate message was rolled back — nothing is left
+    // The persisted candidate message was rolled back â€” nothing is left
     // unanswered in the transcript.
     expect(messages.filter((m) => m.speakerType === "candidate")).toHaveLength(0);
   });
@@ -323,7 +358,7 @@ describe("runRoomTurn", () => {
       call += 1;
       return call <= 6
         ? { interviewerText: `Q${call}?`, messageKind: "primary_question" as const, endCall: false }
-        : { interviewerText: "Thanks — that's everything.", messageKind: "transition" as const, endCall: false };
+        : { interviewerText: "Thanks â€” that's everything.", messageKind: "transition" as const, endCall: false };
     };
     const deps = { store, resolveRoute: async () => llmRoute, generate };
 
@@ -387,7 +422,7 @@ describe("runRoomTurn", () => {
         store,
         resolveRoute: async () => llmRoute,
         generate: async () => ({
-          interviewerText: "Thanks — that's everything.",
+          interviewerText: "Thanks â€” that's everything.",
           messageKind: "follow_up_question" as const,
           endCall: true,
         }),
@@ -730,6 +765,9 @@ describe("runRoomTurn", () => {
         ...store,
         messages: async () => history,
         findCandidateByKey: async () => candidate,
+        // No in-process decision survives, but the stored reply is durably
+        // associated with the retry key.
+        findReplyByKey: async () => history[2]!,
         appendCandidate: async () => ({ entry: candidate, created: false }),
         complete,
       },
@@ -762,7 +800,7 @@ describe("runRoomTurn", () => {
         failComplete = false;
         throw new Error("completion write failed");
       }
-      await store.complete(state().sessionId);
+      return store.complete(state().sessionId);
     });
     const storeWithSpy = { ...store, complete };
     await runOpeningTurn(TOKEN, { store: storeWithSpy });
@@ -816,7 +854,7 @@ describe("runRoomTurn", () => {
         failComplete = false;
         throw new Error("completion write failed");
       }
-      await store.complete(state().sessionId);
+      return store.complete(state().sessionId);
     });
     const storeWithSpy = { ...store, complete };
     await runOpeningTurn(TOKEN, { store: storeWithSpy });
@@ -849,7 +887,9 @@ describe("runRoomTurn", () => {
         TOKEN,
         { contentText: "answer one", idempotencyKey: "turn-1" },
         {
-          store: storeWithSpy,
+          // Model a legacy reply with no durable association: adjacency plus the
+          // exact cached decision is the only accepted identity.
+          store: { ...storeWithSpy, findReplyByKey: async () => null },
           resolveRoute: async () => llmRoute,
           generate: async () => {
             throw new Error("must not generate for a non-matching reply");
@@ -860,6 +900,60 @@ describe("runRoomTurn", () => {
 
     expect(state().status).toBe("active");
     expect(complete).toHaveBeenCalledTimes(1);
+  });
+
+  it("replays a reply durably saved by another instance's retry", async () => {
+    const base = fakeStore({
+      ...context,
+      status: "active",
+      plannedQuestions: ["Q1?"],
+    });
+    const sessionId = base.state().sessionId;
+    await base.store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0);
+    const first = await runRoomTurn(
+      TOKEN,
+      { contentText: "answer A", idempotencyKey: "turn-a" },
+      {
+        store: base.store,
+        resolveRoute: async () => llmRoute,
+        generate: async () => ({
+          interviewerText: "Can you give an example?",
+          messageKind: "follow_up_question" as const,
+          endCall: false,
+        }),
+      },
+    );
+    expect(first.created).toBe(true);
+    const reply = base.messages.find(
+      (message) => message.messageKind === "follow_up_question",
+    );
+    expect(reply).toBeDefined();
+    // This instance's cached decision still names the first reply. Another
+    // instance persisted a different valid reply for the same retry key.
+    reply!.contentText = "What did you measure?";
+
+    const generate = vi.fn(async () => {
+      throw new Error("must not generate for an associated reply");
+    });
+    const retry = await runRoomTurn(
+      TOKEN,
+      { contentText: "answer A", idempotencyKey: "turn-a" },
+      {
+        store: base.store,
+        resolveRoute: async () => llmRoute,
+        generate,
+      },
+    );
+
+    expect(generate).not.toHaveBeenCalled();
+    expect(retry).toMatchObject({ created: false, endCall: false });
+    expect(
+      retry.messages.filter((message) => message.messageKind === "follow_up_question"),
+    ).toHaveLength(1);
+    expect(
+      retry.messages.find((message) => message.messageKind === "follow_up_question")
+        ?.contentText,
+    ).toBe("What did you measure?");
   });
 
   it("never stores the first planned question twice when opening and typed turns race", async () => {
@@ -982,7 +1076,12 @@ describe("runRoomTurn", () => {
 
     const result = await runOpeningTurn(TOKEN, { store });
 
-    expect(appendWithUnit).toHaveBeenCalledWith(expect.anything(), expect.anything(), 0);
+    expect(appendWithUnit).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      0,
+      undefined,
+    );
     expect(result.created).toBe(false);
     expect(
       result.messages.filter((m) => m.messageKind === "primary_question"),
@@ -1026,6 +1125,30 @@ describe("runRoomTurn", () => {
     expect(result.messages).toEqual([stored]);
     expect(generate).not.toHaveBeenCalled();
     expect(appendWithUnit).not.toHaveBeenCalled();
+  });
+
+  it("rejects a closing-only opening without storing or completing", async () => {
+    const base = fakeStore({ ...context, plannedQuestions: [] });
+    const complete = vi.fn(base.store.complete);
+    const generate = vi.fn(async () => ({
+      interviewerText: "Thanks for your time.",
+      messageKind: "transition" as const,
+      endCall: true,
+    }));
+
+    await expect(
+      runOpeningTurn(TOKEN, {
+        store: { ...base.store, complete },
+        resolveRoute: async () => llmRoute,
+        generate,
+      }),
+    ).rejects.toMatchObject({ code: "opening_unavailable" });
+
+    // The closing remark is neither stored nor allowed to complete the room.
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(base.messages).toHaveLength(0);
+    expect(complete).not.toHaveBeenCalled();
+    expect(base.state().status).toBe("active");
   });
 
   it("resumes a pending turn after the reply fails and removes its orphaned unit", async () => {
@@ -1108,6 +1231,7 @@ describe("runRoomTurn", () => {
         ...store,
         messages: async () => history,
         findCandidateByKey: async () => candidate,
+        findReplyByKey: async () => history[7]!,
         appendCandidate: async () => ({ entry: candidate, created: false }),
         complete,
       },
@@ -1158,6 +1282,7 @@ describe("runRoomTurn", () => {
         ...store,
         messages: async () => history,
         findCandidateByKey: async () => candidate,
+        findReplyByKey: async () => history[7]!,
         appendCandidate: async () => ({ entry: candidate, created: false }),
         complete,
       },
@@ -1231,6 +1356,7 @@ describe("runRoomTurn", () => {
         ...store,
         messages: async () => history,
         findCandidateByKey: async () => answered,
+        findReplyByKey: async () => history[2]!,
         appendCandidate: async () => ({ entry: answered, created: false }),
         complete,
       },
@@ -1693,7 +1819,7 @@ describe("runRoomTurn", () => {
           store,
           resolveRoute: async () => llmRoute,
           generate: async () => ({
-            interviewerText: "That is everything — thanks for your time.",
+            interviewerText: "That is everything â€” thanks for your time.",
             messageKind: "transition" as const,
             endCall: true,
           }),
@@ -1759,7 +1885,7 @@ describe("runRoomTurn", () => {
         store,
         resolveRoute: async () => llmRoute,
         generate: async () => ({
-          interviewerText: "That is everything — thanks for your time.",
+          interviewerText: "That is everything â€” thanks for your time.",
           messageKind: "transition" as const,
           endCall: true,
         }),
@@ -1767,9 +1893,12 @@ describe("runRoomTurn", () => {
     );
 
     // The acknowledgment is already durable, but the newer question is still
-    // unanswered: leave the interview active and tell the client not to end.
+    // unanswered: the locked completion sees it and leaves the interview active.
     expect(result.endCall).toBe(false);
-    expect(complete).not.toHaveBeenCalled();
+    expect(complete).toHaveBeenCalledTimes(1);
+    expect(complete).toHaveBeenCalledWith(base.state().sessionId, {
+      afterCandidateSequence: 2,
+    });
     expect(base.state().status).toBe("active");
     expect(
       base.messages.filter((message) => message.messageKind === "acknowledgement"),
@@ -1786,39 +1915,29 @@ describe("runRoomTurn", () => {
       modelId: "tts-1",
       apiKey: "k",
     };
-    let reads = 0;
-    const store = {
-      ...base.store,
-      complete,
-      async messages() {
-        reads += 1;
-        if (reads === 3) {
-          // A realtime question lands after the acknowledgement write while the
-          // closing reply's audio is being synthesized.
-          base.messages.push({
-            sequenceNumber: 999,
-            speakerType: "interviewer",
-            messageKind: "primary_question",
-            contentText: "Actually, one more question?",
-            assessmentUnitId: "unit-2",
-          });
-        }
-        return base.store.messages(base.state().sessionId);
-      },
-    };
+    const synthesize = vi.fn(async () => {
+      // A realtime question lands after the acknowledgement write while the
+      // closing reply's audio is being synthesized.
+      await base.store.appendInterviewerWithNewUnit(
+        base.state().sessionId,
+        "Actually, one more question?",
+        0,
+      );
+      return {
+        bytes: new Uint8Array([1, 2]),
+        mimeType: "audio/mpeg" as const,
+      };
+    });
 
     const result = await runRoomTurn(
       TOKEN,
       { contentText: "answer one" },
       {
-        store,
+        store: { ...base.store, complete },
         resolveRoute: async () => llmRoute,
         tts: {
           resolveRoute: async () => ttsRoute,
-          synthesize: async () => ({
-            bytes: new Uint8Array([1]),
-            mimeType: "audio/mpeg" as const,
-          }),
+          synthesize,
         },
         generate: async () => ({
           interviewerText: "Thanks for your time.",
@@ -1828,13 +1947,18 @@ describe("runRoomTurn", () => {
       },
     );
 
+    // Synthesis really ran and produced audio before the newer question landed.
+    expect(synthesize).toHaveBeenCalledTimes(1);
     // The room did not close, so its farewell must not play over the newer
     // question; the client falls back to the latest interviewer message.
     expect(result.endCall).toBe(false);
     expect(result.audioBase64).toBeNull();
     expect(result.audioMimeType).toBeNull();
-    expect(complete).not.toHaveBeenCalled();
+    expect(complete).toHaveBeenCalledTimes(1);
     expect(base.state().status).toBe("active");
+    expect(
+      base.messages.some((message) => message.contentText === "Actually, one more question?"),
+    ).toBe(true);
   });
 
   it("re-checks the turn claim after the supersession read before rolling back", async () => {
@@ -1897,39 +2021,20 @@ describe("runRoomTurn", () => {
     }
   });
 
-  it("re-checks the turn claim after the completion read before closing", async () => {
+  it("does not complete after the turn claim is taken over during synthesis", async () => {
     let now = Date.now();
     const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const ttsRoute: ProviderRoute = {
+      providerName: "openai",
+      providerType: "preset",
+      baseUrl: "https://x/v1",
+      modelId: "tts-1",
+      apiKey: "k",
+    };
     try {
       const base = fakeStore();
       const complete = vi.fn(base.store.complete);
-      let reads = 0;
-      const store: RoomStore = {
-        ...base.store,
-        complete,
-        async messages() {
-          reads += 1;
-          if (reads === 3) {
-            // A's lease expires during the completion read; B takes over and
-            // asks a newer question before A can close the room.
-            now += 121_000;
-            await runRoomTurn(
-              TOKEN,
-              { contentText: "answer B", idempotencyKey: "turn-2" },
-              {
-                store: base.store,
-                resolveRoute: async () => llmRoute,
-                generate: async () => ({
-                  interviewerText: "Newer question?",
-                  messageKind: "primary_question" as const,
-                  endCall: false,
-                }),
-              },
-            );
-          }
-          return base.store.messages(base.state().sessionId);
-        },
-      };
+      const store: RoomStore = { ...base.store, complete };
 
       await expect(
         runRoomTurn(
@@ -1938,6 +2043,31 @@ describe("runRoomTurn", () => {
           {
             store,
             resolveRoute: async () => llmRoute,
+            tts: {
+              resolveRoute: async () => ttsRoute,
+              synthesize: async () => {
+                // A's lease expires while the closing reply is synthesized; B
+                // takes over and asks a newer question before A can close.
+                now += 121_000;
+                await runRoomTurn(
+                  TOKEN,
+                  { contentText: "answer B", idempotencyKey: "turn-2" },
+                  {
+                    store: base.store,
+                    resolveRoute: async () => llmRoute,
+                    generate: async () => ({
+                      interviewerText: "Newer question?",
+                      messageKind: "primary_question" as const,
+                      endCall: false,
+                    }),
+                  },
+                );
+                return {
+                  bytes: new Uint8Array([1]),
+                  mimeType: "audio/mpeg" as const,
+                };
+              },
+            },
             generate: async () => ({
               interviewerText: "Thanks for your time.",
               messageKind: "transition" as const,
@@ -1952,44 +2082,31 @@ describe("runRoomTurn", () => {
       expect(
         base.messages.some((message) => message.contentText === "Thanks for your time."),
       ).toBe(true);
+      expect(
+        base.messages.some((message) => message.contentText === "Newer question?"),
+      ).toBe(true);
     } finally {
       nowSpy.mockRestore();
     }
   });
 
   it("rejects resuming a stored answer that a newer unit has superseded", async () => {
-    const { store } = fakeStore({ ...context, status: "active" });
-    const storedAnswer: TranscriptEntry = {
-      sequenceNumber: 2,
-      speakerType: "candidate",
-      messageKind: "candidate_response",
-      contentText: "answer A",
-      assessmentUnitId: "unit-1",
-    };
-    const history: TranscriptEntry[] = [
-      {
-        sequenceNumber: 1,
-        speakerType: "interviewer",
-        messageKind: "primary_question",
-        contentText: "Q1?",
-        assessmentUnitId: "unit-1",
-      },
-      storedAnswer,
-      {
-        sequenceNumber: 3,
-        speakerType: "candidate",
-        messageKind: "candidate_response",
-        contentText: "answer B",
-        assessmentUnitId: "unit-1",
-      },
-      {
-        sequenceNumber: 4,
-        speakerType: "interviewer",
-        messageKind: "primary_question",
-        contentText: "Q2?",
-        assessmentUnitId: "unit-2",
-      },
-    ];
+    const base = fakeStore({
+      ...context,
+      status: "active",
+      plannedQuestions: ["Q1?"],
+    });
+    const sessionId = base.state().sessionId;
+    const q1 = await base.store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0);
+    // Seed the question and the keyed answer through the SAME store the turn
+    // uses, so a regression rollback would actually remove "answer A".
+    await base.store.appendCandidate(
+      sessionId,
+      "answer A",
+      "turn-a",
+      q1.assessmentUnitId,
+    );
+    await base.store.appendInterviewerWithNewUnit(sessionId, "Q2?", 1);
     const generate = vi.fn(async () => ({
       interviewerText: "Late reply",
       messageKind: "follow_up_question" as const,
@@ -2001,13 +2118,7 @@ describe("runRoomTurn", () => {
         TOKEN,
         { contentText: "answer A", idempotencyKey: "turn-a" },
         {
-          store: {
-            ...store,
-            messages: async () => history,
-            findCandidateByKey: async () => storedAnswer,
-            activeUnit: async () => "unit-2",
-            appendCandidate: async () => ({ entry: storedAnswer, created: false }),
-          },
+          store: base.store,
           resolveRoute: async () => llmRoute,
           generate,
         },
@@ -2015,38 +2126,36 @@ describe("runRoomTurn", () => {
     ).rejects.toMatchObject({ code: "invalid_state" });
 
     // The old answer is not the tail of the transcript anymore; generating here
-    // would attach its follow-up to Q2's unit.
+    // would attach its follow-up to Q2's unit. Keep the answer for retry and
+    // write no follow-up.
     expect(generate).not.toHaveBeenCalled();
+    expect(base.messages.map((message) => message.contentText)).toEqual([
+      "Q1?",
+      "answer A",
+      "Q2?",
+    ]);
+    expect(
+      base.messages.filter((message) => message.messageKind === "follow_up_question"),
+    ).toHaveLength(0);
   });
 
   it("rejects a resumed answer when a newer question opens while its reply generates", async () => {
-    const { store } = fakeStore({ ...context, status: "active" });
-    const storedAnswer: TranscriptEntry = {
-      sequenceNumber: 2,
-      speakerType: "candidate",
-      messageKind: "candidate_response",
-      contentText: "answer A",
-      assessmentUnitId: "unit-1",
-    };
-    const history: TranscriptEntry[] = [
-      {
-        sequenceNumber: 1,
-        speakerType: "interviewer",
-        messageKind: "primary_question",
-        contentText: "Q1?",
-        assessmentUnitId: "unit-1",
-      },
-      storedAnswer,
-    ];
+    const base = fakeStore({
+      ...context,
+      status: "active",
+      plannedQuestions: ["Q1?"],
+    });
+    const sessionId = base.state().sessionId;
+    const q1 = await base.store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0);
+    await base.store.appendCandidate(
+      sessionId,
+      "answer A",
+      "turn-a",
+      q1.assessmentUnitId,
+    );
     const generate = vi.fn(async () => {
       // A realtime question lands after the resumability check.
-      history.push({
-        sequenceNumber: 3,
-        speakerType: "interviewer",
-        messageKind: "primary_question",
-        contentText: "Q2?",
-        assessmentUnitId: "unit-2",
-      });
+      await base.store.appendInterviewerWithNewUnit(sessionId, "Q2?", 1);
       return {
         interviewerText: "Late follow-up?",
         messageKind: "follow_up_question" as const,
@@ -2059,13 +2168,7 @@ describe("runRoomTurn", () => {
         TOKEN,
         { contentText: "answer A", idempotencyKey: "turn-a" },
         {
-          store: {
-            ...store,
-            messages: async () => [...history],
-            findCandidateByKey: async () => storedAnswer,
-            activeUnit: async () => "unit-1",
-            appendCandidate: async () => ({ entry: storedAnswer, created: false }),
-          },
+          store: base.store,
           resolveRoute: async () => llmRoute,
           generate,
         },
@@ -2074,8 +2177,15 @@ describe("runRoomTurn", () => {
 
     expect(generate).toHaveBeenCalledTimes(1);
     // The row belongs to the earlier attempt, so this attempt must retain it
-    // for retry instead of rolling it back.
-    expect(history.map((message) => message.contentText)).toEqual(["Q1?", "answer A", "Q2?"]);
+    // for retry instead of rolling it back, and must not store the stale reply.
+    expect(base.messages.map((message) => message.contentText)).toEqual([
+      "Q1?",
+      "answer A",
+      "Q2?",
+    ]);
+    expect(
+      base.messages.filter((message) => message.messageKind === "follow_up_question"),
+    ).toHaveLength(0);
   });
 
   it("does not complete a resumed answer superseded after its closing reply is stored", async () => {
@@ -2096,15 +2206,17 @@ describe("runRoomTurn", () => {
         contentText: string,
         messageKind: "primary_question" | "follow_up_question" | "acknowledgement",
         unitId: string | null,
+        idempotencyKey?: string | null,
       ) {
         const entry = await store.appendInterviewer(
           sessionId,
           contentText,
           messageKind,
           unitId,
+          idempotencyKey,
         );
         // A realtime question lands after the acknowledgement write but before
-        // the resumed turn's completion check.
+        // the resumed turn's locked completion check.
         await store.appendInterviewerWithNewUnit(sessionId, "Q2?", 1);
         return entry;
       },
@@ -2124,10 +2236,13 @@ describe("runRoomTurn", () => {
       },
     );
 
-    // The resumed row is superseded by an unanswered question, so the closing
-    // must not complete the room.
+    // The resumed row is superseded by an unanswered question, so the locked
+    // completion returns "superseded" and leaves the room active.
     expect(result.endCall).toBe(false);
-    expect(complete).not.toHaveBeenCalled();
+    expect(complete).toHaveBeenCalledTimes(1);
+    expect(complete).toHaveBeenCalledWith(state().sessionId, {
+      afterCandidateSequence: 2,
+    });
     expect(state().status).toBe("active");
     expect(
       (await store.messages(state().sessionId)).some(
@@ -2393,7 +2508,7 @@ describe("runRoomTurn", () => {
         store,
         resolveRoute: async () => llmRoute,
         generate: async () => ({
-          interviewerText: "That is everything — thanks for your time.",
+          interviewerText: "That is everything â€” thanks for your time.",
           messageKind: "transition" as const,
           endCall: true,
         }),

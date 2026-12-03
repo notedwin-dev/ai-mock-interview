@@ -728,6 +728,27 @@ export function createRoomStore(): RoomStore {
       };
     },
 
+    async findReplyByKey(sessionId, idempotencyKey) {
+      const message = await db.conversationMessage.findFirst({
+        where: { sessionId, idempotencyKey, speakerType: "interviewer" },
+        select: {
+          sequenceNumber: true,
+          speakerType: true,
+          messageKind: true,
+          contentText: true,
+          assessmentUnitId: true,
+        },
+      });
+      if (!message) return null;
+      return {
+        sequenceNumber: message.sequenceNumber,
+        speakerType: message.speakerType,
+        messageKind: message.messageKind,
+        contentText: message.contentText,
+        assessmentUnitId: message.assessmentUnitId,
+      };
+    },
+
     async activate(sessionId) {
       // Atomic admission: only scheduled/created transitions to active, and the
       // startedAt timestamp is only written on the transition. An already-active
@@ -771,11 +792,18 @@ export function createRoomStore(): RoomStore {
       };
     },
 
-    async appendInterviewer(sessionId, contentText, messageKind, assessmentUnitId) {
+    async appendInterviewer(
+      sessionId,
+      contentText,
+      messageKind,
+      assessmentUnitId,
+      idempotencyKey,
+    ) {
       const result = await appendMessage(sessionId, {
         speakerType: "interviewer",
         messageKind,
         contentText,
+        idempotencyKey: idempotencyKey ?? null,
         assessmentUnitId,
       });
       return {
@@ -788,7 +816,12 @@ export function createRoomStore(): RoomStore {
     },
 
     /** Opens the next assessment unit and stores its first question atomically. */
-    async appendInterviewerWithNewUnit(sessionId, contentText, expectedPrimaryCount) {
+    async appendInterviewerWithNewUnit(
+      sessionId,
+      contentText,
+      expectedPrimaryCount,
+      idempotencyKey,
+    ) {
       return db.$transaction(async (tx) => {
         await tx.$queryRaw`SELECT session_id FROM interview_session WHERE session_id = ${sessionId}::uuid FOR UPDATE`;
         // Re-check status under the same row lock as appendRealtimeMessage: a
@@ -800,6 +833,30 @@ export function createRoomStore(): RoomStore {
         });
         if (session?.status !== "active") {
           throw new InterviewError("invalid_state", "This interview is not accepting turns.");
+        }
+        // A concurrent instance with the same retry key may already have stored
+        // this reply. Return it instead of opening a second unit; the session
+        // row lock makes this check and the insert one serialised operation.
+        if (idempotencyKey) {
+          const existing = await tx.conversationMessage.findFirst({
+            where: { sessionId, idempotencyKey, speakerType: "interviewer" },
+            select: {
+              sequenceNumber: true,
+              speakerType: true,
+              messageKind: true,
+              contentText: true,
+              assessmentUnitId: true,
+            },
+          });
+          if (existing) {
+            return {
+              sequenceNumber: existing.sequenceNumber,
+              speakerType: existing.speakerType,
+              messageKind: existing.messageKind,
+              contentText: existing.contentText,
+              assessmentUnitId: existing.assessmentUnitId,
+            };
+          }
         }
         // The caller generated its reply from a snapshot of the primary-question
         // count. Re-check it under the lock: an opening and a typed turn (or two
@@ -834,6 +891,7 @@ export function createRoomStore(): RoomStore {
             speakerType: "interviewer",
             messageKind: "primary_question",
             contentText,
+            idempotencyKey: idempotencyKey ?? null,
             assessmentUnitId: unit.assessmentUnitId,
           },
         });
@@ -1045,14 +1103,35 @@ export function createRoomStore(): RoomStore {
       await db.interviewAssessmentUnit.delete({ where: { assessmentUnitId: unitId } });
     },
 
-    async complete(sessionId) {
-      // Conditional write: only an active interview completes, and the row lock
-      // this update takes is ordered against the candidate-insert transaction,
-      // so a completion that wins rejects the insert instead of the insert
-      // landing on an already-completed session.
-      await db.interviewSession.updateMany({
-        where: { sessionId, status: "active" },
-        data: { status: "completed", completedAt: new Date() },
+    async complete(sessionId, options) {
+      return db.$transaction(async (tx) => {
+        // Take the same session-row lock as appendInterviewerWithNewUnit and
+        // appendRealtimeMessage. A question committed by another instance can
+        // no longer land between the newer-question check and this status write.
+        await tx.$queryRaw`SELECT session_id FROM interview_session WHERE session_id = ${sessionId}::uuid FOR UPDATE`;
+        const session = await tx.interviewSession.findUnique({
+          where: { sessionId },
+          select: { status: true },
+        });
+        if (session?.status !== "active") return "not_active" as const;
+        if (options?.afterCandidateSequence !== undefined) {
+          const newerQuestion = await tx.conversationMessage.findFirst({
+            where: {
+              sessionId,
+              messageKind: "primary_question",
+              sequenceNumber: { gt: options.afterCandidateSequence },
+            },
+            select: { messageId: true },
+          });
+          // A newer question is still unanswered: leave the room active so the
+          // candidate can answer it instead of ending on a stale closing turn.
+          if (newerQuestion) return "superseded" as const;
+        }
+        await tx.interviewSession.update({
+          where: { sessionId },
+          data: { status: "completed", completedAt: new Date() },
+        });
+        return "completed" as const;
       });
     },
 
