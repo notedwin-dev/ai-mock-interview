@@ -64,6 +64,11 @@ type TurnBody = {
   audioBase64?: string | null;
   /** Format of audioBase64 from the server (Gemini WAV, other wires MP3). */
   audioMimeType?: string | null;
+  /** Authoritative deferred-audio eligibility for this reply. A number names
+   *  the exact interviewer row `/tts/stream` may play; an explicit null means
+   *  no deferred audio (e.g. a closing acknowledgement superseded by a newer
+   *  candidate answer). Absent only on legacy/other responses. */
+  deferredInterviewerSequenceNumber?: number | null;
 };
 
 /** A live answer whose delivery failed, kept with its own idempotency key. */
@@ -234,18 +239,35 @@ export function typedTurnRequestBody(contentText: string, typedKey: TypedAnswerK
  * Deferred audio is requested by sequence number, and `/tts/stream` will play
  * any persisted interviewer row. A closing acknowledgement is persisted before
  * the room completes; if a newer candidate answer lands first, the server
- * reports `endCall: false` with no inline audio, so playing the latest
- * interviewer row would speak a farewell over an interview that is still open.
+ * reports `endCall: false` with no inline audio. Playing the latest interviewer
+ * row would then speak a farewell over an interview that is still open.
  *
- * The deferred reply may therefore only play while its interviewer row is the
- * newest transcript entry. A later candidate row supersedes it, so no audio is
- * started and the turn is left for the next reply. A later interviewer row is
- * itself the newer reply — it is selected instead of the older row, never
- * treated as a safe target for the superseded one.
+ * The server now says exactly which reply may play through
+ * `deferredInterviewerSequenceNumber`:
+ * - an explicit `null` suppresses deferred audio for this turn;
+ * - a number selects only that exact interviewer row;
+ * - when the field is absent (legacy/other responses), the deferred reply may
+ *   only play while its interviewer row is the newest transcript entry. A later
+ *   candidate row supersedes it, so no audio is started and the turn is left
+ *   for the next reply. A later interviewer row is itself the newer reply — it
+ *   is selected instead of the older row, never treated as a safe target for
+ *   the superseded one.
  */
 export function deferredInterviewerForAudio(
   messages: readonly TranscriptEntry[],
+  eligibleSequenceNumber?: number | null,
 ): TranscriptEntry | null {
+  // Explicit server suppression: never fall back to the transcript's latest row.
+  if (eligibleSequenceNumber === null) return null;
+  if (typeof eligibleSequenceNumber === "number") {
+    return (
+      messages.find(
+        (message) =>
+          message.sequenceNumber === eligibleSequenceNumber &&
+          message.speakerType === "interviewer",
+      ) ?? null
+    );
+  }
   const latest = messages[messages.length - 1];
   if (!latest || latest.speakerType !== "interviewer") return null;
   return latest;
@@ -1118,10 +1140,13 @@ export function useComposedInterview({
       }
     } else {
       // Fish voice is deferred by the turn route so the text can land first.
-      // A closing acknowledgement followed by a newer candidate answer was
-      // superseded (the response reports endCall:false), so it must not play
-      // even though /tts/stream would serve its persisted row.
-      const interviewer = deferredInterviewerForAudio(body.messages ?? []);
+      // The server names the exact reply eligible for `/tts/stream` (or an
+      // explicit null when a closing acknowledgement was superseded by a newer
+      // candidate answer), so its decision wins over the transcript shape.
+      const interviewer = deferredInterviewerForAudio(
+        body.messages ?? [],
+        body.deferredInterviewerSequenceNumber,
+      );
       if (interviewer) replyPlayback = playInterviewerAudio(interviewer.sequenceNumber);
     }
     if (body.endCall) {

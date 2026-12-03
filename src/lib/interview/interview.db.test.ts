@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { PrismaClient } from "@/generated/prisma/client";
+import { db as sharedDb } from "@/lib/db";
 import { createProviderConfiguration } from "@/lib/providers/config";
 import { hashInvitationToken } from "./invitation-token";
 import { resolveInvitation } from "./invitations";
@@ -382,7 +383,9 @@ d("interview session service (integration)", () => {
 
     const appended = await store.appendCandidate(sessionId, "answer", undefined, null);
     expect(appended.created).toBe(true);
-    await store.complete(sessionId);
+    expect(await store.complete(sessionId)).toBe("completed");
+    // A later terminal turn that loses to this completion is still terminal.
+    expect(await store.complete(sessionId)).toBe("already_completed");
 
     const row = await db.interviewSession.findUniqueOrThrow({ where: { sessionId } });
     expect(row.status).toBe("completed");
@@ -430,9 +433,12 @@ d("interview session service (integration)", () => {
 
     // Simulate the initial idempotency lookup missing the reply that was
     // already saved. The under-lock recheck must still find it and return it
-    // before the closed-unit check runs.
+    // before the closed-unit check runs. The service uses the shared `db`
+    // delegate, not this suite's client, so the spy targets the shared one.
+    // Only the first (unlocked) lookup is forced to miss; the locked recheck
+    // reads the real row.
     const lookupSpy = vi
-      .spyOn(db.conversationMessage, "findFirst")
+      .spyOn(sharedDb.conversationMessage, "findFirst")
       .mockResolvedValueOnce(null);
 
     try {
@@ -444,6 +450,10 @@ d("interview session service (integration)", () => {
         "reply-locked",
         unitId,
       );
+      // The spy only intercepts the unlocked lookup; the under-lock recheck
+      // runs on the transaction client. Missing the forced miss would leave the
+      // real reply row found before the transaction and never exercise the lock.
+      expect(lookupSpy).toHaveBeenCalledTimes(1);
       expect(reused.created).toBe(false);
       expect(reused.entry.contentText).toBe("saved by another instance");
     } finally {
@@ -458,6 +468,114 @@ d("interview session service (integration)", () => {
     expect(
       await db.conversationMessage.count({
         where: { sessionId, contentText: "late follow-up" },
+      }),
+    ).toBe(0);
+  });
+
+  it("returns a locked keyed reply even after the interview completed", async () => {
+    const userId = await createUser();
+    const { sessionId } = await createStartedSession(userId);
+    const store = createRoomStore();
+
+    const q1 = await store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0, "reply-primary");
+    const unitId = q1.entry.assessmentUnitId;
+    if (!unitId) throw new Error("expected an assessment unit");
+    const saved = await store.appendInterviewer(
+      sessionId,
+      "saved follow-up",
+      "follow_up_question",
+      unitId,
+      "reply-locked",
+    );
+    expect(saved.created).toBe(true);
+    await store.complete(sessionId);
+
+    // The unlocked lookup misses, so the under-lock recheck decides. The reply
+    // already exists and is the idempotent outcome even though a completion
+    // landed before the recheck; the status check must not run first.
+    const lookupSpy = vi
+      .spyOn(sharedDb.conversationMessage, "findFirst")
+      .mockResolvedValueOnce(null);
+    try {
+      const reused = await store.appendInterviewer(
+        sessionId,
+        "late follow-up",
+        "follow_up_question",
+        unitId,
+        "reply-locked",
+        unitId,
+      );
+      // Only the unlocked lookup on the shared delegate is intercepted.
+      expect(lookupSpy).toHaveBeenCalledTimes(1);
+      expect(reused.created).toBe(false);
+      expect(reused.entry.contentText).toBe("saved follow-up");
+    } finally {
+      lookupSpy.mockRestore();
+    }
+  });
+
+  it("returns a locked keyed primary reply even after the interview completed", async () => {
+    const userId = await createUser();
+    const { sessionId } = await createStartedSession(userId);
+    const store = createRoomStore();
+
+    const first = await store.appendInterviewerWithNewUnit(
+      sessionId,
+      "Q1?",
+      0,
+      "reply-primary",
+    );
+    expect(first.created).toBe(true);
+    await store.complete(sessionId);
+
+    // The under-lock key lookup precedes the active-status check: replaying an
+    // already-stored question is idempotent even after completion, and it must
+    // not open a second unit.
+    const reused = await store.appendInterviewerWithNewUnit(
+      sessionId,
+      "different text",
+      0,
+      "reply-primary",
+    );
+    expect(reused.created).toBe(false);
+    expect(reused.entry.contentText).toBe("Q1?");
+    expect(reused.entry.assessmentUnitId).toBe(first.entry.assessmentUnitId);
+    expect(await db.interviewAssessmentUnit.count({ where: { sessionId } })).toBe(1);
+  });
+
+  it("preserves an answered candidate when the rollback sees a stored reply", async () => {
+    const userId = await createUser();
+    const { sessionId } = await createStartedSession(userId);
+    const store = createRoomStore();
+
+    const q1 = await store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0, "reply-q1");
+    const unitId = q1.entry.assessmentUnitId;
+    if (!unitId) throw new Error("expected an assessment unit");
+    await store.appendCandidate(sessionId, "answer", "candidate-1", unitId);
+    await store.appendInterviewer(
+      sessionId,
+      "saved reply",
+      "follow_up_question",
+      unitId,
+      "reply-1",
+    );
+
+    // A reply already under this turn's key wins over the rollback: the
+    // answered candidate is preserved so its turn can be replayed.
+    expect(
+      await store.rollbackCandidate(sessionId, "candidate-1", { unlessReplyKey: "reply-1" }),
+    ).toBe(false);
+    expect(
+      await db.conversationMessage.count({
+        where: { sessionId, idempotencyKey: "candidate-1" },
+      }),
+    ).toBe(1);
+
+    // Without a stored reply the same candidate row is rolled back.
+    expect(await store.rollbackCandidate(sessionId, "candidate-1")).toBe(true);
+    expect(
+      await db.conversationMessage.count({
+        where: { sessionId, idempotencyKey: "candidate-1" },
       }),
     ).toBe(0);
   });

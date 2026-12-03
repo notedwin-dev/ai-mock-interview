@@ -560,6 +560,17 @@ async function appendMessage(
             // concurrent completion commits first and this is rejected without
             // writing a row.
             await tx.$queryRaw`SELECT session_id FROM interview_session WHERE session_id = ${sessionId}::uuid FOR UPDATE`;
+            // Re-check the key under the lock BEFORE the status check: a reply
+            // another instance saved under this key already answered the
+            // candidate, even when a concurrent completion moved the session on
+            // while this turn was generating. Returning it is the idempotent
+            // outcome; rejecting it would discard a durably stored reply.
+            if (data.idempotencyKey) {
+              const existing = await tx.conversationMessage.findFirst({
+                where: { sessionId, idempotencyKey: data.idempotencyKey },
+              });
+              if (existing) return { message: existing, created: false as const };
+            }
             if (options.requireActiveSession) {
               const session = await tx.interviewSession.findUnique({
                 where: { sessionId },
@@ -572,17 +583,9 @@ async function appendMessage(
                 );
               }
             }
-            // Re-check the key under the lock: the lookup before the transaction
-            // can miss a reply another instance saves before this turn takes the
-            // session row. An existing reply already answered the candidate, so
-            // returning it also bypasses the expected-unit check — the unit may
-            // have closed after that reply was stored.
-            if (data.idempotencyKey) {
-              const existing = await tx.conversationMessage.findFirst({
-                where: { sessionId, idempotencyKey: data.idempotencyKey },
-              });
-              if (existing) return { message: existing, created: false as const };
-            }
+            // An existing reply already answered the candidate, so returning it
+            // also bypasses the expected-unit check — the unit may have closed
+            // after that reply was stored.
             if (options.expectedOpenUnitId !== undefined) {
               // Re-read the unit inside the lock: a realtime writer may have
               // committed the next question after the caller's transcript read.
@@ -883,19 +886,11 @@ export function createRoomStore(): RoomStore {
     ) {
       return db.$transaction(async (tx) => {
         await tx.$queryRaw`SELECT session_id FROM interview_session WHERE session_id = ${sessionId}::uuid FOR UPDATE`;
-        // Re-check status under the same row lock as appendRealtimeMessage: a
-        // completion that committed while the answer was generated must not
-        // add a primary question or open a unit on a finished interview.
-        const session = await tx.interviewSession.findUnique({
-          where: { sessionId },
-          select: { status: true },
-        });
-        if (session?.status !== "active") {
-          throw new InterviewError("invalid_state", "This interview is not accepting turns.");
-        }
         // A concurrent instance with the same retry key may already have stored
         // this reply. Return it instead of opening a second unit; the session
         // row lock makes this check and the insert one serialised operation.
+        // This precedes the status check: the stored reply is still the
+        // idempotent outcome when a completion landed before the recheck.
         if (idempotencyKey) {
           const existing = await tx.conversationMessage.findFirst({
             where: { sessionId, idempotencyKey, speakerType: "interviewer" },
@@ -920,6 +915,16 @@ export function createRoomStore(): RoomStore {
               created: false,
             };
           }
+        }
+        // Re-check status under the same row lock as appendRealtimeMessage: a
+        // completion that committed while the answer was generated must not
+        // add a primary question or open a unit on a finished interview.
+        const session = await tx.interviewSession.findUnique({
+          where: { sessionId },
+          select: { status: true },
+        });
+        if (session?.status !== "active") {
+          throw new InterviewError("invalid_state", "This interview is not accepting turns.");
         }
         // The caller generated its reply from a snapshot of the primary-question
         // count. Re-check it under the lock: an opening and a typed turn (or two
@@ -1181,6 +1186,10 @@ export function createRoomStore(): RoomStore {
           where: { sessionId },
           select: { status: true },
         });
+        // Distinguish another request's completion from every other inactive
+        // state: a turn that loses to that completion is still terminal (the
+        // client ends the call), while a failed/abandoned room is not.
+        if (session?.status === "completed") return "already_completed" as const;
         if (session?.status !== "active") return "not_active" as const;
         if (options?.afterCandidateSequence !== undefined) {
           const newerMessage = await tx.conversationMessage.findFirst({
@@ -1207,11 +1216,29 @@ export function createRoomStore(): RoomStore {
       });
     },
 
-    async rollbackCandidate(sessionId, idempotencyKey) {
-      const result = await db.conversationMessage.deleteMany({
-        where: { sessionId, idempotencyKey, speakerType: "candidate" },
+    async rollbackCandidate(sessionId, idempotencyKey, options) {
+      return db.$transaction(async (tx) => {
+        // Serialise with the reply write, which takes the same session-row lock.
+        // The caller's earlier reply lookup can miss a reply that another
+        // instance commits before this delete; under the lock the two are
+        // ordered, so an existing reply always wins over the rollback.
+        await tx.$queryRaw`SELECT session_id FROM interview_session WHERE session_id = ${sessionId}::uuid FOR UPDATE`;
+        if (options?.unlessReplyKey) {
+          const reply = await tx.conversationMessage.findFirst({
+            where: {
+              sessionId,
+              idempotencyKey: options.unlessReplyKey,
+              speakerType: "interviewer",
+            },
+            select: { messageId: true },
+          });
+          if (reply) return false;
+        }
+        const result = await tx.conversationMessage.deleteMany({
+          where: { sessionId, idempotencyKey, speakerType: "candidate" },
+        });
+        return result.count > 0;
       });
-      return result.count > 0;
     },
   };
 }

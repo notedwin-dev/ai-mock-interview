@@ -57,7 +57,12 @@ export interface RealtimeTranscriptMessage {
   clientId: string;
 }
 
-export type RoomCompletion = "completed" | "superseded" | "not_active";
+export type RoomCompletion =
+  | "completed"
+  /** Another request already completed the room before this locked write. */
+  | "already_completed"
+  | "superseded"
+  | "not_active";
 
 export interface RoomStore {
   context(token: string): Promise<RoomContext | null>;
@@ -141,8 +146,19 @@ export interface RoomStore {
    * when its turn could not be completed (unit conflict). Returns whether a
    * row was removed, so the caller can reject instead of persisting an
    * unanswered candidate message.
+   *
+   * With `unlessReplyKey`, the reply check and the delete share the
+   * interview-session row lock: when a reply already exists under that derived
+   * key the candidate is preserved and the call returns false, so a conflict
+   * recovery can replay the stored reply instead of deleting an answer that
+   * already has a response. The reply save path takes the same row lock, so the
+   * check is ordered against it.
    */
-  rollbackCandidate(sessionId: string, idempotencyKey: string): Promise<boolean>;
+  rollbackCandidate(
+    sessionId: string,
+    idempotencyKey: string,
+    options?: { unlessReplyKey?: string },
+  ): Promise<boolean>;
   /** Appends one finalized native-realtime line (idempotent on clientId). */
   appendRealtimeMessage(
     sessionId: string,
@@ -176,6 +192,13 @@ export interface RoomTurnResult {
   audioBase64: string | null;
   /** Format of `audioBase64` (Gemini WAV, other wires MP3); null with no audio. */
   audioMimeType: string | null;
+  /**
+   * Sequence number of the exact stored interviewer reply the client may stream
+   * through the token-scoped `/tts/stream` route when `audioBase64` is null.
+   * Null when no eligible reply exists — notably a closing acknowledgement that
+   * was rejected as superseded, so the client suppresses its farewell audio.
+   */
+  deferredInterviewerSequenceNumber: number | null;
 }
 
 export type RoomErrorCode =
@@ -529,9 +552,10 @@ async function replayStoredReply(
       candidate.hasIdempotencyKey !== true ||
       next?.speakerType !== "interviewer" ||
       next.hasIdempotencyKey !== false ||
-      // A primary question is a newer turn's opening, not this answer's saved
-      // follow-up; treating it as a replay would swallow the new question.
-      next.messageKind === "primary_question" ||
+      // A keyed primary question is a newer turn's opening, not this answer's
+      // saved follow-up: treating it as a replay would swallow the new question.
+      // The keyless check above is the discriminator — a legacy keyless primary
+      // question may be exactly this deployment-spanning answer's saved reply.
       hasLaterMessages
     ) {
       return null;
@@ -553,14 +577,19 @@ async function replayStoredReply(
     const outcome = await store.complete(context.sessionId, {
       afterCandidateSequence: candidate.sequenceNumber,
     });
-    completeNow = outcome === "completed";
+    completeNow = outcome === "completed" || outcome === "already_completed";
   }
+  const endCallNow = context.status === "completed" || completeNow;
   return {
     messages: await store.messages(context.sessionId),
-    endCall: context.status === "completed" || completeNow,
+    endCall: endCallNow,
     created: false,
     audioBase64: null,
     audioMimeType: null,
+    // A closing acknowledgement that lost to a newer turn must not be streamed
+    // as farewell audio. An already-completed farewell replay may keep it.
+    deferredInterviewerSequenceNumber:
+      closing && !endCallNow ? null : reply.sequenceNumber,
   };
 }
 
@@ -602,6 +631,7 @@ async function replayReusedReply(
     created: false,
     audioBase64: null,
     audioMimeType: null,
+    deferredInterviewerSequenceNumber: null,
   };
 }
 
@@ -759,6 +789,7 @@ export async function runRoomTurn(
         created: false,
         audioBase64: null,
         audioMimeType: null,
+        deferredInterviewerSequenceNumber: null,
       };
     }
     throw new RoomError("invalid_state", "This interview is not accepting turns.");
@@ -831,12 +862,13 @@ export async function runRoomTurn(
       if (admitted === "rejected") {
         if (existing) {
           return {
-        messages: await store.messages(context.sessionId),
-        endCall: true,
-        created: false,
-        audioBase64: null,
-        audioMimeType: null,
-      };
+            messages: await store.messages(context.sessionId),
+            endCall: true,
+            created: false,
+            audioBase64: null,
+            audioMimeType: null,
+            deferredInterviewerSequenceNumber: null,
+          };
         }
         throw new RoomError("invalid_state", "This interview is not accepting turns.");
       }
@@ -975,6 +1007,7 @@ export async function runOpeningTurn(
       created: false,
       audioBase64: null,
       audioMimeType: null,
+      deferredInterviewerSequenceNumber: null,
     };
   }
   if (context.status !== "scheduled" && context.status !== "active") {
@@ -1000,6 +1033,7 @@ export async function runOpeningTurn(
         created: false,
         audioBase64: null,
         audioMimeType: null,
+        deferredInterviewerSequenceNumber: null,
       };
     }
     // Details stay editable until the interview starts, so an edit can replace
@@ -1037,6 +1071,7 @@ export async function runOpeningTurn(
         created: false,
         audioBase64: null,
         audioMimeType: null,
+        deferredInterviewerSequenceNumber: null,
       };
     }
   } finally {
@@ -1095,6 +1130,7 @@ async function completeTurn(
       created: false,
       audioBase64: null,
       audioMimeType: null,
+      deferredInterviewerSequenceNumber: null,
     };
   }
   const planned = context.plannedQuestions ?? [];
@@ -1251,6 +1287,10 @@ async function completeTurn(
     ? storedReplyDecision(context.sessionId, parsed.idempotencyKey)
     : null;
 
+  // Sequence number of the reply THIS turn stored. It identifies the exact row
+  // the client may stream for deferred audio; a reused reply returns early.
+  let replySequenceNumber: number | null = null;
+
   // A conflict can also mean another instance saved this turn's reply while the
   // unit it answered was closing. In that case the stored reply is the truth:
   // replay it and keep the candidate row instead of rolling back an answer that
@@ -1295,6 +1335,7 @@ async function completeTurn(
         );
       }
       unitId = appended.entry.assessmentUnitId;
+      replySequenceNumber = appended.entry.sequenceNumber;
     } catch (error) {
       // A completion that won the session-row lock must keep the room's stable
       // invalid_state contract, just like the candidate append path.
@@ -1312,8 +1353,17 @@ async function completeTurn(
       // must NOT roll the candidate row back. The cleanup uses the identity of
       // the row this turn inserted, so keyless turns are cleaned up too.
       if (!(error instanceof UnitConflictError) || parts.candidateKey === undefined) throw error;
-      const rolledBack = await store.rollbackCandidate(context.sessionId, parts.candidateKey);
-      if (!rolledBack) throw error;
+      const rolledBack = await store.rollbackCandidate(context.sessionId, parts.candidateKey, {
+        unlessReplyKey: replyKey,
+      });
+      if (!rolledBack) {
+        // A reply landed under this turn's key between the lookup above and the
+        // delete. The locked rollback preserved the answered candidate; replay
+        // the stored reply instead of discarding the turn.
+        const replayed = await replayIfReplyStored();
+        if (replayed) return replayed;
+        throw error;
+      }
       throw new RoomError(
         "invalid_state",
         "Another response was processed at the same moment. Send your answer again.",
@@ -1346,8 +1396,16 @@ async function completeTurn(
         if (replayed) return replayed;
       }
       if (!(error instanceof UnitConflictError) || parts.candidateKey === undefined) throw error;
-      const rolledBack = await store.rollbackCandidate(context.sessionId, parts.candidateKey);
-      if (!rolledBack) throw error;
+      const rolledBack = await store.rollbackCandidate(context.sessionId, parts.candidateKey, {
+        unlessReplyKey: replyKey,
+      });
+      if (!rolledBack) {
+        // The reply was stored after the lookup above: keep the answer and
+        // replay the reply instead of deleting a completed turn.
+        const replayed = await replayIfReplyStored();
+        if (replayed) return replayed;
+        throw error;
+      }
       throw new RoomError(
         "invalid_state",
         "The interview moved to a new question before your answer could be processed. Send your answer for the current question again.",
@@ -1363,6 +1421,7 @@ async function completeTurn(
         optimisticDecision,
       );
     }
+    replySequenceNumber = appended.entry.sequenceNumber;
   }
 
   // The wire was pre-checked above (and is mandatory in custom mode). Once a
@@ -1402,7 +1461,9 @@ async function completeTurn(
         ? { afterCandidateSequence: parts.candidateSequenceNumber }
         : undefined,
     );
-    completed = outcome === "completed";
+    // Another request that completed the room first is still terminal for this
+    // turn: the client must end the call instead of retrying a finished room.
+    completed = outcome === "completed" || outcome === "already_completed";
   }
   if (endCall && !completed) {
     // A newer question superseded this acknowledgement, so the room did not
@@ -1417,5 +1478,9 @@ async function completeTurn(
     created,
     audioBase64,
     audioMimeType,
+    // A rejected (superseded) closing acknowledgement has no farewell audio to
+    // stream; every other stored reply may be streamed when audio is absent.
+    deferredInterviewerSequenceNumber:
+      endCall && !completed ? null : replySequenceNumber,
   };
 }

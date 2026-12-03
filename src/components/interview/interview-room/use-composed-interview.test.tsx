@@ -792,8 +792,11 @@ describe("speaking reporter", () => {
 
 /**
  * Deferred Fish audio is addressed by sequence number and the server will
- * synthesize any persisted interviewer row. A closing acknowledgement that a
- * newer candidate answer superseded must not speak over the still-open room.
+ * synthesize any persisted interviewer row. The server names the exact reply
+ * eligible for deferred playback (`deferredInterviewerSequenceNumber`), and an
+ * explicit null suppresses the closing acknowledgement a newer candidate
+ * answer superseded. When the field is absent, the legacy latest-row rule
+ * still applies.
  */
 describe("deferred interviewer audio eligibility", () => {
   it("does not play a closing acknowledgement superseded by a newer candidate answer", () => {
@@ -855,5 +858,72 @@ describe("deferred interviewer audio eligibility", () => {
         transcriptEntry({ sequenceNumber: 2, speakerType: "candidate", messageKind: "candidate_response" }),
       ]),
     ).toBeNull();
+  });
+
+  it("plays the exact server-named interviewer reply even when it is not the latest row", () => {
+    const messages = [
+      transcriptEntry({ sequenceNumber: 1, messageKind: "primary_question", contentText: "Question?" }),
+      transcriptEntry({ sequenceNumber: 2, speakerType: "candidate", messageKind: "candidate_response" }),
+      transcriptEntry({ sequenceNumber: 3, messageKind: "follow_up_question", contentText: "Eligible reply?" }),
+      transcriptEntry({ sequenceNumber: 4, speakerType: "candidate", messageKind: "candidate_response" }),
+    ];
+
+    // The server named row 3 even though row 4 is the newest transcript entry.
+    expect(deferredInterviewerForAudio(messages, 3)).toEqual(messages[2]);
+  });
+
+  it("suppresses a closing acknowledgement even when it is the latest row", () => {
+    const messages = [
+      transcriptEntry({
+        sequenceNumber: 1,
+        speakerType: "candidate",
+        messageKind: "candidate_response",
+        contentText: "My original answer",
+      }),
+      transcriptEntry({
+        sequenceNumber: 2,
+        speakerType: "candidate",
+        messageKind: "candidate_response",
+        contentText: "Actually, a newer answer",
+      }),
+      transcriptEntry({
+        sequenceNumber: 3,
+        messageKind: "acknowledgement",
+        contentText: "Thanks for your time.",
+      }),
+    ];
+
+    // `endCall: false` with no inline audio: the server explicitly says the
+    // closing acknowledgement is not eligible, so its latest-row position must
+    // not make the client speak the farewell over the still-open room.
+    expect(deferredInterviewerForAudio(messages, null)).toBeNull();
+    // Without the server field the legacy rule would have selected row 3.
+    expect(deferredInterviewerForAudio(messages)?.sequenceNumber).toBe(3);
+  });
+
+  it("still plays an eligible successful farewell", () => {
+    const messages = [
+      transcriptEntry({ sequenceNumber: 1, messageKind: "primary_question", contentText: "Question?" }),
+      transcriptEntry({ sequenceNumber: 2, speakerType: "candidate", messageKind: "candidate_response" }),
+      transcriptEntry({
+        sequenceNumber: 3,
+        messageKind: "acknowledgement",
+        contentText: "Good luck with your application.",
+      }),
+    ];
+
+    expect(deferredInterviewerForAudio(messages, 3)).toEqual(messages[2]);
+  });
+
+  it("returns null for a stale or unknown server sequence", () => {
+    const messages = [
+      transcriptEntry({ sequenceNumber: 1 }),
+      transcriptEntry({ sequenceNumber: 2, speakerType: "candidate", messageKind: "candidate_response" }),
+    ];
+
+    // No row carries the named sequence.
+    expect(deferredInterviewerForAudio(messages, 99)).toBeNull();
+    // A sequence pointing at a candidate row is never deferred interviewer audio.
+    expect(deferredInterviewerForAudio(messages, 2)).toBeNull();
   });
 });
