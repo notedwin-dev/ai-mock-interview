@@ -83,6 +83,12 @@ interface StreamSession {
   finalTimer?: ReturnType<typeof setTimeout>;
   /** True while the interviewer's TTS is playing, set by the soft PUT control. */
   agentSpeaking: boolean;
+  /**
+   * Highest speaking sequence accepted for this stream, or -1 before the first
+   * sequenced report. A PUT that arrives after a newer one is ignored so a
+   * request the client abandoned on timeout cannot overwrite current state.
+   */
+  lastSpeakingSequence: number;
   /** An early barge-in classification is currently running. */
   bargeDecisionInFlight: boolean;
   /** Pending 450 ms / 1200 ms early barge-in timer. */
@@ -162,7 +168,13 @@ const audioPostSchema = z.object({ streamId: z.uuid().optional(), audioBase64: a
 
 // Soft control from the custom client: the interviewer's TTS just started or
 // stopped, so early barge-in classification is only relevant while it plays.
-const speakingSchema = z.object({ streamId: z.uuid(), speaking: z.boolean() });
+// `sequence` is optional for legacy clients; when present, the server keeps the
+// highest accepted value per stream and ignores older arrivals.
+const speakingSchema = z.object({
+  streamId: z.uuid(),
+  speaking: z.boolean(),
+  sequence: z.number().int().nonnegative().optional(),
+});
 
 function clearCloseTimer(entry: StreamSession) {
   if (entry.closeTimer) {
@@ -885,6 +897,7 @@ export async function GET(
           turnDecisionEnabled,
           decisionApiKey: decisionsApiKey ?? "",
           agentSpeaking: false,
+          lastSpeakingSequence: -1,
           bargeDecisionInFlight: false,
           bargeDecisionDone: false,
           bargeDecisionCalls: 0,
@@ -1011,12 +1024,23 @@ export async function PUT(
     if (!entry || entry.sessionId !== interview.sessionId) {
       return jsonError(404, "invitation_not_found", "This interview link is not available.");
     }
+    const { speaking, sequence } = parsed.data;
+    // A report the client abandoned on timeout may still reach the server after
+    // a newer one. With a sequence, only a strictly newer state is accepted;
+    // the ignored update must not touch speaking state or barge decisions.
+    if (sequence !== undefined) {
+      if (sequence <= entry.lastSpeakingSequence) {
+        return new Response(null, { status: 204 });
+      }
+      entry.lastSpeakingSequence = sequence;
+    }
     // A fresh interviewer turn deserves a fresh early-decision budget. Any
     // change of speaking state fences a pending result: a late yield must not
     // arrive after playback stopped, and an idempotent repeat of `true` must
-    // not clear a decision already in flight.
-    if (parsed.data.speaking !== entry.agentSpeaking) resetBargeDecision(entry);
-    entry.agentSpeaking = parsed.data.speaking;
+    // not clear a decision already in flight. Updates without a sequence keep
+    // the legacy behavior above.
+    if (speaking !== entry.agentSpeaking) resetBargeDecision(entry);
+    entry.agentSpeaking = speaking;
     return new Response(null, { status: 204 });
   } catch {
     return jsonError(500, "internal_error", "Something went wrong. Try again.");

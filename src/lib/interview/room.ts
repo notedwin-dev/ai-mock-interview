@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { generateStructured, type StructuredOptions } from "@/lib/ai/llm";
 import { assertTtsWireSupported, isFishAudio, TtsError, type SynthesizedSpeech } from "@/lib/ai/tts";
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
-import { UnitConflictError } from "@/lib/interview/unit-conflict";
+import { CandidateRolledBackError, TurnLeaseLostError, UnitConflictError } from "@/lib/interview/unit-conflict";
 import { resolveForOutboundCall } from "@/lib/providers/config";
 import type { ProviderRoute } from "@/lib/providers/provider-route";
 import { InterviewError } from "./service";
@@ -47,6 +47,11 @@ export interface TranscriptEntry {
    * reply keys existed have none. Adjacency alone must not identify a reply.
    */
   hasIdempotencyKey?: boolean;
+  /**
+   * Durable terminal decision stored on an interviewer reply. Legacy rows have
+   * null and fall back to the exact cached decision or count-at-reply inference.
+   */
+  terminalDecision?: boolean | null;
 }
 
 /** One finalized native-realtime line, as delivered by the room client. */
@@ -82,11 +87,22 @@ export interface RoomStore {
     idempotencyKey: string,
   ): Promise<TranscriptEntry | null>;
   activate(sessionId: string): Promise<"activated" | "already_active" | "rejected">;
+  /**
+   * Claims the DB-backed per-session turn lease. Returns null when an unexpired
+   * lease is already held (another turn is running); an expired lease is taken
+   * over. The token identifies this turn for every fenced write below.
+   */
+  claimTurnLease(sessionId: string): Promise<string | null>;
+  /** Renews (or throws `TurnLeaseLostError` when the token was taken over). */
+  assertTurnLease(sessionId: string, token: string): Promise<void>;
+  /** Clears the lease only when this turn still owns the token. */
+  releaseTurnLease(sessionId: string, token: string): Promise<void>;
   appendCandidate(
     sessionId: string,
     contentText: string,
     idempotencyKey: string | undefined,
     assessmentUnitId: string | null,
+    options?: { turnToken?: string },
   ): Promise<{ entry: TranscriptEntry; created: boolean }>;
   /**
    * `created` is false when an interviewer reply already stored under the same
@@ -101,6 +117,11 @@ export interface RoomStore {
     assessmentUnitId: string | null,
     idempotencyKey?: string | null,
     expectedOpenUnitId?: string | null,
+    options?: {
+      turnToken?: string;
+      candidateIdempotencyKey?: string;
+      terminalDecision?: boolean;
+    },
   ): Promise<{ entry: TranscriptEntry; created: boolean }>;
   /**
    * Opens the next unit and stores its first message in ONE locked transaction.
@@ -118,6 +139,11 @@ export interface RoomStore {
     contentText: string,
     expectedPrimaryCount?: number,
     idempotencyKey?: string | null,
+    options?: {
+      turnToken?: string;
+      candidateIdempotencyKey?: string;
+      terminalDecision?: boolean;
+    },
   ): Promise<{ entry: TranscriptEntry; created: boolean }>;
   activeUnit(sessionId: string): Promise<string | null>;
   // Both sides combined: the atomic open+append used by the runtime batch for
@@ -139,7 +165,7 @@ export interface RoomStore {
    */
   complete(
     sessionId: string,
-    options?: { afterCandidateSequence?: number },
+    options?: { afterCandidateSequence?: number; turnToken?: string },
   ): Promise<RoomCompletion | void>;
   /**
    * Deletes the candidate message identified by (session, idempotency key)
@@ -272,47 +298,46 @@ const turnClaims = new Map<string, { token: number; startedAt: number }>();
 let turnClaimSequence = 0;
 
 /**
- * In-process per-session admission for NEW turns. The client releases its own
- * turn gate when a POST hits its deadline while this handler may still be
- * running; without this claim the later answer could append before the earlier
- * one and invert the transcript. A live claim makes a second turn retryable
- * (`turn_pending`); an expired one is taken over like `turnClaims`.
- * Multi-process deployments still need a DB/advisory-lock ordering guard.
+ * Re-checks that this turn still owns the DB session lease before a write, and
+ * renews the lease while the turn makes progress. The DB lease is authoritative
+ * across processes: a turn that outlives its lease can still append an
+ * acknowledgement/follow-up or complete after a newer turn has taken over
+ * unless every write re-checks the token. Renewing at each write makes the TTL
+ * a stall guard rather than a total-time limit.
  */
-const sessionTurnClaims = new Map<string, { token: number; startedAt: number }>();
-let sessionTurnClaimSequence = 0;
-
-function claimSessionTurn(sessionId: string): number | null {
-  const existing = sessionTurnClaims.get(sessionId);
-  if (existing) {
-    if (Date.now() - existing.startedAt < TURN_CLAIM_TTL_MS) return null;
-    // A crashed or abandoned owner's lease expired: take it over.
+async function assertSessionTurn(
+  store: RoomStore,
+  sessionId: string,
+  token: string,
+): Promise<void> {
+  try {
+    await store.assertTurnLease(sessionId, token);
+  } catch (error) {
+    if (error instanceof TurnLeaseLostError) {
+      throw new RoomError(
+        "turn_pending",
+        "Another answer is still being processed. Try again in a moment.",
+      );
+    }
+    throw error;
   }
-  const token = ++sessionTurnClaimSequence;
-  sessionTurnClaims.set(sessionId, { token, startedAt: Date.now() });
-  return token;
 }
 
-function releaseSessionTurn(sessionId: string, token: number): void {
-  if (sessionTurnClaims.get(sessionId)?.token === token) sessionTurnClaims.delete(sessionId);
-}
-
-/**
- * Re-checks that this turn still owns the session before a write, and renews
- * the lease while the turn makes progress. Without this, a turn that outlives
- * the 120-second lease can still append an acknowledgement/follow-up or
- * complete the interview after a newer turn has taken over. Renewing at each
- * write makes the TTL a stall guard rather than a total-time limit.
- */
-function assertSessionTurn(sessionId: string, token: number): void {
-  const current = sessionTurnClaims.get(sessionId);
-  if (current?.token !== token) {
+/** Maps a fenced write's lost-lease/rolled-back-candidate failure to a room error. */
+function mapWriteConflict(error: unknown): never {
+  if (error instanceof TurnLeaseLostError) {
     throw new RoomError(
       "turn_pending",
       "Another answer is still being processed. Try again in a moment.",
     );
   }
-  current.startedAt = Date.now();
+  if (error instanceof CandidateRolledBackError) {
+    throw new RoomError(
+      "invalid_state",
+      "The interview moved to a new question before your answer could be processed. Send your answer for the current question again.",
+    );
+  }
+  throw error;
 }
 
 /**
@@ -495,7 +520,7 @@ async function replayStoredReply(
   store: RoomStore,
   candidate: TranscriptEntry,
   idempotencyKey: string | undefined,
-  sessionTurnToken: number | undefined,
+  sessionTurnToken: string | undefined,
 ): Promise<RoomTurnResult | null> {
   const history = await store.messages(context.sessionId);
   const index = history.findIndex((m) => m.sequenceNumber === candidate.sequenceNumber);
@@ -562,8 +587,16 @@ async function replayStoredReply(
     }
   }
   const closing =
-    context.status === "completed" ||
-    (decisionMatchesReply && recordedDecision ? recordedDecision.terminal : inferredClosing);
+    context.status === "completed"
+      ? true
+      : // Prefer the decision persisted with the reply: it survives a restart or
+        // cache expiry. Legacy rows (null) fall back to the exact cache or the
+        // count-at-reply inference.
+        typeof reply.terminalDecision === "boolean"
+        ? reply.terminalDecision
+        : decisionMatchesReply && recordedDecision
+          ? recordedDecision.terminal
+          : inferredClosing;
 
   // Re-assert completion only for a turn that is still the tail of the
   // transcript. A superseded terminal turn returns its stored reply without
@@ -572,11 +605,17 @@ async function replayStoredReply(
   if (completeNow) {
     // The replay can re-assert completion; it must still own the session.
     if (sessionTurnToken !== undefined) {
-      assertSessionTurn(context.sessionId, sessionTurnToken);
+      await assertSessionTurn(store, context.sessionId, sessionTurnToken);
     }
-    const outcome = await store.complete(context.sessionId, {
-      afterCandidateSequence: candidate.sequenceNumber,
-    });
+    let outcome: RoomCompletion | void;
+    try {
+      outcome = await store.complete(context.sessionId, {
+        afterCandidateSequence: candidate.sequenceNumber,
+        turnToken: sessionTurnToken,
+      });
+    } catch (error) {
+      mapWriteConflict(error);
+    }
     completeNow = outcome === "completed" || outcome === "already_completed";
   }
   const endCallNow = context.status === "completed" || completeNow;
@@ -603,7 +642,7 @@ async function replayReusedReply(
   context: RoomContext,
   store: RoomStore,
   idempotencyKey: string | undefined,
-  sessionTurnToken: number | undefined,
+  sessionTurnToken: string | undefined,
   priorDecision: ReplyTerminalDecision | null,
   optimisticDecision: ReplyTerminalDecision | null,
 ): Promise<RoomTurnResult> {
@@ -797,11 +836,11 @@ export async function runRoomTurn(
 
   // Admit one NEW turn per interview at a time. The client releases its own
   // turn gate when a POST hits its deadline while this handler may still be
-  // running; without this claim the later answer could append before the earlier
-  // one and invert the transcript. The claim is in-process for now (the same
-  // limitation as turnClaims): multi-instance deployments still need a
-  // DB/advisory-lock ordering guard.
-  const sessionClaim = claimSessionTurn(context.sessionId);
+  // running; without this lease the later answer could append before the earlier
+  // one and invert the transcript. The DB lease is authoritative across
+  // processes; a live lease makes a second turn retryable (`turn_pending`) and
+  // an expired one (a crashed turn) is taken over.
+  const sessionClaim = await store.claimTurnLease(context.sessionId);
   if (sessionClaim === null) {
     throw new RoomError(
       "turn_pending",
@@ -882,7 +921,7 @@ export async function runRoomTurn(
     // Renew ownership before the first write that carries this turn's content:
     // a lease taken over while voice/config resolved must not append a stale
     // candidate row, and a live turn keeps its lease across slow providers.
-    assertSessionTurn(context.sessionId, sessionClaim);
+    await assertSessionTurn(store, context.sessionId, sessionClaim);
     const activeUnitId = await store.activeUnit(context.sessionId);
     // A fallback retry of an unseen key carries the unit it was captured in.
     // If the interview has moved on to another question, saving it would attach
@@ -909,13 +948,16 @@ export async function runRoomTurn(
         parsed.contentText,
         candidateKey,
         activeUnitId,
+        { turnToken: sessionClaim },
       )
       .catch((error: unknown) => {
         // The shared append path rejects a candidate row when completion won
-        // the race; keep the room's stable invalid_state contract.
+        // the race; keep the room's stable invalid_state contract. A lost turn
+        // lease means a newer turn owns the room.
         if (error instanceof InterviewError && error.code === "invalid_state") {
           throw new RoomError("invalid_state", error.message);
         }
+        if (error instanceof TurnLeaseLostError) mapWriteConflict(error);
         throw error;
       });
     if (!candidate.created) {
@@ -976,7 +1018,7 @@ export async function runRoomTurn(
     if (parsed.idempotencyKey && claim !== null) {
       releaseTurnClaim(context.sessionId, parsed.idempotencyKey, claim);
     }
-    releaseSessionTurn(context.sessionId, sessionClaim);
+    await store.releaseTurnLease(context.sessionId, sessionClaim);
   }
 }
 
@@ -1099,7 +1141,7 @@ async function completeTurn(
     /** True for the opening turn, which may only persist the first question. */
     isOpening?: boolean;
     /** Session-turn token for NEW typed turns; absent for the opening turn. */
-    sessionTurnToken?: number;
+    sessionTurnToken?: string;
     /**
      * Sequence number of the candidate row this turn is answering, whether it
      * inserted the row now or resumed one from an earlier attempt. Used to
@@ -1233,32 +1275,48 @@ async function completeTurn(
         output.endCall ||
         (primaryCount + 1 > primaryLimit && persistedKind !== "follow_up_question");
 
-  // A stale turn whose lease was taken over must not append its reply.
-  if (parts.sessionTurnToken !== undefined) {
-    assertSessionTurn(context.sessionId, parts.sessionTurnToken);
-  }
-
   // A native-realtime interviewer line can open a newer assessment unit while
   // this reply is still being generated. The candidate row then belongs to a
   // unit the interviewer has already moved past: storing a follow-up there
   // would attach it to the closed unit, and a terminal acknowledgement would
   // complete the interview with the newer question unanswered. Reject through
   // the candidate rollback path so the retry answers the current question.
-  if (
+  const newerPrimaryQuestion =
     parts.candidateSequenceNumber !== undefined &&
     (await hasNewerPrimaryQuestion(
       store,
       context.sessionId,
       parts.candidateSequenceNumber,
-    ))
-  ) {
-    // The transcript read is a suspension point: a lease taken over while it
-    // ran must not roll back a candidate row now owned by the newer turn.
-    if (parts.sessionTurnToken !== undefined) {
-      assertSessionTurn(context.sessionId, parts.sessionTurnToken);
-    }
+    ));
+  // The transcript read is a suspension point: re-check ownership on BOTH
+  // outcomes. A lease taken over while the read ran must not append a reply,
+  // even when it found no newer question.
+  if (parts.sessionTurnToken !== undefined) {
+    await assertSessionTurn(store, context.sessionId, parts.sessionTurnToken);
+  }
+  if (newerPrimaryQuestion) {
     if (parts.candidateKey !== undefined) {
-      await store.rollbackCandidate(context.sessionId, parts.candidateKey);
+      const rolledBack = await store.rollbackCandidate(context.sessionId, parts.candidateKey, {
+        unlessReplyKey: replyKey,
+      });
+      if (!rolledBack) {
+        // A reply landed for this candidate before the rollback: preserve the
+        // answered turn and replay the stored reply instead of deleting it.
+        const storedCandidate = await store.findCandidateByKey(
+          context.sessionId,
+          parts.candidateKey,
+        );
+        if (storedCandidate) {
+          const replayed = await replayStoredReply(
+            context,
+            store,
+            storedCandidate,
+            parsed.idempotencyKey,
+            parts.sessionTurnToken,
+          );
+          if (replayed) return replayed;
+        }
+      }
     }
     throw new RoomError(
       "invalid_state",
@@ -1321,6 +1379,11 @@ async function completeTurn(
         interviewerText,
         parts.isOpening ? 0 : primaryCount,
         replyKey,
+        {
+          turnToken: parts.sessionTurnToken,
+          candidateIdempotencyKey: parts.candidateKey ?? parsed.idempotencyKey,
+          terminalDecision: endCall,
+        },
       );
       // Another instance already stored this turn's reply under the same key.
       // Replay that row and its decision instead of our unsaved text.
@@ -1341,6 +1404,9 @@ async function completeTurn(
       // invalid_state contract, just like the candidate append path.
       if (error instanceof InterviewError && error.code === "invalid_state") {
         throw new RoomError("invalid_state", error.message);
+      }
+      if (error instanceof TurnLeaseLostError || error instanceof CandidateRolledBackError) {
+        mapWriteConflict(error);
       }
       // A reply saved by another instance under this turn's key wins over the
       // conflict, even when the unit it answered has since closed.
@@ -1383,10 +1449,18 @@ async function completeTurn(
         // the insert: a question that opened after this turn's transcript read
         // must not receive a follow-up for the unit it just closed.
         unitId ?? undefined,
+        {
+          turnToken: parts.sessionTurnToken,
+          candidateIdempotencyKey: parts.candidateKey ?? parsed.idempotencyKey,
+          terminalDecision: endCall,
+        },
       );
     } catch (error) {
       if (error instanceof InterviewError && error.code === "invalid_state") {
         throw new RoomError("invalid_state", error.message);
+      }
+      if (error instanceof TurnLeaseLostError || error instanceof CandidateRolledBackError) {
+        mapWriteConflict(error);
       }
       // The follow-up may have been saved by another instance just before the
       // unit closed. Replay that stored reply and retain the candidate instead
@@ -1450,17 +1524,26 @@ async function completeTurn(
   let completed = false;
   if (endCall) {
     if (parts.sessionTurnToken !== undefined) {
-      assertSessionTurn(context.sessionId, parts.sessionTurnToken);
+      await assertSessionTurn(store, context.sessionId, parts.sessionTurnToken);
     }
     // The newer-question check and the status write are ONE locked store
     // operation. A question committed by another instance after the transcript
-    // read above can no longer slip between the check and completion.
-    const outcome = await store.complete(
-      context.sessionId,
-      parts.candidateSequenceNumber !== undefined
-        ? { afterCandidateSequence: parts.candidateSequenceNumber }
-        : undefined,
-    );
+    // read above can no longer slip between the check and completion, and the
+    // stored turn token fences a stale turn out of completing at all.
+    let outcome: RoomCompletion | void;
+    try {
+      outcome = await store.complete(
+        context.sessionId,
+        parts.candidateSequenceNumber !== undefined
+          ? {
+              afterCandidateSequence: parts.candidateSequenceNumber,
+              turnToken: parts.sessionTurnToken,
+            }
+          : { turnToken: parts.sessionTurnToken },
+      );
+    } catch (error) {
+      mapWriteConflict(error);
+    }
     // Another request that completed the room first is still terminal for this
     // turn: the client must end the call instead of retrying a finished room.
     completed = outcome === "completed" || outcome === "already_completed";

@@ -559,6 +559,7 @@ describe("speaking reporter", () => {
     expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({
       streamId: "stream-1",
       speaking: true,
+      sequence: 1,
     });
 
     reporter.silence();
@@ -568,6 +569,7 @@ describe("speaking reporter", () => {
     expect(JSON.parse(String(calls[1]?.init?.body))).toEqual({
       streamId: "stream-1",
       speaking: false,
+      sequence: 2,
     });
   });
 
@@ -589,6 +591,8 @@ describe("speaking reporter", () => {
     expect(JSON.parse(String(calls[1]?.init?.body))).toEqual({
       streamId: "stream-2",
       speaking: true,
+      // Each stream owns its sequence: a replacement bridge starts at 1.
+      sequence: 1,
     });
   });
 
@@ -627,6 +631,7 @@ describe("speaking reporter", () => {
     expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({
       streamId: "stream-1",
       speaking: true,
+      sequence: 1,
     });
   });
 
@@ -649,11 +654,11 @@ describe("speaking reporter", () => {
     // Streams are serialized independently: stream-2's report is not queued
     // behind stream-1's detach, but stream-1's true/false keep their order.
     expect(bodies.filter((body) => body.streamId === "stream-1")).toEqual([
-      { streamId: "stream-1", speaking: true },
-      { streamId: "stream-1", speaking: false },
+      { streamId: "stream-1", speaking: true, sequence: 1 },
+      { streamId: "stream-1", speaking: false, sequence: 2 },
     ]);
     expect(bodies.filter((body) => body.streamId === "stream-2")).toEqual([
-      { streamId: "stream-2", speaking: true },
+      { streamId: "stream-2", speaking: true, sequence: 1 },
     ]);
   });
 
@@ -678,12 +683,13 @@ describe("speaking reporter", () => {
     expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({
       streamId: "stream-1",
       speaking: false,
+      sequence: 1,
     });
   });
 
   it("serializes a delayed true behind a later false", async () => {
     let resolveFirst!: (response: Response) => void;
-    const bodies: Array<{ streamId: string; speaking: boolean }> = [];
+    const bodies: Array<{ streamId: string; speaking: boolean; sequence: number }> = [];
     const fetchImpl = (async (_url: string, init?: RequestInit) => {
       bodies.push(JSON.parse(String(init?.body)));
       if (bodies.length === 1) {
@@ -707,6 +713,41 @@ describe("speaking reporter", () => {
     await flushReporter();
 
     expect(bodies.map((body) => body.speaking)).toEqual([true, false]);
+    // The queued false carries the greater sequence even though it only goes
+    // out after the first PUT settles.
+    expect(bodies.map((body) => body.sequence)).toEqual([1, 2]);
+  });
+
+  it("uses a greater sequence for the state queued after a timed-out send", async () => {
+    const bodies: Array<{ streamId: string; speaking: boolean; sequence: number }> = [];
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      if (bodies.length === 1) {
+        // Never settles: the reporter must abandon it after timeoutMs.
+        return await new Promise<Response>(() => undefined);
+      }
+      return {} as Response;
+    }) as unknown as typeof fetch;
+    const reporter = createSpeakingReporter({
+      token: "token-1",
+      getStreamId: () => "stream-1",
+      fetchImpl,
+      timeoutMs: 5,
+    });
+
+    reporter.speak();
+    reporter.silence();
+    // The false is queued behind the stalled true, not sent yet.
+    expect(bodies).toHaveLength(1);
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await flushReporter();
+
+    // The abandoned true keeps sequence 1; the next state is newer and wins.
+    expect(bodies.map((body) => [body.speaking, body.sequence])).toEqual([
+      [true, 1],
+      [false, 2],
+    ]);
   });
 
   it("swallows a failing PUT so playback is never affected", async () => {
@@ -742,21 +783,22 @@ describe("speaking reporter", () => {
 
     const bodies = calls.map((call) => JSON.parse(String(call.init?.body)));
     expect(bodies.filter((body) => body.streamId === "stream-a")).toEqual([
-      { streamId: "stream-a", speaking: true },
-      { streamId: "stream-a", speaking: false },
+      { streamId: "stream-a", speaking: true, sequence: 1 },
+      { streamId: "stream-a", speaking: false, sequence: 2 },
     ]);
     expect(bodies.filter((body) => body.streamId === "stream-b")).toEqual([
-      { streamId: "stream-b", speaking: true },
+      { streamId: "stream-b", speaking: true, sequence: 1 },
     ]);
   });
 
   it("reports to a healthy bridge while another stream's PUT is stalled", async () => {
-    const bodies: Array<{ streamId: string; speaking: boolean }> = [];
+    const bodies: Array<{ streamId: string; speaking: boolean; sequence: number }> = [];
     let resolveStalled!: (response: Response) => void;
     const fetchImpl = (async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body)) as {
         streamId: string;
         speaking: boolean;
+        sequence: number;
       };
       bodies.push(body);
       if (body.streamId === "stream-a") {
@@ -783,6 +825,11 @@ describe("speaking reporter", () => {
     expect(bodies.map((body) => [body.streamId, body.speaking])).toEqual([
       ["stream-a", true],
       ["stream-b", true],
+    ]);
+    // Sequences are per stream: B starts at 1 even though A already used 1.
+    expect(bodies.map((body) => [body.streamId, body.sequence])).toEqual([
+      ["stream-a", 1],
+      ["stream-b", 1],
     ]);
 
     await new Promise((resolve) => setTimeout(resolve, 10));

@@ -11,3 +11,29 @@ export class UnitConflictError extends Error {
     this.name = "UnitConflictError";
   }
 }
+
+/**
+ * Raised when a turn tries to write after another turn took the session's turn
+ * lease over (for example because its own lease expired). The room maps it to
+ * `turn_pending`, which asks the client to retry instead of writing into a
+ * transcript that already belongs to a newer turn.
+ */
+export class TurnLeaseLostError extends Error {
+  constructor() {
+    super("Another turn owns the interview session.");
+    this.name = "TurnLeaseLostError";
+  }
+}
+
+/**
+ * Raised by `appendInterviewer*` when the candidate row the reply answers was
+ * rolled back by a newer turn before the reply could be stored. The room maps
+ * it to `invalid_state` and replays the current transcript instead of leaving
+ * an answer to a deleted question.
+ */
+export class CandidateRolledBackError extends Error {
+  constructor() {
+    super("The candidate turn was rolled back by a newer turn.");
+    this.name = "CandidateRolledBackError";
+  }
+}

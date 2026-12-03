@@ -116,11 +116,12 @@ function postRequest(streamId: string, audioBase64: string, options?: { urlStrea
 function deleteRequest(streamId: string) {
   return new Request(`${STREAM_URL}?streamId=${encodeURIComponent(streamId)}`, { method: "DELETE" });
 }
-function putRequest(streamId: string, speaking: boolean) {
+function putRequest(streamId: string, speaking: boolean, sequence?: number) {
+  const body = sequence === undefined ? { streamId, speaking } : { streamId, speaking, sequence };
   return new Request(STREAM_URL, {
     method: "PUT",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ streamId, speaking }),
+    body: JSON.stringify(body),
   });
 }
 /** ~300 ms of 16 kHz mono s16le PCM, enough for an early barge-in decision. */
@@ -1321,5 +1322,94 @@ describe("ASR live-stream route", () => {
     expect(mocks.decideBargeIn).toHaveBeenCalledWith(
       expect.objectContaining({ transcript: "now I am taking the turn" }),
     );
+  });
+
+  it("ignores a delayed older sequence so a late true cannot overwrite a newer false", async () => {
+    const { streamId } = await startBridge();
+
+    expect((await PUT(putRequest(streamId, true, 1), ctx)).status).toBe(204);
+    expect((await PUT(putRequest(streamId, false, 2), ctx)).status).toBe(204);
+    // The client abandoned this request after its 2 s timeout; it only reaches
+    // the server now, after sequence 2 has already stopped speaking.
+    expect((await PUT(putRequest(streamId, true, 1), ctx)).status).toBe(204);
+
+    expect((await POST(postRequest(streamId, BARGE_PCM), ctx)).status).toBe(200);
+    mocks.opened[0]!.callbacks.onPartial?.("late interruption");
+    await delay(undefined, 600);
+
+    // agentSpeaking stayed false, so no early decision was scheduled.
+    expect(mocks.decideBargeIn).not.toHaveBeenCalled();
+  });
+
+  it("applies a newer speaking sequence normally", async () => {
+    const { streamId } = await startBridge();
+
+    expect((await PUT(putRequest(streamId, true, 1), ctx)).status).toBe(204);
+    expect((await PUT(putRequest(streamId, false, 2), ctx)).status).toBe(204);
+    expect((await PUT(putRequest(streamId, true, 3), ctx)).status).toBe(204);
+    expect((await POST(postRequest(streamId, BARGE_PCM), ctx)).status).toBe(200);
+    mocks.decideBargeIn.mockResolvedValueOnce({
+      yield: true,
+      scores: { is_backchannel: 0.1, is_taking_turn: 0.9 },
+      decidedAt: 1,
+    });
+
+    mocks.opened[0]!.callbacks.onPartial?.("I am taking the turn");
+    await delay(undefined, 50);
+
+    expect(mocks.decideBargeIn).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats repeated and older sequences as no-ops without resetting barge decisions", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await PUT(putRequest(streamId, true, 5), ctx)).status).toBe(204);
+    expect((await POST(postRequest(streamId, BARGE_PCM), ctx)).status).toBe(200);
+
+    let releaseDecision!: (value: unknown) => void;
+    mocks.decideBargeIn.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        releaseDecision = resolve;
+      }),
+    );
+    mocks.opened[0]!.callbacks.onPartial?.("I am taking this turn");
+    await delay(undefined, 10);
+    expect(mocks.decideBargeIn).toHaveBeenCalledTimes(1);
+
+    // Both are <= the accepted sequence 5: ignored entirely, so the in-flight
+    // decision's generation is not fenced and its yield still lands.
+    expect((await PUT(putRequest(streamId, false, 4), ctx)).status).toBe(204);
+    expect((await PUT(putRequest(streamId, true, 5), ctx)).status).toBe(204);
+    releaseDecision({
+      yield: true,
+      scores: { is_backchannel: 0.1, is_taking_turn: 0.9 },
+      decidedAt: 1,
+    });
+    await delay(undefined, 50);
+
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "I am taking this turn",
+    });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "yield" });
+  });
+
+  it("keeps legacy behavior when a PUT omits the sequence", async () => {
+    const { streamId } = await startBridge();
+
+    expect((await PUT(putRequest(streamId, true), ctx)).status).toBe(204);
+    expect((await POST(postRequest(streamId, BARGE_PCM), ctx)).status).toBe(200);
+    mocks.decideBargeIn.mockResolvedValueOnce({
+      yield: true,
+      scores: { is_backchannel: 0.1, is_taking_turn: 0.9 },
+      decidedAt: 1,
+    });
+    mocks.opened[0]!.callbacks.onPartial?.("legacy speaking");
+    await delay(undefined, 50);
+    expect(mocks.decideBargeIn).toHaveBeenCalledTimes(1);
+
+    expect((await PUT(putRequest(streamId, false), ctx)).status).toBe(204);
+    mocks.opened[0]!.callbacks.onPartial?.("legacy silent");
+    await delay(undefined, 600);
+    expect(mocks.decideBargeIn).toHaveBeenCalledTimes(1);
   });
 });

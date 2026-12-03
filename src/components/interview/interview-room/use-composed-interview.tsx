@@ -443,8 +443,14 @@ export const SPEAKING_REPORT_TIMEOUT_MS = 2_000;
  * runs early barge-in decisions while the interviewer is speaking. Deduplicated
  * and serialized per stream: a delayed `true` cannot overwrite a later `false`,
  * but a stalled request for one stream can never block a replacement stream's
- * report. Each request has a bounded lifetime. Playback started while no bridge
- * exists is replayed by `sync()` when the next stream becomes ready.
+ * report. Each request has a bounded lifetime.
+ *
+ * A request that outlives its timeout is aborted locally, but the server may
+ * still process it after a newer state has been sent. Every enqueued state
+ * therefore carries a per-stream sequence number (starting at 1) so the server
+ * can discard any report older than the newest one it accepted. Playback
+ * started while no bridge exists is replayed by `sync()` when the next stream
+ * becomes ready.
  */
 export function createSpeakingReporter({
   token,
@@ -457,15 +463,23 @@ export function createSpeakingReporter({
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }): SpeakingReporter {
-  // Last state enqueued per stream (dedupe) and the current playback state even
-  // while no stream is attached.
+  // Last state enqueued per stream (dedupe), that stream's monotonic speaking
+  // sequence, and the current playback state even while no stream is attached.
   let desired: boolean | null = null;
   const streams = new Map<
     string,
-    { last: boolean | null; queue: boolean[]; pumping: boolean }
+    {
+      last: boolean | null;
+      sequence: number;
+      queue: Array<{ speaking: boolean; sequence: number }>;
+      pumping: boolean;
+    }
   >();
 
-  const sendOne = async (streamId: string, speaking: boolean) => {
+  const sendOne = async (
+    streamId: string,
+    report: { speaking: boolean; sequence: number },
+  ) => {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | null = null;
     const timedOut = new Promise<void>((resolve) => {
@@ -478,7 +492,11 @@ export function createSpeakingReporter({
           {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ streamId, speaking }),
+            body: JSON.stringify({
+              streamId,
+              speaking: report.speaking,
+              sequence: report.sequence,
+            }),
             signal: controller.signal,
           },
         );
@@ -491,12 +509,17 @@ export function createSpeakingReporter({
     } finally {
       if (timer) clearTimeout(timer);
       // Bound the advisory request's lifetime; a fetch that ignores abort is
-      // still abandoned so the stream's next report can proceed.
+      // still abandoned so the stream's next report can proceed. The next
+      // report's greater sequence lets the server ignore this one if it lands
+      // late.
       controller.abort();
     }
   };
 
-  const pump = (streamId: string, state: { queue: boolean[]; pumping: boolean }) => {
+  const pump = (
+    streamId: string,
+    state: { queue: Array<{ speaking: boolean; sequence: number }>; pumping: boolean },
+  ) => {
     if (state.pumping) return;
     state.pumping = true;
     // The first fetch starts synchronously; each later send waits only for the
@@ -517,12 +540,16 @@ export function createSpeakingReporter({
   const enqueue = (streamId: string, speaking: boolean) => {
     let state = streams.get(streamId);
     if (!state) {
-      state = { last: null, queue: [], pumping: false };
+      state = { last: null, sequence: 0, queue: [], pumping: false };
       streams.set(streamId, state);
     }
     if (state.last === speaking) return;
     state.last = speaking;
-    state.queue.push(speaking);
+    // Sequence numbers are per stream and advance for every state that is
+    // actually enqueued (deduplicated repeats do not). A state queued after a
+    // timed-out send therefore always carries a greater sequence than it.
+    state.sequence += 1;
+    state.queue.push({ speaking, sequence: state.sequence });
     pump(streamId, state);
   };
   const send = (speaking: boolean) => {

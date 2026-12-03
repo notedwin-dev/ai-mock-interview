@@ -17,8 +17,13 @@ import {
   listActiveInterviewCategories,
   startInterviewSession,
   submitTypedTurn,
+  TURN_LEASE_TTL_MS,
 } from "./service";
-import { UnitConflictError } from "./unit-conflict";
+import {
+  CandidateRolledBackError,
+  TurnLeaseLostError,
+  UnitConflictError,
+} from "./unit-conflict";
 
 const planMock = vi.hoisted(() =>
   vi.fn(
@@ -812,5 +817,113 @@ d("interview session service (integration)", () => {
     const error = new InterviewError("invalid_state", "nope");
     expect(error.name).toBe("InterviewError");
     expect(error.code).toBe("invalid_state");
+  });
+
+  it("refuses a new reply once its candidate was rolled back", async () => {
+    const userId = await createUser();
+    const { sessionId } = await createStartedSession(userId);
+    const store = createRoomStore();
+
+    const q1 = await store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0, "reply-q1");
+    const unitId = q1.entry.assessmentUnitId;
+    if (!unitId) throw new Error("expected an assessment unit");
+    await store.appendCandidate(sessionId, "answer", "candidate-1", unitId);
+    expect(await store.rollbackCandidate(sessionId, "candidate-1")).toBe(true);
+
+    // The newer turn rolled this candidate back after this turn read the
+    // transcript. A reply inserted now would orphan the answer.
+    await expect(
+      store.appendInterviewer(
+        sessionId,
+        "orphan reply",
+        "follow_up_question",
+        unitId,
+        "reply-1",
+        unitId,
+        { candidateIdempotencyKey: "candidate-1" },
+      ),
+    ).rejects.toBeInstanceOf(CandidateRolledBackError);
+    expect(
+      await db.conversationMessage.count({
+        where: { sessionId, idempotencyKey: "reply-1" },
+      }),
+    ).toBe(0);
+  });
+
+  it("persists the terminal decision on the reply and returns it to a fresh store", async () => {
+    const userId = await createUser();
+    const { sessionId } = await createStartedSession(userId);
+    const store = createRoomStore();
+
+    const q1 = await store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0, "reply-q1");
+    const unitId = q1.entry.assessmentUnitId;
+    if (!unitId) throw new Error("expected an assessment unit");
+    await store.appendCandidate(sessionId, "answer", "candidate-1", unitId);
+    const saved = await store.appendInterviewer(
+      sessionId,
+      "Thanks for your time.",
+      "acknowledgement",
+      unitId,
+      "reply-terminal",
+      unitId,
+      { candidateIdempotencyKey: "candidate-1", terminalDecision: true },
+    );
+    expect(saved.entry.terminalDecision).toBe(true);
+
+    // A fresh store has no in-process decision cache: the row itself must carry
+    // the decision across a restart.
+    const fresh = createRoomStore();
+    const stored = await fresh.findReplyByKey(sessionId, "reply-terminal");
+    expect(stored?.terminalDecision).toBe(true);
+    expect(
+      (await fresh.messages(sessionId)).find((message) => message.contentText === "Thanks for your time.")
+        ?.terminalDecision,
+    ).toBe(true);
+  });
+
+  it("fences replies, candidates and completion on the session turn lease", async () => {
+    const userId = await createUser();
+    const { sessionId } = await createStartedSession(userId);
+    const store = createRoomStore();
+
+    const token = await store.claimTurnLease(sessionId);
+    expect(token).toBeTruthy();
+    // A live lease makes the second turn retryable.
+    expect(await store.claimTurnLease(sessionId)).toBeNull();
+    await expect(store.assertTurnLease(sessionId, "stale-token")).rejects.toBeInstanceOf(
+      TurnLeaseLostError,
+    );
+
+    await store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0, "reply-q1", {
+      turnToken: token!,
+    });
+    await expect(
+      store.appendCandidate(sessionId, "stale answer", "candidate-stale", null, {
+        turnToken: "stale-token",
+      }),
+    ).rejects.toBeInstanceOf(TurnLeaseLostError);
+    await expect(
+      store.complete(sessionId, { turnToken: "stale-token" }),
+    ).rejects.toBeInstanceOf(TurnLeaseLostError);
+    expect(
+      (await db.interviewSession.findUniqueOrThrow({ where: { sessionId } })).status,
+    ).toBe("active");
+
+    // A stale release must not clear the current owner's lease.
+    await store.releaseTurnLease(sessionId, "stale-token");
+    await store.assertTurnLease(sessionId, token!);
+
+    // An expired lease is taken over; the old owner can no longer write.
+    await db.interviewSession.update({
+      where: { sessionId },
+      data: { turnStartedAt: new Date(Date.now() - TURN_LEASE_TTL_MS - 1) },
+    });
+    const takeover = await store.claimTurnLease(sessionId);
+    expect(takeover).toBeTruthy();
+    await expect(store.assertTurnLease(sessionId, token!)).rejects.toBeInstanceOf(
+      TurnLeaseLostError,
+    );
+    await store.releaseTurnLease(sessionId, takeover!);
+    expect(await store.claimTurnLease(sessionId)).toBeTruthy();
   });
 });

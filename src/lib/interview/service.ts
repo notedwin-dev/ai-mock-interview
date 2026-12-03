@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
   Prisma,
@@ -29,7 +30,11 @@ import { generateQuestionPlanForUser, replaceQuestionPlan } from "./question-pla
 // Runtime-batch utterance classification: a realtime acknowledgement is never
 // stored as an assessable question (FR-TRANSCRIPT-004).
 import { classifyInterviewerUtterance } from "./realtime-transcript";
-import { UnitConflictError } from "./unit-conflict";
+import {
+  CandidateRolledBackError,
+  TurnLeaseLostError,
+  UnitConflictError,
+} from "./unit-conflict";
 import {
   interviewSetupSchema,
   typedTurnSchema,
@@ -73,6 +78,13 @@ export class InterviewError extends Error {
  * slice report; the column is NOT NULL in schema v0.4.
  */
 export const INTERVIEWER_PROMPT_VERSION = "v0-typed-slice";
+
+/**
+ * A turn's DB lease expires after this long without progress, so a crashed
+ * turn can be taken over by a retry. `assertTurnLease` renews it while the
+ * turn is alive, making the TTL a stall guard rather than a total time limit.
+ */
+export const TURN_LEASE_TTL_MS = 120_000;
 
 /**
  * The provider route captured at creation time. Deliberately excludes the
@@ -509,6 +521,8 @@ async function appendMessage(
     candidateInputMode?: string | null;
     idempotencyKey?: string | null;
     assessmentUnitId?: string | null;
+    /** Persisted on interviewer replies so a replay survives a restart. */
+    terminalDecision?: boolean | null;
   },
   options: {
     requireActiveSession?: boolean;
@@ -519,6 +533,17 @@ async function appendMessage(
      * to the closed unit.
      */
     expectedOpenUnitId?: string;
+    /**
+     * Fences the write on the DB turn lease: the session's `turnToken` must
+     * still match this turn's token, otherwise a newer turn has taken over.
+     */
+    turnToken?: string;
+    /**
+     * Candidate idempotency key this reply answers. Checked under the same lock
+     * as the insert: a newer turn may have rolled the candidate back after this
+     * turn read the transcript, and the reply must not resurrect it.
+     */
+    candidateIdempotencyKey?: string;
   } = {},
 ): Promise<{ message: ConversationMessage; created: boolean }> {
   if (data.idempotencyKey) {
@@ -545,6 +570,7 @@ async function appendMessage(
         candidateInputMode: data.candidateInputMode ?? null,
         idempotencyKey: data.idempotencyKey ?? null,
         assessmentUnitId: data.assessmentUnitId ?? null,
+        terminalDecision: data.terminalDecision ?? null,
       },
     });
   };
@@ -552,7 +578,10 @@ async function appendMessage(
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const needsLock =
-        options.requireActiveSession === true || options.expectedOpenUnitId !== undefined;
+        options.requireActiveSession === true ||
+        options.expectedOpenUnitId !== undefined ||
+        options.turnToken !== undefined ||
+        options.candidateIdempotencyKey !== undefined;
       const outcome = needsLock
         ? await db.$transaction(async (tx) => {
             // Lock the parent session row so completion is ordered against this
@@ -571,6 +600,15 @@ async function appendMessage(
               });
               if (existing) return { message: existing, created: false as const };
             }
+            if (options.turnToken !== undefined) {
+              // A stale turn whose lease was taken over must not write into a
+              // transcript that now belongs to the newer turn.
+              const session = await tx.interviewSession.findUnique({
+                where: { sessionId },
+                select: { turnToken: true },
+              });
+              if (session?.turnToken !== options.turnToken) throw new TurnLeaseLostError();
+            }
             if (options.requireActiveSession) {
               const session = await tx.interviewSession.findUnique({
                 where: { sessionId },
@@ -586,6 +624,20 @@ async function appendMessage(
             // An existing reply already answered the candidate, so returning it
             // also bypasses the expected-unit check — the unit may have closed
             // after that reply was stored.
+            if (options.candidateIdempotencyKey !== undefined) {
+              // The reply is a NEW row: the candidate it answers must still
+              // exist. A newer turn may have rolled it back after this turn's
+              // transcript read, and inserting the reply would orphan it.
+              const candidate = await tx.conversationMessage.findFirst({
+                where: {
+                  sessionId,
+                  idempotencyKey: options.candidateIdempotencyKey,
+                  speakerType: "candidate",
+                },
+                select: { messageId: true },
+              });
+              if (!candidate) throw new CandidateRolledBackError();
+            }
             if (options.expectedOpenUnitId !== undefined) {
               // Re-read the unit inside the lock: a realtime writer may have
               // committed the next question after the caller's transcript read.
@@ -726,6 +778,59 @@ export function createRoomStore(): RoomStore {
       };
     },
 
+    async claimTurnLease(sessionId) {
+      return db.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT session_id FROM interview_session WHERE session_id = ${sessionId}::uuid FOR UPDATE`;
+        const session = await tx.interviewSession.findUnique({
+          where: { sessionId },
+          select: { turnToken: true, turnStartedAt: true },
+        });
+        if (!session) return null;
+        // A live lease blocks the new turn; an expired one is taken over, which
+        // is how a crashed turn stops fencing the session forever.
+        if (
+          session.turnToken &&
+          session.turnStartedAt &&
+          Date.now() - session.turnStartedAt.getTime() < TURN_LEASE_TTL_MS
+        ) {
+          return null;
+        }
+        const token = randomUUID();
+        await tx.interviewSession.update({
+          where: { sessionId },
+          data: { turnToken: token, turnStartedAt: new Date() },
+        });
+        return token;
+      });
+    },
+
+    async assertTurnLease(sessionId, token) {
+      await db.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT session_id FROM interview_session WHERE session_id = ${sessionId}::uuid FOR UPDATE`;
+        const session = await tx.interviewSession.findUnique({
+          where: { sessionId },
+          select: { turnToken: true },
+        });
+        if (session?.turnToken !== token) throw new TurnLeaseLostError();
+        // Renew while the turn is alive: the TTL guards stalls, not duration.
+        await tx.interviewSession.update({
+          where: { sessionId },
+          data: { turnStartedAt: new Date() },
+        });
+      });
+    },
+
+    async releaseTurnLease(sessionId, token) {
+      await db.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT session_id FROM interview_session WHERE session_id = ${sessionId}::uuid FOR UPDATE`;
+        // Only the current owner may clear the lease; a takeover's token wins.
+        await tx.interviewSession.updateMany({
+          where: { sessionId, turnToken: token },
+          data: { turnToken: null, turnStartedAt: null },
+        });
+      });
+    },
+
     async messages(sessionId) {
       const rows = await db.conversationMessage.findMany({
         where: { sessionId },
@@ -737,6 +842,7 @@ export function createRoomStore(): RoomStore {
           contentText: true,
           assessmentUnitId: true,
           idempotencyKey: true,
+          terminalDecision: true,
         },
       });
       return rows.map((message) => ({
@@ -746,6 +852,7 @@ export function createRoomStore(): RoomStore {
         contentText: message.contentText,
         assessmentUnitId: message.assessmentUnitId,
         hasIdempotencyKey: message.idempotencyKey !== null,
+        terminalDecision: message.terminalDecision,
       }));
     },
 
@@ -781,6 +888,7 @@ export function createRoomStore(): RoomStore {
           messageKind: true,
           contentText: true,
           assessmentUnitId: true,
+          terminalDecision: true,
         },
       });
       if (!message) return null;
@@ -791,6 +899,7 @@ export function createRoomStore(): RoomStore {
         contentText: message.contentText,
         assessmentUnitId: message.assessmentUnitId,
         hasIdempotencyKey: true,
+        terminalDecision: message.terminalDecision,
       };
     },
 
@@ -813,7 +922,7 @@ export function createRoomStore(): RoomStore {
       return current.status === "active" ? ("already_active" as const) : ("rejected" as const);
     },
 
-    async appendCandidate(sessionId, contentText, idempotencyKey, assessmentUnitId) {
+    async appendCandidate(sessionId, contentText, idempotencyKey, assessmentUnitId, options) {
       const result = await appendMessage(
         sessionId,
         {
@@ -823,7 +932,7 @@ export function createRoomStore(): RoomStore {
           idempotencyKey: idempotencyKey ?? null,
           assessmentUnitId,
         },
-        { requireActiveSession: true },
+        { requireActiveSession: true, turnToken: options?.turnToken },
       );
       return {
         entry: {
@@ -845,6 +954,7 @@ export function createRoomStore(): RoomStore {
       assessmentUnitId,
       idempotencyKey,
       expectedOpenUnitId,
+      options,
     ) {
       const result = await appendMessage(
         sessionId,
@@ -854,6 +964,7 @@ export function createRoomStore(): RoomStore {
           contentText,
           idempotencyKey: idempotencyKey ?? null,
           assessmentUnitId,
+          terminalDecision: options?.terminalDecision ?? null,
         },
         {
           requireActiveSession: true,
@@ -862,6 +973,8 @@ export function createRoomStore(): RoomStore {
           // question committed after the transcript read wins instead of
           // receiving a follow-up on the unit it just closed.
           expectedOpenUnitId: expectedOpenUnitId ?? undefined,
+          turnToken: options?.turnToken,
+          candidateIdempotencyKey: options?.candidateIdempotencyKey,
         },
       );
       return {
@@ -872,6 +985,7 @@ export function createRoomStore(): RoomStore {
           contentText: result.message.contentText,
           assessmentUnitId: result.message.assessmentUnitId,
           hasIdempotencyKey: result.message.idempotencyKey !== null,
+          terminalDecision: result.message.terminalDecision,
         },
         created: result.created,
       };
@@ -883,6 +997,7 @@ export function createRoomStore(): RoomStore {
       contentText,
       expectedPrimaryCount,
       idempotencyKey,
+      options,
     ) {
       return db.$transaction(async (tx) => {
         await tx.$queryRaw`SELECT session_id FROM interview_session WHERE session_id = ${sessionId}::uuid FOR UPDATE`;
@@ -900,6 +1015,7 @@ export function createRoomStore(): RoomStore {
               messageKind: true,
               contentText: true,
               assessmentUnitId: true,
+              terminalDecision: true,
             },
           });
           if (existing) {
@@ -911,10 +1027,32 @@ export function createRoomStore(): RoomStore {
                 contentText: existing.contentText,
                 assessmentUnitId: existing.assessmentUnitId,
                 hasIdempotencyKey: true,
+                terminalDecision: existing.terminalDecision,
               },
               created: false,
             };
           }
+        }
+        if (options?.turnToken !== undefined) {
+          const session = await tx.interviewSession.findUnique({
+            where: { sessionId },
+            select: { turnToken: true },
+          });
+          if (session?.turnToken !== options.turnToken) throw new TurnLeaseLostError();
+        }
+        if (options?.candidateIdempotencyKey !== undefined) {
+          // A NEW primary question may only answer a candidate row that still
+          // exists; a newer turn may have rolled it back while this turn was
+          // generating.
+          const candidate = await tx.conversationMessage.findFirst({
+            where: {
+              sessionId,
+              idempotencyKey: options.candidateIdempotencyKey,
+              speakerType: "candidate",
+            },
+            select: { messageId: true },
+          });
+          if (!candidate) throw new CandidateRolledBackError();
         }
         // Re-check status under the same row lock as appendRealtimeMessage: a
         // completion that committed while the answer was generated must not
@@ -961,6 +1099,7 @@ export function createRoomStore(): RoomStore {
             contentText,
             idempotencyKey: idempotencyKey ?? null,
             assessmentUnitId: unit.assessmentUnitId,
+            terminalDecision: options?.terminalDecision ?? null,
           },
         });
         return {
@@ -971,6 +1110,7 @@ export function createRoomStore(): RoomStore {
             contentText: message.contentText,
             assessmentUnitId: message.assessmentUnitId,
             hasIdempotencyKey: message.idempotencyKey !== null,
+            terminalDecision: message.terminalDecision,
           },
           created: true,
         };
@@ -1184,13 +1324,18 @@ export function createRoomStore(): RoomStore {
         await tx.$queryRaw`SELECT session_id FROM interview_session WHERE session_id = ${sessionId}::uuid FOR UPDATE`;
         const session = await tx.interviewSession.findUnique({
           where: { sessionId },
-          select: { status: true },
+          select: { status: true, turnToken: true },
         });
         // Distinguish another request's completion from every other inactive
         // state: a turn that loses to that completion is still terminal (the
         // client ends the call), while a failed/abandoned room is not.
         if (session?.status === "completed") return "already_completed" as const;
         if (session?.status !== "active") return "not_active" as const;
+        // Completion is a write too: a stale turn whose lease was taken over
+        // must not end an interview now owned by a newer turn.
+        if (options?.turnToken !== undefined && session.turnToken !== options.turnToken) {
+          throw new TurnLeaseLostError();
+        }
         if (options?.afterCandidateSequence !== undefined) {
           const newerMessage = await tx.conversationMessage.findFirst({
             where: {

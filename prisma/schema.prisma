@@ -214,6 +214,12 @@ model InterviewSession {
   /// retries. A partial unique index on (user_id, creation_idempotency_key)
   /// lives in the idempotent_turns migration (Prisma cannot express it here).
   creationIdempotencyKey  String?   @map("creation_idempotency_key") @db.VarChar(100)
+  /// DB-backed per-session turn lease: a turn owns the interview while its
+  /// token is current and its start time is inside the 120-second TTL. Writes
+  /// are fenced on this token so a turn whose lease was taken over cannot
+  /// append a reply or complete the interview.
+  turnToken               String?   @map("turn_token") @db.VarChar(64)
+  turnStartedAt           DateTime? @map("turn_started_at") @db.Timestamptz(6)
   createdAt               DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   startedAt               DateTime? @map("started_at") @db.Timestamptz(6)
   completedAt             DateTime? @map("completed_at") @db.Timestamptz(6)
@@ -268,6 +274,10 @@ model ConversationMessage {
   contentText       String  @map("content_text")
   candidateInputMode String? @map("candidate_input_mode") @db.VarChar(20)
   idempotencyKey    String? @map("idempotency_key") @db.VarChar(100)
+  /// Terminal decision made when an interviewer reply was generated. Durable
+  /// so a retry after a restart still knows whether the stored farewell ended
+  /// the interview; legacy rows keep null and fall back to inference.
+  terminalDecision  Boolean? @map("terminal_decision")
 
   session        InterviewSession          @relation(fields: [sessionId], references: [sessionId], onDelete: Cascade)
   assessmentUnit InterviewAssessmentUnit?  @relation(fields: [assessmentUnitId], references: [assessmentUnitId], onDelete: SetNull)
