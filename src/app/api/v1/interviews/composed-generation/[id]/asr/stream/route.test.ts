@@ -553,18 +553,16 @@ describe("composed ASR live-stream route", () => {
       expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 2 });
       expect(mocks.decideTurnCompletion).toHaveBeenCalledTimes(1);
 
-      // The stale decision stays bound to revision 1, never the newer answer.
+      // The stale decision stays bound to revision 1. It is no longer emitted:
+      // the client ignores an older revision, and closing here would rewind the
+      // open answer baseline. The next test covers the following final.
       resolveDecision({
         complete: true,
         scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
         decidedAt: 1,
       });
       await flush();
-      expect(await readEvent(reader, decoder)).toEqual({
-        type: "final",
-        decisive: true,
-        revision: 1,
-      });
+      expect(mocks.decideTurnCompletion).toHaveBeenCalledTimes(1);
     });
     it("reduces cumulative SMART finals to one delta per answer", async () => {
       consent(true);
@@ -707,6 +705,79 @@ describe("composed ASR live-stream route", () => {
           (call) => (call[0] as { transcript: string }).transcript,
         ),
       ).toEqual(["Add.", "Add. Ted. 10."]);
+    });
+
+    it("does not rewind the open answer when a stale decision completes", async () => {
+      consent(true);
+      interface Decision {
+        complete: boolean;
+        scores: { is_turn_complete: number; is_thinking_pause: number; is_filler_only: number };
+        decidedAt: number;
+      }
+      let resolveFirst!: (value: Decision) => void;
+      mocks.decideTurnCompletion
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveFirst = resolve;
+            }),
+        )
+        .mockResolvedValueOnce({
+          complete: false,
+          scores: { is_turn_complete: 0.5, is_thinking_pause: 0.7, is_filler_only: 0.1 },
+          decidedAt: 2,
+        });
+      const { streamId, reader, decoder } = await startGate();
+      const C = "BQY=";
+
+      await postGate(streamId, A);
+      mocks.opened.at(-1)!.callbacks.onTranscript?.("Add.");
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: "Add." });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
+
+      // A newer final arrives while the first decision is pending. Its audio
+      // must remain available for the next decision, not be discarded.
+      await postGate(streamId, B);
+      mocks.opened.at(-1)!.callbacks.onTranscript?.("Add. Ted.");
+      expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: "Ted." });
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 2 });
+
+      // A late decision for revision 1 is stale: it must not advance the
+      // baseline to "Add." or emit a decisive event the client will ignore.
+      resolveFirst({
+        complete: true,
+        scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
+        decidedAt: 1,
+      });
+      await flush();
+
+      await postGate(streamId, C);
+      mocks.opened.at(-1)!.callbacks.onTranscript?.("Add. Ted. 10.");
+      expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: "10." });
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 3 });
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "partial",
+        text: "10.",
+        revision: 3,
+      });
+
+      expect(
+        mocks.decideTurnCompletion.mock.calls.map(
+          (call) => (call[0] as { transcript: string }).transcript,
+        ),
+      ).toEqual(["Add.", "Add. Ted. 10."]);
+      const lastDecision = mocks.decideTurnCompletion.mock.calls.at(-1)![0] as {
+        pcmBase64: string;
+      };
+      expect(Buffer.from(lastDecision.pcmBase64, "base64")).toEqual(
+        Buffer.concat([Buffer.from(B, "base64"), Buffer.from(C, "base64")]),
+      );
     });
 
     it("never publishes a superseded decision's partial", async () => {

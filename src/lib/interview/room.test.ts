@@ -1792,6 +1792,73 @@ describe("runRoomTurn", () => {
     expect(complete).not.toHaveBeenCalled();
   });
 
+  it("does not stream a superseded non-closing reply over a newer question", async () => {
+    const { store } = fakeStore({ ...context, status: "active" });
+    const candidate: TranscriptEntry = {
+      sequenceNumber: 2,
+      speakerType: "candidate",
+      messageKind: "candidate_response",
+      contentText: "answer one",
+      assessmentUnitId: "unit-1",
+    };
+    const history: TranscriptEntry[] = [
+      {
+        sequenceNumber: 1,
+        speakerType: "interviewer",
+        messageKind: "primary_question",
+        contentText: "Question one?",
+        assessmentUnitId: "unit-1",
+      },
+      candidate,
+      {
+        sequenceNumber: 3,
+        speakerType: "interviewer",
+        messageKind: "follow_up_question",
+        contentText: "Can you give an example?",
+        assessmentUnitId: "unit-1",
+      },
+      // A newer turn answered a later question while this reply was in flight.
+      {
+        sequenceNumber: 4,
+        speakerType: "candidate",
+        messageKind: "candidate_response",
+        contentText: "answer two",
+        assessmentUnitId: "unit-2",
+      },
+      {
+        sequenceNumber: 5,
+        speakerType: "interviewer",
+        messageKind: "primary_question",
+        contentText: "Question two?",
+        assessmentUnitId: "unit-2",
+      },
+    ];
+    const deps = {
+      store: {
+        ...store,
+        messages: async () => history,
+        findCandidateByKey: async () => candidate,
+        findReplyByKey: async () => history[2]!,
+        appendCandidate: async () => ({ entry: candidate, created: false }),
+        complete: vi.fn(store.complete),
+      },
+      resolveRoute: async () => llmRoute,
+      generate: async () => {
+        throw new Error("must not generate for a stored reply");
+      },
+    };
+
+    const replay = await runRoomTurn(
+      TOKEN,
+      { contentText: "answer one", idempotencyKey: "turn-1" },
+      deps,
+    );
+
+    // The stale follow-up must not auto-play over the newer question.
+    expect(replay).toMatchObject({ endCall: false, created: false });
+    expect(replay.deferredInterviewerSequenceNumber).toBeNull();
+  });
+
   it("does not complete a superseded terminal reply after a newer question is stored", async () => {
     const { store } = fakeStore({
       ...context,

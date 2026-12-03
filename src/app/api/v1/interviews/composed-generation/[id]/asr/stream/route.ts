@@ -171,10 +171,20 @@ async function handleFinal(id: string): Promise<void> {
   const answerText =
     (rawCumulative ? subtractCommittedText(entry.answerBaseline, rawCumulative) : "").trim() ||
     entry.transcript.trim();
+  // This final's own new words. It is safe to send as the open-turn partial:
+  // the client keeps its own fixed boundary prefix and appends this segment.
+  // Never use `answerText` for the partial, because a stale decision may have
+  // rewound `answerBaseline` while the client ignored that revision.
+  const segmentText =
+    (rawCumulative
+      ? subtractCommittedText(entry.providerBaseline, rawCumulative)
+      : entry.transcript
+    ).trim() || answerText;
   if (rawCumulative) entry.providerBaseline = rawCumulative;
   // Take ownership of the buffer now: PCM arriving during the request belongs
   // to the NEXT turn decision, not to this one.
   const audio = entry.audioChunks;
+  const audioBytes = entry.audioBytes;
   entry.audioChunks = [];
   entry.audioBytes = 0;
   entry.transcript = "";
@@ -197,8 +207,13 @@ async function handleFinal(id: string): Promise<void> {
   // Only the start of another Decisions request is guarded. A pending gate
   // must not swallow the plain final above.
   // A newer final is still part of the open answer: its decision is deferred,
-  // not closed, so keep the answer baseline for the next semantic gate.
-  if (entry.decisionInFlight) return;
+  // not closed, so keep the answer baseline for the next semantic gate. Restore
+  // its detached PCM so the deferred decision can still hear that segment.
+  if (entry.decisionInFlight) {
+    entry.audioChunks = [...audio, ...entry.audioChunks];
+    entry.audioBytes += audioBytes;
+    return;
+  }
   entry.decisionInFlight = true;
   try {
     const decision = await decideTurnCompletion({
@@ -209,6 +224,10 @@ async function handleFinal(id: string): Promise<void> {
     });
     // Teardown may have removed the stream while the provider was answering.
     if (streams.get(id) !== entry) return;
+    // A decision for a superseded final is stale. Do not advance the answer
+    // baseline or emit a decisive event: the client ignores that revision, and
+    // closing here would drop the newer segment from later gate transcripts.
+    if (revision !== entry.revision) return;
     // A failed/rate-limited decision keeps the plain `final` above as-is.
     if (!decision) {
       closeAnswer();
@@ -217,17 +236,14 @@ async function handleFinal(id: string): Promise<void> {
     if (decision.complete) {
       closeAnswer();
       entry.push(sse({ type: "final", decisive: true, revision }));
-    } else if (revision === entry.revision) {
-      // Keep the turn open. Use the full answer since the last committed
-      // boundary; the client re-arms its quiet timer from it.
-      // Bind the open-turn partial to the final it belongs to: the client uses
-      // this revision to refresh the grace without committing a stale draft.
-      entry.push(sse({ type: "partial", text: answerText, revision }));
+    } else {
+      // Keep the turn open. The client already holds the earlier segments and
+      // appends this final's own delta to its fixed boundary prefix. Bind the
+      // partial to the final it belongs to so a stale reply cannot commit it.
+      if (segmentText) {
+        entry.push(sse({ type: "partial", text: segmentText, revision }));
+      }
     }
-    // An incomplete decision for a superseded utterance publishes nothing: a
-    // newer final already cleared the buffer, so this text belongs to the turn
-    // the client has moved past. Re-emitting it would overwrite the newer draft
-    // with stale words (the client already has the newer transcript events).
   } finally {
     entry.decisionInFlight = false;
   }

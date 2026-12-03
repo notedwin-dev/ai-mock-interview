@@ -645,10 +645,12 @@ async function replayStoredReply(
     created: false,
     audioBase64: null,
     audioMimeType: null,
-    // A closing acknowledgement that lost to a newer turn must not be streamed
-    // as farewell audio. An already-completed farewell replay may keep it.
+    // Any superseded reply must not be streamed: a stale follow-up would play
+    // over the newer question, and a closing acknowledgement that lost to a
+    // newer turn must not play as farewell audio. An already-completed
+    // farewell replay may keep it.
     deferredInterviewerSequenceNumber:
-      closing && !endCallNow ? null : reply.sequenceNumber,
+      hasLaterMessages || (closing && !endCallNow) ? null : reply.sequenceNumber,
   };
 }
 
@@ -1325,6 +1327,7 @@ async function completeTurn(
     if (parts.candidateKey !== undefined) {
       const rolledBack = await store.rollbackCandidate(context.sessionId, parts.candidateKey, {
         unlessReplyKey: replyKey,
+        turnToken: parts.sessionTurnToken,
       });
       if (!rolledBack) {
         // A reply landed for this candidate before the rollback: preserve the
@@ -1445,9 +1448,20 @@ async function completeTurn(
       // slot) is a concurrency conflict. Other failures propagate untouched and
       // must NOT roll the candidate row back. The cleanup uses the identity of
       // the row this turn inserted, so keyless turns are cleaned up too.
-      if (!(error instanceof UnitConflictError) || parts.candidateKey === undefined) throw error;
+      if (!(error instanceof UnitConflictError)) throw error;
+      if (parts.candidateKey === undefined) {
+        // The opening path handles this conflict by returning the stored first
+        // question. A typed/resumed turn has no row to roll back, so expose the
+        // stable invalid_state contract instead of leaking a 500.
+        if (parts.isOpening) throw error;
+        throw new RoomError(
+          "invalid_state",
+          "Another response was processed at the same moment. Send your answer again.",
+        );
+      }
       const rolledBack = await store.rollbackCandidate(context.sessionId, parts.candidateKey, {
         unlessReplyKey: replyKey,
+        turnToken: parts.sessionTurnToken,
       });
       if (!rolledBack) {
         // A reply landed under this turn's key between the lookup above and the
@@ -1496,9 +1510,16 @@ async function completeTurn(
         const replayed = await replayIfReplyStored();
         if (replayed) return replayed;
       }
-      if (!(error instanceof UnitConflictError) || parts.candidateKey === undefined) throw error;
+      if (!(error instanceof UnitConflictError)) throw error;
+      if (parts.candidateKey === undefined) {
+        throw new RoomError(
+          "invalid_state",
+          "The interview moved to a new question before your answer could be processed. Send your answer for the current question again.",
+        );
+      }
       const rolledBack = await store.rollbackCandidate(context.sessionId, parts.candidateKey, {
         unlessReplyKey: replyKey,
+        turnToken: parts.sessionTurnToken,
       });
       if (!rolledBack) {
         // The reply was stored after the lookup above: keep the answer and

@@ -1422,7 +1422,7 @@ export function createRoomStore(): RoomStore {
           const reply = await tx.conversationMessage.findFirst({
             where: {
               sessionId,
-              idempotencyKey: options.unlessReplyKey,
+              idempotencyKey: { in: replyKeyLookupKeys(options.unlessReplyKey) },
               speakerType: "interviewer",
             },
             select: { messageId: true },
