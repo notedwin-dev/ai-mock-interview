@@ -113,6 +113,34 @@ describe("subtractCommittedText", () => {
     );
   });
 
+  it("treats an em dash in the gap as a segment boundary", () => {
+    expect(
+      subtractCommittedText("I used Vue", "I used Vue—never, I repeat."),
+    ).toBe("never, I repeat.");
+    expect(
+      subtractCommittedText("I used Vue", "I used Vue.js—never, I repeat."),
+    ).toBe("never, I repeat.");
+  });
+
+  it("keeps words after an em dash when the token fallback aligns", () => {
+    expect(
+      subtractCommittedText("I used Vue", "I used a Vue—never, I repeat."),
+    ).toBe("never, I repeat.");
+  });
+
+  it("keeps a hyphen internal when finding the tail", () => {
+    expect(
+      subtractCommittedText("I sent an e", "I sent an e-mail. I wrote tests."),
+    ).toBe("I wrote tests.");
+  });
+
+  it("skips a rejected period run instead of rescanning it", () => {
+    const periods = ".".repeat(5_000);
+    expect(
+      subtractCommittedText("I used Vue", `I used Vue${periods}js I wrote tests.`),
+    ).toBe("I wrote tests.");
+  });
+
   it("subtracts only the latest answer across three cumulative finals", () => {
     const first = "I used Vue for the frontend.";
     const second = `${first} I wrote tests for the components.`;

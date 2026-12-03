@@ -189,22 +189,22 @@ describe("typed answer dispatch binding", () => {
     });
   });
 
-  it("omits the unit field when no unit was open at dispatch", () => {
+  it("omits the unit on a first attempt but binds a no-unit retry explicitly", () => {
     const first = typedAnswerKeyForDispatch({
       contentText: "my typed answer",
       pending: null,
       unitId: null,
       createKey: () => "typed-key",
     });
-    const body = typedTurnRequestBody("my typed answer", first);
+    const firstBody = typedTurnRequestBody("my typed answer", first);
 
-    // An explicit null is rejected by the route while the opening question is
-    // still pending; omitting it lets the server bind the answer normally.
-    expect(body).toEqual({
+    // The first attempt omits the field: while the opening question is pending
+    // the server may still bind it to the question that lands first.
+    expect(firstBody).toEqual({
       contentText: "my typed answer",
       idempotencyKey: "typed-key",
     });
-    expect(body).not.toHaveProperty("expectedUnitId");
+    expect(firstBody).not.toHaveProperty("expectedUnitId");
 
     const retry = typedAnswerKeyForDispatch({
       contentText: "my typed answer",
@@ -212,9 +212,36 @@ describe("typed answer dispatch binding", () => {
       unitId: "unit-b",
       createKey: () => "unexpected-new-key",
     });
-    expect(typedTurnRequestBody("my typed answer", retry)).not.toHaveProperty(
-      "expectedUnitId",
-    );
+    // The retry binds to the state captured at dispatch. An explicit null is
+    // accepted while no unit exists and rejected once one opens, so the answer
+    // can never be saved against a question that opened after it was written.
+    expect(typedTurnRequestBody("my typed answer", retry)).toEqual({
+      contentText: "my typed answer",
+      idempotencyKey: "typed-key",
+      expectedUnitId: null,
+    });
+  });
+
+  it("keeps a no-unit retry pending without attaching to the opened question", () => {
+    const first = typedAnswerKeyForDispatch({
+      contentText: "my typed answer",
+      pending: null,
+      unitId: null,
+      createKey: () => "typed-key",
+    });
+    const retry = typedAnswerKeyForDispatch({
+      contentText: "my typed answer",
+      pending: first,
+      unitId: "opening-unit",
+      createKey: () => "unexpected-new-key",
+    });
+    // The retry still carries the captured no-unit state even though the client
+    // can now see the opening question; it does not silently adopt that unit.
+    expect(retry.unitId).toBeNull();
+    expect(retry.reused).toBe(true);
+    expect(typedTurnRequestBody("my typed answer", retry)).toMatchObject({
+      expectedUnitId: null,
+    });
   });
 });
 
@@ -344,6 +371,125 @@ describe("terminal answer capture order", () => {
     // so starting another request would create a hidden extra server answer.
     expect(terminal.offerText(slot, "second")).toBe("ignored");
     terminal.complete(slot, () => undefined);
+  });
+
+  it("keeps a completed slot for late finals until its generation closes", () => {
+    const terminal = slots();
+    terminal.reserve(1);
+    const slot = terminal.claim(1);
+    const applied: string[] = [];
+
+    expect(terminal.offerText(slot, "first")).toBe("owner");
+    expect(terminal.beginPost(slot)).toBe("first");
+    terminal.complete(slot, () => applied.push("posted"));
+    expect(slot.state).toBe("settled");
+
+    // The bridge can still deliver a final after the POST settled. The same
+    // settled record must come back so offerText ignores it instead of
+    // reserving a new sequence/gate and sending a second answer.
+    const late = terminal.claim(1);
+    expect(late).toBe(slot);
+    expect(late.sequence).toBe(slot.sequence);
+    expect(terminal.offerText(late, "late second final")).toBe("ignored");
+    expect(applied).toEqual(["posted"]);
+
+    // The generation's finalizer closes the record; only from then on may a
+    // later claim reserve a new slot.
+    terminal.abandon(1, () => applied.push("silent"));
+    expect(applied).toEqual(["posted"]);
+    const afterClose = terminal.claim(1);
+    expect(afterClose).not.toBe(slot);
+    expect(afterClose.sequence).toBeGreaterThan(slot.sequence);
+  });
+
+  it("closes a silent drain's gate without settling an owned POST twice", async () => {
+    const terminal = slots();
+    terminal.reserve(1);
+    terminal.reserve(2);
+    const earlier = terminal.reserve(1);
+    const newer = terminal.claim(2);
+    let applied = 0;
+
+    // Bridge 1 never produced a terminal answer: its finalizer settles the
+    // silent slot and releases the gate the newer bridge is waiting on.
+    terminal.abandon(1, () => { applied += 1; });
+    expect(applied).toBe(1);
+
+    await newer.gate.wait();
+    terminal.complete(newer, () => { applied += 1; });
+    terminal.abandon(2, () => { applied += 1; });
+    // Closing the already-settled newer slot must not apply it a second time.
+    expect(applied).toBe(2);
+    expect(earlier.state).toBe("settled");
+  });
+});
+
+describe("typed answer capture ordering", () => {
+  function slots() {
+    const queue = createCapturePostGateQueue();
+    let nextSequence = 0;
+    return {
+      queue,
+      next: () => {
+        nextSequence += 1;
+        return nextSequence;
+      },
+      terminal: createTerminalAnswerSlots({
+        issueSequence: () => {
+          nextSequence += 1;
+          return nextSequence;
+        },
+        reserveGate: () => queue.reserve(),
+      }),
+    };
+  }
+
+  it("keeps a typed answer captured before mic-off ahead of the later drain", async () => {
+    const { queue, next, terminal } = slots();
+    // send() reserves its turn order/gate synchronously, before awaiting a
+    // draining bridge.
+    const typedGate = queue.reserve();
+    const typedSequence = next();
+    // The microphone turns off after the typed answer was captured, so its
+    // terminal slot must not overtake the earlier typed reservation.
+    terminal.reserve(1);
+    const terminalSlot = terminal.claim(1);
+    expect(typedSequence).toBeLessThan(terminalSlot.sequence);
+
+    const order: string[] = [];
+    const typedPost = (async () => {
+      await typedGate.wait();
+      order.push("typed");
+      typedGate.release();
+    })();
+    const terminalPost = (async () => {
+      await terminalSlot.gate.wait();
+      order.push("terminal");
+      terminal.complete(terminalSlot, () => undefined);
+    })();
+    await Promise.all([typedPost, terminalPost]);
+
+    expect(order).toEqual(["typed", "terminal"]);
+  });
+
+  it("releases a typed reservation when send returns before posting", async () => {
+    const { queue, next, terminal } = slots();
+    // send() reserved, then an early return (room ended/unmounted) released it.
+    const typedGate = queue.reserve();
+    void next();
+    typedGate.release();
+
+    // A later mic-off drain must not wait on the abandoned reservation.
+    terminal.reserve(1);
+    const slot = terminal.claim(1);
+    let posted = false;
+    await (async () => {
+      await slot.gate.wait();
+      posted = true;
+      terminal.complete(slot, () => undefined);
+    })();
+
+    expect(posted).toBe(true);
   });
 });
 

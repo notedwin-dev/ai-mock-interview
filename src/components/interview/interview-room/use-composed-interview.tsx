@@ -202,25 +202,29 @@ export function typedAnswerKeyForDispatch(input: {
 }
 
 /**
- * Wire body for a typed answer. The unit bound at dispatch is sent on the first
- * attempt too, not only on retries: if the first POST never reaches the server,
- * the retry must still be checked against the unit it was actually written for.
- * Stored-key replays ignore the field server-side.
+ * Wire body for a typed answer. The unit bound at dispatch travels with the
+ * first attempt and every retry, so a retry is checked against the question it
+ * actually targeted rather than whichever question is open when it arrives. A
+ * first attempt written before any unit existed omits the field so the server
+ * can still bind it to the opening question if that question lands first.
+ *
+ * A retry of that same answer sends an explicit null instead. Null is the
+ * binding for "captured before any assessment unit": it is accepted while no
+ * unit exists and rejected once one has opened, so the retry cannot be saved
+ * against a question that opened after the answer was written. A stored-key
+ * replay still ignores the field server-side.
  */
 export function typedTurnRequestBody(contentText: string, typedKey: TypedAnswerKey) {
   const body: {
     contentText: string;
     idempotencyKey: string;
-    expectedUnitId?: string;
+    expectedUnitId?: string | null;
   } = {
     contentText,
     idempotencyKey: typedKey.key,
   };
-  // No open unit is not the same as an explicitly expected null: the route
-  // rejects an explicit null when a unit is open, which can reject the first
-  // typed answer while the opening question is still pending. Omit the field
-  // and let the server bind normally; a stored-key retry still replays.
   if (typedKey.unitId !== null) body.expectedUnitId = typedKey.unitId;
+  else if (typedKey.reused) body.expectedUnitId = null;
   return body;
 }
 
@@ -259,6 +263,8 @@ export type TerminalAnswerSlot = {
   state: TerminalAnswerState;
   /** Text fragments merged before the single terminal POST is dispatched. */
   texts: string[];
+  /** The generation's finalizer has stopped admitting new transcripts. */
+  closed: boolean;
 };
 
 export type TerminalAnswerDisposition = "owner" | "merged" | "ignored";
@@ -274,7 +280,10 @@ export type TerminalAnswerDisposition = "owner" | "merged" | "ignored";
  * A slot authorizes at most one POST. A later nonempty transcript for the same
  * generation is merged into the pending text while the slot is claimed, or
  * ignored once the POST has been dispatched, so the provider's split finals
- * cannot create a hidden second server answer.
+ * cannot create a hidden second server answer. The settled record is retained
+ * until the generation's finalizer closes it: a final that arrives after the
+ * POST resolved still finds the same slot (and is ignored) instead of reserving
+ * a new one and sending a second answer.
  */
 export function createTerminalAnswerSlots(options: {
   issueSequence: () => number;
@@ -282,14 +291,17 @@ export function createTerminalAnswerSlots(options: {
 }) {
   const slots = new Map<number, TerminalAnswerSlot>();
   function reserve(generation: number): TerminalAnswerSlot {
+    // Keep returning the active record, including a settled one, until the
+    // finalizer closes the generation. Late finals must not create a new slot.
     const existing = slots.get(generation);
-    if (existing && existing.state !== "settled") return existing;
+    if (existing) return existing;
     const slot: TerminalAnswerSlot = {
       generation,
       sequence: options.issueSequence(),
       gate: options.reserveGate(),
       state: "open",
       texts: [],
+      closed: false,
     };
     slots.set(generation, slot);
     return slot;
@@ -297,11 +309,13 @@ export function createTerminalAnswerSlots(options: {
   function complete(slot: TerminalAnswerSlot, apply: () => void): boolean {
     if (slot.state === "settled") return false;
     slot.state = "settled";
-    if (slots.get(slot.generation) === slot) slots.delete(slot.generation);
     // Apply before releasing the gate: the next terminal answer may only post
     // after this one's result has reached the turn-order queue.
     apply();
     slot.gate.release();
+    // Retain the settled record while the bridge may still deliver finals; the
+    // finalizer deletes it. If the finalizer already ran, drop it now.
+    if (slot.closed && slots.get(slot.generation) === slot) slots.delete(slot.generation);
     return true;
   }
   return {
@@ -331,7 +345,16 @@ export function createTerminalAnswerSlots(options: {
     complete,
     abandon(generation: number, apply: (slot: TerminalAnswerSlot) => void): boolean {
       const slot = slots.get(generation);
-      if (!slot || slot.state !== "open") return false;
+      if (!slot) return false;
+      // The finalizer has stopped admitting transcripts for this generation.
+      slot.closed = true;
+      if (slot.state !== "open") {
+        // A claimed/merging/posted slot owns its POST (or has already posted).
+        // Keep it until complete() so a final still in flight merges instead of
+        // reserving a second slot; an already settled slot is dropped now.
+        if (slot.state === "settled") slots.delete(generation);
+        return false;
+      }
       return complete(slot, () => apply(slot));
     },
   };
@@ -1131,15 +1154,19 @@ export function useComposedInterview({
     typedRequestPendingRef.current = true;
     setTypedPending(true);
     setState("thinking");
-    let sequence: number | null = null;
-    let gate: ReturnType<typeof capturePostGate> | null = null;
+    // Reserve this answer's turn-order position and POST gate BEFORE waiting on
+    // a draining bridge. A mic-off that starts after this captured answer would
+    // otherwise reserve its terminal slot first and POST ahead of it.
+    const sequence = turnOrderRef.current.issue();
+    const gate = capturePostGate();
     // A settled slot is guaranteed in finally: a stalled POST must not leave the
     // ordered pipeline (or the "thinking" indicator) waiting forever.
     let result: TurnResult<TurnBody> = submittedTurnResult<TurnBody>(null);
     try {
       // A typed answer captured after mic-off must wait behind the draining
-      // bridge's terminal answer. Wait before taking a turn slot; the terminal
-      // answer reserved its slot when the drain started.
+      // bridge's terminal answer. The terminal answer reserved its slot when the
+      // drain started, so this reservation already follows it; waiting here
+      // only delays the POST, it cannot reorder it behind a later mic-off.
       const drain = bridgeDrainRef.current;
       if (drain) {
         await drain.catch(() => undefined);
@@ -1149,10 +1176,7 @@ export function useComposedInterview({
       }
       // Typed turns share the capture-order queue and POST ordering with voice
       // turns so an earlier pending answer is never evaluated after this one.
-      sequence = turnOrderRef.current.issue();
-      gate = capturePostGate();
-      const slot = gate;
-      await slot.wait();
+      await gate.wait();
       if (endedRef.current || serverEndingRef.current || !roomMountedRef.current) {
         // A preceding voice turn may have ended the room (or the component may
         // have unmounted) while this answer waited for its POST slot.
@@ -1194,10 +1218,9 @@ export function useComposedInterview({
     } catch {
       setError("The request could not reach the server.");
     } finally {
-      if (gate !== null && sequence !== null) {
-        applyOrderedTurn(sequence, result);
-        gate.release();
-      }
+      // Every early return also releases the reservation taken above.
+      applyOrderedTurn(sequence, result);
+      gate.release();
       // Only THIS request releases the typed-form lock; a concurrent voice
       // turn cannot unlock the form while the typed answer is still pending.
       typedRequestPendingRef.current = false;

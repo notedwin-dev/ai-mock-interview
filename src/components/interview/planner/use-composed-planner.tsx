@@ -96,6 +96,26 @@ export function shouldPreserveNewerDraft(
   return liveCapture !== queued.captureAtQueue;
 }
 
+export interface DeferredQueuedTurn {
+  /** The accepted answer to start now, ahead of the newer turn. */
+  head: QueuedTurnSnapshot;
+  /** The queue that remains, with the newer turn at its end. */
+  remaining: QueuedTurnSnapshot[];
+}
+
+/**
+ * Accepted answers must be delivered in order. A setup-save failure can leave
+ * one queued while the planner is idle again; when a newer turn arrives it
+ * takes its place behind the accepted answer instead of running first.
+ */
+export function deferBehindQueuedTurns(
+  pending: QueuedTurnSnapshot[],
+  incoming: QueuedTurnSnapshot,
+): DeferredQueuedTurn | null {
+  if (pending.length === 0) return null;
+  return { head: pending[0], remaining: [...pending.slice(1), incoming] };
+}
+
 /**
  * Apply the start-of-turn draft policy. Cancelling the pending grace is part of
  * the decision (not the caller's): a queued start that preserves a newer draft
@@ -117,15 +137,45 @@ export function beginTurnDraft(options: {
 }
 
 /**
- * A success clears the failed-answer retry control only when the turn that
- * succeeded was that answer's retry. An unrelated answer must not discard it:
- * the failed words are neither in the transcript nor recoverable elsewhere.
+ * A spoken answer that failed while the candidate was already typing a newer
+ * answer is retained by submission identity. Text is not an identity: the same
+ * words can legitimately answer two questions, and two failures must both stay
+ * retryable instead of the later one replacing the earlier one.
  */
-export function failedSpokenAfterSuccess(
-  current: string | null,
-  wasRetry: boolean,
-): string | null {
-  return wasRetry ? null : current;
+export interface FailedSpokenAnswer {
+  /** Identity of the submission attempt that failed. */
+  id: number;
+  text: string;
+}
+
+/** Add a failed answer without discarding existing unresolved retries. */
+export function addFailedSpokenAnswer(
+  current: FailedSpokenAnswer[],
+  answer: FailedSpokenAnswer,
+): FailedSpokenAnswer[] {
+  return current.some((entry) => entry.id === answer.id)
+    ? current.map((entry) => (entry.id === answer.id ? answer : entry))
+    : [...current, answer];
+}
+
+/**
+ * A success clears only the failed answer it retried. An unrelated answer must
+ * not discard the others: those words are neither in the transcript nor
+ * recoverable elsewhere.
+ */
+export function removeFailedSpokenAnswer(
+  current: FailedSpokenAnswer[],
+  retriedId: number | null,
+): FailedSpokenAnswer[] {
+  if (retriedId === null) return current;
+  return current.filter((entry) => entry.id !== retriedId);
+}
+
+/** The retry control targets the most recent unresolved answer. */
+export function latestFailedSpokenAnswer(
+  current: FailedSpokenAnswer[],
+): FailedSpokenAnswer | null {
+  return current.length > 0 ? current[current.length - 1] : null;
 }
 
 export function splitDecisiveDraft(
@@ -178,9 +228,10 @@ export function useComposedPlanner(): VoiceRoomShellProps {
   // A failed completion keeps its ready result here so the candidate can retry
   // the same idempotent save directly, even at the message cap.
   const [completionRetry, setCompletionRetry] = useState<AgentResult | null>(null);
-  // A spoken answer that failed while the candidate was already typing a newer
-  // answer is kept here so the newer draft is never overwritten or dropped.
-  const [failedSpoken, setFailedSpoken] = useState<string | null>(null);
+  // Spoken answers that failed while the candidate was already typing a newer
+  // answer are kept by submission identity, so the newer draft is never
+  // overwritten and a later failure never replaces an earlier unresolved one.
+  const [failedSpoken, setFailedSpoken] = useState<FailedSpokenAnswer[]>([]);
   const [transcriptOpen, setTranscriptOpen] = useState(false);
   const {
     unlock: unlockAudio,
@@ -217,9 +268,12 @@ export function useComposedPlanner(): VoiceRoomShellProps {
     (
       text: string,
       queuedSnapshot?: QueuedTurnSnapshot | null,
-      retry?: boolean,
+      retryId?: number | null,
     ) => Promise<boolean>
   >(async () => false);
+  // Monotonic identity for failed spoken submissions, so each unresolved
+  // answer is retained and retried independently of the others.
+  const submissionSeqRef = useRef(0);
   const quietRef = useRef<QuietCommitter | null>(null);
   const finalRevisionRef = useRef<FinalRevisionTracker | null>(null);
   const pendingRevisionRef = useRef<number | null>(null);
@@ -396,7 +450,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
     async (
       text: string,
       queuedSnapshot: QueuedTurnSnapshot | null = null,
-      retry = false,
+      retryId: number | null = null,
     ): Promise<boolean> => {
       const id = idRef.current;
       if (!id || completedRef.current || !mountedRef.current) return false;
@@ -411,12 +465,25 @@ export function useComposedPlanner(): VoiceRoomShellProps {
         queued: queuedSnapshot,
         cancelGrace: () => clearPendingQuietGrace(quietRef.current),
       });
+      const snapshot: QueuedTurnSnapshot = {
+        text,
+        captureAtQueue: partialRef.current.trim() ? draftCaptureRef.current : null,
+      };
       if (busyRef.current) {
-        pendingTurnsRef.current.push({
-          text,
-          captureAtQueue: partialRef.current.trim() ? draftCaptureRef.current : null,
-        });
+        pendingTurnsRef.current.push(snapshot);
         return true; // accepted for later delivery, not a failure to retry
+      }
+      // A setup-save failure can leave an accepted answer queued while the
+      // planner is idle again. A newer turn must not jump ahead of it: start the
+      // queued answer now and keep the newer one behind it, in order. Retries
+      // are an explicit action on an earlier answer and are not deferred.
+      if (queuedSnapshot === null && retryId === null) {
+        const deferred = deferBehindQueuedTurns(pendingTurnsRef.current, snapshot);
+        if (deferred) {
+          pendingTurnsRef.current = deferred.remaining;
+          queueMicrotask(() => void runTurnRef.current(deferred.head.text, deferred.head));
+          return true;
+        }
       }
       const next: ChatMessage[] = [...messagesRef.current, { role: "candidate", content: text }];
       messagesRef.current = next;
@@ -448,7 +515,16 @@ export function useComposedPlanner(): VoiceRoomShellProps {
         // retain the failed answer for its own retry control instead.
         const kept = keepFailedAnswer({ failedText: text, typedDraft: typedDraftRef.current });
         setTypedDraft(kept.typedDraft);
-        setFailedSpoken(kept.retryText);
+        // Each failure keeps its own identity: a retry updates (or clears) only
+        // its matching entry, and a new failure never discards older retries.
+        const failedId = retryId ?? ++submissionSeqRef.current;
+        setFailedSpoken((current) =>
+          kept.retryText === null
+            ? // The answer is back in the typed field, so it needs no separate
+              // retry entry (a failed retry moves there without duplicating it).
+              removeFailedSpokenAnswer(current, retryId)
+            : addFailedSpokenAnswer(current, { id: failedId, text: kept.retryText }),
+        );
         const queued = pendingTurnsRef.current.shift();
         if (queued) queueMicrotask(() => void runTurnRef.current(queued.text, queued));
         return false;
@@ -459,8 +535,8 @@ export function useComposedPlanner(): VoiceRoomShellProps {
       // When the message cap is reached without a new ready result, no retry
       // remains — the candidate cannot save a config from an old conversation.
       // Only the failed answer's own successful retry clears its retry control;
-      // an unrelated answer (e.g. a queued one) must leave it retryable.
-      setFailedSpoken((failed) => failedSpokenAfterSuccess(failed, retry));
+      // an unrelated answer (e.g. a queued one) must leave the others retryable.
+      setFailedSpoken((failed) => removeFailedSpokenAnswer(failed, retryId));
       setCompletionRetry(null);
       const result = response.data.result;
       const withReply: ChatMessage[] = [
@@ -984,12 +1060,13 @@ export function useComposedPlanner(): VoiceRoomShellProps {
 
   /** Retry a spoken answer that failed while the typed field held a new draft. */
   function retryFailedSpoken() {
-    const text = failedSpoken;
-    if (!text || busyRef.current || finalConfig) return;
+    // The most recent unresolved answer is the one the candidate just saw fail.
+    const answer = latestFailedSpokenAnswer(failedSpoken);
+    if (!answer || busyRef.current || finalConfig) return;
     unlockAudio();
-    // Keep the control until the retry itself succeeds; an unrelated success
-    // must not silently discard this answer.
-    void runTurn(text, null, true);
+    // Keep the entry until the retry itself succeeds; an unrelated success must
+    // not silently discard it or any other unresolved answer.
+    void runTurn(answer.text, null, answer.id);
   }
 
   function leave() {
@@ -1095,7 +1172,8 @@ export function useComposedPlanner(): VoiceRoomShellProps {
     },
     error,
     extraAfterError:
-      (completionRetry && !finalConfig) || (failedSpoken && !finalConfig) ? (
+      (completionRetry && !finalConfig) ||
+      (failedSpoken.length > 0 && !finalConfig) ? (
         <div className="flex flex-wrap gap-2">
           {completionRetry && !finalConfig ? (
             <button
@@ -1113,7 +1191,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
               Retry finishing setup
             </button>
           ) : null}
-          {failedSpoken && !finalConfig ? (
+          {failedSpoken.length > 0 && !finalConfig ? (
             <button
               type="button"
               disabled={busy}

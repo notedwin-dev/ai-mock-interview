@@ -258,15 +258,24 @@ function assertSessionTurn(sessionId: string, token: number): void {
  * the turn claims); the durable fallback below compares the count AT the reply.
  */
 const REPLY_DECISION_TTL_MS = 10 * 60_000;
-const replyTerminalDecisions = new Map<
-  string,
-  { terminal: boolean; recordedAt: number }
->();
+interface ReplyTerminalDecision {
+  terminal: boolean;
+  recordedAt: number;
+  /**
+   * The exact reply this decision was made for. Recorded before the write, so
+   * a retry can tell this turn's persisted reply apart from another writer's
+   * interviewer message that happens to follow the candidate row.
+   */
+  replyContentText: string;
+  replyMessageKind: string;
+}
+const replyTerminalDecisions = new Map<string, ReplyTerminalDecision>();
 
 function recordReplyDecision(
   sessionId: string,
   idempotencyKey: string,
   terminal: boolean,
+  reply: { contentText: string; messageKind: string },
 ): void {
   const now = Date.now();
   for (const [key, decision] of replyTerminalDecisions) {
@@ -274,10 +283,18 @@ function recordReplyDecision(
       replyTerminalDecisions.delete(key);
     }
   }
-  replyTerminalDecisions.set(`${sessionId}:${idempotencyKey}`, { terminal, recordedAt: now });
+  replyTerminalDecisions.set(`${sessionId}:${idempotencyKey}`, {
+    terminal,
+    recordedAt: now,
+    replyContentText: reply.contentText,
+    replyMessageKind: reply.messageKind,
+  });
 }
 
-function storedReplyDecision(sessionId: string, idempotencyKey: string): boolean | null {
+function storedReplyDecision(
+  sessionId: string,
+  idempotencyKey: string,
+): ReplyTerminalDecision | null {
   const key = `${sessionId}:${idempotencyKey}`;
   const decision = replyTerminalDecisions.get(key);
   if (!decision) return null;
@@ -285,7 +302,7 @@ function storedReplyDecision(sessionId: string, idempotencyKey: string): boolean
     replyTerminalDecisions.delete(key);
     return null;
   }
-  return decision.terminal;
+  return decision;
 }
 
 function claimTurn(sessionId: string, idempotencyKey: string): number | null {
@@ -410,8 +427,19 @@ async function replayStoredReply(
   const recordedDecision = idempotencyKey
     ? storedReplyDecision(context.sessionId, idempotencyKey)
     : null;
-  const closing =
-    context.status === "completed" || (recordedDecision ?? inferredClosing);
+  // A cached decision belongs only to the exact reply this turn wrote. Another
+  // writer (for example a realtime question) can land directly after the
+  // candidate row when this turn's reply write failed; treating that message as
+  // the reply would apply a stale terminal decision and close the interview
+  // with a question that was never answered.
+  if (
+    recordedDecision &&
+    (recordedDecision.replyMessageKind !== next.messageKind ||
+      recordedDecision.replyContentText !== next.contentText)
+  ) {
+    return null;
+  }
+  const closing = context.status === "completed" || (recordedDecision?.terminal ?? inferredClosing);
 
   // Re-assert completion only for a turn that is still the tail of the
   // transcript. A superseded terminal turn returns its stored reply without
@@ -749,10 +777,12 @@ export async function runRoomTurn(
       parsed,
       activeUnitId,
       created: candidate.created,
-      candidateSequenceNumber: candidate.created ? candidate.entry.sequenceNumber : undefined,
+      // A resumed answer must run the same newer-question guards as a fresh
+      // one; only THIS attempt's row may be rolled back if it is superseded.
+      candidateSequenceNumber: candidate.entry.sequenceNumber,
       ttsRoute,
       sessionTurnToken: sessionClaim,
-      candidateKey,
+      candidateKey: candidate.created ? candidateKey : undefined,
     });
   } finally {
     if (parsed.idempotencyKey && claim !== null) {
@@ -830,6 +860,7 @@ export async function runOpeningTurn(
         parsed: { contentText: "", idempotencyKey: undefined },
         activeUnitId: null,
         created: false,
+        isOpening: true,
         ttsRoute,
         // The fixed first question needs no model call: greet deterministically
         // and ask the exact confirmed question.
@@ -874,18 +905,22 @@ async function completeTurn(
     ttsRoute: ProviderRoute | null;
     /** Exact opening text; when set, no model call is made. */
     plannedPrimaryText?: string;
+    /** True for the opening turn, which may only persist the first question. */
+    isOpening?: boolean;
     /** Session-turn token for NEW typed turns; absent for the opening turn. */
     sessionTurnToken?: number;
     /**
-     * Sequence number of the candidate row this attempt inserted. Used to detect
-     * an interviewer question that opens a newer unit while the reply is still
-     * being generated. Absent when this turn did not insert a new candidate row.
+     * Sequence number of the candidate row this turn is answering, whether it
+     * inserted the row now or resumed one from an earlier attempt. Used to
+     * detect an interviewer question that opens a newer unit while the reply is
+     * still being generated.
      */
     candidateSequenceNumber?: number;
     /**
-     * Identity of the candidate row this turn inserted (the client's key or a
-     * per-request generated one). Absent for the opening turn, which has no
-     * candidate row to roll back.
+     * Identity of the candidate row THIS attempt inserted. Absent for the
+     * opening turn and for a resumed row from an earlier attempt, so a
+     * superseded resumed answer is retained for retry instead of deleting
+     * another attempt's row.
      */
     candidateKey?: string;
   },
@@ -896,7 +931,8 @@ async function completeTurn(
   // The opening may only persist the first question into a still-empty history.
   // A typed turn can store Q1 after the opening's last transcript check but
   // before this read; return that stored opening instead of duplicating it.
-  if (parts.plannedPrimaryText && primaryCount > 0) {
+  // This applies to every opening, including one with no planned first question.
+  if (parts.isOpening && primaryCount > 0) {
     return {
       messages: history,
       endCall: false,
@@ -1008,6 +1044,11 @@ async function completeTurn(
       parts.candidateSequenceNumber,
     ))
   ) {
+    // The transcript read is a suspension point: a lease taken over while it
+    // ran must not roll back a candidate row now owned by the newer turn.
+    if (parts.sessionTurnToken !== undefined) {
+      assertSessionTurn(context.sessionId, parts.sessionTurnToken);
+    }
     if (parts.candidateKey !== undefined) {
       await store.rollbackCandidate(context.sessionId, parts.candidateKey);
     }
@@ -1019,9 +1060,14 @@ async function completeTurn(
 
   // Record the decision BEFORE the reply write. If the process stops between the
   // write and completion, a retry that finds the stored reply still knows it was
-  // terminal instead of recomputing from the now-current transcript.
+  // terminal instead of recomputing from the now-current transcript. The exact
+  // reply is part of the record so a different interviewer message that lands
+  // after the candidate row can never inherit this decision.
   if (parsed.idempotencyKey) {
-    recordReplyDecision(context.sessionId, parsed.idempotencyKey, endCall);
+    recordReplyDecision(context.sessionId, parsed.idempotencyKey, endCall, {
+      contentText: interviewerText,
+      messageKind: persistedKind,
+    });
   }
 
   if (persistedKind === "primary_question") {
@@ -1034,7 +1080,7 @@ async function completeTurn(
       const entry = await store.appendInterviewerWithNewUnit(
         context.sessionId,
         interviewerText,
-        parts.plannedPrimaryText ? 0 : primaryCount,
+        parts.isOpening ? 0 : primaryCount,
       );
       unitId = entry.assessmentUnitId;
     } catch (error) {
@@ -1100,10 +1146,22 @@ async function completeTurn(
         context.sessionId,
         parts.candidateSequenceNumber,
       ));
+    // Re-assert ownership after the transcript read: a turn that lost its claim
+    // while the read ran must not complete the room for the newer turn.
+    if (parts.sessionTurnToken !== undefined) {
+      assertSessionTurn(context.sessionId, parts.sessionTurnToken);
+    }
     if (!superseded) {
       await store.complete(context.sessionId);
       completed = true;
     }
+  }
+  if (endCall && !completed) {
+    // A newer question superseded this acknowledgement, so the room did not
+    // close. Its farewell audio no longer matches the transcript: return no
+    // audio and let the client play the latest interviewer message instead.
+    audioBase64 = null;
+    audioMimeType = null;
   }
   return {
     messages: await store.messages(context.sessionId),

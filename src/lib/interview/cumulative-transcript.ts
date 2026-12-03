@@ -82,25 +82,45 @@ function isWordCharacter(char: string | undefined): boolean {
   return char !== undefined && /[\p{L}\p{N}]/u.test(char);
 }
 
+/** An em dash separates segments even without surrounding whitespace. */
+function containsEmDash(value: string): boolean {
+  return value.includes("\u2014");
+}
+
+interface SentenceBoundaryScan {
+  /** UTF-16 units consumed by the terminator run and any trailing closers. */
+  length: number;
+  /** Whether the consumed run actually separates sentences. */
+  isBoundary: boolean;
+}
+
 /**
  * A sentence terminator at `start`, including a run of repeated terminators
  * and trailing closing quotes. CJK terminators are unambiguous even without a
  * following space (`。后来`), while ASCII terminators only separate sentences
  * when whitespace or the end of the scanned text follows, so `.js` in `Vue.js`
- * stays internal. Returns 0 when the text at `start` is not a separator.
+ * stays internal.
+ *
+ * The consumed run length is returned even when the run is rejected, so callers
+ * can skip past it instead of rescanning every period inside the run. A CJK
+ * terminator anywhere in the run makes the whole run a boundary, matching the
+ * character-by-character scan this replaces.
  */
-function sentenceBoundaryLengthAt(
+function scanSentenceBoundaryAt(
   value: string,
   start: number,
   allowEnd: boolean,
-): number {
+): SentenceBoundaryScan {
   const first = characterAt(value, start);
-  if (first === undefined) return 0;
+  if (first === undefined) return { length: 0, isBoundary: false };
 
   const isCjkTerminator = /[。！？｡]/u.test(first);
   const isAsciiTerminator = /[.!?…]/u.test(first);
-  if (!isCjkTerminator && !isAsciiTerminator) return 0;
+  if (!isCjkTerminator && !isAsciiTerminator) {
+    return { length: 0, isBoundary: false };
+  }
 
+  let hasCjkTerminator = isCjkTerminator;
   let index = start + first.length;
   while (index < value.length) {
     const next = characterAt(value, index);
@@ -108,15 +128,22 @@ function sentenceBoundaryLengthAt(
       next !== undefined &&
       (/[。！？｡.!?…]/u.test(next) || /["'”’)\]]/u.test(next))
     ) {
+      if (/[。！？｡]/u.test(next)) hasCjkTerminator = true;
       index += next.length;
       continue;
     }
     break;
   }
 
-  if (isCjkTerminator) return index - start;
-  if (index === value.length) return allowEnd ? index - start : 0;
-  return /\s/u.test(characterAt(value, index) ?? "") ? index - start : 0;
+  const length = index - start;
+  if (hasCjkTerminator) return { length, isBoundary: true };
+  if (index === value.length) {
+    return { length, isBoundary: allowEnd };
+  }
+  return {
+    length,
+    isBoundary: /\s/u.test(characterAt(value, index) ?? ""),
+  };
 }
 
 /**
@@ -128,10 +155,12 @@ function countSentenceBoundaries(value: string): number {
   let count = 0;
   let index = 0;
   while (index < value.length) {
-    const boundaryLength = sentenceBoundaryLengthAt(value, index, false);
-    if (boundaryLength > 0) {
-      count += 1;
-      index += boundaryLength;
+    const scan = scanSentenceBoundaryAt(value, index, false);
+    if (scan.length > 0) {
+      if (scan.isBoundary) count += 1;
+      // Advance past a rejected terminator run (`.js`) as a whole; scanning
+      // each period inside it again would be quadratic.
+      index += scan.length;
       continue;
     }
     index += characterAt(value, index)?.length ?? 1;
@@ -149,9 +178,11 @@ function tailStartAfterInternalPunctuation(value: string, start: number): number
   while (index < value.length) {
     const char = characterAt(value, index);
     if (char === undefined || /\s/u.test(char)) return index;
-    const boundaryLength = sentenceBoundaryLengthAt(value, index, true);
-    if (boundaryLength > 0) return index + boundaryLength;
-    index += char.length;
+    if (containsEmDash(char)) return index + char.length;
+    const scan = scanSentenceBoundaryAt(value, index, true);
+    if (scan.isBoundary) return index + scan.length;
+    // Skip a rejected terminator run (`.js`) in one step.
+    index += scan.length > 0 ? scan.length : (char.length ?? 1);
   }
   return index;
 }
@@ -195,10 +226,15 @@ function subtractNormalizedPrefix(
   }
 
   let cut = nextIndex;
-  if (!/\s/u.test(between) && countSentenceBoundaries(between) === 0) {
-    // No whitespace or sentence separator between the matched word and the
-    // next word means the intervening punctuation is internal to the token
-    // (`Vue.js`, `e-mail`). Stop at the first later sentence separator.
+  if (
+    !/\s/u.test(between) &&
+    countSentenceBoundaries(between) === 0 &&
+    !containsEmDash(between)
+  ) {
+    // No whitespace or sentence/segment separator between the matched word and
+    // the next word means the intervening punctuation is internal to the token
+    // (`Vue.js`, `e-mail`). Stop at the first later sentence separator. An em
+    // dash is a segment boundary, so words after it are new speech.
     cut = tailStartAfterInternalPunctuation(after, nextIndex);
   }
   return after.slice(cut).trim();
@@ -256,8 +292,8 @@ function matchBaselineTokens(
 
 /**
  * Skip tokens glued to the last matched token by internal punctuation, then
- * return the text after the next new-speech boundary (whitespace or sentence
- * separator).
+ * return the text after the next new-speech boundary (whitespace, an em dash
+ * or a sentence separator).
  */
 function remainderAfterMatchedToken(
   after: string,
@@ -267,7 +303,13 @@ function remainderAfterMatchedToken(
   let nextIndex = matchedIndex + 1;
   while (nextIndex < tokens.length) {
     const gap = after.slice(tokens[nextIndex - 1]!.end, tokens[nextIndex]!.start);
-    if (/\s/u.test(gap) || countSentenceBoundaries(gap) > 0) break;
+    if (
+      /\s/u.test(gap) ||
+      countSentenceBoundaries(gap) > 0 ||
+      containsEmDash(gap)
+    ) {
+      break;
+    }
     nextIndex += 1;
   }
 

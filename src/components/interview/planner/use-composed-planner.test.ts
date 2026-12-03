@@ -6,9 +6,13 @@ import {
   QUIET_COMMIT_MS,
 } from "@/lib/interview/planner/quiet-committer";
 import {
+  addFailedSpokenAnswer,
   beginTurnDraft,
-  failedSpokenAfterSuccess,
+  deferBehindQueuedTurns,
+  type FailedSpokenAnswer,
+  latestFailedSpokenAnswer,
   type QueuedTurnSnapshot,
+  removeFailedSpokenAnswer,
   shouldPreserveNewerDraft,
   splitDecisiveDraft,
 } from "./use-composed-planner";
@@ -175,17 +179,61 @@ describe("queued answer start", () => {
   });
 });
 
-describe("failed spoken answer retention", () => {
-  it("keeps a failed answer when an unrelated answer succeeds", () => {
-    expect(failedSpokenAfterSuccess("I led the migration", false)).toBe("I led the migration");
+describe("resume after a setup-save failure", () => {
+  const queued: QueuedTurnSnapshot = { text: "I led the migration", captureAtQueue: null };
+  const newer: QueuedTurnSnapshot = { text: "we cut p95 by 40%", captureAtQueue: 2 };
+
+  it("dispatches the preserved queued answer before a newer turn", () => {
+    // The ready result's setup save failed, so the accepted answer is still
+    // queued when the candidate speaks again.
+    const deferred = deferBehindQueuedTurns([queued], newer);
+
+    // The accepted answer starts now; the newer turn waits behind it.
+    expect(deferred).toEqual({ head: queued, remaining: [newer] });
+
+    // The next start is the newer answer, and anything after it stays in order.
+    const third: QueuedTurnSnapshot = { text: "then I owned the rollout", captureAtQueue: 3 };
+    expect(deferBehindQueuedTurns(deferred!.remaining, third)).toEqual({
+      head: newer,
+      remaining: [third],
+    });
   });
 
-  it("clears the failed answer when its own retry succeeds", () => {
-    expect(failedSpokenAfterSuccess("I led the migration", true)).toBeNull();
+  it("does not defer when nothing was left queued", () => {
+    expect(deferBehindQueuedTurns([], newer)).toBeNull();
+  });
+});
+
+describe("failed spoken answer retention", () => {
+  const first: FailedSpokenAnswer = { id: 1, text: "I led the migration" };
+  const second: FailedSpokenAnswer = { id: 2, text: "we cut p95 by 40%" };
+
+  it("keeps two failed answers instead of replacing the earlier one", () => {
+    const afterFirst = addFailedSpokenAnswer([], first);
+    const afterSecond = addFailedSpokenAnswer(afterFirst, second);
+
+    expect(afterSecond).toEqual([first, second]);
+    // The retry control targets the most recent unresolved answer.
+    expect(latestFailedSpokenAnswer(afterSecond)).toEqual(second);
+  });
+
+  it("keeps the failed answers when an unrelated answer succeeds", () => {
+    expect(removeFailedSpokenAnswer([first, second], null)).toEqual([first, second]);
+  });
+
+  it("removes only the retried answer when its retry succeeds", () => {
+    expect(removeFailedSpokenAnswer([first, second], first.id)).toEqual([second]);
+    expect(removeFailedSpokenAnswer([first, second], second.id)).toEqual([first]);
+  });
+
+  it("updates the same submission instead of duplicating a failed retry", () => {
+    expect(
+      addFailedSpokenAnswer([first, second], { ...first, text: "I led the migration." }),
+    ).toEqual([{ id: 1, text: "I led the migration." }, second]);
   });
 
   it("stays clear when there was no failed answer", () => {
-    expect(failedSpokenAfterSuccess(null, false)).toBeNull();
-    expect(failedSpokenAfterSuccess(null, true)).toBeNull();
+    expect(latestFailedSpokenAnswer([])).toBeNull();
+    expect(removeFailedSpokenAnswer([], 1)).toEqual([]);
   });
 });
