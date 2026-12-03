@@ -206,7 +206,7 @@ describe("composed ASR live-stream route", () => {
     mocks.opened.at(-1)!.callbacks.onPartial?.("Hello");
     expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: "Hello" });
     mocks.opened.at(-1)!.callbacks.onTranscript?.("Hello ");
-    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: "Hello " });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: "Hello" });
     mocks.opened.at(-1)!.callbacks.onFinal?.();
     expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
   });
@@ -566,6 +566,149 @@ describe("composed ASR live-stream route", () => {
         revision: 1,
       });
     });
+    it("reduces cumulative SMART finals to one delta per answer", async () => {
+      consent(true);
+      mocks.decideTurnCompletion.mockResolvedValue({
+        complete: true,
+        scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
+        decidedAt: 1,
+      });
+      const { streamId, reader, decoder } = await startGate();
+      const cumulative = ["Add.", "Add. Ted.", "Add. Ted. 10.", "Add. Ted. 10. Supportive."];
+      const deltas = ["Add.", "Ted.", "10.", "Supportive."];
+
+      for (let index = 0; index < cumulative.length; index += 1) {
+        await postGate(streamId, A);
+        mocks.opened.at(-1)!.callbacks.onTranscript?.(cumulative[index]!);
+        expect(await readEvent(reader, decoder)).toEqual({
+          type: "transcript",
+          text: deltas[index],
+        });
+        mocks.opened.at(-1)!.callbacks.onFinal?.();
+        await flush();
+        expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: index + 1 });
+        expect(await readEvent(reader, decoder)).toEqual({
+          type: "final",
+          decisive: true,
+          revision: index + 1,
+        });
+      }
+
+      expect(
+        mocks.decideTurnCompletion.mock.calls.map(
+          (call) => (call[0] as { transcript: string }).transcript,
+        ),
+      ).toEqual(deltas);
+    });
+
+    it("judges an open turn with the whole answer, not just the newest final", async () => {
+      consent(true);
+      mocks.decideTurnCompletion
+        .mockResolvedValueOnce({
+          complete: false,
+          scores: { is_turn_complete: 0.5, is_thinking_pause: 0.7, is_filler_only: 0.1 },
+          decidedAt: 1,
+        })
+        .mockResolvedValueOnce({
+          complete: true,
+          scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
+          decidedAt: 2,
+        });
+      const { streamId, reader, decoder } = await startGate();
+
+      await postGate(streamId, A);
+      mocks.opened.at(-1)!.callbacks.onTranscript?.("Add.");
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: "Add." });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "partial",
+        text: "Add.",
+        revision: 1,
+      });
+
+      await postGate(streamId, B);
+      mocks.opened.at(-1)!.callbacks.onTranscript?.("Add. Ted.");
+      expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: "Ted." });
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 2 });
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "final",
+        decisive: true,
+        revision: 2,
+      });
+      expect(
+        mocks.decideTurnCompletion.mock.calls.map(
+          (call) => (call[0] as { transcript: string }).transcript,
+        ),
+      ).toEqual(["Add.", "Add. Ted."]);
+    });
+
+    it("keeps the whole open answer when a final arrives during an earlier decision", async () => {
+      consent(true);
+      interface Decision {
+        complete: boolean;
+        scores: { is_turn_complete: number; is_thinking_pause: number; is_filler_only: number };
+        decidedAt: number;
+      }
+      let resolveFirst!: (value: Decision) => void;
+      mocks.decideTurnCompletion
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveFirst = resolve;
+            }),
+        )
+        .mockResolvedValueOnce({
+          complete: true,
+          scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
+          decidedAt: 2,
+        });
+      const { streamId, reader, decoder } = await startGate();
+
+      await postGate(streamId, A);
+      mocks.opened.at(-1)!.callbacks.onTranscript?.("Add.");
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: "Add." });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
+
+      // The second final arrives while the first decision is still pending. It
+      // belongs to the same open answer, not to a new baseline.
+      await postGate(streamId, B);
+      mocks.opened.at(-1)!.callbacks.onTranscript?.("Add. Ted.");
+      expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: "Ted." });
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 2 });
+
+      resolveFirst({
+        complete: false,
+        scores: { is_turn_complete: 0.5, is_thinking_pause: 0.7, is_filler_only: 0.1 },
+        decidedAt: 1,
+      });
+      await flush();
+
+      await postGate(streamId, A);
+      mocks.opened.at(-1)!.callbacks.onTranscript?.("Add. Ted. 10.");
+      expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: "10." });
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 3 });
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "final",
+        decisive: true,
+        revision: 3,
+      });
+      expect(
+        mocks.decideTurnCompletion.mock.calls.map(
+          (call) => (call[0] as { transcript: string }).transcript,
+        ),
+      ).toEqual(["Add.", "Add. Ted. 10."]);
+    });
+
     it("never publishes a superseded decision's partial", async () => {
       consent(true);
       interface Decision {
@@ -609,7 +752,7 @@ describe("composed ASR live-stream route", () => {
       mocks.opened.at(-1)!.callbacks.onTranscript?.("Second answer continued");
       expect(await readEvent(reader, decoder)).toEqual({
         type: "transcript",
-        text: "Second answer continued",
+        text: "continued",
       });
     });
   });

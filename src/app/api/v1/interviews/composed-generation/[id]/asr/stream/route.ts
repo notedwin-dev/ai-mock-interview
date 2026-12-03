@@ -7,6 +7,7 @@ import {
 } from "@/lib/ai/live-transcribe";
 import { requireApiAccount } from "@/lib/auth/guard";
 import { db } from "@/lib/db";
+import { subtractCommittedText } from "@/lib/interview/cumulative-transcript";
 import { getDecisionsApiKey } from "@/lib/interview/decisions-env";
 import { assertComposedOwner, GenerationError } from "@/lib/interview/generation";
 import { createStreamOrder } from "@/lib/interview/stream-order";
@@ -58,8 +59,14 @@ interface StreamEntry {
   /** Rolling last <=8 s of 16 kHz mono 16-bit PCM, as immutable byte windows. */
   audioChunks: Buffer[];
   audioBytes: number;
-  /** Current best full text for this turn (latest interim or final segment). */
+  /** Latest delta (new words) for the current provider segment. */
   transcript: string;
+  /** Raw SMART final for the current segment; cumulative for the whole socket. */
+  segmentCumulative: string;
+  /** Raw final seen at the previous provider boundary, used to strip its prefix. */
+  providerBaseline: string;
+  /** Raw final where the current answer began; kept while a turn stays open. */
+  answerBaseline: string;
   /** Increments once per provider final so a decisive reply can be bound to
    * the exact utterance the client has armed, never to a later/older one. */
   revision: number;
@@ -133,6 +140,9 @@ function clearTurnBuffer(entry: StreamEntry) {
   entry.audioChunks.length = 0;
   entry.audioBytes = 0;
   entry.transcript = "";
+  entry.segmentCumulative = "";
+  entry.providerBaseline = "";
+  entry.answerBaseline = "";
 }
 
 /** Keep only the last <=8 s of PCM so one stream's memory stays bounded. */
@@ -154,13 +164,21 @@ function appendPcm(entry: StreamEntry, base64: string) {
 async function handleFinal(id: string): Promise<void> {
   const entry = streams.get(id);
   if (!entry) return;
-  const transcript = entry.transcript.trim();
+  // SMART finals are cumulative for the whole provider socket. The delta is
+  // stripped at the previous boundary, while the answer keeps everything since
+  // the last *committed* boundary so an open turn can still be judged whole.
+  const rawCumulative = entry.segmentCumulative.trim();
+  const answerText =
+    (rawCumulative ? subtractCommittedText(entry.answerBaseline, rawCumulative) : "").trim() ||
+    entry.transcript.trim();
+  if (rawCumulative) entry.providerBaseline = rawCumulative;
   // Take ownership of the buffer now: PCM arriving during the request belongs
   // to the NEXT turn decision, not to this one.
   const audio = entry.audioChunks;
   entry.audioChunks = [];
   entry.audioBytes = 0;
   entry.transcript = "";
+  entry.segmentCumulative = "";
   // The provider boundary is only a CANDIDATE end of turn. Every final gets a
   // fresh revision and is announced BEFORE any guard, so a later final is
   // never discarded just because an earlier decision is still in flight.
@@ -169,9 +187,17 @@ async function handleFinal(id: string): Promise<void> {
   // this exact revision or an open-turn partial.
   const revision = ++entry.revision;
   entry.push(sse({ type: "final", revision }));
-  if (!entry.turnDecisionEnabled || audio.length === 0) return;
+  const closeAnswer = () => {
+    if (rawCumulative) entry.answerBaseline = rawCumulative;
+  };
+  if (!entry.turnDecisionEnabled || audio.length === 0) {
+    closeAnswer();
+    return;
+  }
   // Only the start of another Decisions request is guarded. A pending gate
   // must not swallow the plain final above.
+  // A newer final is still part of the open answer: its decision is deferred,
+  // not closed, so keep the answer baseline for the next semantic gate.
   if (entry.decisionInFlight) return;
   entry.decisionInFlight = true;
   try {
@@ -179,20 +205,24 @@ async function handleFinal(id: string): Promise<void> {
       apiKey: entry.decisionApiKey,
       pcmBase64: Buffer.concat(audio).toString("base64"),
       mimeType: TURN_DECISION_MIME_TYPE,
-      transcript: transcript || undefined,
+      transcript: answerText || undefined,
     });
     // Teardown may have removed the stream while the provider was answering.
     if (streams.get(id) !== entry) return;
     // A failed/rate-limited decision keeps the plain `final` above as-is.
-    if (!decision) return;
+    if (!decision) {
+      closeAnswer();
+      return;
+    }
     if (decision.complete) {
+      closeAnswer();
       entry.push(sse({ type: "final", decisive: true, revision }));
     } else if (revision === entry.revision) {
-      // Keep the turn open. Use any newer transcript that arrived while the
-      // decision was in flight; the client re-arms its quiet timer from it.
+      // Keep the turn open. Use the full answer since the last committed
+      // boundary; the client re-arms its quiet timer from it.
       // Bind the open-turn partial to the final it belongs to: the client uses
       // this revision to refresh the grace without committing a stale draft.
-      entry.push(sse({ type: "partial", text: entry.transcript.trim() || transcript, revision }));
+      entry.push(sse({ type: "partial", text: answerText, revision }));
     }
     // An incomplete decision for a superseded utterance publishes nothing: a
     // newer final already cleared the buffer, so this text belongs to the turn
@@ -379,8 +409,13 @@ export async function GET(
             },
             onTranscript: (text) => {
               const live = streams.get(streamId);
-              if (live) live.transcript = text;
-              push(sse({ type: "transcript", text }));
+              if (live) live.segmentCumulative = text;
+              // Providers may repeat the whole session in a SMART final. Emit
+              // only this segment's new tail; the client stitches segments.
+              const delta = live ? subtractCommittedText(live.providerBaseline, text) : text;
+              if (!delta.trim()) return;
+              if (live) live.transcript = delta.trim();
+              push(sse({ type: "transcript", text: delta }));
             },
             // turnComplete is a final-turn signal, not a teardown signal: the
             // provider may still deliver its last transcript segment. DELETE's
@@ -423,6 +458,9 @@ export async function GET(
           audioChunks: [],
           audioBytes: 0,
           transcript: "",
+          segmentCumulative: "",
+          providerBaseline: "",
+          answerBaseline: "",
           revision: 0,
           decisionInFlight: false,
         });
