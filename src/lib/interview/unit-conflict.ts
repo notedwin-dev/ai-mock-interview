@@ -28,8 +28,9 @@ export class TurnLeaseLostError extends Error {
 /**
  * Raised by `appendInterviewer*` when the candidate row the reply answers was
  * rolled back by a newer turn before the reply could be stored. The room maps
- * it to `invalid_state` and replays the current transcript instead of leaving
- * an answer to a deleted question.
+ * it to `invalid_state` and throws; no transcript is returned. This is distinct
+ * from an already-stored reply, which is replayed from its durable key instead
+ * of being treated as a rolled-back candidate.
  */
 export class CandidateRolledBackError extends Error {
   constructor() {

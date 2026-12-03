@@ -214,10 +214,11 @@ model InterviewSession {
   /// retries. A partial unique index on (user_id, creation_idempotency_key)
   /// lives in the idempotent_turns migration (Prisma cannot express it here).
   creationIdempotencyKey  String?   @map("creation_idempotency_key") @db.VarChar(100)
-  /// DB-backed per-session turn lease: a turn owns the interview while its
-  /// token is current and its start time is inside the 120-second TTL. Writes
-  /// are fenced on this token so a turn whose lease was taken over cannot
-  /// append a reply or complete the interview.
+  /// DB-backed per-session turn lease. `turn_started_at` older than the
+  /// 120-second TTL only makes the lease ELIGIBLE for takeover: the current
+  /// `turn_token` remains authoritative and may renew or authorize writes until
+  /// another turn replaces it. Replacing the token fences the former holder out
+  /// of every append and completion.
   turnToken               String?   @map("turn_token") @db.VarChar(64)
   turnStartedAt           DateTime? @map("turn_started_at") @db.Timestamptz(6)
   createdAt               DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)

@@ -9,6 +9,10 @@ import {
   deferredInterviewerForAudio,
   isLiveBridgeYield,
   liveAnswerFailureOwnsCaption,
+  markInterviewerAudioPlayed,
+  storedOpeningAudioSequence,
+  storedOpeningNeedingAudio,
+  storedOpeningQuestion,
   typedAnswerKeyForDispatch,
   typedTurnRequestBody,
 } from "./use-composed-interview";
@@ -972,5 +976,110 @@ describe("deferred interviewer audio eligibility", () => {
     expect(deferredInterviewerForAudio(messages, 99)).toBeNull();
     // A sequence pointing at a candidate row is never deferred interviewer audio.
     expect(deferredInterviewerForAudio(messages, 2)).toBeNull();
+  });
+});
+
+/**
+ * A lost opening response leaves the persisted primary question silent: the
+ * transcript already has Q1, so the old reload path never spoke. Recovery only
+ * targets the stored opening while it is still the transcript tail, and a
+ * session marker stops a reload from replaying audio this tab already started.
+ */
+describe("stored opening audio recovery", () => {
+  function tabStorage() {
+    const values = new Map<string, string>();
+    return {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        values.set(key, value);
+      },
+    };
+  }
+
+  it("selects the stored primary question when it is still the transcript tail", () => {
+    const messages = [
+      transcriptEntry({ sequenceNumber: 7, contentText: "Why AIMIS?" }),
+    ];
+
+    expect(storedOpeningQuestion(messages)).toBe(messages[0]);
+  });
+
+  it("does not replay the opening once a candidate answer or later reply follows", () => {
+    const answered = [
+      transcriptEntry({ sequenceNumber: 1, contentText: "Question?" }),
+      transcriptEntry({
+        sequenceNumber: 2,
+        speakerType: "candidate",
+        messageKind: "candidate_response",
+        contentText: "My answer",
+      }),
+    ];
+
+    expect(storedOpeningQuestion(answered)).toBeNull();
+    expect(storedOpeningAudioSequence(answered, 1)).toBeNull();
+  });
+
+  it("falls back to the stored opening when a legacy response omits its sequence", () => {
+    const messages = [transcriptEntry({ sequenceNumber: 4 })];
+
+    expect(storedOpeningAudioSequence(messages, null)).toBe(4);
+    expect(storedOpeningAudioSequence(messages)).toBe(4);
+  });
+
+  it("ignores a stale server sequence that does not identify the stored opening", () => {
+    const messages = [
+      transcriptEntry({
+        sequenceNumber: 1,
+        speakerType: "candidate",
+        messageKind: "candidate_response",
+      }),
+      transcriptEntry({ sequenceNumber: 2, messageKind: "primary_question" }),
+    ];
+
+    // Row 1 is a candidate answer, so it is never the opening audio target.
+    expect(storedOpeningAudioSequence(messages, 1)).toBeNull();
+    expect(storedOpeningAudioSequence(messages, 2)).toBe(2);
+  });
+
+  it("treats the stored opening as needing audio until this tab starts it", () => {
+    const messages = [transcriptEntry({ sequenceNumber: 3 })];
+    const storage = tabStorage();
+
+    expect(storedOpeningNeedingAudio(messages, "tok-a", storage)).toBe(messages[0]);
+    markInterviewerAudioPlayed("tok-a", 3, storage);
+    expect(storedOpeningNeedingAudio(messages, "tok-a", storage)).toBeNull();
+  });
+
+  it("keys the marker by invitation and sequence", () => {
+    const messages = [transcriptEntry({ sequenceNumber: 3 })];
+    const storage = tabStorage();
+    markInterviewerAudioPlayed("tok-a", 3, storage);
+
+    // Another invitation keeps its own opening audio.
+    expect(storedOpeningNeedingAudio(messages, "tok-b", storage)).toBe(messages[0]);
+    // An opening persisted under a different sequence is not suppressed.
+    expect(
+      storedOpeningNeedingAudio(
+        [transcriptEntry({ sequenceNumber: 4 })],
+        "tok-a",
+        storage,
+      ),
+    ).not.toBeNull();
+  });
+
+  it("fails open when storage access throws", () => {
+    const messages = [transcriptEntry({ sequenceNumber: 3 })];
+    const blocked = {
+      getItem: () => {
+        throw new Error("storage blocked");
+      },
+      setItem: () => {
+        throw new Error("storage blocked");
+      },
+    };
+
+    // A blocked marker must not leave Q1 silent forever.
+    expect(storedOpeningNeedingAudio(messages, "tok-a", blocked)).toBe(messages[0]);
+    expect(() => markInterviewerAudioPlayed("tok-a", 3, blocked)).not.toThrow();
   });
 });

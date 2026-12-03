@@ -1,8 +1,9 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { generateStructured, type StructuredOptions } from "@/lib/ai/llm";
 import { assertTtsWireSupported, isFishAudio, TtsError, type SynthesizedSpeech } from "@/lib/ai/tts";
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
 import { CandidateRolledBackError, TurnLeaseLostError, UnitConflictError } from "@/lib/interview/unit-conflict";
+import { replyIdempotencyKey } from "@/lib/interview/reply-key";
 import { resolveForOutboundCall } from "@/lib/providers/config";
 import type { ProviderRoute } from "@/lib/providers/provider-route";
 import { InterviewError } from "./service";
@@ -179,11 +180,15 @@ export interface RoomStore {
    * recovery can replay the stored reply instead of deleting an answer that
    * already has a response. The reply save path takes the same row lock, so the
    * check is ordered against it.
+   *
+   * With `turnToken`, the delete is fenced on the DB turn lease inside that same
+   * locked transaction: a stale attempt whose lease was taken over throws
+   * `TurnLeaseLostError` instead of deleting a candidate a newer turn owns.
    */
   rollbackCandidate(
     sessionId: string,
     idempotencyKey: string,
-    options?: { unlessReplyKey?: string },
+    options?: { unlessReplyKey?: string; turnToken?: string },
   ): Promise<boolean>;
   /** Appends one finalized native-realtime line (idempotent on clientId). */
   appendRealtimeMessage(
@@ -509,6 +514,21 @@ function hasPrimaryQuestion(messages: TranscriptEntry[]): boolean {
 }
 
 /**
+ * Sequence number of the stored opening question. A repeated opening request
+ * returns the existing transcript and must still identify Q1 for deferred
+ * audio, exactly like the response that first stored it.
+ */
+function storedPrimaryQuestionSequence(messages: TranscriptEntry[]): number | null {
+  return (
+    messages.find(
+      (message) =>
+        message.speakerType === "interviewer" &&
+        message.messageKind === "primary_question",
+    )?.sequenceNumber ?? null
+  );
+}
+
+/**
  * Recovers a turn whose candidate message AND interviewer reply already
  * persisted but whose response was lost (e.g. a network drop at completion).
  * Returns null when the reply is not stored yet and generation is still due.
@@ -689,8 +709,7 @@ async function assertStoredCandidateResumable(
   const history = await store.messages(sessionId);
   const index = history.findIndex((m) => m.sequenceNumber === candidate.sequenceNumber);
   const isTail = index >= 0 && index === history.length - 1;
-  const unitStillOpen =
-    candidate.assessmentUnitId === null || candidate.assessmentUnitId === activeUnitId;
+  const unitStillOpen = candidate.assessmentUnitId === activeUnitId;
   if (!isTail || !unitStillOpen) {
     throw new RoomError(
       "invalid_state",
@@ -727,16 +746,6 @@ async function candidateUnitWasSuperseded(
   }
   if (!latestPrimary) return false;
   return (latestPrimary.assessmentUnitId ?? null) !== expectedUnitId;
-}
-
-/**
- * Derives the durable key that associates one interviewer reply with the
- * candidate retry key that generated it. The 64-character digest stays inside
- * the message idempotencyKey column limit (100) for every valid candidate key,
- * and the prefix keeps it distinct from the candidate's own key.
- */
-function replyIdempotencyKey(idempotencyKey: string): string {
-  return createHash("sha256").update(`room-reply:${idempotencyKey}`).digest("hex");
 }
 
 /**
@@ -993,8 +1002,19 @@ export async function runRoomTurn(
     ) {
       // A unit opened between the pre-insert read and the locked insert. Remove
       // this attempt's candidate row (keyed or keyless) instead of leaving an
-      // answer attached to a closed unit.
-      await store.rollbackCandidate(context.sessionId, candidateKey);
+      // answer attached to a closed unit. The delete is fenced on this turn's
+      // lease and preserves a candidate whose reply a takeover already stored:
+      // a stale attempt must never delete an answered turn.
+      try {
+        await store.rollbackCandidate(context.sessionId, candidateKey, {
+          unlessReplyKey: parsed.idempotencyKey
+            ? replyIdempotencyKey(parsed.idempotencyKey)
+            : undefined,
+          turnToken: sessionClaim,
+        });
+      } catch (error) {
+        mapWriteConflict(error);
+      }
       throw new RoomError(
         "invalid_state",
         "That answer no longer belongs to the current question and was not saved.",
@@ -1018,7 +1038,14 @@ export async function runRoomTurn(
     if (parsed.idempotencyKey && claim !== null) {
       releaseTurnClaim(context.sessionId, parsed.idempotencyKey, claim);
     }
-    await store.releaseTurnLease(context.sessionId, sessionClaim);
+    // A release failure must not replace a committed response or the original
+    // error this turn is already returning. The lease is bounded by its TTL, so
+    // an unreleased lease becomes eligible for takeover and recovers on its own.
+    try {
+      await store.releaseTurnLease(context.sessionId, sessionClaim);
+    } catch (error) {
+      console.error("Failed to release the interview turn lease", error);
+    }
   }
 }
 
@@ -1049,7 +1076,7 @@ export async function runOpeningTurn(
       created: false,
       audioBase64: null,
       audioMimeType: null,
-      deferredInterviewerSequenceNumber: null,
+      deferredInterviewerSequenceNumber: storedPrimaryQuestionSequence(history),
     };
   }
   if (context.status !== "scheduled" && context.status !== "active") {
@@ -1075,7 +1102,7 @@ export async function runOpeningTurn(
         created: false,
         audioBase64: null,
         audioMimeType: null,
-        deferredInterviewerSequenceNumber: null,
+        deferredInterviewerSequenceNumber: storedPrimaryQuestionSequence(current),
       };
     }
     // Details stay editable until the interview starts, so an edit can replace
@@ -1113,7 +1140,7 @@ export async function runOpeningTurn(
         created: false,
         audioBase64: null,
         audioMimeType: null,
-        deferredInterviewerSequenceNumber: null,
+        deferredInterviewerSequenceNumber: storedPrimaryQuestionSequence(stored),
       };
     }
   } finally {
@@ -1172,7 +1199,7 @@ async function completeTurn(
       created: false,
       audioBase64: null,
       audioMimeType: null,
-      deferredInterviewerSequenceNumber: null,
+      deferredInterviewerSequenceNumber: storedPrimaryQuestionSequence(history),
     };
   }
   const planned = context.plannedQuestions ?? [];

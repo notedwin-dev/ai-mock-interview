@@ -35,6 +35,7 @@ import {
   TurnLeaseLostError,
   UnitConflictError,
 } from "./unit-conflict";
+import { replyKeyLookupKeys } from "./reply-key";
 import {
   interviewSetupSchema,
   typedTurnSchema,
@@ -548,7 +549,11 @@ async function appendMessage(
 ): Promise<{ message: ConversationMessage; created: boolean }> {
   if (data.idempotencyKey) {
     const existing = await db.conversationMessage.findFirst({
-      where: { sessionId, idempotencyKey: data.idempotencyKey },
+      where: {
+        sessionId,
+        idempotencyKey: { in: replyKeyLookupKeys(data.idempotencyKey) },
+        speakerType: data.speakerType,
+      },
     });
     if (existing) return { message: existing, created: false };
   }
@@ -596,7 +601,11 @@ async function appendMessage(
             // outcome; rejecting it would discard a durably stored reply.
             if (data.idempotencyKey) {
               const existing = await tx.conversationMessage.findFirst({
-                where: { sessionId, idempotencyKey: data.idempotencyKey },
+                where: {
+                  sessionId,
+                  idempotencyKey: { in: replyKeyLookupKeys(data.idempotencyKey) },
+                  speakerType: data.speakerType,
+                },
               });
               if (existing) return { message: existing, created: false as const };
             }
@@ -666,9 +675,17 @@ async function appendMessage(
       const duplicateIdempotency = isDuplicate && violation.includes("idempotency");
       if (duplicateIdempotency) {
         // A concurrent duplicate insert: return the winner instead of a 500.
-        const existing = await db.conversationMessage.findFirst({
-          where: { sessionId, idempotencyKey: data.idempotencyKey ?? undefined },
-        });
+        // Only a row of the same speaker is this write's idempotent outcome; a
+        // same-key row from another speaker is a collision, never a replay.
+        const existing = data.idempotencyKey
+          ? await db.conversationMessage.findFirst({
+              where: {
+                sessionId,
+                idempotencyKey: { in: replyKeyLookupKeys(data.idempotencyKey) },
+                speakerType: data.speakerType,
+              },
+            })
+          : null;
         if (existing) return { message: existing, created: false };
       }
       const duplicateSequence = isDuplicate && violation.includes("sequence");
@@ -786,19 +803,28 @@ export function createRoomStore(): RoomStore {
           select: { turnToken: true, turnStartedAt: true },
         });
         if (!session) return null;
+        // The DB clock is authoritative for BOTH the renewal timestamp and the
+        // expiry check. Application clocks can skew between instances, which
+        // would otherwise expire a live lease and allow a premature takeover.
+        // Return epoch milliseconds so the value is independent of the DB's
+        // display timezone and the driver's timestamp parsing.
+        const [clock] = await tx.$queryRaw<Array<{ now_ms: bigint }>>`
+          SELECT (EXTRACT(EPOCH FROM now()) * 1000)::bigint AS now_ms
+        `;
+        const now = new Date(Number(clock.now_ms));
         // A live lease blocks the new turn; an expired one is taken over, which
         // is how a crashed turn stops fencing the session forever.
         if (
           session.turnToken &&
           session.turnStartedAt &&
-          Date.now() - session.turnStartedAt.getTime() < TURN_LEASE_TTL_MS
+          now.getTime() - session.turnStartedAt.getTime() < TURN_LEASE_TTL_MS
         ) {
           return null;
         }
         const token = randomUUID();
         await tx.interviewSession.update({
           where: { sessionId },
-          data: { turnToken: token, turnStartedAt: new Date() },
+          data: { turnToken: token, turnStartedAt: now },
         });
         return token;
       });
@@ -812,10 +838,14 @@ export function createRoomStore(): RoomStore {
           select: { turnToken: true },
         });
         if (session?.turnToken !== token) throw new TurnLeaseLostError();
-        // Renew while the turn is alive: the TTL guards stalls, not duration.
+        // Renew on the same authoritative DB clock the expiry check uses, so
+        // skew between application instances cannot shorten the 120-second TTL.
+        const [clock] = await tx.$queryRaw<Array<{ now_ms: bigint }>>`
+          SELECT (EXTRACT(EPOCH FROM now()) * 1000)::bigint AS now_ms
+        `;
         await tx.interviewSession.update({
           where: { sessionId },
-          data: { turnStartedAt: new Date() },
+          data: { turnStartedAt: new Date(Number(clock.now_ms)) },
         });
       });
     },
@@ -881,7 +911,12 @@ export function createRoomStore(): RoomStore {
 
     async findReplyByKey(sessionId, idempotencyKey) {
       const message = await db.conversationMessage.findFirst({
-        where: { sessionId, idempotencyKey, speakerType: "interviewer" },
+        where: {
+          sessionId,
+          // Legacy reply rows used the bare digest; keep them replayable.
+          idempotencyKey: { in: replyKeyLookupKeys(idempotencyKey) },
+          speakerType: "interviewer",
+        },
         select: {
           sequenceNumber: true,
           speakerType: true,
@@ -1008,7 +1043,12 @@ export function createRoomStore(): RoomStore {
         // idempotent outcome when a completion landed before the recheck.
         if (idempotencyKey) {
           const existing = await tx.conversationMessage.findFirst({
-            where: { sessionId, idempotencyKey, speakerType: "interviewer" },
+            where: {
+              sessionId,
+              // Legacy reply rows used the bare digest; keep them replayable.
+              idempotencyKey: { in: replyKeyLookupKeys(idempotencyKey) },
+              speakerType: "interviewer",
+            },
             select: {
               sequenceNumber: true,
               speakerType: true,
@@ -1368,6 +1408,16 @@ export function createRoomStore(): RoomStore {
         // instance commits before this delete; under the lock the two are
         // ordered, so an existing reply always wins over the rollback.
         await tx.$queryRaw`SELECT session_id FROM interview_session WHERE session_id = ${sessionId}::uuid FOR UPDATE`;
+        if (options?.turnToken !== undefined) {
+          // Fence the delete on the DB turn lease inside the same locked
+          // transaction as the reply check. A stale attempt whose lease was
+          // taken over must not delete a candidate a newer turn now owns.
+          const session = await tx.interviewSession.findUnique({
+            where: { sessionId },
+            select: { turnToken: true },
+          });
+          if (session?.turnToken !== options.turnToken) throw new TurnLeaseLostError();
+        }
         if (options?.unlessReplyKey) {
           const reply = await tx.conversationMessage.findFirst({
             where: {

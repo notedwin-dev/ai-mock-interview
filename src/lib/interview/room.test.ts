@@ -9,6 +9,7 @@ import {
   type TranscriptEntry,
 } from "./room";
 import type { ProviderRoute } from "@/lib/providers/provider-route";
+import { replyIdempotencyKey } from "./reply-key";
 import { InterviewError } from "./service";
 import {
   CandidateRolledBackError,
@@ -223,8 +224,10 @@ function fakeStore(initial: RoomContext = context) {
       return "completed" as const;
     },
     async rollbackCandidate(sessionId, idempotencyKey, options) {
-      // Mirror the locked real store: a reply already stored under this turn's
-      // derived key wins, and the answered candidate is preserved.
+      // Mirror the locked real store: this turn's lease must still own the
+      // session, then a reply already stored under this turn's derived key
+      // wins and the answered candidate is preserved.
+      if (options?.turnToken !== undefined) assertLease(options.turnToken);
       if (
         options?.unlessReplyKey &&
         repliesByKey.has(`${sessionId}:${options.unlessReplyKey}`)
@@ -1525,6 +1528,7 @@ describe("runRoomTurn", () => {
     // bound to the typed turn's count snapshot.
     expect(result.created).toBe(false);
     expect(result.messages).toEqual([stored]);
+    expect(result.deferredInterviewerSequenceNumber).toBe(stored.sequenceNumber);
     expect(appendWithUnit).not.toHaveBeenCalled();
   });
 
@@ -1567,6 +1571,7 @@ describe("runRoomTurn", () => {
     expect(
       result.messages.filter((m) => m.messageKind === "primary_question"),
     ).toEqual([stored]);
+    expect(result.deferredInterviewerSequenceNumber).toBe(stored.sequenceNumber);
   });
 
   it("returns the stored primary question for an unplanned opening", async () => {
@@ -1604,6 +1609,7 @@ describe("runRoomTurn", () => {
     // when a typed turn has already stored Q1.
     expect(result).toMatchObject({ created: false, endCall: false });
     expect(result.messages).toEqual([stored]);
+    expect(result.deferredInterviewerSequenceNumber).toBe(stored.sequenceNumber);
     expect(generate).not.toHaveBeenCalled();
     expect(appendWithUnit).not.toHaveBeenCalled();
   });
@@ -2021,6 +2027,7 @@ describe("runRoomTurn", () => {
           unitId: string | null,
           idempotencyKey?: string | null,
           expectedOpenUnitId?: string | null,
+          options?: { candidateIdempotencyKey?: string; turnToken?: string },
         ) {
           if (contentText === "Stalled closing") {
             signalAppend();
@@ -2039,6 +2046,7 @@ describe("runRoomTurn", () => {
             unitId,
             idempotencyKey,
             expectedOpenUnitId,
+            options,
           );
         },
       };
@@ -2072,6 +2080,12 @@ describe("runRoomTurn", () => {
           { store, resolveRoute: async () => llmRoute, generate: takeoverGenerate },
         ),
       ).rejects.toThrow("takeover completion failed");
+
+      // B's reply must have persisted its terminal decision; releasing A's
+      // stalled append must not reset it to null.
+      expect(
+        base.messages.find((m) => m.contentText === "Takeover closing")?.terminalDecision,
+      ).toBe(true);
 
       // A's append now finds B's stored reply and reuses it. Restoring A's
       // pre-write (null) decision here would delete the takeover's decision.
@@ -2865,7 +2879,18 @@ describe("runRoomTurn", () => {
   });
 
   it("reports the stored reply sequence eligible for deferred audio", async () => {
-    const followUp = fakeStore();
+    const followUp = fakeStore({
+      ...context,
+      status: "active",
+      plannedQuestions: ["Q1?", "Q2?"],
+    });
+    const followUpSessionId = followUp.state().sessionId;
+    const q1 = await followUp.store.appendInterviewerWithNewUnit(
+      followUpSessionId,
+      "Q1?",
+      0,
+      "reply-q1",
+    );
     const followUpResult = await runRoomTurn(
       TOKEN,
       { contentText: "my answer" },
@@ -2879,9 +2904,16 @@ describe("runRoomTurn", () => {
         }),
       },
     );
+    const storedFollowUp = followUpResult.messages.at(-1);
+    expect(storedFollowUp).toMatchObject({
+      speakerType: "interviewer",
+      messageKind: "follow_up_question",
+      contentText: "Tell me more.",
+      assessmentUnitId: q1.entry.assessmentUnitId,
+    });
     expect(followUpResult.audioBase64).toBeNull();
     expect(followUpResult.deferredInterviewerSequenceNumber).toBe(
-      followUpResult.messages.at(-1)?.sequenceNumber,
+      storedFollowUp?.sequenceNumber,
     );
 
     const farewell = fakeStore();
@@ -2902,6 +2934,67 @@ describe("runRoomTurn", () => {
     expect(farewellResult.deferredInterviewerSequenceNumber).toBe(
       farewellResult.messages.at(-1)?.sequenceNumber,
     );
+  });
+
+  it("requires the stored candidate's unit to equal the active unit, null included", async () => {
+    const base = fakeStore({ ...context, status: "active", plannedQuestions: ["Q1?"] });
+    const sessionId = base.state().sessionId;
+    const q1 = await base.store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0, "reply-q1");
+    expect(q1.entry.assessmentUnitId).toBeTruthy();
+    // A candidate stored without a unit is stale once Q1 has opened; the old
+    // null-means-open shortcut would wrongly resume it against Q1.
+    await base.store.appendCandidate(sessionId, "answer with no unit", "turn-null", null);
+    const generate = vi.fn(async () => ({
+      interviewerText: "Must not be generated",
+      messageKind: "follow_up_question" as const,
+      endCall: false,
+    }));
+
+    await expect(
+      runRoomTurn(
+        TOKEN,
+        { contentText: "answer with no unit", idempotencyKey: "turn-null" },
+        { store: base.store, resolveRoute: async () => llmRoute, generate },
+      ),
+    ).rejects.toMatchObject({ code: "invalid_state" });
+    expect(generate).not.toHaveBeenCalled();
+
+    // An already-saved reply still replays even when its unit no longer matches;
+    // the resumability guard only gates NEW generation.
+    const replayBase = fakeStore({ ...context, status: "active", plannedQuestions: ["Q1?"] });
+    const replaySessionId = replayBase.state().sessionId;
+    const replayQ1 = await replayBase.store.appendInterviewerWithNewUnit(
+      replaySessionId,
+      "Q1?",
+      0,
+      "reply-q1",
+    );
+    await replayBase.store.appendCandidate(
+      replaySessionId,
+      "answered with no unit",
+      "turn-null-reply",
+      null,
+    );
+    await replayBase.store.appendInterviewer(
+      replaySessionId,
+      "Stored reply",
+      "follow_up_question",
+      replayQ1.entry.assessmentUnitId,
+      replyIdempotencyKey("turn-null-reply"),
+      replayQ1.entry.assessmentUnitId,
+      { candidateIdempotencyKey: "turn-null-reply", terminalDecision: false },
+    );
+    const replayGenerate = vi.fn(async () => {
+      throw new Error("must replay the stored reply");
+    });
+    const replay = await runRoomTurn(
+      TOKEN,
+      { contentText: "answered with no unit", idempotencyKey: "turn-null-reply" },
+      { store: replayBase.store, resolveRoute: async () => llmRoute, generate: replayGenerate },
+    );
+    expect(replayGenerate).not.toHaveBeenCalled();
+    expect(replay.messages.at(-1)?.contentText).toBe("Stored reply");
+    expect(replay).toMatchObject({ created: false, endCall: false });
   });
 
   it("rejects a resumed answer when a newer question opens while its reply generates", async () => {
@@ -3461,7 +3554,144 @@ describe("runRoomTurn", () => {
     );
   });
 
-  it("replays a stored terminal decision after a process restart", async () => {
+  it("does not let a stale attempt roll back a candidate a takeover already answered", async () => {
+    const base = fakeStore({ ...context, status: "active", plannedQuestions: ["Q1?", "Q2?"] });
+    const sessionId = base.state().sessionId;
+    const q1 = await base.store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0, "reply-q1");
+    const q2 = await base.store.appendInterviewerWithNewUnit(sessionId, "Q2?", 1, "reply-q2");
+    const expectedUnitId = q1.entry.assessmentUnitId;
+    let candidateWritten = false;
+    let takeoverDone = false;
+    const store: RoomStore = {
+      ...base.store,
+      // Pretend the older unit is still active so the pre-write check passes;
+      // the locked history below shows the interview already moved to Q2.
+      activeUnit: async () => expectedUnitId,
+      async appendCandidate(sessionId, contentText, idempotencyKey, assessmentUnitId, options) {
+        const candidate = await base.store.appendCandidate(
+          sessionId,
+          contentText,
+          idempotencyKey,
+          assessmentUnitId,
+          options,
+        );
+        candidateWritten = true;
+        return candidate;
+      },
+      async messages(sessionId) {
+        const rows = await base.store.messages(sessionId);
+        if (candidateWritten && !takeoverDone) {
+          takeoverDone = true;
+          // A takeover retry answers the same keyed candidate and replaces the
+          // lease before the stale attempt reaches its rollback.
+          await base.store.appendInterviewer(
+            sessionId,
+            "Takeover answer",
+            "follow_up_question",
+            q2.entry.assessmentUnitId,
+            replyIdempotencyKey("turn-1"),
+            q2.entry.assessmentUnitId,
+            { candidateIdempotencyKey: "turn-1", terminalDecision: false },
+          );
+          base.stealTurnLease();
+        }
+        return rows;
+      },
+    };
+
+    await expect(
+      runRoomTurn(
+        TOKEN,
+        {
+          contentText: "stale answer",
+          idempotencyKey: "turn-1",
+          expectedUnitId,
+        },
+        {
+          store,
+          resolveRoute: async () => llmRoute,
+          generate: async () => {
+            throw new Error("must not generate a superseded answer");
+          },
+        },
+      ),
+    ).rejects.toMatchObject({ code: "turn_pending" });
+
+    // The takeover's answered candidate and reply both survive the stale
+    // attempt's failed rollback.
+    expect(
+      base.messages.filter((m) => m.contentText === "stale answer"),
+    ).toHaveLength(1);
+    expect(base.messages.filter((m) => m.contentText === "Takeover answer")).toHaveLength(1);
+  });
+
+  it("keeps a committed response when releasing the turn lease fails", async () => {
+    const base = fakeStore({ ...context, status: "active" });
+    const sessionId = base.state().sessionId;
+    await base.store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0, "reply-q1");
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const store: RoomStore = {
+        ...base.store,
+        async releaseTurnLease() {
+          throw new Error("lease release failed");
+        },
+      };
+      const result = await runRoomTurn(
+        TOKEN,
+        { contentText: "answer A", idempotencyKey: "turn-1" },
+        {
+          store,
+          resolveRoute: async () => llmRoute,
+          generate: async () => ({
+            interviewerText: "Reply to A",
+            messageKind: "follow_up_question" as const,
+            endCall: false,
+          }),
+        },
+      );
+      expect(result.messages.at(-1)?.contentText).toBe("Reply to A");
+      expect(errorSpy).toHaveBeenCalledWith(
+        "Failed to release the interview turn lease",
+        expect.any(Error),
+      );
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("keeps the original error when releasing the turn lease also fails", async () => {
+    const base = fakeStore({ ...context, status: "active" });
+    const sessionId = base.state().sessionId;
+    await base.store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0, "reply-q1");
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const store: RoomStore = {
+        ...base.store,
+        async releaseTurnLease() {
+          throw new Error("lease release failed");
+        },
+      };
+      await expect(
+        runRoomTurn(
+          TOKEN,
+          { contentText: "answer A", idempotencyKey: "turn-1" },
+          {
+            store,
+            resolveRoute: async () => llmRoute,
+            generate: async () => {
+              throw new Error("original generation failure");
+            },
+          },
+        ),
+      ).rejects.toThrow("original generation failure");
+      expect(errorSpy).toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("replays a stored terminal decision and repairs completion after a process restart", async () => {
     const base = fakeStore({ ...context, status: "active" });
     const key = "restart-terminal";
     const generate = vi.fn(async () => ({
@@ -3469,16 +3699,35 @@ describe("runRoomTurn", () => {
       messageKind: "transition" as const,
       endCall: true,
     }));
+    let completeFailures = 1;
+    const complete = vi.fn(async (id: string, options = {}) => {
+      if (completeFailures > 0) {
+        completeFailures -= 1;
+        // Fail AFTER the farewell reply is saved, leaving an active room whose
+        // stored reply carries the terminal decision.
+        throw new Error("completion failed after saving the farewell");
+      }
+      return base.store.complete(id, options);
+    });
+    const store = { ...base.store, complete };
 
-    const first = await runRoomTurn(
-      TOKEN,
-      { contentText: "goodbye", idempotencyKey: key },
-      { store: base.store, resolveRoute: async () => llmRoute, generate },
-    );
-    expect(first.endCall).toBe(true);
-    expect(base.state().status).toBe("completed");
+    await expect(
+      runRoomTurn(
+        TOKEN,
+        { contentText: "goodbye", idempotencyKey: key },
+        { store, resolveRoute: async () => llmRoute, generate },
+      ),
+    ).rejects.toThrow("completion failed after saving the farewell");
+    expect(base.state().status).toBe("active");
+    const saved = base.messages.at(-1);
+    expect(saved).toMatchObject({
+      speakerType: "interviewer",
+      messageKind: "acknowledgement",
+      terminalDecision: true,
+    });
 
-    // A fresh module instance has no in-process terminal-decision cache.
+    // A fresh module instance has no in-process terminal-decision cache. The
+    // replay must depend on the stored decision and complete the active room.
     vi.resetModules();
     const restarted = await import("./room");
     const replayGenerate = vi.fn(async () => {
@@ -3487,28 +3736,42 @@ describe("runRoomTurn", () => {
     const replay = await restarted.runRoomTurn(
       TOKEN,
       { contentText: "goodbye", idempotencyKey: key },
-      { store: base.store, resolveRoute: async () => llmRoute, generate: replayGenerate },
+      { store, resolveRoute: async () => llmRoute, generate: replayGenerate },
     );
 
     expect(replayGenerate).not.toHaveBeenCalled();
     expect(replay).toMatchObject({ created: false, endCall: true });
+    expect(base.state().status).toBe("completed");
+    expect(complete).toHaveBeenCalledTimes(2);
   });
 
   it("replays a stored nonterminal decision after a process restart", async () => {
-    const base = fakeStore({ ...context, status: "active" });
+    const base = fakeStore({
+      ...context,
+      status: "active",
+      questionCount: 1,
+      plannedQuestions: ["Q1?"],
+    });
+    const sessionId = base.state().sessionId;
     const key = "restart-nonterminal";
-    const generate = vi.fn(async () => ({
-      interviewerText: "Can you tell me more?",
-      messageKind: "follow_up_question" as const,
-      endCall: false,
-    }));
-
-    const first = await runRoomTurn(
-      TOKEN,
-      { contentText: "more detail", idempotencyKey: key },
-      { store: base.store, resolveRoute: async () => llmRoute, generate },
+    const q1 = await base.store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0, "reply-q1");
+    await base.store.appendCandidate(
+      sessionId,
+      "more detail",
+      key,
+      q1.entry.assessmentUnitId,
     );
-    expect(first.endCall).toBe(false);
+    // At the question budget an acknowledgement with a null decision would be
+    // inferred as terminal; the explicitly stored false must win.
+    await base.store.appendInterviewer(
+      sessionId,
+      "One last point, then anything else?",
+      "acknowledgement",
+      q1.entry.assessmentUnitId,
+      replyIdempotencyKey(key),
+      q1.entry.assessmentUnitId,
+      { candidateIdempotencyKey: key, terminalDecision: false },
+    );
 
     vi.resetModules();
     const restarted = await import("./room");
@@ -3522,7 +3785,10 @@ describe("runRoomTurn", () => {
     );
 
     expect(replayGenerate).not.toHaveBeenCalled();
+    // Legacy inference would close here (one primary question at the budget);
+    // the persisted false decision keeps the room open.
     expect(replay).toMatchObject({ created: false, endCall: false });
+    expect(base.state().status).toBe("active");
   });
 
   it("rejects a turn taken over during a transcript read before it can append or complete", async () => {

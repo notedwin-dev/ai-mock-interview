@@ -24,6 +24,10 @@ import {
   TurnLeaseLostError,
   UnitConflictError,
 } from "./unit-conflict";
+import {
+  legacyReplyIdempotencyKey,
+  replyIdempotencyKey,
+} from "./reply-key";
 
 const planMock = vi.hoisted(() =>
   vi.fn(
@@ -576,13 +580,96 @@ d("interview session service (integration)", () => {
       }),
     ).toBe(1);
 
-    // Without a stored reply the same candidate row is rolled back.
-    expect(await store.rollbackCandidate(sessionId, "candidate-1")).toBe(true);
+    // An unanswered candidate with no stored reply is still rolled back, while
+    // the answered candidate above stays intact.
+    await store.appendCandidate(sessionId, "unanswered", "candidate-2", unitId);
+    expect(
+      await store.rollbackCandidate(sessionId, "candidate-2", { unlessReplyKey: "reply-2" }),
+    ).toBe(true);
     expect(
       await db.conversationMessage.count({
         where: { sessionId, idempotencyKey: "candidate-1" },
       }),
+    ).toBe(1);
+    expect(
+      await db.conversationMessage.count({
+        where: { sessionId, idempotencyKey: "candidate-2" },
+      }),
     ).toBe(0);
+  });
+
+  it("fences rollback on the current turn lease", async () => {
+    const userId = await createUser();
+    const { sessionId } = await createStartedSession(userId);
+    const store = createRoomStore();
+    await store.appendCandidate(sessionId, "unanswered", "candidate-fenced", null);
+
+    const first = await store.claimTurnLease(sessionId);
+    await store.releaseTurnLease(sessionId, first!);
+    const second = await store.claimTurnLease(sessionId);
+    expect(second).not.toBe(first);
+
+    await expect(
+      store.rollbackCandidate(sessionId, "candidate-fenced", {
+        turnToken: first!,
+        unlessReplyKey: "reply-fenced",
+      }),
+    ).rejects.toBeInstanceOf(TurnLeaseLostError);
+    expect(
+      await db.conversationMessage.count({
+        where: { sessionId, idempotencyKey: "candidate-fenced" },
+      }),
+    ).toBe(1);
+
+    expect(
+      await store.rollbackCandidate(sessionId, "candidate-fenced", {
+        turnToken: second!,
+        unlessReplyKey: "reply-fenced",
+      }),
+    ).toBe(true);
+    expect(
+      await db.conversationMessage.count({
+        where: { sessionId, idempotencyKey: "candidate-fenced" },
+      }),
+    ).toBe(0);
+  });
+
+  it("keeps reply and candidate key namespaces disjoint", async () => {
+    const userId = await createUser();
+    const { sessionId } = await createStartedSession(userId);
+    const store = createRoomStore();
+
+    const candidateKey = "candidate-a";
+    const replyKey = replyIdempotencyKey(candidateKey);
+    // A legacy reply key was a bare 64-hex digest, which is also a valid client
+    // candidate key. A candidate choosing that value must not collide with the
+    // reply row (and must never be returned as a reply, or vice versa).
+    const collidingCandidateKey = legacyReplyIdempotencyKey(candidateKey);
+    expect(collidingCandidateKey).toMatch(/^[a-f0-9]{64}$/);
+
+    const q1 = await store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0, "reply-q1");
+    const unitId = q1.entry.assessmentUnitId;
+    if (!unitId) throw new Error("expected an assessment unit");
+    await store.appendCandidate(sessionId, "answer A", candidateKey, unitId);
+    await store.appendInterviewer(
+      sessionId,
+      "reply A",
+      "follow_up_question",
+      unitId,
+      replyKey,
+      unitId,
+      { candidateIdempotencyKey: candidateKey, terminalDecision: false },
+    );
+    await store.appendCandidate(sessionId, "answer B", collidingCandidateKey, unitId);
+
+    expect((await store.findCandidateByKey(sessionId, collidingCandidateKey))?.contentText).toBe(
+      "answer B",
+    );
+    expect((await store.findReplyByKey(sessionId, replyKey))?.contentText).toBe("reply A");
+    // Speaker-aware lookups never surface the other speaker's row under the
+    // colliding key.
+    expect(await store.findReplyByKey(sessionId, collidingCandidateKey)).toBeNull();
+    expect(await store.findCandidateByKey(sessionId, replyKey)).toBeNull();
   });
 
   it("refuses a follow-up once its assessment unit is no longer open", async () => {
@@ -925,5 +1012,30 @@ d("interview session service (integration)", () => {
     );
     await store.releaseTurnLease(sessionId, takeover!);
     expect(await store.claimTurnLease(sessionId)).toBeTruthy();
+  });
+
+  it("uses the database clock so application skew cannot expire a live lease", async () => {
+    const userId = await createUser();
+    const { sessionId } = await createStartedSession(userId);
+    const store = createRoomStore();
+
+    const token = await store.claimTurnLease(sessionId);
+    expect(token).toBeTruthy();
+
+    // This instance's application clock is far ahead of the database. The live
+    // lease must still block a second turn because expiry is decided in SQL.
+    const skew = vi
+      .spyOn(Date, "now")
+      .mockReturnValue(Date.now() + TURN_LEASE_TTL_MS + 60_000);
+    try {
+      expect(await store.claimTurnLease(sessionId)).toBeNull();
+      await expect(store.assertTurnLease(sessionId, token!)).resolves.toBeUndefined();
+    } finally {
+      skew.mockRestore();
+    }
+
+    // The renewal also used the DB clock, so the lease is not now in the future.
+    const session = await db.interviewSession.findUniqueOrThrow({ where: { sessionId } });
+    expect(Math.abs(session.turnStartedAt!.getTime() - Date.now())).toBeLessThan(60_000);
   });
 });
