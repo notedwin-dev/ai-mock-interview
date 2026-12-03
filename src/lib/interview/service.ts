@@ -553,7 +553,7 @@ async function appendMessage(
     try {
       const needsLock =
         options.requireActiveSession === true || options.expectedOpenUnitId !== undefined;
-      const message = needsLock
+      const outcome = needsLock
         ? await db.$transaction(async (tx) => {
             // Lock the parent session row so completion is ordered against this
             // insert: either the insert sees an active session and wins, or a
@@ -572,6 +572,17 @@ async function appendMessage(
                 );
               }
             }
+            // Re-check the key under the lock: the lookup before the transaction
+            // can miss a reply another instance saves before this turn takes the
+            // session row. An existing reply already answered the candidate, so
+            // returning it also bypasses the expected-unit check — the unit may
+            // have closed after that reply was stored.
+            if (data.idempotencyKey) {
+              const existing = await tx.conversationMessage.findFirst({
+                where: { sessionId, idempotencyKey: data.idempotencyKey },
+              });
+              if (existing) return { message: existing, created: false as const };
+            }
             if (options.expectedOpenUnitId !== undefined) {
               // Re-read the unit inside the lock: a realtime writer may have
               // committed the next question after the caller's transcript read.
@@ -585,10 +596,10 @@ async function appendMessage(
               });
               if (!unit) throw new UnitConflictError();
             }
-            return insert(tx);
+            return { message: await insert(tx), created: true as const };
           })
-        : await insert(db);
-      return { message, created: true };
+        : { message: await insert(db), created: true as const };
+      return outcome;
     } catch (error) {
       const isDuplicate =
         error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002";
@@ -722,6 +733,7 @@ export function createRoomStore(): RoomStore {
           messageKind: true,
           contentText: true,
           assessmentUnitId: true,
+          idempotencyKey: true,
         },
       });
       return rows.map((message) => ({
@@ -730,6 +742,7 @@ export function createRoomStore(): RoomStore {
         messageKind: message.messageKind,
         contentText: message.contentText,
         assessmentUnitId: message.assessmentUnitId,
+        hasIdempotencyKey: message.idempotencyKey !== null,
       }));
     },
 
@@ -751,6 +764,8 @@ export function createRoomStore(): RoomStore {
         messageKind: message.messageKind,
         contentText: message.contentText,
         assessmentUnitId: message.assessmentUnitId,
+        // Found BY its key, so the row is always keyed.
+        hasIdempotencyKey: true,
       };
     },
 
@@ -772,6 +787,7 @@ export function createRoomStore(): RoomStore {
         messageKind: message.messageKind,
         contentText: message.contentText,
         assessmentUnitId: message.assessmentUnitId,
+        hasIdempotencyKey: true,
       };
     },
 
@@ -813,6 +829,7 @@ export function createRoomStore(): RoomStore {
           messageKind: result.message.messageKind,
           contentText: result.message.contentText,
           assessmentUnitId: result.message.assessmentUnitId,
+          hasIdempotencyKey: result.message.idempotencyKey !== null,
         },
         created: result.created,
       };
@@ -851,6 +868,7 @@ export function createRoomStore(): RoomStore {
           messageKind: result.message.messageKind,
           contentText: result.message.contentText,
           assessmentUnitId: result.message.assessmentUnitId,
+          hasIdempotencyKey: result.message.idempotencyKey !== null,
         },
         created: result.created,
       };
@@ -897,6 +915,7 @@ export function createRoomStore(): RoomStore {
                 messageKind: existing.messageKind,
                 contentText: existing.contentText,
                 assessmentUnitId: existing.assessmentUnitId,
+                hasIdempotencyKey: true,
               },
               created: false,
             };
@@ -946,6 +965,7 @@ export function createRoomStore(): RoomStore {
             messageKind: message.messageKind,
             contentText: message.contentText,
             assessmentUnitId: message.assessmentUnitId,
+            hasIdempotencyKey: message.idempotencyKey !== null,
           },
           created: true,
         };
@@ -990,6 +1010,7 @@ export function createRoomStore(): RoomStore {
         messageKind: message.messageKind,
         contentText: message.contentText,
         assessmentUnitId: message.assessmentUnitId,
+        hasIdempotencyKey: true,
       });
 
       // Finalized live lines arrive concurrently with each other and with the

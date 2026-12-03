@@ -228,6 +228,29 @@ export function typedTurnRequestBody(contentText: string, typedKey: TypedAnswerK
   return body;
 }
 
+/**
+ * Chooses the interviewer message whose deferred Fish audio may play for a turn.
+ *
+ * Deferred audio is requested by sequence number, and `/tts/stream` will play
+ * any persisted interviewer row. A closing acknowledgement is persisted before
+ * the room completes; if a newer candidate answer lands first, the server
+ * reports `endCall: false` with no inline audio, so playing the latest
+ * interviewer row would speak a farewell over an interview that is still open.
+ *
+ * The deferred reply may therefore only play while its interviewer row is the
+ * newest transcript entry. A later candidate row supersedes it, so no audio is
+ * started and the turn is left for the next reply. A later interviewer row is
+ * itself the newer reply — it is selected instead of the older row, never
+ * treated as a safe target for the superseded one.
+ */
+export function deferredInterviewerForAudio(
+  messages: readonly TranscriptEntry[],
+): TranscriptEntry | null {
+  const latest = messages[messages.length - 1];
+  if (!latest || latest.speakerType !== "interviewer") return null;
+  return latest;
+}
+
 /** One reservation in the capture-order POST chain. */
 export type CapturePostGate = {
   wait: () => Promise<void>;
@@ -1095,9 +1118,10 @@ export function useComposedInterview({
       }
     } else {
       // Fish voice is deferred by the turn route so the text can land first.
-      const interviewer = [...(body.messages ?? [])]
-        .reverse()
-        .find((message) => message.speakerType === "interviewer");
+      // A closing acknowledgement followed by a newer candidate answer was
+      // superseded (the response reports endCall:false), so it must not play
+      // even though /tts/stream would serve its persisted row.
+      const interviewer = deferredInterviewerForAudio(body.messages ?? []);
       if (interviewer) replyPlayback = playInterviewerAudio(interviewer.sequenceNumber);
     }
     if (body.endCall) {

@@ -406,6 +406,62 @@ d("interview session service (integration)", () => {
     expect(row.status).toBe("active");
   });
 
+  it("rechecks a saved reply under the lock before rejecting a closed unit", async () => {
+    const userId = await createUser();
+    const { sessionId } = await createStartedSession(userId);
+    const store = createRoomStore();
+
+    const q1 = await store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0);
+    const unitId = q1.entry.assessmentUnitId;
+    if (!unitId) throw new Error("expected an assessment unit");
+    await store.appendCandidate(sessionId, "answer", undefined, unitId);
+    // Another instance saves this reply while the unit is still open.
+    const saved = await store.appendInterviewer(
+      sessionId,
+      "saved by another instance",
+      "follow_up_question",
+      unitId,
+      "reply-locked",
+    );
+    expect(saved.created).toBe(true);
+    // A realtime writer opens Q2 and closes the answered unit before this
+    // turn takes the session-row lock.
+    await store.appendInterviewerWithNewUnit(sessionId, "Q2?", 1);
+
+    // Simulate the initial idempotency lookup missing the reply that was
+    // already saved. The under-lock recheck must still find it and return it
+    // before the closed-unit check runs.
+    const lookupSpy = vi
+      .spyOn(db.conversationMessage, "findFirst")
+      .mockResolvedValueOnce(null);
+
+    try {
+      const reused = await store.appendInterviewer(
+        sessionId,
+        "late follow-up",
+        "follow_up_question",
+        unitId,
+        "reply-locked",
+        unitId,
+      );
+      expect(reused.created).toBe(false);
+      expect(reused.entry.contentText).toBe("saved by another instance");
+    } finally {
+      lookupSpy.mockRestore();
+    }
+
+    expect(
+      await db.conversationMessage.count({
+        where: { sessionId, contentText: "saved by another instance" },
+      }),
+    ).toBe(1);
+    expect(
+      await db.conversationMessage.count({
+        where: { sessionId, contentText: "late follow-up" },
+      }),
+    ).toBe(0);
+  });
+
   it("refuses a follow-up once its assessment unit is no longer open", async () => {
     const userId = await createUser();
     const { sessionId } = await createStartedSession(userId);

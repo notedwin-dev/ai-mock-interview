@@ -1,15 +1,28 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { TranscriptEntry } from "@/lib/interview/room";
 import {
   PARTIAL_RESTORE_DELAY_MS,
   createBargeInController,
   createCapturePostGateQueue,
   createSpeakingReporter,
   createTerminalAnswerSlots,
+  deferredInterviewerForAudio,
   isLiveBridgeYield,
   liveAnswerFailureOwnsCaption,
   typedAnswerKeyForDispatch,
   typedTurnRequestBody,
 } from "./use-composed-interview";
+
+function transcriptEntry(overrides: Partial<TranscriptEntry>): TranscriptEntry {
+  return {
+    sequenceNumber: 1,
+    speakerType: "interviewer",
+    messageKind: "primary_question",
+    contentText: "Tell me about yourself",
+    assessmentUnitId: null,
+    ...overrides,
+  };
+}
 
 function bargeInActions() {
   return {
@@ -774,5 +787,73 @@ describe("speaking reporter", () => {
 
     await new Promise((resolve) => setTimeout(resolve, 10));
     resolveStalled({} as Response);
+  });
+});
+
+/**
+ * Deferred Fish audio is addressed by sequence number and the server will
+ * synthesize any persisted interviewer row. A closing acknowledgement that a
+ * newer candidate answer superseded must not speak over the still-open room.
+ */
+describe("deferred interviewer audio eligibility", () => {
+  it("does not play a closing acknowledgement superseded by a newer candidate answer", () => {
+    const messages = [
+      transcriptEntry({ sequenceNumber: 1, contentText: "Question?" }),
+      transcriptEntry({
+        sequenceNumber: 2,
+        speakerType: "candidate",
+        messageKind: "candidate_response",
+        contentText: "My answer",
+      }),
+      transcriptEntry({
+        sequenceNumber: 3,
+        messageKind: "acknowledgement",
+        contentText: "Thanks for your time.",
+      }),
+      transcriptEntry({
+        sequenceNumber: 4,
+        speakerType: "candidate",
+        messageKind: "candidate_response",
+        contentText: "Actually, one more thing.",
+      }),
+    ];
+
+    expect(deferredInterviewerForAudio(messages)).toBeNull();
+  });
+
+  it("plays the normal latest interviewer question when no later candidate exists", () => {
+    const messages = [
+      transcriptEntry({ sequenceNumber: 1, speakerType: "candidate", messageKind: "candidate_response" }),
+      transcriptEntry({ sequenceNumber: 2, messageKind: "follow_up_question", contentText: "Why that approach?" }),
+    ];
+
+    expect(deferredInterviewerForAudio(messages)).toEqual(messages[1]);
+  });
+
+  it("selects the newer interviewer message instead of an older superseded acknowledgement", () => {
+    const messages = [
+      transcriptEntry({ sequenceNumber: 1, speakerType: "candidate", messageKind: "candidate_response" }),
+      transcriptEntry({
+        sequenceNumber: 2,
+        messageKind: "acknowledgement",
+        contentText: "Thanks for your time.",
+      }),
+      transcriptEntry({ sequenceNumber: 3, speakerType: "candidate", messageKind: "candidate_response" }),
+      transcriptEntry({ sequenceNumber: 4, messageKind: "primary_question", contentText: "One more question?" }),
+    ];
+
+    // The older acknowledgement has a later candidate row, so it is never the
+    // deferred target; the actual newest reply is the newer question.
+    expect(deferredInterviewerForAudio(messages)).toEqual(messages[3]);
+  });
+
+  it("returns null for an empty transcript or a candidate-last transcript", () => {
+    expect(deferredInterviewerForAudio([])).toBeNull();
+    expect(
+      deferredInterviewerForAudio([
+        transcriptEntry({ sequenceNumber: 1 }),
+        transcriptEntry({ sequenceNumber: 2, speakerType: "candidate", messageKind: "candidate_response" }),
+      ]),
+    ).toBeNull();
   });
 });

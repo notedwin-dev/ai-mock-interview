@@ -38,6 +38,9 @@ function fakeStore(initial: RoomContext = context) {
   const current = { ...initial, sessionId: `${initial.sessionId}-${++fakeSessionSequence}` };
   let seq = 0;
   let unitSeq = 0;
+  // UUID-shaped unit ids so request validation accepts them as expected units.
+  const nextUnitId = () =>
+    `00000000-0000-4000-8000-${String(++unitSeq).padStart(12, "0")}`;
   const messages: TranscriptEntry[] = [];
   const units: Array<{ id: string; status: string }> = [];
   // Idempotency ledger keyed by (session, key) — mirrors the DB's partial
@@ -72,6 +75,7 @@ function fakeStore(initial: RoomContext = context) {
         messageKind: "candidate_response",
         contentText,
         assessmentUnitId,
+        hasIdempotencyKey: idempotencyKey !== undefined && idempotencyKey !== null,
       };
       messages.push(entry);
       if (idempotencyKey) byKey.set(`${sessionId}:${idempotencyKey}`, entry);
@@ -90,12 +94,12 @@ function fakeStore(initial: RoomContext = context) {
         const found = repliesByKey.get(key);
         if (found) return { entry: found, created: false };
       }
-      // Mirror the store's locked unit check: a newer unit that opened after the
-      // caller's transcript read must not receive a follow-up for the old one.
+      // Mirror the store's locked unit check: the expected unit must exist and
+      // still be open. A newer unit that opened after the caller's transcript
+      // read must not receive a follow-up for the old one.
       if (expectedOpenUnitId !== undefined && expectedOpenUnitId !== null) {
-        const known = units.find((u) => u.id === expectedOpenUnitId);
         const open = units.find((u) => u.status === "open");
-        if ((known && known.status !== "open") || (open && open.id !== expectedOpenUnitId)) {
+        if (!open || open.id !== expectedOpenUnitId) {
           throw new UnitConflictError();
         }
       }
@@ -105,6 +109,7 @@ function fakeStore(initial: RoomContext = context) {
         messageKind,
         contentText,
         assessmentUnitId,
+        hasIdempotencyKey: key !== null,
       };
       messages.push(entry);
       if (key) repliesByKey.set(key, entry);
@@ -130,7 +135,7 @@ function fakeStore(initial: RoomContext = context) {
         throw new UnitConflictError();
       }
       units.filter((u) => u.status === "open").forEach((u) => { u.status = "closed"; });
-      const id = `unit-${++unitSeq}`;
+      const id = nextUnitId();
       units.push({ id, status: "open" });
       const entry = {
         sequenceNumber: ++seq,
@@ -138,6 +143,7 @@ function fakeStore(initial: RoomContext = context) {
         messageKind: "primary_question",
         contentText,
         assessmentUnitId: id,
+        hasIdempotencyKey: key !== null,
       };
       messages.push(entry);
       if (key) repliesByKey.set(key, entry);
@@ -148,7 +154,7 @@ function fakeStore(initial: RoomContext = context) {
     // plus the runtime batch's atomic appendInterviewerWithNewUnit.
     async openUnit() {
       units.filter((u) => u.status === "open").forEach((u) => { u.status = "closed"; });
-      const id = `unit-${++unitSeq}`;
+      const id = nextUnitId();
       units.push({ id, status: "open" });
       return id;
     },
@@ -192,6 +198,7 @@ function fakeStore(initial: RoomContext = context) {
         messageKind: speaker === "candidate" ? "candidate_response" : "primary_question",
         contentText,
         assessmentUnitId: null,
+        hasIdempotencyKey: true,
       };
       messages.push(entry);
       return entry;
@@ -228,7 +235,7 @@ describe("runRoomTurn", () => {
     // The first candidate message precedes any question and is deliberately
     // outside an assessment unit; the interviewer's primary question opens one.
     expect(messages[0]?.assessmentUnitId).toBeNull();
-    expect(messages[1]?.assessmentUnitId).toBe("unit-1");
+    expect(messages[1]?.assessmentUnitId).toBe(units[0]?.id);
     expect(units).toHaveLength(1);
     expect(generate).toHaveBeenCalledTimes(1);
   });
@@ -248,8 +255,8 @@ describe("runRoomTurn", () => {
     await runRoomTurn(TOKEN, { contentText: "a3" }, deps);
 
     expect(units.map((u) => u.status)).toEqual(["closed", "open"]);
-    expect(messages.filter((m) => m.messageKind === "follow_up_question")[0]?.assessmentUnitId).toBe("unit-1");
-    expect(messages.filter((m) => m.messageKind === "primary_question").map((m) => m.assessmentUnitId)).toEqual(["unit-1", "unit-2"]);
+    expect(messages.filter((m) => m.messageKind === "follow_up_question")[0]?.assessmentUnitId).toBe(units[0]?.id);
+    expect(messages.filter((m) => m.messageKind === "primary_question").map((m) => m.assessmentUnitId)).toEqual(units.map((u) => u.id));
   });
 
   it("is idempotent on the candidate key: no duplicate reply or extra generation", async () => {
@@ -1012,6 +1019,54 @@ describe("runRoomTurn", () => {
     expect(base.state().status).toBe("active");
   });
 
+  it("does not replay a newer keyed follow-up as this answer's legacy reply", async () => {
+    const base = fakeStore({
+      ...context,
+      status: "active",
+      plannedQuestions: ["Q1?"],
+    });
+    const sessionId = base.state().sessionId;
+    const q1 = await base.store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0);
+    const unitId = q1.entry.assessmentUnitId;
+    if (!unitId) throw new Error("expected an assessment unit");
+    await base.store.appendCandidate(sessionId, "answer A", "turn-a", unitId);
+    // Turn B started before A saved, then stored its own keyed follow-up right
+    // after A's answer while A's generation failed.
+    await base.store.appendInterviewer(
+      sessionId,
+      "Follow-up for another turn",
+      "follow_up_question",
+      unitId,
+      "reply-b",
+    );
+    const generate = vi.fn(async () => ({
+      interviewerText: "A's follow-up",
+      messageKind: "follow_up_question" as const,
+      endCall: false,
+    }));
+
+    // The durable lookup for A's reply key misses: B's adjacent row has its own
+    // reply key, so position alone must not claim it as A's saved reply.
+    await expect(
+      runRoomTurn(
+        TOKEN,
+        { contentText: "answer A", idempotencyKey: "turn-a" },
+        {
+          store: {
+            ...base.store,
+            findReplyByKey: async () => null,
+          },
+          resolveRoute: async () => llmRoute,
+          generate,
+        },
+      ),
+    ).rejects.toMatchObject({ code: "invalid_state" });
+
+    expect(generate).not.toHaveBeenCalled();
+    expect(base.messages.some((m) => m.contentText === "A's follow-up")).toBe(false);
+    expect(base.messages.some((m) => m.contentText === "Follow-up for another turn")).toBe(true);
+  });
+
   it("replays the stored follow-up when a keyed append reuses another instance's reply", async () => {
     const base = fakeStore({
       ...context,
@@ -1084,6 +1139,66 @@ describe("runRoomTurn", () => {
     expect(
       result.messages.filter((message) => message.messageKind === "acknowledgement"),
     ).toHaveLength(0);
+  });
+
+  it("replays a saved reply and keeps the candidate when the unit closes during the append", async () => {
+    const base = fakeStore({
+      ...context,
+      status: "active",
+      plannedQuestions: ["Q1?"],
+    });
+    const sessionId = base.state().sessionId;
+    const q1 = await base.store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0);
+    const answerUnitId = q1.entry.assessmentUnitId;
+    if (!answerUnitId) throw new Error("expected an assessment unit");
+    const store = {
+      ...base.store,
+      async appendInterviewer(
+        sessionId: string,
+        _contentText: string,
+        messageKind: "primary_question" | "follow_up_question" | "acknowledgement",
+        unitId: string | null,
+        idempotencyKey?: string | null,
+        expectedOpenUnitId?: string | null,
+      ) {
+        // Another instance already saved this turn's reply under its key, then a
+        // realtime writer opened Q2 and closed the unit the reply belongs to.
+        await base.store.appendInterviewer(
+          sessionId,
+          "Saved by another instance",
+          messageKind,
+          unitId,
+          idempotencyKey,
+          expectedOpenUnitId,
+        );
+        await base.store.appendInterviewerWithNewUnit(sessionId, "Q2?", 1);
+        throw new UnitConflictError();
+      },
+    };
+
+    const result = await runRoomTurn(
+      TOKEN,
+      { contentText: "answer A", idempotencyKey: "turn-a" },
+      {
+        store,
+        resolveRoute: async () => llmRoute,
+        generate: async () => ({
+          interviewerText: "This turn's unsaved follow-up",
+          messageKind: "follow_up_question" as const,
+          endCall: false,
+        }),
+      },
+    );
+
+    // The conflict handler must not roll back an answer that already has a
+    // saved reply: replay the stored row and keep the candidate.
+    expect(result.created).toBe(false);
+    expect(result.endCall).toBe(false);
+    expect(result.messages.some((m) => m.contentText === "answer A")).toBe(true);
+    expect(result.messages.some((m) => m.contentText === "Saved by another instance")).toBe(true);
+    expect(result.messages.some((m) => m.contentText === "This turn's unsaved follow-up")).toBe(
+      false,
+    );
   });
 
   it("replays the stored primary question when a keyed append reuses another instance's write", async () => {
@@ -1195,29 +1310,12 @@ describe("runRoomTurn", () => {
 
   it("does not store a follow-up when a newer unit opens during the locked append", async () => {
     const base = fakeStore({ ...context, status: "active" });
-    const answerUnitId = "11111111-1111-4111-8111-111111111111";
+    const sessionId = base.state().sessionId;
+    const q1 = await base.store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0);
+    const answerUnitId = q1.entry.assessmentUnitId;
+    if (!answerUnitId) throw new Error("expected an assessment unit");
     const store = {
       ...base.store,
-      activeUnit: async () => answerUnitId,
-      async appendCandidate(
-        sessionId: string,
-        contentText: string,
-        idempotencyKey: string | undefined,
-        assessmentUnitId: string | null,
-      ) {
-        await base.store.appendInterviewer(
-          sessionId,
-          "Q1?",
-          "primary_question",
-          answerUnitId,
-        );
-        return base.store.appendCandidate(
-          sessionId,
-          contentText,
-          idempotencyKey,
-          assessmentUnitId,
-        );
-      },
       async appendInterviewer(
         sessionId: string,
         contentText: string,
@@ -1262,6 +1360,20 @@ describe("runRoomTurn", () => {
     expect(base.messages.filter((message) => message.speakerType === "candidate")).toHaveLength(
       0,
     );
+  });
+
+  it("rejects an expected unit that does not exist in the fake store", async () => {
+    const base = fakeStore({ ...context, status: "active" });
+    await expect(
+      base.store.appendInterviewer(
+        base.state().sessionId,
+        "orphan follow-up",
+        "follow_up_question",
+        null,
+        undefined,
+        "99999999-9999-4999-8999-999999999999",
+      ),
+    ).rejects.toBeInstanceOf(UnitConflictError);
   });
 
   it("never stores the first planned question twice when opening and typed turns race", async () => {
@@ -1810,6 +1922,119 @@ describe("runRoomTurn", () => {
     }
   });
 
+  it("preserves a takeover's decision when a stalled append later reuses its reply", async () => {
+    let now = Date.now();
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const base = fakeStore({
+        ...context,
+        status: "active",
+        plannedQuestions: ["Q1?", "Q2?"],
+      });
+      const sessionId = base.state().sessionId;
+      await base.store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0);
+
+      let releaseAppend!: () => void;
+      const appendGate = new Promise<void>((resolve) => { releaseAppend = resolve; });
+      let signalAppend!: () => void;
+      const appendStarted = new Promise<void>((resolve) => { signalAppend = resolve; });
+      let completeFailures = 1;
+      const complete = vi.fn(async (id: string, options = {}) => {
+        if (completeFailures > 0) {
+          completeFailures -= 1;
+          throw new Error("takeover completion failed");
+        }
+        return base.store.complete(id, options);
+      });
+      const store = {
+        ...base.store,
+        complete,
+        async appendInterviewer(
+          sessionId: string,
+          contentText: string,
+          messageKind: "primary_question" | "follow_up_question" | "acknowledgement",
+          unitId: string | null,
+          idempotencyKey?: string | null,
+          expectedOpenUnitId?: string | null,
+        ) {
+          if (contentText === "Stalled closing") {
+            signalAppend();
+            await appendGate;
+          }
+          // Mirror the real store: a key that already has a stored reply is
+          // reused rather than written twice.
+          if (idempotencyKey) {
+            const existing = await base.store.findReplyByKey(sessionId, idempotencyKey);
+            if (existing) return { entry: existing, created: false };
+          }
+          return base.store.appendInterviewer(
+            sessionId,
+            contentText,
+            messageKind,
+            unitId,
+            idempotencyKey,
+            expectedOpenUnitId,
+          );
+        },
+      };
+      const stalledGenerate = async () => ({
+        interviewerText: "Stalled closing",
+        messageKind: "transition" as const,
+        endCall: true,
+      });
+      const takeoverGenerate = async () => ({
+        interviewerText: "Takeover closing",
+        messageKind: "transition" as const,
+        endCall: true,
+      });
+
+      // A writes its optimistic terminal decision, then stalls in the keyed
+      // append before the reply is stored.
+      const turnA = runRoomTurn(
+        TOKEN,
+        { contentText: "answer A", idempotencyKey: "turn-1" },
+        { store, resolveRoute: async () => llmRoute, generate: stalledGenerate },
+      );
+      await appendStarted;
+
+      // The lease expires; B takes the turn over and stores its own terminal
+      // reply and decision, then fails before completing the interview.
+      now += 121_000;
+      await expect(
+        runRoomTurn(
+          TOKEN,
+          { contentText: "answer A", idempotencyKey: "turn-1" },
+          { store, resolveRoute: async () => llmRoute, generate: takeoverGenerate },
+        ),
+      ).rejects.toThrow("takeover completion failed");
+
+      // A's append now finds B's stored reply and reuses it. Restoring A's
+      // pre-write (null) decision here would delete the takeover's decision.
+      releaseAppend();
+      await expect(turnA).rejects.toMatchObject({ code: "turn_pending" });
+
+      // A later retry must still see the stored terminal decision and repair
+      // completion instead of treating the reply as an open-ended follow-up.
+      const retry = await runRoomTurn(
+        TOKEN,
+        { contentText: "answer A", idempotencyKey: "turn-1" },
+        {
+          store,
+          resolveRoute: async () => llmRoute,
+          generate: vi.fn(async () => {
+            throw new Error("must not generate for a stored reply");
+          }),
+        },
+      );
+      expect(retry).toMatchObject({ created: false, endCall: true });
+      expect(complete).toHaveBeenCalledTimes(2);
+      expect(base.state().status).toBe("completed");
+      expect(base.messages.some((m) => m.contentText === "Takeover closing")).toBe(true);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
   it("does not complete from a turn whose lease was taken over during synthesis", async () => {
     let now = Date.now();
     const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
@@ -1918,14 +2143,17 @@ describe("runRoomTurn", () => {
   });
 
   it("accepts an unseen answer captured in the active unit", async () => {
-    const { store, messages } = fakeStore();
-    const activeUnitId = "33333333-3333-4333-8333-333333333333";
+    const base = fakeStore();
+    const sessionId = base.state().sessionId;
+    const q1 = await base.store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0);
+    const activeUnitId = q1.entry.assessmentUnitId;
+    if (!activeUnitId) throw new Error("expected an assessment unit");
 
     const result = await runRoomTurn(
       TOKEN,
       { contentText: "new answer", idempotencyKey: "turn-new", expectedUnitId: activeUnitId },
       {
-        store: { ...store, activeUnit: async () => activeUnitId },
+        store: base.store,
         resolveRoute: async () => llmRoute,
         generate: async () => ({
           interviewerText: "Follow up?",
@@ -1936,10 +2164,14 @@ describe("runRoomTurn", () => {
     );
 
     expect(result.created).toBe(true);
-    expect(messages.map((m) => `${m.speakerType}:${m.messageKind}`)).toEqual([
+    expect(base.messages.map((m) => `${m.speakerType}:${m.messageKind}`)).toEqual([
+      "interviewer:primary_question",
       "candidate:candidate_response",
       "interviewer:follow_up_question",
     ]);
+    expect(
+      base.messages.find((m) => m.messageKind === "follow_up_question")?.assessmentUnitId,
+    ).toBe(activeUnitId);
   });
 
   it("rolls back a keyless answer when a new unit opens between the read and the insert", async () => {
@@ -1993,39 +2225,22 @@ describe("runRoomTurn", () => {
 
   it("keeps an answer when its own unit is the latest primary question before it", async () => {
     const base = fakeStore();
-    const firstUnitId = "11111111-1111-4111-8111-111111111111";
-    const answerUnitId = "22222222-2222-4222-8222-222222222222";
+    const sessionId = base.state().sessionId;
+    const q1 = await base.store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0);
+    const q2 = await base.store.appendInterviewerWithNewUnit(sessionId, "Q2?", 1);
+    expect(q1.entry.assessmentUnitId).not.toBeNull();
+    const answerUnitId = q2.entry.assessmentUnitId;
+    if (!answerUnitId) throw new Error("expected an assessment unit");
     const generate = vi.fn(async () => ({
       interviewerText: "Follow up?",
       messageKind: "follow_up_question" as const,
       endCall: false,
     }));
-    const store = {
-      ...base.store,
-      activeUnit: async () => answerUnitId,
-      async appendCandidate(
-        sessionId: string,
-        contentText: string,
-        idempotencyKey: string | undefined,
-        assessmentUnitId: string | null,
-      ) {
-        // An older unit precedes the answer; the answer's own unit is still the
-        // latest primary question before it, so the older unit is not decisive.
-        await base.store.appendInterviewer(sessionId, "Q1?", "primary_question", firstUnitId);
-        await base.store.appendInterviewer(sessionId, "Q2?", "primary_question", answerUnitId);
-        return base.store.appendCandidate(
-          sessionId,
-          contentText,
-          idempotencyKey,
-          assessmentUnitId,
-        );
-      },
-    };
 
     const result = await runRoomTurn(
       TOKEN,
       { contentText: "valid answer", expectedUnitId: answerUnitId },
-      { store, resolveRoute: async () => llmRoute, generate },
+      { store: base.store, resolveRoute: async () => llmRoute, generate },
     );
 
     expect(result.created).toBe(true);
@@ -2857,7 +3072,7 @@ describe("runRoomTurn", () => {
     // A follow-up with no active unit would leave the question unassessable.
     expect(units).toHaveLength(1);
     expect(messages[messages.length - 1]?.messageKind).toBe("primary_question");
-    expect(messages[messages.length - 1]?.assessmentUnitId).toBe("unit-1");
+    expect(messages[messages.length - 1]?.assessmentUnitId).toBe(units[0]?.id);
   });
 
   it("rejects unknown links and interviews that are not in a joinable state", async () => {

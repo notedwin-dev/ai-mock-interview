@@ -41,6 +41,12 @@ export interface TranscriptEntry {
   messageKind: string;
   contentText: string;
   assessmentUnitId: string | null;
+  /**
+   * Internal eligibility marker for legacy replay — never the raw idempotency
+   * key. New candidate and reply rows carry a derived key; rows written before
+   * reply keys existed have none. Adjacency alone must not identify a reply.
+   */
+  hasIdempotencyKey?: boolean;
 }
 
 /** One finalized native-realtime line, as delivered by the room client. */
@@ -345,14 +351,30 @@ function storedReplyDecision(
  * Put back the decision that a keyed append found before this turn optimistically
  * recorded its own generated text. Used when the append reused a reply another
  * writer had already stored, so the stored reply keeps its own decision.
+ *
+ * Only restore when the current entry is still exactly this turn's optimistic
+ * write. A stalled turn can be taken over after its lease expires: the takeover
+ * records its own decision and saves a reply, and the stalled append can return
+ * that reused reply afterwards. Restoring the stalled turn's pre-write value
+ * would then delete the takeover's decision and lose its completion.
  */
 function restoreReplyDecision(
   sessionId: string,
   idempotencyKey: string,
-  decision: ReplyTerminalDecision | null,
+  priorDecision: ReplyTerminalDecision | null,
+  optimisticDecision: ReplyTerminalDecision | null,
 ): void {
   const key = `${sessionId}:${idempotencyKey}`;
-  if (decision) replyTerminalDecisions.set(key, decision);
+  const current = replyTerminalDecisions.get(key);
+  const currentIsOptimistic =
+    optimisticDecision !== null &&
+    current !== undefined &&
+    current.terminal === optimisticDecision.terminal &&
+    current.replyContentText === optimisticDecision.replyContentText &&
+    current.replyMessageKind === optimisticDecision.replyMessageKind;
+  // Another turn replaced this entry while the append was stalled: preserve it.
+  if (!currentIsOptimistic) return;
+  if (priorDecision) replyTerminalDecisions.set(key, priorDecision);
   else replyTerminalDecisions.delete(key);
 }
 
@@ -497,13 +519,16 @@ async function replayStoredReply(
   // durable association is the only alternative identity, and it is verified by
   // its own key rather than by position. A reply written before reply keys
   // existed has no association: accept the adjacent interviewer row as this
-  // turn's saved follow-up only while the room has not moved on and no cached
-  // decision claims different text.
+  // turn's saved follow-up only while the stored rows themselves identify it as
+  // legacy. A keyed adjacent reply belongs to another turn — adjacency alone
+  // must never replay it as this candidate's answer.
   if (!associated) {
     if (recordedDecision) {
       if (!decisionMatchesReply) return null;
     } else if (
+      candidate.hasIdempotencyKey !== true ||
       next?.speakerType !== "interviewer" ||
+      next.hasIdempotencyKey !== false ||
       // A primary question is a newer turn's opening, not this answer's saved
       // follow-up; treating it as a replay would swallow the new question.
       next.messageKind === "primary_question" ||
@@ -551,11 +576,18 @@ async function replayReusedReply(
   idempotencyKey: string | undefined,
   sessionTurnToken: number | undefined,
   priorDecision: ReplyTerminalDecision | null,
+  optimisticDecision: ReplyTerminalDecision | null,
 ): Promise<RoomTurnResult> {
   if (idempotencyKey) {
-    // Undo the optimistic decision for this turn's generated text: the reused
-    // stored reply may carry a different decision of its own.
-    restoreReplyDecision(context.sessionId, idempotencyKey, priorDecision);
+    // Undo this turn's optimistic decision for its generated text: the reused
+    // stored reply may carry a different decision of its own. A takeover that
+    // replaced the entry in the meantime keeps its decision.
+    restoreReplyDecision(
+      context.sessionId,
+      idempotencyKey,
+      priorDecision,
+      optimisticDecision,
+    );
   }
   const candidate = idempotencyKey
     ? await store.findCandidateByKey(context.sessionId, idempotencyKey)
@@ -1213,6 +1245,29 @@ async function completeTurn(
       messageKind: persistedKind,
     });
   }
+  // The exact optimistic entry this turn wrote. A reuse may only restore the
+  // prior value while this entry is still current; a takeover's decision wins.
+  const optimisticDecision = parsed.idempotencyKey
+    ? storedReplyDecision(context.sessionId, parsed.idempotencyKey)
+    : null;
+
+  // A conflict can also mean another instance saved this turn's reply while the
+  // unit it answered was closing. In that case the stored reply is the truth:
+  // replay it and keep the candidate row instead of rolling back an answer that
+  // already has a response.
+  const replayIfReplyStored = async (): Promise<RoomTurnResult | null> => {
+    if (!replyKey) return null;
+    const stored = await store.findReplyByKey(context.sessionId, replyKey);
+    if (!stored) return null;
+    return replayReusedReply(
+      context,
+      store,
+      parsed.idempotencyKey,
+      parts.sessionTurnToken,
+      priorDecision,
+      optimisticDecision,
+    );
+  };
 
   if (persistedKind === "primary_question") {
     // One locked write (appendInterviewerWithNewUnit): a concurrent realtime
@@ -1236,6 +1291,7 @@ async function completeTurn(
           parsed.idempotencyKey,
           parts.sessionTurnToken,
           priorDecision,
+          optimisticDecision,
         );
       }
       unitId = appended.entry.assessmentUnitId;
@@ -1244,6 +1300,12 @@ async function completeTurn(
       // invalid_state contract, just like the candidate append path.
       if (error instanceof InterviewError && error.code === "invalid_state") {
         throw new RoomError("invalid_state", error.message);
+      }
+      // A reply saved by another instance under this turn's key wins over the
+      // conflict, even when the unit it answered has since closed.
+      if (error instanceof UnitConflictError) {
+        const replayed = await replayIfReplyStored();
+        if (replayed) return replayed;
       }
       // Only a lost race for the observed state (unit number or primary-question
       // slot) is a concurrency conflict. Other failures propagate untouched and
@@ -1276,6 +1338,13 @@ async function completeTurn(
       if (error instanceof InterviewError && error.code === "invalid_state") {
         throw new RoomError("invalid_state", error.message);
       }
+      // The follow-up may have been saved by another instance just before the
+      // unit closed. Replay that stored reply and retain the candidate instead
+      // of deleting an answer that already has a response.
+      if (error instanceof UnitConflictError) {
+        const replayed = await replayIfReplyStored();
+        if (replayed) return replayed;
+      }
       if (!(error instanceof UnitConflictError) || parts.candidateKey === undefined) throw error;
       const rolledBack = await store.rollbackCandidate(context.sessionId, parts.candidateKey);
       if (!rolledBack) throw error;
@@ -1291,6 +1360,7 @@ async function completeTurn(
         parsed.idempotencyKey,
         parts.sessionTurnToken,
         priorDecision,
+        optimisticDecision,
       );
     }
   }
