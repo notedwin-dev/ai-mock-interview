@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  clearPendingQuietGrace,
   createQuietCommitter,
   nextDraftText,
   QUIET_COMMIT_MS,
 } from "@/lib/interview/planner/quiet-committer";
 import {
+  beginTurnDraft,
+  failedSpokenAfterSuccess,
   type QueuedTurnSnapshot,
   shouldPreserveNewerDraft,
   splitDecisiveDraft,
@@ -89,15 +92,15 @@ describe("queued answer start", () => {
 
     // Answer A is in flight, so B's commit is queued. Nothing was on screen
     // when B was queued, so the queued start owns no live draft.
-    const queued: QueuedTurnSnapshot = { text: "I led the migration", draftAtQueue: "" };
+    const queued: QueuedTurnSnapshot = { text: "I led the migration", captureAtQueue: null };
 
     // While A is still in flight, the candidate speaks a newer segment C.
     const newerDraft = nextDraftText("we cut p95 by 40%", queued.text);
     committer.arm(newerDraft, "gen");
 
-    // A returns non-final and B starts. C is not the queued snapshot, so the
-    // start must not clear it or cancel its timer.
-    expect(shouldPreserveNewerDraft(newerDraft, queued)).toBe(true);
+    // A returns non-final and B starts. C is a later capture, so the start must
+    // not clear it or cancel its timer.
+    expect(shouldPreserveNewerDraft(newerDraft, 1, queued)).toBe(true);
     expect(committer.isArmed()).toBe(true);
     expect(committer.armedText()).toBe(newerDraft);
 
@@ -106,27 +109,83 @@ describe("queued answer start", () => {
     expect(commits).toEqual([newerDraft]);
   });
 
-  it("keeps the existing cleanup when the queued start owns the draft", () => {
-    // No newer draft: the queued snapshot may clear as before.
-    expect(shouldPreserveNewerDraft("", { text: "I led the migration", draftAtQueue: "" })).toBe(
+  it("keeps the newer draft's grace through the queued-start policy", () => {
+    const commits: string[] = [];
+    const committer = createQuietCommitter((text) => commits.push(text));
+
+    const queued: QueuedTurnSnapshot = { text: "I led the migration", captureAtQueue: null };
+    const newerDraft = nextDraftText("we cut p95 by 40%", queued.text);
+    committer.arm(newerDraft, "gen");
+
+    // B's queued start applies this policy (the same one runTurn calls) when A
+    // settles. It must not cancel C's timer.
+    const preserved = beginTurnDraft({
+      liveDraft: newerDraft,
+      liveCapture: 1,
+      queued,
+      cancelGrace: () => clearPendingQuietGrace(committer),
+    });
+
+    expect(preserved).toBe(true);
+    expect(committer.isArmed()).toBe(true);
+    // C reaches the turn handler exactly once and is not lost behind B.
+    vi.advanceTimersByTime(QUIET_COMMIT_MS);
+    expect(commits).toEqual([newerDraft]);
+  });
+
+  it("keeps a repeated identical answer as the next utterance", () => {
+    // B is "Yes" and waited while no draft was live. The candidate then answers
+    // "Yes" again: same text, different capture, so B's start must not clear it.
+    const commits: string[] = [];
+    const committer = createQuietCommitter((text) => commits.push(text));
+    const queued: QueuedTurnSnapshot = { text: "Yes", captureAtQueue: null };
+    committer.arm("Yes", "gen");
+
+    const preserved = beginTurnDraft({
+      liveDraft: "Yes",
+      liveCapture: 2,
+      queued,
+      cancelGrace: () => clearPendingQuietGrace(committer),
+    });
+
+    expect(preserved).toBe(true);
+    vi.advanceTimersByTime(QUIET_COMMIT_MS);
+    expect(commits).toEqual(["Yes"]);
+
+    // A draft from the capture seen when B was queued is still B's own draft.
+    expect(shouldPreserveNewerDraft("Yes", 2, { text: "Yes", captureAtQueue: 2 })).toBe(
       false,
     );
-    // A draft captured when the answer was queued is not newer than it.
+  });
+
+  it("keeps the existing cleanup when the queued start owns the draft", () => {
+    // No newer draft: the queued snapshot may clear as before.
+    expect(shouldPreserveNewerDraft("", 0, { text: "I led the migration", captureAtQueue: null })).toBe(
+      false,
+    );
+    // The capture that was live when the answer was queued is not newer.
     expect(
-      shouldPreserveNewerDraft("same answer", {
+      shouldPreserveNewerDraft("same answer", 3, {
         text: "same answer",
-        draftAtQueue: "same answer",
-      }),
-    ).toBe(false);
-    // A duplicate final of the answer being submitted is that answer, not a
-    // newer draft.
-    expect(
-      shouldPreserveNewerDraft("I led the migration", {
-        text: "I led the migration",
-        draftAtQueue: "",
+        captureAtQueue: 3,
       }),
     ).toBe(false);
     // A direct (non-queued) submission always clears its own draft.
-    expect(shouldPreserveNewerDraft("newer words", null)).toBe(false);
+    expect(shouldPreserveNewerDraft("newer words", 3, null)).toBe(false);
+  });
+});
+
+describe("failed spoken answer retention", () => {
+  it("keeps a failed answer when an unrelated answer succeeds", () => {
+    expect(failedSpokenAfterSuccess("I led the migration", false)).toBe("I led the migration");
+  });
+
+  it("clears the failed answer when its own retry succeeds", () => {
+    expect(failedSpokenAfterSuccess("I led the migration", true)).toBeNull();
+  });
+
+  it("stays clear when there was no failed answer", () => {
+    expect(failedSpokenAfterSuccess(null, false)).toBeNull();
+    expect(failedSpokenAfterSuccess(null, true)).toBeNull();
   });
 });

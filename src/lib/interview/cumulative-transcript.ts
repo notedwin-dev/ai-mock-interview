@@ -16,7 +16,7 @@
 interface NormalizedText {
   /** Lower-case letters and digits only. */
   text: string;
-  /** Original index of each normalized character. */
+  /** Original UTF-16 index of each normalized code point. */
   origin: number[];
 }
 
@@ -83,17 +83,77 @@ function isWordCharacter(char: string | undefined): boolean {
 }
 
 /**
- * Count sentence terminators that actually separate sentences. A terminator
- * glued to the next word (`.js` in `Vue.js`) is internal punctuation, not a
- * sentence boundary.
+ * A sentence terminator at `start`, including a run of repeated terminators
+ * and trailing closing quotes. CJK terminators are unambiguous even without a
+ * following space (`。后来`), while ASCII terminators only separate sentences
+ * when whitespace or the end of the scanned text follows, so `.js` in `Vue.js`
+ * stays internal. Returns 0 when the text at `start` is not a separator.
+ */
+function sentenceBoundaryLengthAt(
+  value: string,
+  start: number,
+  allowEnd: boolean,
+): number {
+  const first = characterAt(value, start);
+  if (first === undefined) return 0;
+
+  const isCjkTerminator = /[。！？｡]/u.test(first);
+  const isAsciiTerminator = /[.!?…]/u.test(first);
+  if (!isCjkTerminator && !isAsciiTerminator) return 0;
+
+  let index = start + first.length;
+  while (index < value.length) {
+    const next = characterAt(value, index);
+    if (
+      next !== undefined &&
+      (/[。！？｡.!?…]/u.test(next) || /["'”’)\]]/u.test(next))
+    ) {
+      index += next.length;
+      continue;
+    }
+    break;
+  }
+
+  if (isCjkTerminator) return index - start;
+  if (index === value.length) return allowEnd ? index - start : 0;
+  return /\s/u.test(characterAt(value, index) ?? "") ? index - start : 0;
+}
+
+/**
+ * Count sentence separators in a substring that sits between two tokens. The
+ * end of the substring is not a real sentence end, so ASCII terminators need
+ * actual whitespace after them.
  */
 function countSentenceBoundaries(value: string): number {
-  const matcher = /[.!?…。！？]+["'”’)\]]*(?=\s)/gu;
   let count = 0;
-  while (matcher.exec(value) !== null) {
-    count += 1;
+  let index = 0;
+  while (index < value.length) {
+    const boundaryLength = sentenceBoundaryLengthAt(value, index, false);
+    if (boundaryLength > 0) {
+      count += 1;
+      index += boundaryLength;
+      continue;
+    }
+    index += characterAt(value, index)?.length ?? 1;
   }
   return count;
+}
+
+/**
+ * Walk a token continuation such as `Vue.js` until the first character that
+ * starts new speech: whitespace or a sentence separator. The separator itself
+ * is consumed so the tail starts at the following word, not at `。`.
+ */
+function tailStartAfterInternalPunctuation(value: string, start: number): number {
+  let index = start;
+  while (index < value.length) {
+    const char = characterAt(value, index);
+    if (char === undefined || /\s/u.test(char)) return index;
+    const boundaryLength = sentenceBoundaryLengthAt(value, index, true);
+    if (boundaryLength > 0) return index + boundaryLength;
+    index += char.length;
+  }
+  return index;
 }
 
 /**
@@ -109,14 +169,20 @@ function subtractNormalizedPrefix(
   normalizedBefore: NormalizedText,
   normalizedAfter: NormalizedText,
 ): string | null {
-  const prefixLength = normalizedBefore.text.length;
+  // `origin` has one entry per normalized code point, so measure the prefix
+  // in code points too. Using the UTF-16 `text.length` mixed units and drifted
+  // past the first word for supplementary-plane characters such as `𐐀`.
+  const prefixLength = normalizedBefore.origin.length;
   if (prefixLength === 0) return null;
   if (!normalizedAfter.text.startsWith(normalizedBefore.text)) return null;
-  if (prefixLength === normalizedAfter.text.length) return "";
+  if (prefixLength === normalizedAfter.origin.length) return "";
 
   const previousIndex = normalizedAfter.origin[prefixLength - 1]!;
   const nextIndex = normalizedAfter.origin[prefixLength]!;
-  const between = after.slice(previousIndex + 1, nextIndex);
+  const previousLength = characterAt(after, previousIndex)?.length ?? 1;
+  const previousEnd = previousIndex + previousLength;
+  if (nextIndex < previousEnd) return null;
+  const between = after.slice(previousEnd, nextIndex);
 
   // Adjacent word characters mean the prefix ended inside a longer word
   // (`the` inside `theater`), so the prefix cannot be trusted.
@@ -129,12 +195,11 @@ function subtractNormalizedPrefix(
   }
 
   let cut = nextIndex;
-  if (!/\s/u.test(between)) {
-    // No whitespace between the matched word and the next word means the
-    // intervening punctuation is internal to the token (`Vue.js`, `e-mail`).
-    while (cut < after.length && !/\s/u.test(after[cut]!)) {
-      cut += 1;
-    }
+  if (!/\s/u.test(between) && countSentenceBoundaries(between) === 0) {
+    // No whitespace or sentence separator between the matched word and the
+    // next word means the intervening punctuation is internal to the token
+    // (`Vue.js`, `e-mail`). Stop at the first later sentence separator.
+    cut = tailStartAfterInternalPunctuation(after, nextIndex);
   }
   return after.slice(cut).trim();
 }
@@ -191,7 +256,8 @@ function matchBaselineTokens(
 
 /**
  * Skip tokens glued to the last matched token by internal punctuation, then
- * return the text after the next whitespace-separated token.
+ * return the text after the next new-speech boundary (whitespace or sentence
+ * separator).
  */
 function remainderAfterMatchedToken(
   after: string,
@@ -201,7 +267,7 @@ function remainderAfterMatchedToken(
   let nextIndex = matchedIndex + 1;
   while (nextIndex < tokens.length) {
     const gap = after.slice(tokens[nextIndex - 1]!.end, tokens[nextIndex]!.start);
-    if (/\s/u.test(gap)) break;
+    if (/\s/u.test(gap) || countSentenceBoundaries(gap) > 0) break;
     nextIndex += 1;
   }
 

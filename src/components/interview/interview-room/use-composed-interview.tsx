@@ -208,11 +208,20 @@ export function typedAnswerKeyForDispatch(input: {
  * Stored-key replays ignore the field server-side.
  */
 export function typedTurnRequestBody(contentText: string, typedKey: TypedAnswerKey) {
-  return {
+  const body: {
+    contentText: string;
+    idempotencyKey: string;
+    expectedUnitId?: string;
+  } = {
     contentText,
     idempotencyKey: typedKey.key,
-    expectedUnitId: typedKey.unitId,
   };
+  // No open unit is not the same as an explicitly expected null: the route
+  // rejects an explicit null when a unit is open, which can reject the first
+  // typed answer while the opening question is still pending. Omit the field
+  // and let the server bind normally; a stored-key retry still replays.
+  if (typedKey.unitId !== null) body.expectedUnitId = typedKey.unitId;
+  return body;
 }
 
 /** One reservation in the capture-order POST chain. */
@@ -236,13 +245,23 @@ export function createCapturePostGateQueue() {
   };
 }
 
+export type TerminalAnswerState =
+  | "open"
+  | "claimed"
+  | "merging"
+  | "posted"
+  | "settled";
+
 export type TerminalAnswerSlot = {
   generation: number;
   sequence: number;
   gate: CapturePostGate;
-  claimed: boolean;
-  settled: boolean;
+  state: TerminalAnswerState;
+  /** Text fragments merged before the single terminal POST is dispatched. */
+  texts: string[];
 };
+
+export type TerminalAnswerDisposition = "owner" | "merged" | "ignored";
 
 /**
  * Capture-order slots for a bridge's terminal answer. A mic-off drain reserves
@@ -251,6 +270,11 @@ export type TerminalAnswerSlot = {
  * B's) while A still owns the earlier sequence and B's POST waits behind it.
  * An unclaimed slot is abandoned when the bridge closes so a silent capture
  * cannot block later answers.
+ *
+ * A slot authorizes at most one POST. A later nonempty transcript for the same
+ * generation is merged into the pending text while the slot is claimed, or
+ * ignored once the POST has been dispatched, so the provider's split finals
+ * cannot create a hidden second server answer.
  */
 export function createTerminalAnswerSlots(options: {
   issueSequence: () => number;
@@ -259,20 +283,20 @@ export function createTerminalAnswerSlots(options: {
   const slots = new Map<number, TerminalAnswerSlot>();
   function reserve(generation: number): TerminalAnswerSlot {
     const existing = slots.get(generation);
-    if (existing && !existing.settled) return existing;
+    if (existing && existing.state !== "settled") return existing;
     const slot: TerminalAnswerSlot = {
       generation,
       sequence: options.issueSequence(),
       gate: options.reserveGate(),
-      claimed: false,
-      settled: false,
+      state: "open",
+      texts: [],
     };
     slots.set(generation, slot);
     return slot;
   }
   function complete(slot: TerminalAnswerSlot, apply: () => void): boolean {
-    if (slot.settled) return false;
-    slot.settled = true;
+    if (slot.state === "settled") return false;
+    slot.state = "settled";
     if (slots.get(slot.generation) === slot) slots.delete(slot.generation);
     // Apply before releasing the gate: the next terminal answer may only post
     // after this one's result has reached the turn-order queue.
@@ -284,13 +308,30 @@ export function createTerminalAnswerSlots(options: {
     reserve,
     claim(generation: number): TerminalAnswerSlot {
       const slot = reserve(generation);
-      slot.claimed = true;
+      if (slot.state === "open") slot.state = "claimed";
       return slot;
+    },
+    /** Offer a terminal transcript to its generation's single slot. */
+    offerText(slot: TerminalAnswerSlot, text: string): TerminalAnswerDisposition {
+      if (slot.state === "posted" || slot.state === "settled") return "ignored";
+      if (slot.texts.length === 0) {
+        slot.texts.push(text);
+        return "owner";
+      }
+      // Deduplicate exact provider repeats while joining split final segments.
+      if (!slot.texts.includes(text)) slot.texts.push(text);
+      slot.state = "merging";
+      return "merged";
+    },
+    /** Claim the single POST for this slot and return the final merged text. */
+    beginPost(slot: TerminalAnswerSlot): string {
+      slot.state = "posted";
+      return slot.texts.join(" ");
     },
     complete,
     abandon(generation: number, apply: (slot: TerminalAnswerSlot) => void): boolean {
       const slot = slots.get(generation);
-      if (!slot || slot.claimed) return false;
+      if (!slot || slot.state !== "open") return false;
       return complete(slot, () => apply(slot));
     },
   };
@@ -315,74 +356,106 @@ export interface SpeakingReporter {
   speak: () => void;
   /** Playback ended, failed, or was interrupted. */
   silence: () => void;
-  /** The bridge is closing: stop its reporting without changing the playback
-   *  state, so a later stream can still be told the interviewer is speaking. */
-  detach: () => void;
+  /** The bridge is closing: stop reporting to that stream without changing the
+   *  playback state, so a later stream can still be told the interviewer is
+   *  speaking. Pass the finalized bridge's saved id; an explicit null detaches
+   *  nothing even if a newer bridge is already current. */
+  detach: (streamId?: string | null) => void;
   /** Send the current playback state to a bridge that just became ready. */
   sync: () => void;
   /** Forget the last reported state for the next bridge session. */
   reset: () => void;
 }
 
+/** How long one advisory PUT may hold up later reports for the same stream. */
+export const SPEAKING_REPORT_TIMEOUT_MS = 2_000;
+
 /**
  * Reports the interviewer playback state to the ASR bridge so the server only
  * runs early barge-in decisions while the interviewer is speaking. Deduplicated
- * per stream and strictly advisory: a failed PUT never affects playback. Sends
- * are serialized so a delayed `true` cannot overwrite a later `false`, and
- * playback started while no bridge exists is replayed by `sync()` when the next
- * stream becomes ready.
+ * and serialized per stream: a delayed `true` cannot overwrite a later `false`,
+ * but a stalled request for one stream can never block a replacement stream's
+ * report. Each request has a bounded lifetime. Playback started while no bridge
+ * exists is replayed by `sync()` when the next stream becomes ready.
  */
 export function createSpeakingReporter({
   token,
   getStreamId,
   fetchImpl = fetch,
+  timeoutMs = SPEAKING_REPORT_TIMEOUT_MS,
 }: {
   token: string;
   getStreamId: () => string | null;
   fetchImpl?: typeof fetch;
+  timeoutMs?: number;
 }): SpeakingReporter {
   // Last state enqueued per stream (dedupe) and the current playback state even
   // while no stream is attached.
-  let last: { streamId: string; speaking: boolean } | null = null;
   let desired: boolean | null = null;
-  const queue: Array<{ streamId: string; speaking: boolean }> = [];
-  let pumping = false;
+  const streams = new Map<
+    string,
+    { last: boolean | null; queue: boolean[]; pumping: boolean }
+  >();
 
-  const pump = () => {
-    if (pumping) return;
-    pumping = true;
-    // The first fetch starts synchronously; each later send waits for the
-    // previous request to settle, preserving the order the interviewer's audio
-    // actually changed state.
+  const sendOne = async (streamId: string, speaking: boolean) => {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timedOut = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+    });
+    const request = (async () => {
+      try {
+        await fetchImpl(
+          `/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/stream`,
+          {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ streamId, speaking }),
+            signal: controller.signal,
+          },
+        );
+      } catch {
+        // Reporting is advisory; never let it break playback.
+      }
+    })();
+    try {
+      await Promise.race([request, timedOut]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      // Bound the advisory request's lifetime; a fetch that ignores abort is
+      // still abandoned so the stream's next report can proceed.
+      controller.abort();
+    }
+  };
+
+  const pump = (streamId: string, state: { queue: boolean[]; pumping: boolean }) => {
+    if (state.pumping) return;
+    state.pumping = true;
+    // The first fetch starts synchronously; each later send waits only for the
+    // previous request on this same stream, preserving wire order there while
+    // another stream's reports continue independently.
     void (async () => {
       try {
-        while (queue.length > 0) {
-          const { streamId, speaking } = queue.shift()!;
-          try {
-            await fetchImpl(
-              `/api/v1/interviews/invitations/${encodeURIComponent(token)}/asr/stream`,
-              {
-                method: "PUT",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ streamId, speaking }),
-              },
-            );
-          } catch {
-            // Reporting is advisory; never let it break playback.
-          }
+        while (state.queue.length > 0) {
+          await sendOne(streamId, state.queue.shift()!);
         }
       } finally {
-        pumping = false;
-        if (queue.length > 0) pump();
+        state.pumping = false;
+        if (state.queue.length > 0) pump(streamId, state);
       }
     })();
   };
 
   const enqueue = (streamId: string, speaking: boolean) => {
-    if (last?.streamId === streamId && last.speaking === speaking) return;
-    last = { streamId, speaking };
-    queue.push({ streamId, speaking });
-    pump();
+    let state = streams.get(streamId);
+    if (!state) {
+      state = { last: null, queue: [], pumping: false };
+      streams.set(streamId, state);
+    }
+    if (state.last === speaking) return;
+    state.last = speaking;
+    state.queue.push(speaking);
+    pump(streamId, state);
   };
   const send = (speaking: boolean) => {
     desired = speaking;
@@ -394,17 +467,16 @@ export function createSpeakingReporter({
   return {
     speak: () => send(true),
     silence: () => send(false),
-    detach: () => {
+    detach: (streamId = getStreamId()) => {
       // Tell the closing stream to stop making early decisions, but keep
       // `desired` so `sync()` can restore the true playback state on reconnect.
-      const streamId = getStreamId();
       if (streamId) enqueue(streamId, false);
     },
     sync: () => {
       if (desired !== null) send(desired);
     },
     reset: () => {
-      last = null;
+      streams.clear();
       desired = null;
     },
   };
@@ -1279,7 +1351,7 @@ export function useComposedInterview({
       draining?: boolean;
     } = {},
   ) {
-    const contentText = text.trim();
+    let contentText = text.trim();
     const retry = options.retry;
     const isRetry = retry !== undefined;
     const isDraining = options.draining === true;
@@ -1311,6 +1383,13 @@ export function useComposedInterview({
     // provider's final transcript arrived, so two bridges finalizing out of
     // order still POST in mic-generation order.
     const terminalSlot = isDraining ? terminalAnswerSlots.claim(generation) : null;
+    if (terminalSlot) {
+      const disposition = terminalAnswerSlots.offerText(terminalSlot, contentText);
+      // The slot already owns the POST: merge-before-post returns here and the
+      // owner posts the combined text once; after dispatch the later transcript
+      // is ignored instead of creating a hidden second answer.
+      if (disposition !== "owner") return;
+    }
     const idempotencyKey = retry?.key ?? newVoiceKey();
     let result: TurnResult<TurnBody> = capturedTurnResult<TurnBody>(generation, null);
     let posted = false;
@@ -1348,6 +1427,10 @@ export function useComposedInterview({
         );
         return;
       }
+      // Merge any split final that arrived while this answer waited behind the
+      // gate. This is synchronous with claiming the POST, so a transcript that
+      // arrives from here on is ignored rather than starting a second answer.
+      if (terminalSlot) contentText = terminalAnswerSlots.beginPost(terminalSlot);
       posted = true;
       const { response, body } = await withRequestDeadline(
         TURN_REQUEST_TIMEOUT_MS,
@@ -2052,7 +2135,9 @@ export function useComposedInterview({
     // reporting from this stream. The audio may still be playing, so keep the
     // playback state for the next bridge's sync().
     bargeIn.reset({ duck: duckInterviewer, restore: restoreInterviewer });
-    speakingReporter.detach();
+    // Target this bridge's saved id, not whatever stream is current now: a
+    // mic restart may already have installed bridge B while this one drains.
+    speakingReporter.detach(id);
     try {
       // Mark BEFORE the first await/DELETE: the server closes SSE on finalize and
       // that expected error must not surface as "connection lost".

@@ -487,6 +487,25 @@ async function candidateUnitWasSuperseded(
 }
 
 /**
+ * True when an interviewer primary question was stored after this candidate
+ * row. A realtime interviewer line can open a newer unit while the typed reply
+ * is being generated, leaving the candidate's answer attached to a unit the
+ * interviewer has already moved past.
+ */
+async function hasNewerPrimaryQuestion(
+  store: RoomStore,
+  sessionId: string,
+  candidateSequence: number,
+): Promise<boolean> {
+  const history = await store.messages(sessionId);
+  return history.some(
+    (message) =>
+      message.messageKind === "primary_question" &&
+      message.sequenceNumber > candidateSequence,
+  );
+}
+
+/**
  * Resolves the custom-mode voice route and validates its wire before any new
  * write. Shared by candidate turns and the interviewer's opening turn.
  */
@@ -730,6 +749,7 @@ export async function runRoomTurn(
       parsed,
       activeUnitId,
       created: candidate.created,
+      candidateSequenceNumber: candidate.created ? candidate.entry.sequenceNumber : undefined,
       ttsRoute,
       sessionTurnToken: sessionClaim,
       candidateKey,
@@ -857,6 +877,12 @@ async function completeTurn(
     /** Session-turn token for NEW typed turns; absent for the opening turn. */
     sessionTurnToken?: number;
     /**
+     * Sequence number of the candidate row this attempt inserted. Used to detect
+     * an interviewer question that opens a newer unit while the reply is still
+     * being generated. Absent when this turn did not insert a new candidate row.
+     */
+    candidateSequenceNumber?: number;
+    /**
      * Identity of the candidate row this turn inserted (the client's key or a
      * per-request generated one). Absent for the opening turn, which has no
      * candidate row to roll back.
@@ -968,6 +994,29 @@ async function completeTurn(
     assertSessionTurn(context.sessionId, parts.sessionTurnToken);
   }
 
+  // A native-realtime interviewer line can open a newer assessment unit while
+  // this reply is still being generated. The candidate row then belongs to a
+  // unit the interviewer has already moved past: storing a follow-up there
+  // would attach it to the closed unit, and a terminal acknowledgement would
+  // complete the interview with the newer question unanswered. Reject through
+  // the candidate rollback path so the retry answers the current question.
+  if (
+    parts.candidateSequenceNumber !== undefined &&
+    (await hasNewerPrimaryQuestion(
+      store,
+      context.sessionId,
+      parts.candidateSequenceNumber,
+    ))
+  ) {
+    if (parts.candidateKey !== undefined) {
+      await store.rollbackCandidate(context.sessionId, parts.candidateKey);
+    }
+    throw new RoomError(
+      "invalid_state",
+      "The interview moved to a new question before your answer could be processed. Send your answer for the current question again.",
+    );
+  }
+
   // Record the decision BEFORE the reply write. If the process stops between the
   // write and completion, a retry that finds the stored reply still knows it was
   // terminal instead of recomputing from the now-current transcript.
@@ -1036,16 +1085,29 @@ async function completeTurn(
   }
 
   // The final planned question completes the interview once ANSWERED. A stale
-  // turn whose lease was taken over during synthesis must not complete it.
+  // turn whose lease was taken over during synthesis must not complete it, and
+  // neither may a turn whose answer was superseded by a newer primary question
+  // that opened while the acknowledgement was being synthesized.
+  let completed = false;
   if (endCall) {
     if (parts.sessionTurnToken !== undefined) {
       assertSessionTurn(context.sessionId, parts.sessionTurnToken);
     }
-    await store.complete(context.sessionId);
+    const superseded =
+      parts.candidateSequenceNumber !== undefined &&
+      (await hasNewerPrimaryQuestion(
+        store,
+        context.sessionId,
+        parts.candidateSequenceNumber,
+      ));
+    if (!superseded) {
+      await store.complete(context.sessionId);
+      completed = true;
+    }
   }
   return {
     messages: await store.messages(context.sessionId),
-    endCall,
+    endCall: endCall && completed,
     created,
     audioBase64,
     audioMimeType,

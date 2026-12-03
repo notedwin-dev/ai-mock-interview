@@ -70,26 +70,62 @@ export interface DecisiveDraftSplit {
 export interface QueuedTurnSnapshot {
   /** The answer to submit once the in-flight turn settles. */
   text: string;
-  /** Draft visible when this answer was queued behind another request. */
-  draftAtQueue: string;
+  /**
+   * Identity of the draft capture the candidate had on screen when this answer
+   * was queued, or null when no draft was live. Text is deliberately not an
+   * identity: answering two questions "Yes" is two different utterances.
+   */
+  captureAtQueue: number | null;
 }
 
 /**
  * A queued answer starts only after the in-flight request settles, so the
  * candidate may have spoken a newer segment in the meantime. A queued start may
- * clear only the draft it captured when queued: a different, live draft (and
- * its grace timer) belongs to the next utterance and must survive.
+ * clear only the draft capture it saw when queued: a later capture (and its
+ * grace timer) belongs to the next utterance and must survive, even when its
+ * text happens to match the queued answer.
  */
 export function shouldPreserveNewerDraft(
   liveDraft: string,
+  liveCapture: number,
   queued: QueuedTurnSnapshot | null,
 ): boolean {
   if (!queued) return false;
-  const live = liveDraft.trim();
-  if (!live) return false;
-  // A repeat of the answer being submitted is that utterance, not newer speech.
-  if (live === queued.text.trim()) return false;
-  return live !== queued.draftAtQueue.trim();
+  if (!liveDraft.trim()) return false;
+  if (queued.captureAtQueue === null) return true;
+  return liveCapture !== queued.captureAtQueue;
+}
+
+/**
+ * Apply the start-of-turn draft policy. Cancelling the pending grace is part of
+ * the decision (not the caller's): a queued start that preserves a newer draft
+ * must leave that draft's timer armed, or its words would never be submitted.
+ */
+export function beginTurnDraft(options: {
+  liveDraft: string;
+  liveCapture: number;
+  queued: QueuedTurnSnapshot | null;
+  cancelGrace: () => void;
+}): boolean {
+  const preserve = shouldPreserveNewerDraft(
+    options.liveDraft,
+    options.liveCapture,
+    options.queued,
+  );
+  if (!preserve) options.cancelGrace();
+  return preserve;
+}
+
+/**
+ * A success clears the failed-answer retry control only when the turn that
+ * succeeded was that answer's retry. An unrelated answer must not discard it:
+ * the failed words are neither in the transcript nor recoverable elsewhere.
+ */
+export function failedSpokenAfterSuccess(
+  current: string | null,
+  wasRetry: boolean,
+): string | null {
+  return wasRetry ? null : current;
 }
 
 export function splitDecisiveDraft(
@@ -161,20 +197,28 @@ export function useComposedPlanner(): VoiceRoomShellProps {
   const startedRef = useRef<Promise<string> | null>(null);
   const openingRef = useRef(false);
   const partialRef = useRef("");
+  // Monotonic identity for captured speech. A final transcript starts a new
+  // capture, so a later capture can be told apart from an earlier one even when
+  // both say the same words. A queued answer remembers the capture it saw.
+  const draftCaptureRef = useRef(0);
   // Text captured at the last provider boundary. It stays FIXED for the open
   // turn: every later provider update is cumulative for the NEW segment only,
   // so combining against the ever-growing draft would repeat the new segment.
   const boundaryPrefixRef = useRef<string | null>(null);
   // A final utterance arriving while the LLM is thinking is queued, not lost.
-  // Each entry remembers the draft it saw when queued so a later start cannot
-  // consume speech that arrived while it waited.
+  // Each entry remembers the draft capture it saw when queued so a later start
+  // cannot consume speech that arrived while it waited.
   const pendingTurnsRef = useRef<QueuedTurnSnapshot[]>([]);
   const teardownRef = useRef<(() => void) | null>(null);
   const playbackTokenRef = useRef(0);
   const audioUrlRef = useRef<string | null>(null);
   const audioElementRef = useRef<HTMLAudioElement | null>(null);
   const runTurnRef = useRef<
-    (text: string, queuedSnapshot?: QueuedTurnSnapshot | null) => Promise<boolean>
+    (
+      text: string,
+      queuedSnapshot?: QueuedTurnSnapshot | null,
+      retry?: boolean,
+    ) => Promise<boolean>
   >(async () => false);
   const quietRef = useRef<QuietCommitter | null>(null);
   const finalRevisionRef = useRef<FinalRevisionTracker | null>(null);
@@ -349,18 +393,29 @@ export function useComposedPlanner(): VoiceRoomShellProps {
 
   /** Resolves true only when the answer is in the conversation (or queued there). */
   const runTurn = useCallback(
-    async (text: string, queuedSnapshot: QueuedTurnSnapshot | null = null): Promise<boolean> => {
+    async (
+      text: string,
+      queuedSnapshot: QueuedTurnSnapshot | null = null,
+      retry = false,
+    ): Promise<boolean> => {
       const id = idRef.current;
       if (!id || completedRef.current || !mountedRef.current) return false;
-      // A newer draft that arrived while this answer waited in the queue is the
-      // candidate's next utterance: keep both it and its grace timer intact.
-      const preserveNewerDraft = shouldPreserveNewerDraft(partialRef.current, queuedSnapshot);
-      // A replacement answer supersedes any pending quiet grace. Calls that came
-      // FROM the timer already disarmed it in the committer before invoking us,
-      // so this is a no-op there and cannot cause a double submission.
-      if (!preserveNewerDraft) clearPendingQuietGrace(quietRef.current);
+      // A newer draft capture that arrived while this answer waited in the queue
+      // is the candidate's next utterance: keep both it and its grace timer
+      // intact. A replacement answer (no newer capture) supersedes the pending
+      // grace as before. Calls that came FROM the timer already disarmed it in
+      // the committer, so that cancellation is a no-op and cannot submit twice.
+      const preserveNewerDraft = beginTurnDraft({
+        liveDraft: partialRef.current,
+        liveCapture: draftCaptureRef.current,
+        queued: queuedSnapshot,
+        cancelGrace: () => clearPendingQuietGrace(quietRef.current),
+      });
       if (busyRef.current) {
-        pendingTurnsRef.current.push({ text, draftAtQueue: partialRef.current });
+        pendingTurnsRef.current.push({
+          text,
+          captureAtQueue: partialRef.current.trim() ? draftCaptureRef.current : null,
+        });
         return true; // accepted for later delivery, not a failure to retry
       }
       const next: ChatMessage[] = [...messagesRef.current, { role: "candidate", content: text }];
@@ -403,7 +458,9 @@ export function useComposedPlanner(): VoiceRoomShellProps {
       // (a failed turn above rolls the answer back and keeps the retry instead).
       // When the message cap is reached without a new ready result, no retry
       // remains — the candidate cannot save a config from an old conversation.
-      setFailedSpoken(null);
+      // Only the failed answer's own successful retry clears its retry control;
+      // an unrelated answer (e.g. a queued one) must leave it retryable.
+      setFailedSpoken((failed) => failedSpokenAfterSuccess(failed, retry));
       setCompletionRetry(null);
       const result = response.data.result;
       const withReply: ChatMessage[] = [
@@ -601,6 +658,10 @@ export function useComposedPlanner(): VoiceRoomShellProps {
 
             if (finalized) {
               draftFinalRef.current = true;
+              // A final transcript is a new capture, even when it repeats words
+              // from an earlier one. Queued answers compare this identity, not
+              // text, so a repeated "Yes" is never mistaken for the old draft.
+              draftCaptureRef.current += 1;
               // The ASR provider has produced a final transcript. Commit it
               // after a short grace; a later decisive server event commits
               // immediately and supersedes this timer.
@@ -685,6 +746,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
                 // dropping them with the committed snapshot.
                 if (leftover) {
                   partialRef.current = leftover;
+                  draftCaptureRef.current += 1;
                   draftFinalRef.current = true;
                   setCandidateCaption(leftover);
                   quietRef.current?.arm(leftover, idRef.current ?? "");
@@ -925,8 +987,9 @@ export function useComposedPlanner(): VoiceRoomShellProps {
     const text = failedSpoken;
     if (!text || busyRef.current || finalConfig) return;
     unlockAudio();
-    setFailedSpoken(null);
-    void runTurn(text);
+    // Keep the control until the retry itself succeeds; an unrelated success
+    // must not silently discard this answer.
+    void runTurn(text, null, true);
   }
 
   function leave() {

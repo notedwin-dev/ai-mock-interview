@@ -387,7 +387,7 @@ describe("decideBargeIn failure fallback", () => {
       {
         answers: {
           ...validBargeInAnswers,
-          is_backchannel: { type: "bool", noul: 0.1 },
+          is_backchannel: { type: "bool", noul: 0.1, confidence: 0.9 },
         },
       },
     ],

@@ -188,6 +188,34 @@ describe("typed answer dispatch binding", () => {
       expectedUnitId: "unit-b",
     });
   });
+
+  it("omits the unit field when no unit was open at dispatch", () => {
+    const first = typedAnswerKeyForDispatch({
+      contentText: "my typed answer",
+      pending: null,
+      unitId: null,
+      createKey: () => "typed-key",
+    });
+    const body = typedTurnRequestBody("my typed answer", first);
+
+    // An explicit null is rejected by the route while the opening question is
+    // still pending; omitting it lets the server bind the answer normally.
+    expect(body).toEqual({
+      contentText: "my typed answer",
+      idempotencyKey: "typed-key",
+    });
+    expect(body).not.toHaveProperty("expectedUnitId");
+
+    const retry = typedAnswerKeyForDispatch({
+      contentText: "my typed answer",
+      pending: first,
+      unitId: "unit-b",
+      createKey: () => "unexpected-new-key",
+    });
+    expect(typedTurnRequestBody("my typed answer", retry)).not.toHaveProperty(
+      "expectedUnitId",
+    );
+  });
 });
 
 describe("terminal answer capture order", () => {
@@ -284,6 +312,38 @@ describe("terminal answer capture order", () => {
     terminal.abandon(1, () => undefined);
     await newerPost;
     expect(newerPosted).toBe(true);
+  });
+
+  it("merges split finals into the one authorized terminal POST", () => {
+    const terminal = slots();
+    terminal.reserve(1);
+    const slot = terminal.claim(1);
+
+    expect(terminal.offerText(slot, "my")).toBe("owner");
+    // A second final for the same mic generation arrives while the first is
+    // still waiting behind an earlier drain/gate.
+    expect(terminal.offerText(slot, "answer")).toBe("merged");
+    // Exact provider repeats do not duplicate text.
+    expect(terminal.offerText(slot, "answer")).toBe("merged");
+    expect(slot.state).toBe("merging");
+
+    const merged = terminal.beginPost(slot);
+    expect(merged).toBe("my answer");
+    expect(slot.state).toBe("posted");
+    terminal.complete(slot, () => undefined);
+  });
+
+  it("ignores a terminal transcript after the authorized POST dispatched", () => {
+    const terminal = slots();
+    terminal.reserve(1);
+    const slot = terminal.claim(1);
+
+    expect(terminal.offerText(slot, "first")).toBe("owner");
+    expect(terminal.beginPost(slot)).toBe("first");
+    // A late duplicate can no longer be merged: the single POST is in flight,
+    // so starting another request would create a hidden extra server answer.
+    expect(terminal.offerText(slot, "second")).toBe("ignored");
+    terminal.complete(slot, () => undefined);
   });
 });
 
@@ -426,9 +486,14 @@ describe("speaking reporter", () => {
     reporter.sync();
     await flushReporter();
 
-    expect(calls.map((call) => JSON.parse(String(call.init?.body)))).toEqual([
+    const bodies = calls.map((call) => JSON.parse(String(call.init?.body)));
+    // Streams are serialized independently: stream-2's report is not queued
+    // behind stream-1's detach, but stream-1's true/false keep their order.
+    expect(bodies.filter((body) => body.streamId === "stream-1")).toEqual([
       { streamId: "stream-1", speaking: true },
       { streamId: "stream-1", speaking: false },
+    ]);
+    expect(bodies.filter((body) => body.streamId === "stream-2")).toEqual([
       { streamId: "stream-2", speaking: true },
     ]);
   });
@@ -497,5 +562,71 @@ describe("speaking reporter", () => {
 
     expect(() => reporter.speak()).not.toThrow();
     await Promise.resolve();
+  });
+
+  it("detaches only the finalized stream, never a replacement's state", async () => {
+    const { calls, fetchImpl } = fetchSpy();
+    let streamId = "stream-a";
+    const reporter = createSpeakingReporter({
+      token: "token-1",
+      getStreamId: () => streamId,
+      fetchImpl,
+    });
+
+    reporter.speak();
+    // Bridge B replaces A while A is still draining.
+    streamId = "stream-b";
+    reporter.sync();
+    // A's finalizer carries its own saved stream id, so B stays speaking.
+    reporter.detach("stream-a");
+    await flushReporter();
+
+    const bodies = calls.map((call) => JSON.parse(String(call.init?.body)));
+    expect(bodies.filter((body) => body.streamId === "stream-a")).toEqual([
+      { streamId: "stream-a", speaking: true },
+      { streamId: "stream-a", speaking: false },
+    ]);
+    expect(bodies.filter((body) => body.streamId === "stream-b")).toEqual([
+      { streamId: "stream-b", speaking: true },
+    ]);
+  });
+
+  it("reports to a healthy bridge while another stream's PUT is stalled", async () => {
+    const bodies: Array<{ streamId: string; speaking: boolean }> = [];
+    let resolveStalled!: (response: Response) => void;
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as {
+        streamId: string;
+        speaking: boolean;
+      };
+      bodies.push(body);
+      if (body.streamId === "stream-a") {
+        return await new Promise<Response>((resolve) => {
+          resolveStalled = resolve;
+        });
+      }
+      return {} as Response;
+    }) as unknown as typeof fetch;
+    let streamId = "stream-a";
+    const reporter = createSpeakingReporter({
+      token: "token-1",
+      getStreamId: () => streamId,
+      fetchImpl,
+      timeoutMs: 5,
+    });
+
+    reporter.speak();
+    // A never settles, but B must still learn that the interviewer is speaking.
+    streamId = "stream-b";
+    reporter.speak();
+    await flushReporter();
+
+    expect(bodies.map((body) => [body.streamId, body.speaking])).toEqual([
+      ["stream-a", true],
+      ["stream-b", true],
+    ]);
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    resolveStalled({} as Response);
   });
 });

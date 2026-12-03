@@ -86,6 +86,27 @@ describe("subtractCommittedText", () => {
     ).toBe("I wrote tests.");
   });
 
+  it("keeps supplementary-plane boundaries in the same units as the origin map", () => {
+    expect(subtractCommittedText("𐐀", "𐐀 A B")).toBe("A B");
+  });
+
+  it("recognizes a sentence separator even without a following space", () => {
+    expect(
+      subtractCommittedText("我用了Vue。", "我用了Vue。后来我写了测试。"),
+    ).toBe("后来我写了测试。");
+    expect(
+      subtractCommittedText("我用了Vue", "我用了Vue.js。后来我写了测试。"),
+    ).toBe("后来我写了测试。");
+    expect(
+      subtractCommittedText("I used Vue for tests", "I used Vue.js for tests。I wrote more."),
+    ).toBe("I wrote more.");
+  });
+
+  it("does not match a rewritten baseline across a separator without a space", () => {
+    const incoming = "I used React。I also used Vue wrote tests。";
+    expect(subtractCommittedText("I used Vue wrote tests", incoming)).toBe(incoming);
+  });
+
   it("does not strip the start of a longer word", () => {
     expect(subtractCommittedText("the", "theater practice was useful.")).toBe(
       "theater practice was useful.",
