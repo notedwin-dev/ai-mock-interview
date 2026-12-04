@@ -31,6 +31,22 @@ export const AIMIS_REALTIME_MODEL_ID = "gemini-3.8-live-extended-thinking";
  */
 export const AIMIS_ELEVENLABS_REALTIME_MODEL_ID = "eleven_realtime_v1_mini";
 
+/**
+ * ElevenLabs' OpenAI-Realtime-compatible endpoint. The worker passes this to
+ * LiveKit's OpenAI model, which converts it to `wss://` and preserves the
+ * nonstandard path (it must not append `/realtime` a second time).
+ */
+export const AIMIS_ELEVENLABS_REALTIME_BASE_URL =
+  "https://api.elevenlabs.io/v1/convai/realtime";
+
+/**
+ * Providers the deployed Node worker can actually run as a room's realtime
+ * model. Kept here so the worker, the capability gate and the dispatch route
+ * cannot drift apart. Fish Audio is deliberately absent: its LiveKit support is
+ * a Python STT+TTS plugin (cascade), not a realtime speech-to-speech model.
+ */
+export const AIMIS_REALTIME_ROOM_PROVIDERS = ["google", "openai", "elevenlabs"];
+
 /* ------------------------------------------------------------------ */
 /* Provider wire headers                                                */
 /* ------------------------------------------------------------------ */

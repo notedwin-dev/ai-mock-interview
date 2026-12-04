@@ -19,6 +19,15 @@ export interface DispatchContext {
   experienceLevel?: string | null;
   techStack?: string[];
   questionCount?: number | null;
+  /** Candidate's resolved realtime agent; the worker owns its own wire. */
+  realtime?: {
+    providerName: string;
+    modelId: string;
+    /** Stored provider key, or a short-lived secret for ElevenLabs. */
+    apiKey: string;
+    /** ElevenLabs' OpenAI-compatible realtime endpoint; omitted otherwise. */
+    baseURL?: string;
+  };
 }
 
 interface DispatchClient {
@@ -107,6 +116,7 @@ export async function dispatchInterviewerAgent(
       experienceLevel: context.experienceLevel,
       techStack: context.techStack,
       questionCount: context.questionCount,
+      realtime: context.realtime,
     },
     config,
     deps,

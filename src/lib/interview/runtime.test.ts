@@ -127,6 +127,18 @@ describe("selectRuntime (ADR-006 mutually exclusive runtimes)", () => {
     });
   });
 
+  it("launches every worker-supported realtime provider but not Fish Audio", () => {
+    expect(
+      selectRuntime([row("openai", { realtime: { modelId: "gpt-live-1.1" } })]),
+    ).toMatchObject({ mode: "realtime", ready: true, servingProvider: "openai" });
+    expect(
+      selectRuntime([row("elevenlabs", { realtime: { modelId: "eleven_realtime_v1_mini" } })]),
+    ).toMatchObject({ mode: "realtime", ready: true, servingProvider: "elevenlabs" });
+    expect(
+      selectRuntime([row("fish-audio", { realtime: { modelId: "fish-live-3" } })]),
+    ).toMatchObject({ mode: "none", ready: false, row: null });
+  });
+
   it("does not launch a realtime session on an unvalidated credential", () => {
     const result = selectRuntime([
       row("google", { realtime: { modelId: "gemini-3.8-live-extended-thinking" } }, {

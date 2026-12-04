@@ -1,6 +1,7 @@
 // Type-only: this module is imported by a client component, so pulling in the
 // config service (Prisma / node:module) would break the browser bundle.
 import type { ProviderConfigSummary, RuntimeMode } from "@/lib/providers/config";
+import { isRealtimeRoomProvider } from "@/lib/providers/realtime-models";
 import type { InterviewSetupInput } from "./validation";
 
 /**
@@ -108,7 +109,10 @@ export function selectRuntime(
   // Only an explicit realtime choice (or a legacy unset mode) can launch one.
   const realtime =
     activeMode === null || activeMode === "realtime"
-      ? bestServingRow(scoped, "realtime")
+      ? bestServingRow(
+          scoped.filter((row) => isRealtimeRoomProvider(row.providerName, row.baseUrl)),
+          "realtime",
+        )
       : null;
   if (realtime) {
     return {

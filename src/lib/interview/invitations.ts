@@ -73,6 +73,7 @@ export async function findActiveSessionByToken(
   categoryNameSnapshot: string;
   evaluationMode: string;
   runtimeMode: string;
+  providerRouteSnapshot: unknown;
   status: string;
   scheduledAt: Date | null;
   plannedQuestions: Array<{ questionText: string }>;
@@ -96,6 +97,7 @@ export async function findActiveSessionByToken(
       categoryNameSnapshot: true,
       evaluationMode: true,
       runtimeMode: true,
+      providerRouteSnapshot: true,
       status: true,
       scheduledAt: true,
       plannedQuestions: {
@@ -115,13 +117,15 @@ async function loadOwned(userId: string, sessionId: string) {
   return session;
 }
 
-/** Issues (or replaces) the link and moves the interview to scheduled/ready. */
+/** Issues (or replaces) the link; `allowActive` reopens a running interview. */
 export async function issueInvitation(
   userId: string,
   sessionId: string,
+  options: { allowActive?: boolean } = {},
 ): Promise<IssuedInvitation> {
   const session = await loadOwned(userId, sessionId);
-  if (session.status === "active" || session.status === "completed") {
+  const activeAllowed = options.allowActive === true && session.status === "active";
+  if (session.status === "completed" || (session.status === "active" && !activeAllowed)) {
     throw new InvitationError("invalid_state", "A running or completed interview has no invitation link.");
   }
   const token = createInvitationToken();
@@ -132,12 +136,12 @@ export async function issueInvitation(
   const updated = await db.interviewSession.updateMany({
     where: {
       sessionId: session.sessionId,
-      status: { notIn: ["active", "completed"] },
+      status: activeAllowed ? { not: "completed" } : { notIn: ["active", "completed"] },
     },
     data: {
       invitationTokenHash: hashInvitationToken(token),
       invitationRevokedAt: null,
-      status: "scheduled",
+      ...(activeAllowed ? {} : { status: "scheduled" }),
     },
   });
   if (updated.count === 0) {

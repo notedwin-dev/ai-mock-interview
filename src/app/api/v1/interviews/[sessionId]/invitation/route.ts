@@ -32,7 +32,10 @@ export async function POST(
     const { sessionId } = await ctx.params;
     if (body.action === "reissue") {
       return Response.json({
-        invitation: await issueInvitation(account.account.userId, sessionId),
+        // The owner may reopen a running interview after losing the link.
+        invitation: await issueInvitation(account.account.userId, sessionId, {
+          allowActive: true,
+        }),
       });
     }
     await revokeInvitation(account.account.userId, sessionId);

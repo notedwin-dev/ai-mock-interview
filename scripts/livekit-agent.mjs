@@ -1,6 +1,8 @@
 import "dotenv/config";
 import { fileURLToPath } from "node:url";
 import { cli, defineAgent, tool, voice, WorkerOptions } from "@livekit/agents";
+import { GPTLiveModel as OpenAIGPTLiveModel } from "@livekit/agents/llm/openai_realtime/gpt_live_model";
+import { RealtimeModel as OpenAIRealtimeModel } from "@livekit/agents/llm/openai_realtime/realtime_model";
 import * as google from "@livekit/agents-plugin-google";
 import { RoomEvent } from "@livekit/rtc-node";
 import {
@@ -11,22 +13,36 @@ import {
   TOOL_PARAMETERS,
 } from "../src/lib/interview/generation-contract.mjs";
 import {
+  AIMIS_ELEVENLABS_REALTIME_BASE_URL,
   AIMIS_REALTIME_MODEL_ID,
+  AIMIS_REALTIME_ROOM_PROVIDERS,
   AIMIS_WORKER_TOKEN_HEADER,
   TYPED_TURN_TOPIC,
 } from "../src/lib/utils/constants.mjs";
 
 /**
- * AIMIS single LiveKit agent (Gemini Live). One deployment serves both roles:
+ * AIMIS single LiveKit agent. One deployment serves both roles:
  *  - role "generator": plans an interview, submits structured answers
  *  - role "interviewer": conducts the mock interview
  * LiveKit Cloud Build plan allows one deployed agent, so the dispatch metadata
- * carries the role instead of using two agent names.
+ * carries the role instead of using two agent names. The interviewer runs a
+ * native realtime model (Gemini Live by default; OpenAI or ElevenLabs when the
+ * dispatch names them).
  */
 export const AGENT_NAME = "aimis-agent";
 // The agent's exact model ID is admin-fixed and shared with the app through the
 // constants module — never hardcoded here (owner decision 2026-11-23).
 export const REALTIME_MODEL = AIMIS_REALTIME_MODEL_ID;
+
+/** Providers this worker can actually run inside a LiveKit room. */
+export const REALTIME_ROOM_PROVIDERS = AIMIS_REALTIME_ROOM_PROVIDERS;
+
+/**
+ * ElevenLabs' OpenAI-Realtime-compatible endpoint (unofficial compatibility
+ * layer, not the Speech Engine bridge). The dispatch supplies this URL and a
+ * short-lived client secret, never the stored API key.
+ */
+export const ELEVENLABS_REALTIME_BASE_URL = AIMIS_ELEVENLABS_REALTIME_BASE_URL;
 
 // Owner decision 2026-12-03: keep LOW end-of-speech sensitivity with a
 // 1200 ms silence window so short pauses and thinking gaps are less likely to
@@ -85,23 +101,102 @@ export function buildInstructions(meta) {
   ].join(" ");
 }
 
-function sessionFor(instructions) {
-  // Gemini Live extended-thinking models require an explicit thinking level;
-  // non-thinking models must omit it entirely (per Gemini Live docs).
-  const thinkingOptions = REALTIME_MODEL.includes("thinking")
-    ? { thinkingConfig: { thinkingLevel: "low" } }
-    : {};
-  return new voice.AgentSession({
-    llm: new google.beta.realtime.RealtimeModel({
-      model: REALTIME_MODEL,
-      apiKey: process.env.GOOGLE_GENERATIVE_AI_API_KEY,
+/**
+ * Validates the dispatch credential for one realtime provider. Google keeps the
+ * process-wide env fallback used by the generator role; OpenAI/ElevenLabs are
+ * metadata-only and never borrow another provider's key. ElevenLabs receives a
+ * short-lived client secret minted by the app, so its stored key never reaches
+ * this worker.
+ */
+export function realtimeProviderConfig(realtime, env = process.env) {
+  if (realtime && !realtime.providerName) {
+    throw new Error("The interview dispatch is missing its realtime provider.");
+  }
+  const dispatchedName = (realtime?.providerName ?? "google").toLowerCase();
+  let providerName = dispatchedName;
+  if (!REALTIME_ROOM_PROVIDERS.includes(providerName)) {
+    // Custom rows are dispatched by canonical host when their label is not a
+    // preset name. Unknown hosts fail closed; they never borrow Gemini.
+    let host = "";
+    try {
+      host = realtime?.baseURL ? new URL(realtime.baseURL).hostname.toLowerCase() : "";
+    } catch {
+      host = "";
+    }
+    if (host === "generativelanguage.googleapis.com") providerName = "google";
+    else if (host === "api.openai.com") providerName = "openai";
+    else if (host === "api.elevenlabs.io") providerName = "elevenlabs";
+  }
+  if (!REALTIME_ROOM_PROVIDERS.includes(providerName)) {
+    throw new Error(`The ${dispatchedName} provider is not supported by the LiveKit worker.`);
+  }
+  const modelId = realtime?.modelId || (providerName === "google" ? REALTIME_MODEL : "");
+  if (!modelId) throw new Error(`The ${providerName} dispatch is missing its realtime model.`);
+  const apiKey =
+    realtime?.apiKey || (providerName === "google" ? env.GOOGLE_GENERATIVE_AI_API_KEY : undefined);
+  if (!apiKey) throw new Error(`No ${providerName} credential is available for the agent.`);
+  const baseURL =
+    providerName === "elevenlabs"
+      ? realtime?.baseURL || ELEVENLABS_REALTIME_BASE_URL
+      : realtime?.baseURL;
+  return { providerName, modelId, apiKey, baseURL };
+}
+
+/**
+ * OpenAI server VAD keeps the interview's 1200 ms patience. ElevenLabs'
+ * compatibility wire only accepts its own session fields, so it is constructed
+ * with model/key/baseURL alone; the other provider-specific options are never
+ * sent to it (an invalid option would fail the session at connect time).
+ */
+export const OPENAI_TURN_DETECTION = {
+  type: "server_vad",
+  silence_duration_ms: 1200,
+  create_response: true,
+  interrupt_response: true,
+};
+
+export function realtimeModelFor(instructions, realtime, env = process.env) {
+  const { providerName, modelId, apiKey, baseURL } = realtimeProviderConfig(realtime, env);
+
+  if (providerName === "google") {
+    // Gemini Live extended-thinking models require an explicit thinking level;
+    // non-thinking models must omit it entirely (per Gemini Live docs).
+    const thinkingOptions = modelId.includes("thinking")
+      ? { thinkingConfig: { thinkingLevel: "low" } }
+      : {};
+    return new google.beta.realtime.RealtimeModel({
+      model: modelId,
+      apiKey,
       instructions,
       // Do not pin `language`: candidates may speak Chinese/Malay and the
       // provider auto-detects per turn (owner decision 2026-11-29).
       ...REALTIME_TRANSCRIPTION_CONFIG,
       realtimeInputConfig: REALTIME_INPUT_CONFIG,
       ...thinkingOptions,
-    }),
+    });
+  }
+
+  if (providerName === "elevenlabs") {
+    return new OpenAIRealtimeModel({ model: modelId, apiKey, baseURL });
+  }
+
+  // OpenAI's `gpt-live-*` family is full-duplex and served by GPTLiveModel at
+  // `/live/sessions`; only `gpt-realtime*` ids belong on RealtimeModel's
+  // `/realtime` wire. Never substitute the configured id.
+  if (modelId.startsWith("gpt-live")) {
+    return new OpenAIGPTLiveModel({ model: modelId, apiKey, ...(baseURL ? { baseURL } : {}) });
+  }
+  return new OpenAIRealtimeModel({
+    model: modelId,
+    apiKey,
+    ...(baseURL ? { baseURL } : {}),
+    turnDetection: OPENAI_TURN_DETECTION,
+  });
+}
+
+function sessionFor(instructions, realtime) {
+  return new voice.AgentSession({
+    llm: realtimeModelFor(instructions, realtime),
     turnHandling: TURN_HANDLING,
   });
 }
@@ -420,7 +515,10 @@ export async function runGeneratorJob(ctx, meta) {
 export async function runInterviewerJob(ctx, meta) {
   const publish = captionPublisher(ctx);
   const resolveCandidateId = candidateIdResolver();
-  const session = sessionFor(buildInstructions(meta));
+  if (!meta.realtime?.modelId || !meta.realtime?.apiKey) {
+    throw new Error("The interview dispatch is missing its realtime agent configuration.");
+  }
+  const session = sessionFor(buildInstructions(meta), meta.realtime);
   let queue = Promise.resolve();
   let lineCounter = 0;
 

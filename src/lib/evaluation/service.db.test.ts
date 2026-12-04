@@ -12,6 +12,7 @@ vi.mock("@/lib/ai/llm", async (importOriginal) => {
 import { createProviderConfiguration } from "@/lib/providers/config";
 import {
   claimEvaluation,
+  ensureEvaluationForSession,
   EVALUATION_LEASE_MS,
   MAX_EVALUATION_ATTEMPTS,
   retryEvaluation,
@@ -158,6 +159,17 @@ d("evaluation worker service (integration)", () => {
     }
     throw new Error("Timed out waiting for the expected database state.");
   }
+
+  it("creates the evaluation when completion schedules it", async () => {
+    const userId = await createUser();
+    const sessionId = await createSession(userId);
+    await createScorerConfig(userId);
+
+    const row = await ensureEvaluationForSession(sessionId);
+
+    expect(row?.evaluationStatus).toBe("queued");
+    expect(row?.scorerProviderNameSnapshot).toBe("openai");
+  });
 
   it("lets exactly one concurrent caller claim a queued evaluation", async () => {
     const { sessionId } = await setupEvaluation();

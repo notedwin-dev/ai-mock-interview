@@ -2,6 +2,7 @@ import type { Capability } from "./registry";
 import {
   AIMIS_ELEVENLABS_REALTIME_MODEL_ID,
   AIMIS_REALTIME_MODEL_ID,
+  AIMIS_REALTIME_ROOM_PROVIDERS,
 } from "@/lib/utils/constants";
 
 /**
@@ -49,19 +50,65 @@ export const REALTIME_PROVIDERS: readonly RealtimeProviderSpec[] = [
     title: "ElevenLabs Realtime",
     monogram: "EL",
     modelId: AIMIS_ELEVENLABS_REALTIME_MODEL_ID,
-    note: "Free tier — 2.5 hours of realtime; uses a premade voice (Voice Library voices are paid).",
+    note: "OpenAI-compatible Realtime wire (unofficial compatibility layer); ElevenLabs' own agent brain still drives the conversation. Free tier — 2.5 hours of realtime; uses a premade voice.",
   },
+  // Fish Live 3 has no Node LiveKit realtime adapter. The official
+  // `livekit-plugins-fishaudio` is a Python STT+TTS cascade, and Fish's hosted
+  // Agent Platform joins its own LiveKit room instead of running this worker.
+  // A cascade here would also need a Node LLM adapter for the user's configured
+  // chat provider (only the Google plugin is installed), so Fish fails closed.
   {
     providerName: "fish-audio",
     title: "FishAudio Realtime",
     monogram: "FA",
     modelId: null,
-    note: "Realtime model is paid-only — not available on the free tier.",
+    note: "Not available as a LiveKit realtime model. Fish's official LiveKit plugin is a Python STT+TTS cascade, not Live 3 full duplex.",
   },
 ];
 
 export function realtimeModelFor(providerName: string): string | null {
   return REALTIME_PROVIDERS.find((spec) => spec.providerName === providerName)?.modelId ?? null;
+}
+
+/**
+ * Room-capability gate. Only providers with a working adapter in our Node
+ * LiveKit worker may launch a room. Fish Audio is absent on purpose: its
+ * LiveKit support is a Python STT+TTS cascade, not a realtime model, so a Fish
+ * row must fail closed here rather than silently borrow Gemini.
+ *
+ * Custom rows are dispatched by their canonical host, matching the runtime and
+ * probe wire selectors. A custom row on an unknown host is not admitted.
+ */
+export function realtimeRoomProviderFor(
+  providerName: string,
+  baseUrl?: string | null,
+): string | null {
+  const name = providerName.toLowerCase();
+  if ((AIMIS_REALTIME_ROOM_PROVIDERS as readonly string[]).includes(name)) return name;
+  if (!baseUrl) return null;
+  let host: string;
+  try {
+    host = new URL(baseUrl).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  if (host === "generativelanguage.googleapis.com") return "google";
+  if (host === "api.openai.com") return "openai";
+  if (host === "api.elevenlabs.io") return "elevenlabs";
+  return null;
+}
+
+export function isRealtimeRoomProvider(providerName: string, baseUrl?: string | null): boolean {
+  return realtimeRoomProviderFor(providerName, baseUrl) !== null;
+}
+
+/** User-facing reason for a realtime row that cannot launch a room. */
+export function realtimeRoomUnavailableReason(providerName: string): string | null {
+  if (isRealtimeRoomProvider(providerName)) return null;
+  if (providerName === "fish-audio") {
+    return "Fish Audio Live 3 is not available as a LiveKit realtime model. Its LiveKit plugin is a Python STT+TTS cascade, which this worker does not run.";
+  }
+  return "This realtime provider is not supported by the LiveKit worker.";
 }
 
 /** Forces the admin model for realtime rows; all other capabilities are untouched. */

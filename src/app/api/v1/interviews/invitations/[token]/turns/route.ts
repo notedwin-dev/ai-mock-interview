@@ -1,7 +1,9 @@
 // Privacy-safe LLM errors and the TT-8 boundary parser are both needed here.
+import { after } from "next/server";
 import { jsonError, llmErrorProviderResponse, parseJsonBody } from "@/lib/api/respond";
 import { LlmError } from "@/lib/ai/llm";
 import { synthesizeSpeech, TtsError } from "@/lib/ai/tts";
+import { ensureAndRunEvaluation } from "@/lib/evaluation/service";
 import type { ProviderRoute } from "@/lib/providers/provider-route";
 import { resolveForOutboundCall } from "@/lib/providers/config";
 import { resolveInvitation } from "@/lib/interview/invitations";
@@ -63,35 +65,46 @@ export async function POST(
     } catch {
       return jsonError(400, "invalid_input", "A valid interview turn is required.");
     }
-    return Response.json(
-      await runRoomTurn(token, body, {
-        // The room engine receives the speaker route only here, at the server
-        // boundary. In custom mode a missing/unsupported TTS route fails the
-        // turn with a setup-required envelope; realtime rooms do not use
-        // this route at all.
-        // Fish voice is streamed by the browser after the text lands; other
-        // providers keep the unary audio in this response.
-        deferTts: true,
-        tts: {
-          resolveRoute: async (userId: string): Promise<ProviderRoute | null> => {
-            try {
-              const resolved = await resolveForOutboundCall(userId, "tts");
-              return {
-                providerName: resolved.providerName,
-                providerType: resolved.providerType,
-                baseUrl: resolved.baseUrl,
-                modelId: resolved.modelId,
-                apiKey: resolved.apiKey,
-                voiceId: resolved.voiceId,
-              };
-            } catch {
-              return null;
-            }
-          },
-          synthesize: synthesizeSpeech,
+    const result = await runRoomTurn(token, body, {
+      // The room engine receives the speaker route only here, at the server
+      // boundary. In custom mode a missing/unsupported TTS route fails the
+      // turn with a setup-required envelope; realtime rooms do not use
+      // this route at all.
+      // Fish voice is streamed by the browser after the text lands; other
+      // providers keep the unary audio in this response.
+      deferTts: true,
+      tts: {
+        resolveRoute: async (userId: string): Promise<ProviderRoute | null> => {
+          try {
+            const resolved = await resolveForOutboundCall(userId, "tts");
+            return {
+              providerName: resolved.providerName,
+              providerType: resolved.providerType,
+              baseUrl: resolved.baseUrl,
+              modelId: resolved.modelId,
+              apiKey: resolved.apiKey,
+              voiceId: resolved.voiceId,
+            };
+          } catch {
+            return null;
+          }
         },
-      }),
-    );
+        synthesize: synthesizeSpeech,
+      },
+    });
+    if (result.endCall) {
+      const finished = await resolveInvitation(token).catch(() => null);
+      if (finished) {
+        // Do not hold the final turn response for a scorer call. The queued
+        // row is durable, and the feedback GET remains the recovery path.
+        try {
+          after(() => ensureAndRunEvaluation(finished.sessionId));
+        } catch {
+          // Route unit tests have no request store; the feedback GET recovers.
+        }
+      }
+    }
+    return Response.json(result);
   } catch (error) {
     return mapError(error);
   }
