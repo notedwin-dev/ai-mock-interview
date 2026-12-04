@@ -28,6 +28,19 @@ const WARNING_PATTERNS = [
   /encountered \d+ warnings?:/i,
 ];
 
+/**
+ * Next advisories that are not about this codebase. They stay visible in the
+ * output but must not fail the build, because they depend on the runner
+ * (for example whether CI restored `.next/cache`), not on the change.
+ *
+ * Every entry needs a reason; do not add code warnings here.
+ */
+const ALLOWED_ADVISORIES = [
+  // Emitted by `next build` on a cold cache. CI caches `.next/cache`, but a
+  // first run on a new branch can still be cold, and that is not a defect.
+  /No build cache found\. Please configure build caching/i,
+];
+
 /** Strip ANSI colour codes so matching is independent of TTY detection. */
 export function stripAnsi(line) {
   return line.replace(ANSI, "");
@@ -37,6 +50,9 @@ export function stripAnsi(line) {
 export function findWarnings(lines) {
   return lines.filter((line) => {
     const plain = stripAnsi(line);
+    if (ALLOWED_ADVISORIES.some((pattern) => pattern.test(plain))) {
+      return false;
+    }
     return WARNING_PATTERNS.some((pattern) => pattern.test(plain));
   });
 }
@@ -57,6 +73,13 @@ function readText(file) {
 
 function scanFile(file) {
   const lines = readText(file).split(/\r?\n/);
+  const ignored = lines
+    .map(stripAnsi)
+    .filter((line) => ALLOWED_ADVISORIES.some((pattern) => pattern.test(line)));
+  if (ignored.length > 0) {
+    console.log(`Ignoring advisory line(s) in ${file}:`);
+    for (const line of ignored) console.log(`  ${line.trim()}`);
+  }
   const warnings = findWarnings(lines);
   if (warnings.length === 0) {
     console.log(`No warnings in ${file}`);
@@ -93,6 +116,13 @@ function run() {
   forward(child.stderr, process.stderr);
 
   child.on("close", (code) => {
+    const ignored = collected
+      .map(stripAnsi)
+      .filter((line) => ALLOWED_ADVISORIES.some((pattern) => pattern.test(line)));
+    if (ignored.length > 0) {
+      console.error("\nIgnoring advisory line(s) that do not originate in this codebase:");
+      for (const line of ignored) console.error(`  ${line.trim()}`);
+    }
     const warnings = findWarnings(collected);
     if (code !== 0) {
       console.error(`\nnext build failed with exit code ${code ?? "unknown"}.`);
