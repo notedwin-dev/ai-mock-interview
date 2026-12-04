@@ -551,7 +551,10 @@ async function appendMessage(
     const existing = await db.conversationMessage.findFirst({
       where: {
         sessionId,
-        idempotencyKey: { in: replyKeyLookupKeys(data.idempotencyKey) },
+        // Exact key only. New writes always use the prefixed reply key; a bare
+        // legacy digest is also a legal realtime clientId, so aliasing it here
+        // would let a client-pre-written interviewer line block this write.
+        idempotencyKey: data.idempotencyKey,
         speakerType: data.speakerType,
       },
     });
@@ -603,7 +606,9 @@ async function appendMessage(
               const existing = await tx.conversationMessage.findFirst({
                 where: {
                   sessionId,
-                  idempotencyKey: { in: replyKeyLookupKeys(data.idempotencyKey) },
+                  // Exact key only (see the pre-check above): legacy aliases
+                  // must never make a client-written row this turn's reply.
+                  idempotencyKey: data.idempotencyKey,
                   speakerType: data.speakerType,
                 },
               });
@@ -681,7 +686,9 @@ async function appendMessage(
           ? await db.conversationMessage.findFirst({
               where: {
                 sessionId,
-                idempotencyKey: { in: replyKeyLookupKeys(data.idempotencyKey) },
+                // Exact key only: the winner of THIS write used the same exact
+                // key, so a legacy alias can only be a different row.
+                idempotencyKey: data.idempotencyKey,
                 speakerType: data.speakerType,
               },
             })
@@ -806,10 +813,13 @@ export function createRoomStore(): RoomStore {
         // The DB clock is authoritative for BOTH the renewal timestamp and the
         // expiry check. Application clocks can skew between instances, which
         // would otherwise expire a live lease and allow a premature takeover.
-        // Return epoch milliseconds so the value is independent of the DB's
-        // display timezone and the driver's timestamp parsing.
+        // `clock_timestamp()` is sampled AFTER the session-row lock above:
+        // `now()` is transaction-start time, so a claim that queued behind a
+        // long write would count the lock wait as elapsed lease time. Return
+        // epoch milliseconds so the value is independent of the DB's display
+        // timezone and the driver's timestamp parsing.
         const [clock] = await tx.$queryRaw<Array<{ now_ms: bigint }>>`
-          SELECT (EXTRACT(EPOCH FROM now()) * 1000)::bigint AS now_ms
+          SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint AS now_ms
         `;
         const now = new Date(Number(clock.now_ms));
         // A live lease blocks the new turn; an expired one is taken over, which
@@ -840,8 +850,10 @@ export function createRoomStore(): RoomStore {
         if (session?.turnToken !== token) throw new TurnLeaseLostError();
         // Renew on the same authoritative DB clock the expiry check uses, so
         // skew between application instances cannot shorten the 120-second TTL.
+        // Sample `clock_timestamp()` after taking the lock: `now()` would be
+        // the transaction-start time and include any wait for the row lock.
         const [clock] = await tx.$queryRaw<Array<{ now_ms: bigint }>>`
-          SELECT (EXTRACT(EPOCH FROM now()) * 1000)::bigint AS now_ms
+          SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint AS now_ms
         `;
         await tx.interviewSession.update({
           where: { sessionId },
@@ -909,14 +921,14 @@ export function createRoomStore(): RoomStore {
       };
     },
 
-    async findReplyByKey(sessionId, idempotencyKey) {
-      const message = await db.conversationMessage.findFirst({
+    async findReplyByKey(sessionId, idempotencyKey, candidateSequenceNumber) {
+      const rows = await db.conversationMessage.findMany({
         where: {
           sessionId,
-          // Legacy reply rows used the bare digest; keep them replayable.
           idempotencyKey: { in: replyKeyLookupKeys(idempotencyKey) },
           speakerType: "interviewer",
         },
+        orderBy: { sequenceNumber: "asc" },
         select: {
           sequenceNumber: true,
           speakerType: true,
@@ -924,8 +936,22 @@ export function createRoomStore(): RoomStore {
           contentText: true,
           assessmentUnitId: true,
           terminalDecision: true,
+          idempotencyKey: true,
         },
       });
+      // New replies are written under the exact prefixed key, which client ids
+      // cannot express. A bare legacy digest can, so trust it only when it is
+      // the answer's immediate successor — the order the typed path wrote it.
+      // This keeps pre-prefix replies replayable without letting a realtime
+      // interviewer row be replayed as this turn's typed reply.
+      const exact = rows.find((row) => row.idempotencyKey === idempotencyKey);
+      const legacy = rows.find(
+        (row) =>
+          row.idempotencyKey !== idempotencyKey &&
+          candidateSequenceNumber !== undefined &&
+          row.sequenceNumber === candidateSequenceNumber + 1,
+      );
+      const message = exact ?? legacy;
       if (!message) return null;
       return {
         sequenceNumber: message.sequenceNumber,
@@ -1045,8 +1071,9 @@ export function createRoomStore(): RoomStore {
           const existing = await tx.conversationMessage.findFirst({
             where: {
               sessionId,
-              // Legacy reply rows used the bare digest; keep them replayable.
-              idempotencyKey: { in: replyKeyLookupKeys(idempotencyKey) },
+              // Exact key only: a legacy bare digest is client-writable through
+              // the realtime transcript route and must not satisfy this write.
+              idempotencyKey,
               speakerType: "interviewer",
             },
             select: {
@@ -1422,6 +1449,11 @@ export function createRoomStore(): RoomStore {
           const reply = await tx.conversationMessage.findFirst({
             where: {
               sessionId,
+              // A pre-prefix reply lives under a bare digest, and deleting its
+              // candidate would lose an already-answered turn. The realtime
+              // transcript route refuses that exact client-id form (64 lowercase
+              // hex), so no live client can create a row that blocks here; new
+              // writes still match by their exact prefixed key.
               idempotencyKey: { in: replyKeyLookupKeys(options.unlessReplyKey) },
               speakerType: "interviewer",
             },

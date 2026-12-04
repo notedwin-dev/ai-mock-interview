@@ -11,6 +11,7 @@ import {
   liveAnswerFailureOwnsCaption,
   markInterviewerAudioPlayed,
   storedOpeningAudioSequence,
+  storedOpeningFallbackSequence,
   storedOpeningNeedingAudio,
   storedOpeningQuestion,
   typedAnswerKeyForDispatch,
@@ -1081,5 +1082,43 @@ describe("stored opening audio recovery", () => {
     // A blocked marker must not leave Q1 silent forever.
     expect(storedOpeningNeedingAudio(messages, "tok-a", blocked)).toBe(messages[0]);
     expect(() => markInterviewerAudioPlayed("tok-a", 3, blocked)).not.toThrow();
+  });
+
+  it("recovers the stored opening after a rejected or non-OK opening POST", () => {
+    const openRoom = {
+      storedOpeningSequence: 3,
+      active: true,
+      ended: false,
+      mounted: true,
+      appliedTurns: 0,
+      loadGeneration: 0,
+    };
+
+    // A thrown POST is the same failure as an HTTP error: neither may strand Q1.
+    expect(storedOpeningFallbackSequence({ ...openRoom, openingFailed: true })).toBe(3);
+  });
+
+  it("does not start fallback TTS once the room ended, advanced or unmounted", () => {
+    const failed = {
+      openingFailed: true,
+      storedOpeningSequence: 3,
+      active: true,
+      ended: false,
+      mounted: true,
+      appliedTurns: 0,
+      loadGeneration: 0,
+    };
+
+    // End while the opening POST was pending.
+    expect(storedOpeningFallbackSequence({ ...failed, ended: true })).toBeNull();
+    // A turn applied and now owns the transcript.
+    expect(storedOpeningFallbackSequence({ ...failed, appliedTurns: 1 })).toBeNull();
+    // Unmount or a superseded effect run.
+    expect(storedOpeningFallbackSequence({ ...failed, mounted: false })).toBeNull();
+    expect(storedOpeningFallbackSequence({ ...failed, active: false })).toBeNull();
+    // The successful branch still owns playback.
+    expect(storedOpeningFallbackSequence({ ...failed, openingFailed: false })).toBeNull();
+    // No persisted Q1 to recover.
+    expect(storedOpeningFallbackSequence({ ...failed, storedOpeningSequence: null })).toBeNull();
   });
 });

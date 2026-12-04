@@ -216,6 +216,24 @@ export function splitDecisiveDraft(
 }
 
 /**
+ * A revision-bound "keep the turn open" partial refreshes the quiet grace, but
+ * it can arrive after the provider already pushed the NEXT segment's transcript
+ * (the server's final for that segment has not run yet, so the revision still
+ * matches). Its text is then only the earlier segment, which the fixed boundary
+ * prefix already contains, and applying it would shrink the visible draft back
+ * to older words and commit them. Keep the newer text: a partial may extend or
+ * revise the draft, but never truncate it to a prefix of what is on screen.
+ */
+export function mergeOpenTurnPartial(currentDraft: string, incomingPartial: string): string {
+  const incoming = incomingPartial.trim();
+  const current = currentDraft.trim();
+  if (current && incoming.length < current.length && current.startsWith(incoming)) {
+    return current;
+  }
+  return incoming;
+}
+
+/**
  * Composed-mode planner adapter. It uses only the caller's custom providers:
  * speech recognition for candidate speech, the interviewer model for turns and
  * speech output for the interviewer's voice. No LiveKit room, token or
@@ -759,21 +777,6 @@ export function useComposedPlanner(): VoiceRoomShellProps {
             // cancel; using the ever-growing armed text would lose or repeat
             // the finalized segment.
             const nextText = nextDraftText(text, boundaryPrefixRef.current);
-            partialRef.current = nextText;
-            setCandidateCaption(nextText);
-
-            if (finalized) {
-              draftFinalRef.current = true;
-              // A final transcript is a new capture, even when it repeats words
-              // from an earlier one. Queued answers compare this identity, not
-              // text, so a repeated "Yes" is never mistaken for the old draft.
-              draftCaptureRef.current += 1;
-              // The ASR provider has produced a final transcript. Commit it
-              // after a short grace; a later decisive server event commits
-              // immediately and supersedes this timer.
-              quietRef.current?.arm(nextText, idRef.current ?? "");
-              return;
-            }
 
             // A server "keep the turn open" partial arrives AFTER the
             // provider's final transcript. It must refresh the grace, not
@@ -784,9 +787,31 @@ export function useComposedPlanner(): VoiceRoomShellProps {
               revision === pendingRevisionRef.current &&
               draftFinalRef.current;
 
+            // That partial can also be overtaken by the next segment's
+            // transcript while its revision still matches; never let the older
+            // segment shrink the draft the newer transcript already built.
+            const draftText = serverOpenTurn
+              ? mergeOpenTurnPartial(partialRef.current, nextText)
+              : nextText;
+            partialRef.current = draftText;
+            setCandidateCaption(draftText);
+
+            if (finalized) {
+              draftFinalRef.current = true;
+              // A final transcript is a new capture, even when it repeats words
+              // from an earlier one. Queued answers compare this identity, not
+              // text, so a repeated "Yes" is never mistaken for the old draft.
+              draftCaptureRef.current += 1;
+              // The ASR provider has produced a final transcript. Commit it
+              // after a short grace; a later decisive server event commits
+              // immediately and supersedes this timer.
+              quietRef.current?.arm(draftText, idRef.current ?? "");
+              return;
+            }
+
             if (serverOpenTurn) {
-              if (quietRef.current?.isArmed()) quietRef.current.refresh(nextText);
-              else quietRef.current?.arm(nextText, idRef.current ?? "");
+              if (quietRef.current?.isArmed()) quietRef.current.refresh(draftText);
+              else quietRef.current?.arm(draftText, idRef.current ?? "");
               return;
             }
 

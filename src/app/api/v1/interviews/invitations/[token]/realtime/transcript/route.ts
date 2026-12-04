@@ -15,6 +15,16 @@ import { IDEMPOTENCY_KEY_PATTERN } from "@/lib/utils/constants";
  * re-checks "active" under the session row lock at commit time so a line that
  * arrives after completion is never written.
  */
+
+/**
+ * Pre-prefix replies were stored under a bare SHA-256 digest. That form also
+ * satisfies IDEMPOTENCY_KEY_PATTERN, so a live client could otherwise forge an
+ * interviewer line under a candidate's legacy reply key and have it replayed as
+ * that candidate's typed reply. The typed path cannot write this form either, so
+ * refusing it here loses no legitimate realtime id.
+ */
+const LEGACY_REPLY_DIGEST_PATTERN = /^[0-9a-f]{64}$/;
+
 const bodySchema = z
   .object({
     messages: z
@@ -23,7 +33,13 @@ const bodySchema = z
           .object({
             speaker: z.enum(["candidate", "interviewer"]),
             content: z.string().trim().min(1).max(5000),
-            clientId: z.string().trim().regex(IDEMPOTENCY_KEY_PATTERN),
+            clientId: z
+              .string()
+              .trim()
+              .regex(IDEMPOTENCY_KEY_PATTERN)
+              .refine((value) => !LEGACY_REPLY_DIGEST_PATTERN.test(value), {
+                message: "This client id is reserved.",
+              }),
           })
           .strict(),
       )

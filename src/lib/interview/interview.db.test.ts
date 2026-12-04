@@ -672,6 +672,106 @@ d("interview session service (integration)", () => {
     expect(await store.findCandidateByKey(sessionId, replyKey)).toBeNull();
   });
 
+  it("does not replay a realtime interviewer line aliased to a legacy reply digest", async () => {
+    const userId = await createUser();
+    const { sessionId } = await createStartedSession(userId);
+    const store = createRoomStore();
+
+    const q1 = await store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0, "reply-q1");
+    const unitId = q1.entry.assessmentUnitId;
+    if (!unitId) throw new Error("expected an assessment unit");
+
+    const candidateKey = "candidate-realtime";
+    const forgedKey = legacyReplyIdempotencyKey(candidateKey);
+    // Realtime client ids may be bare 64-hex digests: the client pre-writes an
+    // interviewer line under the digest, then submits the typed answer. That row
+    // must not be replayed as this turn's typed reply.
+    await store.appendRealtimeMessage(sessionId, {
+      speaker: "interviewer",
+      contentText: "client-written line",
+      clientId: forgedKey,
+    });
+    const candidate = await store.appendCandidate(
+      sessionId,
+      "typed answer",
+      candidateKey,
+      unitId,
+    );
+    expect(
+      await store.findReplyByKey(
+        sessionId,
+        replyIdempotencyKey(candidateKey),
+        candidate.entry.sequenceNumber,
+      ),
+    ).toBeNull();
+
+    // A genuine bare-digest reply written directly after its answer still
+    // replays, so pre-prefix history stays readable.
+    const legacyKey = "candidate-legacy";
+    const legacyCandidate = await store.appendCandidate(sessionId, "legacy answer", legacyKey, unitId);
+    await store.appendInterviewer(
+      sessionId,
+      "legacy reply",
+      "follow_up_question",
+      unitId,
+      legacyReplyIdempotencyKey(legacyKey),
+      unitId,
+      { candidateIdempotencyKey: legacyKey, terminalDecision: false },
+    );
+    expect(
+      (
+        await store.findReplyByKey(
+          sessionId,
+          replyIdempotencyKey(legacyKey),
+          legacyCandidate.entry.sequenceNumber,
+        )
+      )?.contentText,
+    ).toBe("legacy reply");
+    // Without the answer's position the legacy alias is not trusted.
+    expect(await store.findReplyByKey(sessionId, replyIdempotencyKey(legacyKey))).toBeNull();
+  });
+
+  it("preserves a candidate answered by a pre-prefix bare-digest reply", async () => {
+    const userId = await createUser();
+    const { sessionId } = await createStartedSession(userId);
+    const store = createRoomStore();
+
+    const q1 = await store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0, "reply-q1");
+    const unitId = q1.entry.assessmentUnitId;
+    if (!unitId) throw new Error("expected an assessment unit");
+
+    const candidateKey = "candidate-pre-prefix";
+    await store.appendCandidate(sessionId, "answered", candidateKey, unitId);
+    await store.appendInterviewer(
+      sessionId,
+      "legacy reply",
+      "follow_up_question",
+      unitId,
+      legacyReplyIdempotencyKey(candidateKey),
+      unitId,
+      { candidateIdempotencyKey: candidateKey, terminalDecision: false },
+    );
+
+    // Rollback takes the reply key in its new (prefixed) form; the stored row
+    // predates the prefix, so preservation must recognise the bare alias too.
+    expect(
+      await store.rollbackCandidate(sessionId, candidateKey, {
+        unlessReplyKey: replyIdempotencyKey(candidateKey),
+      }),
+    ).toBe(false);
+    expect((await store.findCandidateByKey(sessionId, candidateKey))?.contentText).toBe("answered");
+
+    // Control: without a saved reply the same rollback removes the candidate.
+    const unansweredKey = "candidate-unanswered";
+    await store.appendCandidate(sessionId, "unanswered", unansweredKey, unitId);
+    expect(
+      await store.rollbackCandidate(sessionId, unansweredKey, {
+        unlessReplyKey: replyIdempotencyKey(unansweredKey),
+      }),
+    ).toBe(true);
+    expect(await store.findCandidateByKey(sessionId, unansweredKey)).toBeNull();
+  });
+
   it("refuses a follow-up once its assessment unit is no longer open", async () => {
     const userId = await createUser();
     const { sessionId } = await createStartedSession(userId);
@@ -1019,23 +1119,72 @@ d("interview session service (integration)", () => {
     const { sessionId } = await createStartedSession(userId);
     const store = createRoomStore();
 
+    const realNow = Date.now();
     const token = await store.claimTurnLease(sessionId);
     expect(token).toBeTruthy();
 
-    // This instance's application clock is far ahead of the database. The live
-    // lease must still block a second turn because expiry is decided in SQL.
-    const skew = vi
-      .spyOn(Date, "now")
-      .mockReturnValue(Date.now() + TURN_LEASE_TTL_MS + 60_000);
+    // Skew the WHOLE application Date (constructor and Date.now), far ahead of
+    // the database. Expiry must still be decided in SQL, and a renewal that
+    // regressed to either `new Date()` or the app clock must be caught by the
+    // database-time comparison below.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(realNow + TURN_LEASE_TTL_MS + 60_000);
     try {
       expect(await store.claimTurnLease(sessionId)).toBeNull();
+      // assertTurnLease renews the lease; renew on the DB clock, not the app's.
       await expect(store.assertTurnLease(sessionId, token!)).resolves.toBeUndefined();
-    } finally {
-      skew.mockRestore();
-    }
 
-    // The renewal also used the DB clock, so the lease is not now in the future.
+      const [clock] = await db.$queryRaw<Array<{ now_ms: bigint }>>`
+        SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint AS now_ms
+      `;
+      const dbNow = Number(clock.now_ms);
+      const session = await db.interviewSession.findUniqueOrThrow({ where: { sessionId } });
+      const renewedAt = session.turnStartedAt!.getTime();
+      expect(renewedAt).toBeGreaterThanOrEqual(dbNow - 60_000);
+      // The skewed app clock is 180s ahead, so a `new Date()` renewal fails here.
+      expect(renewedAt).toBeLessThanOrEqual(dbNow + 5_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("samples the lease clock after the session lock so lock wait is not lease age", async () => {
+    const userId = await createUser();
+    const { sessionId } = await createStartedSession(userId);
+    const store = createRoomStore();
+
+    let releaseLock!: () => void;
+    const lockHeld = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    let signalLocked!: () => void;
+    const locked = new Promise<void>((resolve) => {
+      signalLocked = resolve;
+    });
+    // Hold the session row the way a competing write does, so the claim's own
+    // `SELECT ... FOR UPDATE` has to wait.
+    const holder = db.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT 1 FROM "interview_session" WHERE "session_id" = ${sessionId}::uuid FOR UPDATE`;
+      signalLocked();
+      await lockHeld;
+    });
+    await locked;
+
+    const claimStartedAt = Date.now();
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const pendingClaim = store.claimTurnLease(sessionId);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    releaseLock();
+    const token = await pendingClaim;
+    await holder;
+
+    expect(token).toBeTruthy();
     const session = await db.interviewSession.findUniqueOrThrow({ where: { sessionId } });
-    expect(Math.abs(session.turnStartedAt!.getTime() - Date.now())).toBeLessThan(60_000);
+    // The renewal timestamp is sampled after the lock is granted. With
+    // transaction-start `now()` it would be only ~150ms after claimStartedAt;
+    // the lock is held for ~400ms more, so the lease must be younger than that.
+    const age = session.turnStartedAt!.getTime() - claimStartedAt;
+    expect(age).toBeGreaterThanOrEqual(300);
+    expect(age).toBeLessThan(10_000);
   });
 });

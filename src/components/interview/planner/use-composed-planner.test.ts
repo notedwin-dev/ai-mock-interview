@@ -11,6 +11,7 @@ import {
   deferBehindQueuedTurns,
   type FailedSpokenAnswer,
   latestFailedSpokenAnswer,
+  mergeOpenTurnPartial,
   type QueuedTurnSnapshot,
   removeFailedSpokenAnswer,
   shouldPreserveNewerDraft,
@@ -78,6 +79,33 @@ describe("decisive draft snapshot binding", () => {
       commit: "",
       leftover: "we cut p95 by 40%",
     });
+  });
+});
+
+describe("stale open-turn partial", () => {
+  it("cannot shrink the draft a newer transcript already extended", () => {
+    // Revision N's boundary fixed "Add." as the prefix; the provider then
+    // finalizes segment N+1 ("Ted.") while N's decision is still pending, so
+    // the client draft is now "Add. Ted.".
+    const prefix = "Add.";
+    const newerDraft = nextDraftText("Ted.", prefix);
+    expect(newerDraft).toBe("Add. Ted.");
+
+    // N's incomplete decision now sends its own segment ("Add.") as an
+    // open-turn partial. It resolves to the old prefix, which must not replace
+    // the newer draft (that would commit "Add." and drop "Ted.").
+    const stalePartial = nextDraftText("Add.", prefix);
+    expect(stalePartial).toBe("Add.");
+    expect(mergeOpenTurnPartial(newerDraft, stalePartial)).toBe("Add. Ted.");
+  });
+
+  it("still accepts a partial that extends or revises the draft", () => {
+    // A longer partial extends the draft.
+    expect(mergeOpenTurnPartial("Add.", "Add. Ted.")).toBe("Add. Ted.");
+    // A provider revision of the same utterance is not a truncation.
+    expect(mergeOpenTurnPartial("I have five years", "I have 5 years")).toBe("I have 5 years");
+    // The first partial of a turn applies as before.
+    expect(mergeOpenTurnPartial("", "Add.")).toBe("Add.");
   });
 });
 

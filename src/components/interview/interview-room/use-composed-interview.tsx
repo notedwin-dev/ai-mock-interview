@@ -373,6 +373,29 @@ export function markInterviewerAudioPlayed(
 }
 
 /**
+ * The stored opening a failed opening POST may still speak.
+ *
+ * A rejected POST (network failure) is the same outcome as a non-OK response:
+ * the transcript GET already proved Q1 is stored, so leaving it silent strands
+ * the candidate. The reply only owns the room when it still belongs to the same
+ * mount, no turn applied while it was pending, and the candidate has not ended
+ * the interview. Those are the successful branch's post-await guards; applying
+ * them here stops an End click (or an advanced room) from triggering new TTS.
+ */
+export function storedOpeningFallbackSequence(input: {
+  openingFailed: boolean;
+  storedOpeningSequence: number | null;
+  active: boolean;
+  ended: boolean;
+  mounted: boolean;
+  appliedTurns: number;
+  loadGeneration: number;
+}): number | null {
+  if (!input.openingFailed || input.storedOpeningSequence === null) return null;
+  return loadedTranscriptStillApplies(input) ? input.storedOpeningSequence : null;
+}
+
+/**
  * The stored opening that still needs audio after a reload. A previously
  * started opening is not replayed: sessionStorage survives a reload in the same
  * tab, so a candidate who already heard Q1 does not hear it again.
@@ -1035,12 +1058,19 @@ export function useComposedInterview({
           !endedRef.current
         ) {
           openingRequestedRef.current = true;
-          const opening = await fetch(
-            `/api/v1/interviews/invitations/${encodeURIComponent(token)}/opening`,
-            { method: "POST" },
-          );
+          // A rejected POST must take the same recovery path as a non-OK
+          // response: the stored Q1 is still visible and needs its audio.
+          let opening: Response | null = null;
+          try {
+            opening = await fetch(
+              `/api/v1/interviews/invitations/${encodeURIComponent(token)}/opening`,
+              { method: "POST" },
+            );
+          } catch {
+            opening = null;
+          }
           if (!active) return;
-          if (opening.ok && appliedTurnsRef.current === loadGeneration) {
+          if (opening?.ok && appliedTurnsRef.current === loadGeneration) {
             const body = (await opening.json().catch(() => null)) as TurnBody | null;
             // The same guard after decoding: navigation, End or an applied
             // turn during the body read owns the room, not this opening reply.
@@ -1069,20 +1099,37 @@ export function useComposedInterview({
                 applyTurnResult(body);
               }
             }
-          } else if (!opening.ok && storedOpeningSequence !== null) {
-            // The opening request failed, but its question is already stored and
-            // visible. Stream that persisted row instead of leaving it silent.
-            if (appliedTurnsRef.current === loadGeneration && roomMountedRef.current) {
-              void playInterviewerAudio(storedOpeningSequence);
+          } else if (opening === null || !opening.ok) {
+            // The opening request failed (rejected or non-OK), but its question
+            // may already be stored and visible. Stream that persisted row only
+            // while this reply still owns the room, so End or an advanced room
+            // during the pending POST cannot start new TTS. A rejected POST
+            // must recover exactly like an HTTP error.
+            const fallbackSequence = storedOpeningFallbackSequence({
+              openingFailed: true,
+              storedOpeningSequence,
+              active,
+              ended: endedRef.current,
+              mounted: roomMountedRef.current,
+              appliedTurns: appliedTurnsRef.current,
+              loadGeneration,
+            });
+            if (fallbackSequence !== null) {
+              void playInterviewerAudio(fallbackSequence);
+            } else if (
+              storedOpeningSequence === null &&
+              opening !== null &&
+              roomMountedRef.current &&
+              !endedRef.current
+            ) {
+              const body = (await opening.json().catch(() => null)) as
+                | { error?: { message?: string } }
+                | null;
+              setError(
+                body?.error?.message ??
+                  "The interviewer could not start. Type your answer to begin.",
+              );
             }
-          } else if (!opening.ok && roomMountedRef.current && !endedRef.current) {
-            const body = (await opening.json().catch(() => null)) as
-              | { error?: { message?: string } }
-              | null;
-            setError(
-              body?.error?.message ??
-                "The interviewer could not start. Type your answer to begin.",
-            );
           }
         }
       } catch {

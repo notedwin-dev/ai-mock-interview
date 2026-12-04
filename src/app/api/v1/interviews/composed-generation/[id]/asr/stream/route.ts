@@ -174,12 +174,14 @@ async function handleFinal(id: string): Promise<void> {
   // This final's own new words. It is safe to send as the open-turn partial:
   // the client keeps its own fixed boundary prefix and appends this segment.
   // Never use `answerText` for the partial, because a stale decision may have
-  // rewound `answerBaseline` while the client ignored that revision.
-  const segmentText =
-    (rawCumulative
+  // rewound `answerBaseline` while the client ignored that revision. An empty
+  // segment stays empty: it must not resend older answer text as this turn's
+  // new words, and the guard below suppresses its partial.
+  const segmentText = (
+    rawCumulative
       ? subtractCommittedText(entry.providerBaseline, rawCumulative)
       : entry.transcript
-    ).trim() || answerText;
+  ).trim();
   if (rawCumulative) entry.providerBaseline = rawCumulative;
   // Take ownership of the buffer now: PCM arriving during the request belongs
   // to the NEXT turn decision, not to this one.
@@ -200,18 +202,24 @@ async function handleFinal(id: string): Promise<void> {
   const closeAnswer = () => {
     if (rawCumulative) entry.answerBaseline = rawCumulative;
   };
-  if (!entry.turnDecisionEnabled || audio.length === 0) {
-    closeAnswer();
-    return;
-  }
-  // Only the start of another Decisions request is guarded. A pending gate
-  // must not swallow the plain final above.
-  // A newer final is still part of the open answer: its decision is deferred,
-  // not closed, so keep the answer baseline for the next semantic gate. Restore
-  // its detached PCM so the deferred decision can still hear that segment.
+  // Decide the deferred case FIRST. A final that arrives while an earlier
+  // decision is still pending often has no PCM of its own (that final detached
+  // the buffer), and closing it here would advance the answer baseline past the
+  // newer segment before the open turn is judged. Only the start of another
+  // Decisions request is guarded; the plain final above stays emitted.
   if (entry.decisionInFlight) {
+    // A newer final is still part of the open answer: its decision is deferred,
+    // not closed, so keep the answer baseline for the next semantic gate.
+    // Restore its detached PCM so the deferred decision can still hear that
+    // segment.
     entry.audioChunks = [...audio, ...entry.audioChunks];
     entry.audioBytes += audioBytes;
+    return;
+  }
+  // No decision is pending: an empty buffer (or no consent) keeps the original
+  // timed-grace flow and closes the answer at this provider boundary.
+  if (!entry.turnDecisionEnabled || audio.length === 0) {
+    closeAnswer();
     return;
   }
   entry.decisionInFlight = true;

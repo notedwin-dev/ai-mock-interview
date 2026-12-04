@@ -564,6 +564,47 @@ describe("composed ASR live-stream route", () => {
       await flush();
       expect(mocks.decideTurnCompletion).toHaveBeenCalledTimes(1);
     });
+    it("does not resend the open answer when a final adds no new words", async () => {
+      consent(true);
+      mocks.decideTurnCompletion.mockResolvedValue({
+        complete: false,
+        scores: { is_turn_complete: 0.5, is_thinking_pause: 0.7, is_filler_only: 0.1 },
+        decidedAt: 1,
+      });
+      const { streamId, reader, decoder } = await startGate();
+
+      await postGate(streamId, A);
+      mocks.opened.at(-1)!.callbacks.onTranscript?.("Add.");
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: "Add." });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "partial",
+        text: "Add.",
+        revision: 1,
+      });
+
+      // The next final repeats the same cumulative text: it has new audio but
+      // no new words. The semantic decision still receives the open answer,
+      // while the partial must stay suppressed instead of resending "Add.".
+      await postGate(streamId, B);
+      mocks.opened.at(-1)!.callbacks.onTranscript?.("Add.");
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 2 });
+      expect(
+        mocks.decideTurnCompletion.mock.calls.map(
+          (call) => (call[0] as { transcript: string }).transcript,
+        ),
+      ).toEqual(["Add.", "Add."]);
+
+      // Nothing was emitted between the two finals: the next event is the real
+      // continuation transcript, not a stale partial.
+      mocks.opened.at(-1)!.callbacks.onTranscript?.("Add. Ted.");
+      expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: "Ted." });
+    });
+
     it("reduces cumulative SMART finals to one delta per answer", async () => {
       consent(true);
       mocks.decideTurnCompletion.mockResolvedValue({
@@ -705,6 +746,74 @@ describe("composed ASR live-stream route", () => {
           (call) => (call[0] as { transcript: string }).transcript,
         ),
       ).toEqual(["Add.", "Add. Ted. 10."]);
+    });
+
+    it("keeps the open answer when a second final has no PCM and no POST between", async () => {
+      consent(true);
+      interface Decision {
+        complete: boolean;
+        scores: { is_turn_complete: number; is_thinking_pause: number; is_filler_only: number };
+        decidedAt: number;
+      }
+      let resolveFirst!: (value: Decision) => void;
+      mocks.decideTurnCompletion
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveFirst = resolve;
+            }),
+        )
+        .mockResolvedValueOnce({
+          complete: true,
+          scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
+          decidedAt: 2,
+        });
+      const { streamId, reader, decoder } = await startGate();
+
+      await postGate(streamId, A);
+      mocks.opened.at(-1)!.callbacks.onTranscript?.("Add.");
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: "Add." });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
+
+      // A second provider final arrives before any new PCM is posted. The first
+      // decision detached the buffer and is still pending, so this final has an
+      // empty audio window; it must stay part of the open answer instead of
+      // closing (and rewinding) the answer baseline.
+      mocks.opened.at(-1)!.callbacks.onTranscript?.("Add. Ted.");
+      expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: "Ted." });
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 2 });
+      expect(mocks.decideTurnCompletion).toHaveBeenCalledTimes(1);
+
+      resolveFirst({
+        complete: false,
+        scores: { is_turn_complete: 0.5, is_thinking_pause: 0.7, is_filler_only: 0.1 },
+        decidedAt: 1,
+      });
+      await flush();
+
+      // The continuation's decision must still judge the whole open answer, not
+      // only the words spoken after the second final.
+      mocks.opened.at(-1)!.callbacks.onTranscript?.("Add. Ted. 10.");
+      expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: "10." });
+      await postGate(streamId, B);
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 3 });
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "final",
+        decisive: true,
+        revision: 3,
+      });
+      const lastDecision = mocks.decideTurnCompletion.mock.calls.at(-1)![0] as {
+        transcript: string;
+        pcmBase64: string;
+      };
+      expect(lastDecision.transcript).toBe("Add. Ted. 10.");
+      expect(Buffer.from(lastDecision.pcmBase64, "base64")).toEqual(Buffer.from(B, "base64"));
     });
 
     it("does not rewind the open answer when a stale decision completes", async () => {

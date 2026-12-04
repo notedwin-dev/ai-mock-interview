@@ -82,10 +82,16 @@ export interface RoomStore {
    * Finds the interviewer reply durably associated with a derived reply key.
    * This survives a different instance's cached turn decision, so a retry can
    * replay the persisted reply instead of rejecting it as a content mismatch.
+   *
+   * `candidateSequenceNumber` identifies the answer this reply belongs to. It
+   * is required to accept a legacy bare-digest key, which is also a valid
+   * realtime client id and must only be trusted when the row directly follows
+   * that answer.
    */
   findReplyByKey(
     sessionId: string,
     idempotencyKey: string,
+    candidateSequenceNumber?: number,
   ): Promise<TranscriptEntry | null>;
   activate(sessionId: string): Promise<"activated" | "already_active" | "rejected">;
   /**
@@ -346,6 +352,25 @@ function mapWriteConflict(error: unknown): never {
 }
 
 /**
+ * Rolls back the candidate row this attempt inserted. The delete is fenced on
+ * the same lease as the reply write, so a takeover can land between the guard
+ * and the rollback: map that lost lease to the retryable room contract instead
+ * of letting it surface as an unhandled 500.
+ */
+async function rollbackCandidateOrConflict(
+  store: RoomStore,
+  sessionId: string,
+  candidateKey: string,
+  options: Parameters<RoomStore["rollbackCandidate"]>[2],
+): Promise<boolean> {
+  try {
+    return await store.rollbackCandidate(sessionId, candidateKey, options);
+  } catch (error) {
+    mapWriteConflict(error);
+  }
+}
+
+/**
  * Terminal decision made for a stored interviewer reply, keyed by the candidate
  * turn it answers. A retry must replay that decision instead of recomputing it
  * from the current question count: a later question must never turn an earlier
@@ -519,13 +544,17 @@ function hasPrimaryQuestion(messages: TranscriptEntry[]): boolean {
  * audio, exactly like the response that first stored it.
  */
 function storedPrimaryQuestionSequence(messages: TranscriptEntry[]): number | null {
-  return (
-    messages.find(
-      (message) =>
-        message.speakerType === "interviewer" &&
-        message.messageKind === "primary_question",
-    )?.sequenceNumber ?? null
+  const index = messages.findIndex(
+    (message) =>
+      message.speakerType === "interviewer" &&
+      message.messageKind === "primary_question",
   );
+  if (index < 0) return null;
+  // Only Q1 while it is still the transcript tail may be streamed as this
+  // response's deferred audio. Once a later row exists (for example the
+  // candidate already answered it), this response did not just ask Q1 and the
+  // client must not play it again over the newer transcript.
+  return index === messages.length - 1 ? messages[index]!.sequenceNumber : null;
 }
 
 /**
@@ -547,7 +576,7 @@ async function replayStoredReply(
   const next = index >= 0 ? history[index + 1] : undefined;
   const replyKey = idempotencyKey ? replyIdempotencyKey(idempotencyKey) : null;
   const associated = replyKey
-    ? await store.findReplyByKey(context.sessionId, replyKey)
+    ? await store.findReplyByKey(context.sessionId, replyKey, candidate.sequenceNumber)
     : null;
   // The durable association identifies this turn's reply even when the cached
   // decision in THIS instance describes different valid text written by another
@@ -639,8 +668,18 @@ async function replayStoredReply(
     completeNow = outcome === "completed" || outcome === "already_completed";
   }
   const endCallNow = context.status === "completed" || completeNow;
+  // Read the snapshot this response actually returns ONCE, after completion,
+  // and decide from it. A newer question that lands between the first history
+  // read and here makes the old reply no longer the tail; naming it for
+  // deferred audio would play it over the newer question the client receives.
+  const finalMessages = await store.messages(context.sessionId);
+  const finalReplyIndex = finalMessages.findIndex(
+    (message) => message.sequenceNumber === reply.sequenceNumber,
+  );
+  if (finalReplyIndex < 0) return null;
+  const replyIsTail = finalReplyIndex === finalMessages.length - 1;
   return {
-    messages: await store.messages(context.sessionId),
+    messages: finalMessages,
     endCall: endCallNow,
     created: false,
     audioBase64: null,
@@ -650,7 +689,7 @@ async function replayStoredReply(
     // newer turn must not play as farewell audio. An already-completed
     // farewell replay may keep it.
     deferredInterviewerSequenceNumber:
-      hasLaterMessages || (closing && !endCallNow) ? null : reply.sequenceNumber,
+      !replyIsTail || (closing && !endCallNow) ? null : reply.sequenceNumber,
   };
 }
 
@@ -1325,10 +1364,15 @@ async function completeTurn(
   }
   if (newerPrimaryQuestion) {
     if (parts.candidateKey !== undefined) {
-      const rolledBack = await store.rollbackCandidate(context.sessionId, parts.candidateKey, {
-        unlessReplyKey: replyKey,
-        turnToken: parts.sessionTurnToken,
-      });
+      const rolledBack = await rollbackCandidateOrConflict(
+        store,
+        context.sessionId,
+        parts.candidateKey,
+        {
+          unlessReplyKey: replyKey,
+          turnToken: parts.sessionTurnToken,
+        },
+      );
       if (!rolledBack) {
         // A reply landed for this candidate before the rollback: preserve the
         // answered turn and replay the stored reply instead of deleting it.
@@ -1385,7 +1429,11 @@ async function completeTurn(
   // already has a response.
   const replayIfReplyStored = async (): Promise<RoomTurnResult | null> => {
     if (!replyKey) return null;
-    const stored = await store.findReplyByKey(context.sessionId, replyKey);
+    const stored = await store.findReplyByKey(
+      context.sessionId,
+      replyKey,
+      parts.candidateSequenceNumber,
+    );
     if (!stored) return null;
     return replayReusedReply(
       context,
@@ -1459,10 +1507,15 @@ async function completeTurn(
           "Another response was processed at the same moment. Send your answer again.",
         );
       }
-      const rolledBack = await store.rollbackCandidate(context.sessionId, parts.candidateKey, {
-        unlessReplyKey: replyKey,
-        turnToken: parts.sessionTurnToken,
-      });
+      const rolledBack = await rollbackCandidateOrConflict(
+        store,
+        context.sessionId,
+        parts.candidateKey,
+        {
+          unlessReplyKey: replyKey,
+          turnToken: parts.sessionTurnToken,
+        },
+      );
       if (!rolledBack) {
         // A reply landed under this turn's key between the lookup above and the
         // delete. The locked rollback preserved the answered candidate; replay
@@ -1517,10 +1570,15 @@ async function completeTurn(
           "The interview moved to a new question before your answer could be processed. Send your answer for the current question again.",
         );
       }
-      const rolledBack = await store.rollbackCandidate(context.sessionId, parts.candidateKey, {
-        unlessReplyKey: replyKey,
-        turnToken: parts.sessionTurnToken,
-      });
+      const rolledBack = await rollbackCandidateOrConflict(
+        store,
+        context.sessionId,
+        parts.candidateKey,
+        {
+          unlessReplyKey: replyKey,
+          turnToken: parts.sessionTurnToken,
+        },
+      );
       if (!rolledBack) {
         // The reply was stored after the lookup above: keep the answer and
         // replay the reply instead of deleting a completed turn.

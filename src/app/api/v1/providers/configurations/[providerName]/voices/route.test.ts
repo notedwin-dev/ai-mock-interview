@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   requireApiAccount: vi.fn(),
   findOwnedConfigRow: vi.fn(),
+  resolveForOutboundCall: vi.fn(),
   decryptApiKey: vi.fn(),
   listProviderVoices: vi.fn(),
 }));
@@ -13,6 +14,7 @@ vi.mock("@/lib/providers/config", async (importOriginal) => {
   return {
     ...actual,
     findOwnedConfigRow: mocks.findOwnedConfigRow,
+    resolveForOutboundCall: mocks.resolveForOutboundCall,
   };
 });
 vi.mock("@/lib/providers/encryption", async (importOriginal) => {
@@ -25,6 +27,7 @@ vi.mock("@/lib/providers/voice-catalog", async (importOriginal) => {
 });
 
 import { GET } from "./route";
+import { ProviderConfigError } from "@/lib/providers/config";
 import { VoiceListError } from "@/lib/providers/voice-catalog";
 
 const USER_ID = "55555555-5555-4555-8555-555555555555";
@@ -55,6 +58,17 @@ function storedRow(overrides: Record<string, unknown> = {}) {
   };
 }
 
+function activeRoute(overrides: Record<string, unknown> = {}) {
+  return {
+    providerType: "preset",
+    providerName: "elevenlabs",
+    baseUrl: "https://api.elevenlabs.io",
+    modelId: "eleven_v3",
+    apiKey: "active-secret",
+    ...overrides,
+  };
+}
+
 describe("/api/v1/providers/configurations/[providerName]/voices", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -80,6 +94,8 @@ describe("/api/v1/providers/configurations/[providerName]/voices", () => {
     const response = await GET(request(), context());
     expect(response.status).toBe(200);
     expect(mocks.findOwnedConfigRow).toHaveBeenCalledWith(USER_ID, "elevenlabs", CONFIG_ID);
+    // An explicit configId pins the row; outbound resolution must not override it.
+    expect(mocks.resolveForOutboundCall).not.toHaveBeenCalled();
     expect(mocks.decryptApiKey).toHaveBeenCalledTimes(1);
     expect(mocks.listProviderVoices).toHaveBeenCalledWith({
       providerType: "preset",
@@ -122,6 +138,72 @@ describe("/api/v1/providers/configurations/[providerName]/voices", () => {
         modelId: "s3-pro-free",
       }),
     );
+  });
+
+  it("uses the enabled outbound TTS route when configId is omitted", async () => {
+    mocks.resolveForOutboundCall.mockResolvedValue(activeRoute());
+
+    const response = await GET(request(""), context());
+
+    expect(response.status).toBe(200);
+    expect(mocks.resolveForOutboundCall).toHaveBeenCalledWith(USER_ID, "tts");
+    // An omitted configId must never fall back to the unordered owned-row lookup.
+    expect(mocks.findOwnedConfigRow).not.toHaveBeenCalled();
+    expect(mocks.listProviderVoices).toHaveBeenCalledWith({
+      providerType: "preset",
+      providerName: "elevenlabs",
+      baseUrl: "https://api.elevenlabs.io",
+      modelId: "eleven_v3",
+      apiKey: "active-secret",
+      language: "en",
+    });
+    const text = await response.text();
+    expect(text).not.toContain("active-secret");
+  });
+
+  it("keeps an omitted configId scoped to the requested provider name", async () => {
+    // The active TTS route is another provider: this path has no valid row.
+    mocks.resolveForOutboundCall.mockResolvedValue(
+      activeRoute({ providerName: "fish-audio", baseUrl: "https://api.fish.audio" }),
+    );
+
+    const response = await GET(request(""), context("elevenlabs"));
+
+    expect(response.status).toBe(404);
+    expect(mocks.findOwnedConfigRow).not.toHaveBeenCalled();
+    expect(mocks.listProviderVoices).not.toHaveBeenCalled();
+  });
+
+  it("reports not_found for an omitted configId when no TTS route is enabled", async () => {
+    mocks.resolveForOutboundCall.mockRejectedValue(
+      new ProviderConfigError(
+        "not_found",
+        "No enabled provider configuration serves the tts capability.",
+      ),
+    );
+
+    const response = await GET(request(""), context());
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toMatchObject({ error: { code: "not_found" } });
+    expect(mocks.findOwnedConfigRow).not.toHaveBeenCalled();
+    expect(mocks.listProviderVoices).not.toHaveBeenCalled();
+  });
+
+  it("still applies the SSRF check when configId is omitted", async () => {
+    mocks.resolveForOutboundCall.mockResolvedValue(
+      activeRoute({
+        providerType: "custom",
+        providerName: "local",
+        baseUrl: "http://127.0.0.1:8080",
+      }),
+    );
+
+    const response = await GET(request(""), context("local"));
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: "invalid_base_url" } });
+    expect(mocks.listProviderVoices).not.toHaveBeenCalled();
   });
 
   it("accepts only en/zh/ms as a voice language", async () => {
