@@ -5,7 +5,10 @@ import {
   deleteOwnResume,
   getOwnProfile,
   getPublicProfile,
+  getPublicProfileDetail,
+  getSharedResumeForRecruiter,
   listOwnResumes,
+  listPublicProfiles,
   ProfileError,
   registerResumeUpload,
   saveOwnProfile,
@@ -346,5 +349,103 @@ d("candidate profile service (integration)", () => {
     const error = new ProfileError("not_found", "missing");
     expect(error.name).toBe("ProfileError");
     expect(error.code).toBe("not_found");
+  });
+
+  it("clearing an optional field clears it on save (PUT replaces the profile)", async () => {
+    const userId = await createUser();
+    const saved = await saveOwnProfile(userId, validProfile);
+    expect(saved.headline).toBe("Backend engineer");
+
+    const cleared = await saveOwnProfile(userId, {
+      ...validProfile,
+      headline: undefined,
+      targetRole: undefined,
+    });
+    expect(cleared.headline).toBeNull();
+    expect(cleared.targetRole).toBeNull();
+    expect((await getOwnProfile(userId))?.headline).toBeNull();
+  });
+
+  it("discovers only explicitly public profiles whose owner is active (FR-RECRUITER-002)", async () => {
+    const publicUser = await createUserWithProfile();
+    const privateUser = await createUserWithProfile();
+    const pendingUser = await createUserWithProfile();
+    await setProfileVisibility(publicUser, "public");
+    await setProfileVisibility(pendingUser, "public");
+    await db.userAccount.update({
+      where: { userId: pendingUser },
+      data: { accountStatus: "pending_deletion" },
+    });
+
+    const results = await listPublicProfiles();
+    expect(results.map((profile) => profile.userId)).toEqual([publicUser]);
+    expect(results[0]!.displayName).toBe("Jane Doe");
+    // Private fields never leak into a discovery card.
+    expect(JSON.stringify(results)).not.toContain("Five years of API work");
+    expect(results.some((profile) => profile.userId === privateUser)).toBe(false);
+  });
+
+  it("search matches display name and headline case-insensitively", async () => {
+    const userId = await createUser();
+    await saveOwnProfile(userId, validProfile);
+    await setProfileVisibility(userId, "public");
+
+    expect((await listPublicProfiles({ query: "jane" })).map((p) => p.userId)).toEqual([userId]);
+    expect((await listPublicProfiles({ query: "BACKEND" })).map((p) => p.userId)).toEqual([userId]);
+    expect(await listPublicProfiles({ query: "nobody" })).toEqual([]);
+  });
+
+  it("recruiter detail exposes only currently shared resumes and revokes immediately (FR-RECRUITER-004)", async () => {
+    const userId = await createUserWithProfile();
+    await setProfileVisibility(userId, "public");
+    const shared = await registerResumeUpload(userId, {
+      originalFileName: "shared.pdf",
+      mimeType: "application/pdf",
+      fileSizeBytes: 42,
+      storageKey: "resumes/shared",
+      shareWithRecruiters: true,
+      consentVersion: "2026-11",
+    });
+    const hidden = await registerResumeUpload(userId, {
+      originalFileName: "hidden.pdf",
+      mimeType: "application/pdf",
+      fileSizeBytes: 7,
+      storageKey: "resumes/hidden",
+    });
+
+    const detail = await getPublicProfileDetail(userId);
+    expect(detail?.sharedResumes.map((resume) => resume.resumeId)).toEqual([shared.resumeId]);
+    expect(detail?.sharedResumes[0]!.fileSizeBytes).toBe(42);
+    expect(await getSharedResumeForRecruiter(userId, shared.resumeId)).not.toBeNull();
+    expect(await getSharedResumeForRecruiter(userId, hidden.resumeId)).toBeNull();
+
+    await updateResumeSharing(userId, shared.resumeId, { type: "revoke" });
+    expect(await getSharedResumeForRecruiter(userId, shared.resumeId)).toBeNull();
+    expect((await getPublicProfileDetail(userId))?.sharedResumes).toEqual([]);
+  });
+
+  it("private and pending-deletion profiles have no recruiter detail or resume access", async () => {
+    const userId = await createUserWithProfile();
+    const resume = await registerResumeUpload(userId, {
+      originalFileName: "cv.pdf",
+      mimeType: "application/pdf",
+      fileSizeBytes: 1,
+      storageKey: "resumes/x",
+      shareWithRecruiters: true,
+      consentVersion: "2026-11",
+    });
+
+    expect(await getPublicProfileDetail(userId)).toBeNull();
+    expect(await getSharedResumeForRecruiter(userId, resume.resumeId)).toBeNull();
+
+    await setProfileVisibility(userId, "public");
+    expect(await getPublicProfileDetail(userId)).not.toBeNull();
+
+    await db.userAccount.update({
+      where: { userId },
+      data: { accountStatus: "pending_deletion" },
+    });
+    expect(await getPublicProfileDetail(userId)).toBeNull();
+    expect(await getSharedResumeForRecruiter(userId, resume.resumeId)).toBeNull();
   });
 });
