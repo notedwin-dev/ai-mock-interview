@@ -30,6 +30,10 @@ import type {
 } from "@/lib/providers/probe";
 import type { VoiceListResult } from "@/lib/providers/voice-catalog";
 
+const REALTIME_ROOM_PROVIDERS = REALTIME_PROVIDERS.filter((spec) =>
+  isRealtimeRoomProvider(spec.providerName),
+);
+
 /**
  * AI configuration experience. The page supports two mutually exclusive
  * interview runtime options:
@@ -835,8 +839,8 @@ function ModeSelector({
             model is fixed by the administrator — you only add a credential.
           </p>
           <div className="mt-5 grid grid-cols-2 gap-3">
-            {REALTIME_PROVIDERS.map((spec) => (
-              <div key={spec.providerName} className={`flex flex-col items-center gap-2 rounded-2xl border border-line bg-raised/40 p-3 text-center ${spec.modelId && isRealtimeRoomProvider(spec.providerName) ? "" : "opacity-50"}`}>
+            {REALTIME_ROOM_PROVIDERS.map((spec) => (
+              <div key={spec.providerName} className="flex flex-col items-center gap-2 rounded-2xl border border-line bg-raised/40 p-3 text-center">
                 <MonogramTile providerName={spec.providerName} monogram={spec.monogram} />
                 <span className="text-xs text-ink">{spec.title}</span>
                 {spec.modelId && isRealtimeRoomProvider(spec.providerName) ? null : (
@@ -907,11 +911,9 @@ function PreconfiguredModePanel(props: PreconfiguredModePanelProps) {
         Pick one native agent. Its model is fixed by the administrator; only a
         credential is required. The deployed LiveKit room runs Gemini Live,
         OpenAI realtime, or ElevenLabs&apos; OpenAI-compatible realtime wire.
-        Fish Audio is unavailable there: its LiveKit support is a Python
-        STT+TTS cascade, not Live 3 full duplex.
       </p>
       <div className="mt-5 grid gap-4 sm:grid-cols-2">
-        {REALTIME_PROVIDERS.map((spec) => {
+        {REALTIME_ROOM_PROVIDERS.map((spec) => {
           // Only a row that actually serves `realtime` is a configured agent:
           // the same provider may also have LLM/ASR/TTS rows, which must not
           // be shown here (their probe result has no realtime capability).
