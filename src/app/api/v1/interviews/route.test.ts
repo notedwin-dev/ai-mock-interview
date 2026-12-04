@@ -52,6 +52,7 @@ describe("POST /api/v1/interviews", () => {
       USER_ID,
       expect.not.objectContaining({ idempotencyKey: expect.anything() }),
       "launch-key",
+      { withQuestionPlan: true },
     );
   });
 });

@@ -2,9 +2,11 @@ import { generateStructured, type LlmRoute, type StructuredOptions } from "@/lib
 import { db } from "@/lib/db";
 import { resolveForOutboundCall } from "@/lib/providers/config";
 import {
-  buildInstructions as buildPlannerInstructions,
+  buildComposedInstructions,
   mapAnswersToConfig,
+  questionForField,
 } from "@/lib/interview/generation-contract.mjs";
+import { candidateDisplayName } from "@/lib/interview/candidate-name";
 import { z } from "zod";
 // Both sides combined: creation idempotency replay from our review fixes plus
 // the generation fields/created-interview shape from the runtime batch.
@@ -128,6 +130,8 @@ export interface AgentResult {
 
 export interface AgentDeps {
   resolveRoute?: (userId: string) => Promise<LlmRoute>;
+  /** Same greeting name the realtime planner receives in dispatch metadata. */
+  resolveUserName?: (userId: string) => Promise<string>;
   generate?: (
     route: LlmRoute,
     options: StructuredOptions<AgentLlmOutput>,
@@ -160,11 +164,16 @@ export async function runAgentTurn(
     );
   }
 
+  // Use the same display name and opening greeting as the realtime planner.
+  const userName = await (deps.resolveUserName ?? candidateDisplayName)(userId);
   const options: StructuredOptions<AgentLlmOutput> = {
     schema: agentLlmOutputSchema,
-    // One prompt for both runtimes: the composed planner uses exactly the same
-    // six-field instructions as the Gemini Live planner in the worker.
-    instructions: buildPlannerInstructions(),
+    // The composed planner returns structured JSON, not the realtime worker's
+    // submit_interview_config tool call. The shared conversational base keeps
+    // the greeting, question order and strictness wording identical.
+    instructions: buildComposedInstructions(userName, {
+      opening: parsed.messages.length === 1,
+    }),
     prompt: parsed.messages
       .map((message) => `${message.role}: ${message.content}`)
       .join("\n"),
@@ -179,16 +188,27 @@ export async function runAgentTurn(
   // `mapAnswersToConfig` silently drops 0 / non-numeric amounts, and a value
   // above the schema maximum fails with no field named in the result. Either
   // case must keep the plan unready and ask for the amount again.
-  const questionCount = Number.parseInt(answers.amount, 10);
+  const normalizedAmount = answers.amount.trim();
+  const questionCount = /^\d{1,2}$/.test(normalizedAmount)
+    ? Number.parseInt(normalizedAmount, 10)
+    : Number.NaN;
   const amountValid =
     Number.isInteger(questionCount) &&
     questionCount >= MIN_QUESTION_COUNT &&
     questionCount <= MAX_QUESTION_COUNT;
+  const typeValid = ["technical", "behavioral", "mixed"].includes(answers.type.trim().toLowerCase());
+  const strictnessValid = ["supportive", "balanced", "rigorous"].includes(
+    answers.strictness.trim().toLowerCase(),
+  );
   const missingFields = [
     ...new Set<AgentField>([
       ...output.missingFields,
       ...AGENT_FIELDS.filter(
-        (field) => answers[field].length === 0 || (field === "amount" && !amountValid),
+        (field) =>
+          answers[field].length === 0 ||
+          (field === "amount" && !amountValid) ||
+          (field === "type" && !typeValid) ||
+          (field === "strictness" && !strictnessValid),
       ),
     ]),
   ];
@@ -196,8 +216,17 @@ export async function runAgentTurn(
     ? agentConfigSchema.safeParse(mapAnswersToConfig(answers))
     : null;
   const config = mapped?.success ? mapped.data : null;
+  // A model may acknowledge an answer without asking for the field that is
+  // still missing (the classic "Got it!" dead end). Append a deterministic
+  // question for the first outstanding field unless the reply already asks one.
+  // Take that field from AGENT_FIELDS, not the model-ordered array, so the six
+  // questions stay in the shared required order.
+  const firstOutstanding = AGENT_FIELDS.find((field) => missingFields.includes(field));
+  const needsQuestion = firstOutstanding !== undefined && !output.reply.includes("?");
   return {
-    reply: output.reply,
+    reply: needsQuestion
+      ? `${output.reply.trim()} ${questionForField(firstOutstanding)}`
+      : output.reply,
     missingFields,
     config,
     ready: config !== null,

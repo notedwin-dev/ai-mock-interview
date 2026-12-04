@@ -9,6 +9,7 @@ import {
   type AgentLlmOutput,
 } from "./agent";
 import {
+  buildComposedInstructions,
   buildInstructions,
   GENERATION_FIELDS,
   mapAnswersToConfig,
@@ -57,13 +58,15 @@ describe("planner prompt and schema alignment", () => {
     expect(AGENT_FIELDS).toEqual(GENERATION_FIELDS.map((field) => field.name));
   });
 
-  it("explains the three feedback styles before asking for strictness", () => {
+  it("explains the three feedback modes in one natural strictness question", () => {
     const instructions = buildInstructions();
-    expect(instructions).toContain("Before asking the strictness question, briefly explain");
-    expect(instructions).toContain("Supportive means encouraging feedback");
-    expect(instructions).toContain("Balanced means a fair mix");
-    expect(instructions).toContain("Rigorous means direct, high-standard critique");
-    expect(instructions).toContain("Do not wait to be asked before explaining the options");
+    expect(instructions).toContain("I can give feedback three ways");
+    expect(instructions).toContain("Supportive, if you want encouragement and gentle corrections");
+    expect(instructions).toContain("Balanced, for a realistic mix of strengths and improvements");
+    expect(instructions).toContain("Rigorous, for a demanding, evidence-focused critique");
+    expect(instructions).toContain("Which would you like?");
+    expect(instructions).toContain("do not read it as a bulleted list");
+    expect(instructions).not.toContain("Do not wait to be asked before explaining the options");
   });
 
   it("accepts follow-up turns beyond the old 13-message cap", () => {
@@ -85,11 +88,17 @@ describe("planner prompt and schema alignment", () => {
 });
 
 describe("runAgentTurn", () => {
-  it("uses the same prompt as the live planner and returns the validated conversational reply", async () => {
+  it("uses the composed JSON prompt and returns the validated conversational reply", async () => {
     const resolveRoute = vi.fn(async () => route);
     const generate = vi.fn(async (_route: LlmRoute, options: { instructions: string; prompt: string }) => {
-      expect(options.instructions).toBe(buildInstructions());
+      expect(options.instructions).toBe(
+        buildComposedInstructions("Adrian", { opening: true }),
+      );
       expect(options.instructions).toContain("Ask the following six questions IN ORDER");
+      expect(options.instructions).toContain("Begin your reply with the exact greeting above");
+      expect(options.instructions).toContain("missingFields");
+      expect(options.instructions).not.toContain("submit_interview_config");
+      expect(options.instructions).not.toContain("tool_args");
       expect(options.prompt).toContain("I want interview practice");
       return llmOutput;
     });
@@ -97,7 +106,11 @@ describe("runAgentTurn", () => {
     const result = await runAgentTurn(
       USER_ID,
       { messages: [{ role: "candidate", content: "I want interview practice" }] },
-      { resolveRoute, generate: generate as never },
+      {
+        resolveRoute,
+        resolveUserName: async () => "Adrian",
+        generate: generate as never,
+      },
     );
 
     expect(resolveRoute).toHaveBeenCalledWith(USER_ID);
@@ -111,6 +124,7 @@ describe("runAgentTurn", () => {
     const generate = vi.fn(async () => ({ reply: "Your plan is ready.", missingFields: [], ...fullAnswers }));
     const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "done" }] }, {
       resolveRoute: async () => route,
+      resolveUserName: async () => "Adrian",
       generate: generate as never,
     });
 
@@ -122,6 +136,7 @@ describe("runAgentTurn", () => {
     { amount: "0", ready: false },
     { amount: "51", ready: false },
     { amount: "not-a-number", ready: false },
+    { amount: "five", ready: false },
     { amount: "5", ready: true },
   ])("validates the question budget $amount before declaring ready", async ({ amount, ready }) => {
     const generate = vi.fn(async () => ({
@@ -132,6 +147,7 @@ describe("runAgentTurn", () => {
     }));
     const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "done" }] }, {
       resolveRoute: async () => route,
+      resolveUserName: async () => "Adrian",
       generate: generate as never,
     });
 
@@ -146,6 +162,107 @@ describe("runAgentTurn", () => {
     }
   });
 
+  it("re-asks the first outstanding field when the model only acknowledges it", async () => {
+    const generate = vi.fn(async () => ({
+      reply: "Got it!",
+      missingFields: [],
+      ...fullAnswers,
+      amount: "not-a-number",
+    }));
+    const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "five" }] }, {
+      resolveRoute: async () => route,
+      resolveUserName: async () => "Adrian",
+      generate: generate as never,
+    });
+
+    expect(result.ready).toBe(false);
+    expect(result.missingFields).toContain("amount");
+    expect(result.reply).toContain("How many questions");
+  });
+
+  it("asks the first outstanding field in the required order, not the model's order", async () => {
+    const generate = vi.fn(async () => ({
+      reply: "Got it!",
+      missingFields: ["strictness"],
+      ...fullAnswers,
+      amount: "not-a-number",
+    }));
+    const result = await runAgentTurn(
+      USER_ID,
+      { messages: [{ role: "candidate", content: "five, I think" }] },
+      {
+        resolveRoute: async () => route,
+        resolveUserName: async () => "Adrian",
+        generate: generate as never,
+      },
+    );
+
+    expect(result.ready).toBe(false);
+    expect(result.missingFields).toEqual(expect.arrayContaining(["amount", "strictness"]));
+    // Amount is behind strictness in the model's array but comes first in the
+    // shared required field order.
+    expect(result.reply).toContain("How many questions");
+    expect(result.reply).not.toContain("feedback mode");
+  });
+
+  it("lets the opening turn record setup details already present in the first message", async () => {
+    const generate = vi.fn(
+      async (_route: LlmRoute, options: { instructions: string }) => {
+        expect(options.instructions).toContain("This is the first turn");
+        expect(options.instructions).not.toContain("not an interview answer");
+        expect(options.instructions).toContain("ask only for the fields that are still missing");
+        return {
+          reply: "Which feedback mode would you prefer?",
+          missingFields: ["strictness"],
+          role: "Frontend Engineer",
+          type: "technical",
+          level: "Mid",
+          techstack: "React, TypeScript",
+          amount: "5",
+        };
+      },
+    );
+
+    const result = await runAgentTurn(
+      USER_ID,
+      {
+        messages: [
+          {
+            role: "candidate",
+            content:
+              "I'm a mid-level frontend engineer; give me 5 technical React and TypeScript questions.",
+          },
+        ],
+      },
+      {
+        resolveRoute: async () => route,
+        resolveUserName: async () => "Adrian",
+        generate: generate as never,
+      },
+    );
+
+    expect(result.missingFields).toEqual(["strictness"]);
+    expect(result.reply).toBe("Which feedback mode would you prefer?");
+  });
+
+  it("treats an unnormalized strictness answer as missing and asks again", async () => {
+    const generate = vi.fn(async () => ({
+      reply: "Got it!",
+      missingFields: [],
+      ...fullAnswers,
+      strictness: "Is still supportive.",
+    }));
+    const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "supportive" }] }, {
+      resolveRoute: async () => route,
+      resolveUserName: async () => "Adrian",
+      generate: generate as never,
+    });
+
+    expect(result.ready).toBe(false);
+    expect(result.missingFields).toContain("strictness");
+    expect(result.reply).toContain("feedback mode");
+  });
+
   it("counts empty answers as missing even when the model reports none", async () => {
     const generate = vi.fn(async () => ({
       reply: "What technologies should the interview cover?",
@@ -155,6 +272,7 @@ describe("runAgentTurn", () => {
     }));
     const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "go" }] }, {
       resolveRoute: async () => route,
+      resolveUserName: async () => "Adrian",
       generate: generate as never,
     });
 
@@ -174,6 +292,7 @@ describe("runAgentTurn", () => {
 
     const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "hi" }] }, {
       resolveRoute: async () => route,
+      resolveUserName: async () => "Adrian",
       generate: generate as never,
     });
 
@@ -185,7 +304,11 @@ describe("runAgentTurn", () => {
   it("rejects malformed conversation input before calling the provider", async () => {
     const resolveRoute = vi.fn(async () => route);
     const generate = vi.fn(async () => llmOutput);
-    const base = { resolveRoute, generate: generate as never };
+    const base = {
+      resolveRoute,
+      resolveUserName: async () => "Adrian",
+      generate: generate as never,
+    };
 
     expect(() => agentTurnInputSchema.parse({ messages: [] })).toThrow();
     // Follow-up questions are allowed: no conversation-length cap.

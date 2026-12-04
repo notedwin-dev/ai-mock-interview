@@ -31,12 +31,17 @@ import { withDeadline } from "@/lib/utils/deadline";
 /** Exact Decisions model id. Never substitute or append an `s`. */
 export const DECISIONS_MODEL_ID = "gemini-decision-1";
 const DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions";
-const DECISION_TIMEOUT_MS = 10_000;
+/** Exported so stream teardown can bound how long it waits for a decision. */
+export const DECISION_TIMEOUT_MS = 10_000;
 
 /** Complete only when all three signals agree. Named so reviews can tune them. */
 export const TURN_COMPLETE_MIN = 0.7;
 export const THINKING_PAUSE_MAX = 0.4;
 export const FILLER_ONLY_MAX = 0.4;
+
+/** Yield the floor only for a confident turn-take that is not a backchannel. */
+export const BARGE_IN_MIN = 0.75;
+export const BACKCHANNEL_MAX = 0.35;
 
 export type TurnQuestionKey = "is_turn_complete" | "is_thinking_pause" | "is_filler_only";
 
@@ -52,6 +57,32 @@ export interface TurnDecision {
 }
 
 export interface TurnDecisionInput {
+  apiKey: string;
+  /** Base64 of raw 16 kHz mono 16-bit PCM (the ASR stream's window format). */
+  pcmBase64: string;
+  mimeType: string;
+  transcript?: string;
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+}
+
+export type BargeInQuestionKey = "is_backchannel" | "is_taking_turn";
+
+export interface BargeInScores {
+  is_backchannel: number;
+  is_taking_turn: number;
+}
+
+export interface BargeInDecision {
+  /** True only when the candidate is confidently taking the floor, not backchanneling. */
+  yield: boolean;
+  /** Raw `noul` scores, retained for diagnostics that stay server-side. */
+  scores: BargeInScores;
+  /** Injectable clock value, so callers/tests can pin when this was decided. */
+  decidedAt: number;
+}
+
+export interface BargeInInput {
   apiKey: string;
   /** Base64 of raw 16 kHz mono 16-bit PCM (the ASR stream's window format). */
   pcmBase64: string;
@@ -103,9 +134,48 @@ const QUESTIONS: Record<TurnQuestionKey, NoulQuestion> = {
   },
 };
 
+const BARGE_IN_QUESTIONS: Record<BargeInQuestionKey, NoulQuestion> = {
+  is_backchannel: {
+    type: "noul",
+    instructions:
+      "Decide whether the candidate audio is only a brief acknowledgement or backchannel while the interviewer is speaking, rather than a substantive contribution.",
+    criteria: {
+      true_description:
+        "Only a brief acknowledgement or backchannel (for example 'uh-huh', 'mm-hm', 'yeah', 'right', 'okay', or a short laugh). It carries no substantive contribution and does not ask the interviewer to stop.",
+      false_description:
+        "The candidate said something substantive or is trying to take the conversational floor, even if short or hesitant.",
+    },
+  },
+  is_taking_turn: {
+    type: "noul",
+    instructions:
+      "Decide whether the candidate is trying to take the conversational floor while the interviewer is speaking.",
+    criteria: {
+      true_description:
+        "An attempt to take the turn: the candidate interrupts or objects (for example 'wait', 'hold on', 'can I stop you', 'I don't understand') or makes a substantive correction.",
+      false_description:
+        "Not an attempt to take the turn: the candidate is only acknowledging the interviewer, making a brief backchannel sound, or remaining silent.",
+    },
+  },
+};
+
+const BARGE_IN_CONTEXT =
+  "The interviewer is currently speaking. The candidate audio may be a brief backchannel acknowledgement or an attempt to take the conversational floor.";
+
 const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 
-function readScore(answers: unknown, key: TurnQuestionKey): number | null {
+function isValidPcm(pcmBase64: string): boolean {
+  if (!pcmBase64 || pcmBase64.length % 4 !== 0 || !BASE64_PATTERN.test(pcmBase64)) {
+    return false;
+  }
+  try {
+    return atob(pcmBase64).length % 2 === 0;
+  } catch {
+    return false;
+  }
+}
+
+function readScore(answers: unknown, key: string): number | null {
   if (!answers || typeof answers !== "object") return null;
   const answer = (answers as Record<string, unknown>)[key];
   if (!answer || typeof answer !== "object") return null;
@@ -139,38 +209,26 @@ function readScores(payload: unknown): TurnScores | null {
   };
 }
 
-/**
- * Ask the Decisions API once and combine the three answers with fixed
- * thresholds. Returns null on EVERY failure (timeout, non-2xx, malformed or
- * suspicious response) so the caller can fall back to timed grace + "Done
- * speaking" without ever seeing provider internals.
- */
-export async function decideTurnCompletion(
-  input: TurnDecisionInput,
-): Promise<TurnDecision | null> {
-  const { apiKey, pcmBase64, mimeType, transcript, fetchImpl = fetch, now = Date.now } = input;
-  if (
-    !apiKey ||
-    !mimeType ||
-    !pcmBase64 ||
-    pcmBase64.length % 4 !== 0 ||
-    !BASE64_PATTERN.test(pcmBase64) ||
-    atob(pcmBase64).length % 2 !== 0
-  ) {
-    return null;
-  }
+function readBargeInScores(payload: unknown): BargeInScores | null {
+  if (!payload || typeof payload !== "object") return null;
+  const answers = (payload as Record<string, unknown>).answers;
+  const backchannel = readScore(answers, "is_backchannel");
+  const taking = readScore(answers, "is_taking_turn");
+  if (backchannel === null || taking === null) return null;
+  return { is_backchannel: backchannel, is_taking_turn: taking };
+}
 
-  const text = transcript?.trim();
-  const body = JSON.stringify({
-    model: DECISIONS_MODEL_ID,
-    input: [
-      ...(text ? [{ type: "text", text }] : []),
-      { type: "audio", data: pcmBase64, mime_type: mimeType },
-    ],
-    questions: QUESTIONS,
-  });
-  // ONE deadline covers connect, headers AND body consumption: a provider can
-  // acknowledge promptly and then stall mid-body.
+/**
+ * POST one Decisions request and return the parsed JSON, or null on every
+ * failure. ONE deadline covers connect, headers AND body consumption: a
+ * provider can acknowledge promptly and then stall mid-body.
+ */
+async function postDecisions(input: {
+  apiKey: string;
+  body: string;
+  fetchImpl: typeof fetch;
+}): Promise<unknown | null> {
+  const { apiKey, body, fetchImpl } = input;
   const deadline = AbortSignal.timeout(DECISION_TIMEOUT_MS);
 
   let response: Response;
@@ -186,12 +244,39 @@ export async function decideTurnCompletion(
   }
   if (!response.ok) return null;
 
-  let payload: unknown;
   try {
-    payload = await withDeadline(response.json(), deadline);
+    return await withDeadline(response.json(), deadline);
   } catch {
     return null;
   }
+}
+
+/**
+ * Ask the Decisions API once and combine the three answers with fixed
+ * thresholds. Returns null on EVERY failure (timeout, non-2xx, malformed or
+ * suspicious response) so the caller can fall back to timed grace + "Done
+ * speaking" without ever seeing provider internals.
+ */
+export async function decideTurnCompletion(
+  input: TurnDecisionInput,
+): Promise<TurnDecision | null> {
+  const { apiKey, pcmBase64, mimeType, transcript, fetchImpl = fetch, now = Date.now } = input;
+  if (!apiKey || !mimeType || !isValidPcm(pcmBase64)) {
+    return null;
+  }
+
+  const text = transcript?.trim();
+  const body = JSON.stringify({
+    model: DECISIONS_MODEL_ID,
+    input: [
+      ...(text ? [{ type: "text", text }] : []),
+      { type: "audio", data: pcmBase64, mime_type: mimeType },
+    ],
+    questions: QUESTIONS,
+  });
+
+  const payload = await postDecisions({ apiKey, body, fetchImpl });
+  if (payload === null) return null;
   const scores = readScores(payload);
   if (!scores) return null;
 
@@ -200,6 +285,46 @@ export async function decideTurnCompletion(
       scores.is_turn_complete >= TURN_COMPLETE_MIN &&
       scores.is_thinking_pause <= THINKING_PAUSE_MAX &&
       scores.is_filler_only <= FILLER_ONLY_MAX,
+    scores,
+    decidedAt: now(),
+  };
+}
+
+/**
+ * Early barge-in decision, run on ASR partials while the interviewer is still
+ * speaking. A backchannel ("uh-huh") must not stop the interviewer; a real
+ * interruption ("wait, hold on") must. Same endpoint, model, deadline and
+ * fail-closed contract as `decideTurnCompletion`: any failure yields null and
+ * the caller leaves the interviewer playing.
+ */
+export async function decideBargeIn(
+  input: BargeInInput,
+): Promise<BargeInDecision | null> {
+  const { apiKey, pcmBase64, mimeType, transcript, fetchImpl = fetch, now = Date.now } = input;
+  if (!apiKey || !mimeType || !isValidPcm(pcmBase64)) {
+    return null;
+  }
+
+  const text = transcript?.trim();
+  const body = JSON.stringify({
+    model: DECISIONS_MODEL_ID,
+    input: [
+      {
+        type: "text",
+        text: text ? `${BARGE_IN_CONTEXT} Candidate transcript so far: ${text}` : BARGE_IN_CONTEXT,
+      },
+      { type: "audio", data: pcmBase64, mime_type: mimeType },
+    ],
+    questions: BARGE_IN_QUESTIONS,
+  });
+
+  const payload = await postDecisions({ apiKey, body, fetchImpl });
+  if (payload === null) return null;
+  const scores = readBargeInScores(payload);
+  if (!scores) return null;
+
+  return {
+    yield: scores.is_taking_turn >= BARGE_IN_MIN && scores.is_backchannel <= BACKCHANNEL_MAX,
     scores,
     decidedAt: now(),
   };

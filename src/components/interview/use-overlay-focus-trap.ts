@@ -3,8 +3,8 @@
 import { useEffect, useRef, type RefObject } from "react";
 
 /**
- * Overlay/dialog focus behaviour shared by the interview room and the WebRTC
- * room.
+ * Overlay/dialog focus behaviour shared by every VoiceRoomShell room: the
+ * composed/realtime interview rooms and the planner rooms.
  *
  * When `open` becomes true: move focus into the panel, trap Tab/Shift+Tab
  * inside it, close on Escape, and on close return focus to the element that

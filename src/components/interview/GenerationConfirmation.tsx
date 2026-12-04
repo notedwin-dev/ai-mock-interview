@@ -20,9 +20,12 @@ export interface ConfirmableConfig {
 export function GenerationConfirmation({
   config,
   onConfirm,
+  onStartOver,
 }: {
   config: ConfirmableConfig;
   onConfirm: (config: ConfirmableConfig) => Promise<void>;
+  /** Reset the planner and create a fresh generation without leaving the page. */
+  onStartOver?: () => void;
 }) {
   const [draft, setDraft] = useState<ConfirmableConfig>(config);
   // Raw text drafts: normalising on every keystroke would strip a trailing
@@ -64,8 +67,12 @@ export function GenerationConfirmation({
     setError(null);
     try {
       await onConfirm(finalConfig);
-    } catch {
-      setError("Could not save the changes. Please try again.");
+    } catch (cause) {
+      setError(
+        cause instanceof Error && cause.message
+          ? cause.message
+          : "Could not save the changes. Please try again.",
+      );
       setPending(false);
     }
   }
@@ -154,14 +161,25 @@ export function GenerationConfirmation({
         </label>
       </div>
       {error ? <p className="mt-3 text-sm text-red-400" role="alert">{error}</p> : null}
-      <button
-        type="button"
-        onClick={() => void submit()}
-        disabled={pending || !draft.jobRole.trim()}
-        className="mt-6 inline-flex h-11 items-center gap-2 rounded-full bg-emerald-400 px-6 text-sm font-semibold text-emerald-950 disabled:opacity-60">
-        {pending ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <Check className="h-4 w-4" aria-hidden />}
-        Confirm and continue
-      </button>
+      <div className="mt-6 flex flex-wrap items-center gap-3">
+        <button
+          type="button"
+          onClick={() => void submit()}
+          disabled={pending || !draft.jobRole.trim()}
+          className="inline-flex h-11 items-center gap-2 rounded-full bg-emerald-400 px-6 text-sm font-semibold text-emerald-950 disabled:opacity-60">
+          {pending ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <Check className="h-4 w-4" aria-hidden />}
+          Confirm and continue
+        </button>
+        {onStartOver ? (
+          <button
+            type="button"
+            onClick={onStartOver}
+            disabled={pending}
+            className="inline-flex h-11 items-center rounded-full border border-line px-5 text-sm text-ink-soft hover:bg-raised disabled:opacity-60">
+            Start a new generation
+          </button>
+        ) : null}
+      </div>
     </section>
   );
 }

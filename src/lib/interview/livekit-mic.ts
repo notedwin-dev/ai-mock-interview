@@ -1,8 +1,9 @@
 import { Room, Track } from "livekit-client";
 
 /**
- * LiveKit local microphone helpers shared by the interview room and the voice
- * generation room (TT-8 review fix — these were duplicated verbatim).
+ * LiveKit local microphone helpers shared by the realtime interview and
+ * realtime planner adapters (these were duplicated verbatim before the
+ * composed/realtime rooms were unified behind VoiceRoomShell).
  *
  * MDN: `MediaStreamTrack.enabled` is the actual mute switch — setting it to
  * false makes the track emit silence. LiveKit's `setMicrophoneEnabled` controls

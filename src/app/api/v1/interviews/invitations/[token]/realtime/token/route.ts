@@ -79,7 +79,9 @@ export async function POST(
               instructions,
               sessionConfig: {
                 instructions,
-                inputAudioTranscription: {},
+                // Candidate answers use SMART transcription cleanup; the
+                // interviewer's output transcript remains VERBATIM.
+                inputAudioTranscription: { mode: "SMART" },
                 outputAudioTranscription: {},
                 outputModalities: ["audio"],
               },

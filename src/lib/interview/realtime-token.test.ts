@@ -37,7 +37,7 @@ const session: LiveSessionConfig = {
   instructions: "You are the AIMIS AI interviewer conducting a live voice mock interview.",
   sessionConfig: {
     instructions: "You are the AIMIS AI interviewer conducting a live voice mock interview.",
-    inputAudioTranscription: {},
+    inputAudioTranscription: { mode: "SMART" },
     outputAudioTranscription: {},
     outputModalities: ["audio"],
   },
@@ -98,7 +98,7 @@ describe("createRealtimeToken — google (existing wire, unchanged)", () => {
     // (role/JD/budget, FR-INTERVIEW-003) are baked into the client secret.
     expect(options.model).toBe("gemini-3.1-flash-live-preview");
     expect(options.sessionConfig.instructions).toBe(session.instructions);
-    expect(options.sessionConfig.inputAudioTranscription).toEqual({});
+    expect(options.sessionConfig.inputAudioTranscription).toEqual({ mode: "SMART" });
     expect(options.sessionConfig.outputAudioTranscription).toEqual({});
     expect(options.sessionConfig.outputModalities).toEqual(["audio"]);
   });

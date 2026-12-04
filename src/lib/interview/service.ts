@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
   Prisma,
@@ -25,10 +26,16 @@ import type {
   TranscriptEntry,
 } from "./room";
 import { findActiveSessionByToken, issueInvitation, type IssuedInvitation } from "./invitations";
+import { generateQuestionPlanForUser, replaceQuestionPlan } from "./question-plan";
 // Runtime-batch utterance classification: a realtime acknowledgement is never
 // stored as an assessable question (FR-TRANSCRIPT-004).
 import { classifyInterviewerUtterance } from "./realtime-transcript";
-import { UnitConflictError } from "./unit-conflict";
+import {
+  CandidateRolledBackError,
+  TurnLeaseLostError,
+  UnitConflictError,
+} from "./unit-conflict";
+import { replyKeyLookupKeys } from "./reply-key";
 import {
   interviewSetupSchema,
   typedTurnSchema,
@@ -72,6 +79,13 @@ export class InterviewError extends Error {
  * slice report; the column is NOT NULL in schema v0.4.
  */
 export const INTERVIEWER_PROMPT_VERSION = "v0-typed-slice";
+
+/**
+ * A turn's DB lease expires after this long without progress, so a crashed
+ * turn can be taken over by a retry. `assertTurnLease` renews it while the
+ * turn is alive, making the TTL a stall guard rather than a total time limit.
+ */
+export const TURN_LEASE_TTL_MS = 120_000;
 
 /**
  * The provider route captured at creation time. Deliberately excludes the
@@ -314,6 +328,7 @@ export async function createInterviewSession(
   userId: string,
   input: unknown,
   idempotencyKey?: string,
+  options: { withQuestionPlan?: boolean } = {},
 ): Promise<CreatedInterview> {
   if (!/^[0-9a-f-]{36}$/i.test(userId)) {
     throw new InterviewError("invalid_input", "Invalid user id.");
@@ -350,31 +365,64 @@ export async function createInterviewSession(
   // the generation fields from both sides are preserved.
   const { snapshot: providerRouteSnapshot, runtimeMode } = await selectRouteSnapshot(userId);
 
+  // The manual setup form is also a confirmation form: generate its fixed
+  // primary-question set before the session row exists, so a provider failure
+  // never leaves a half-created interview. The planner flow opts out here and
+  // generates from the FINAL reviewed config in confirmGeneration().
+  let plannedQuestions: string[] | null = null;
+  if (options.withQuestionPlan) {
+    try {
+      plannedQuestions = await generateQuestionPlanForUser(userId, {
+        jobRole: parsed.jobRole,
+        jobDescription: parsed.jobDescription,
+        experienceLevel: parsed.experienceLevel,
+        techStack: parsed.techStack,
+        questionCount: parsed.questionCount,
+        evaluationMode: parsed.evaluationMode,
+        category: category.categoryCode,
+        categoryName: category.categoryName,
+      });
+    } catch {
+      if (runtimeMode === "custom") {
+        throw new InterviewError(
+          "provider_route_missing",
+          "The interview questions could not be generated. Check your AI configuration and try again.",
+        );
+      }
+    }
+  }
+
   // FR-SETUP-007/008: the interview is born scheduled/ready, with a
   // revocable link whose raw capability is never stored (only its hash).
   const invitationToken = createInvitationToken();
   let session: InterviewSession;
   try {
-    session = await db.interviewSession.create({
-      data: {
-        userId,
-        jobRole: parsed.jobRole,
-        jobDescription: parsed.jobDescription ?? null,
-        experienceLevel: parsed.experienceLevel ?? null,
-        techStack: parsed.techStack ? (parsed.techStack as unknown as Prisma.InputJsonValue) : undefined,
-        questionCount: parsed.questionCount ?? null,
-        categoryId: category.categoryId,
-        categoryCodeSnapshot: category.categoryCode,
-        categoryNameSnapshot: category.categoryName,
-        evaluationMode: parsed.evaluationMode,
-        runtimeMode,
-        providerRouteSnapshot:
-          providerRouteSnapshot as unknown as Prisma.InputJsonValue,
-        interviewerPromptVersion: INTERVIEWER_PROMPT_VERSION,
-        status: "scheduled",
-        invitationTokenHash: hashInvitationToken(invitationToken),
-        creationIdempotencyKey: key,
-      },
+    session = await db.$transaction(async (tx) => {
+      const created = await tx.interviewSession.create({
+        data: {
+          userId,
+          jobRole: parsed.jobRole,
+          jobDescription: parsed.jobDescription ?? null,
+          experienceLevel: parsed.experienceLevel ?? null,
+          techStack: parsed.techStack ? (parsed.techStack as unknown as Prisma.InputJsonValue) : undefined,
+          questionCount: parsed.questionCount ?? null,
+          categoryId: category.categoryId,
+          categoryCodeSnapshot: category.categoryCode,
+          categoryNameSnapshot: category.categoryName,
+          evaluationMode: parsed.evaluationMode,
+          runtimeMode,
+          providerRouteSnapshot:
+            providerRouteSnapshot as unknown as Prisma.InputJsonValue,
+          interviewerPromptVersion: INTERVIEWER_PROMPT_VERSION,
+          status: "scheduled",
+          invitationTokenHash: hashInvitationToken(invitationToken),
+          creationIdempotencyKey: key,
+        },
+      });
+      if (plannedQuestions) {
+        await replaceQuestionPlan(tx, created.sessionId, plannedQuestions);
+      }
+      return created;
     });
   } catch (error) {
     // A concurrent request with the same key won the partial unique index:
@@ -474,12 +522,41 @@ async function appendMessage(
     candidateInputMode?: string | null;
     idempotencyKey?: string | null;
     assessmentUnitId?: string | null;
+    /** Persisted on interviewer replies so a replay survives a restart. */
+    terminalDecision?: boolean | null;
   },
-  options: { requireActiveSession?: boolean } = {},
+  options: {
+    requireActiveSession?: boolean;
+    /**
+     * Under the same session-row lock as the insert, refuse the write unless
+     * this assessment unit is still open. A deviating id means a newer question
+     * took over while the caller was generating, so the reply must not attach
+     * to the closed unit.
+     */
+    expectedOpenUnitId?: string;
+    /**
+     * Fences the write on the DB turn lease: the session's `turnToken` must
+     * still match this turn's token, otherwise a newer turn has taken over.
+     */
+    turnToken?: string;
+    /**
+     * Candidate idempotency key this reply answers. Checked under the same lock
+     * as the insert: a newer turn may have rolled the candidate back after this
+     * turn read the transcript, and the reply must not resurrect it.
+     */
+    candidateIdempotencyKey?: string;
+  } = {},
 ): Promise<{ message: ConversationMessage; created: boolean }> {
   if (data.idempotencyKey) {
     const existing = await db.conversationMessage.findFirst({
-      where: { sessionId, idempotencyKey: data.idempotencyKey },
+      where: {
+        sessionId,
+        // Exact key only. New writes always use the prefixed reply key; a bare
+        // legacy digest is also a legal realtime clientId, so aliasing it here
+        // would let a client-pre-written interviewer line block this write.
+        idempotencyKey: data.idempotencyKey,
+        speakerType: data.speakerType,
+      },
     });
     if (existing) return { message: existing, created: false };
   }
@@ -501,33 +578,97 @@ async function appendMessage(
         candidateInputMode: data.candidateInputMode ?? null,
         idempotencyKey: data.idempotencyKey ?? null,
         assessmentUnitId: data.assessmentUnitId ?? null,
+        terminalDecision: data.terminalDecision ?? null,
       },
     });
   };
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const message = options.requireActiveSession
+      const needsLock =
+        options.requireActiveSession === true ||
+        options.expectedOpenUnitId !== undefined ||
+        options.turnToken !== undefined ||
+        options.candidateIdempotencyKey !== undefined;
+      const outcome = needsLock
         ? await db.$transaction(async (tx) => {
             // Lock the parent session row so completion is ordered against this
             // insert: either the insert sees an active session and wins, or a
             // concurrent completion commits first and this is rejected without
             // writing a row.
             await tx.$queryRaw`SELECT session_id FROM interview_session WHERE session_id = ${sessionId}::uuid FOR UPDATE`;
-            const session = await tx.interviewSession.findUnique({
-              where: { sessionId },
-              select: { status: true },
-            });
-            if (session?.status !== "active") {
-              throw new InterviewError(
-                "invalid_state",
-                "This interview is not accepting turns.",
-              );
+            // Re-check the key under the lock BEFORE the status check: a reply
+            // another instance saved under this key already answered the
+            // candidate, even when a concurrent completion moved the session on
+            // while this turn was generating. Returning it is the idempotent
+            // outcome; rejecting it would discard a durably stored reply.
+            if (data.idempotencyKey) {
+              const existing = await tx.conversationMessage.findFirst({
+                where: {
+                  sessionId,
+                  // Exact key only (see the pre-check above): legacy aliases
+                  // must never make a client-written row this turn's reply.
+                  idempotencyKey: data.idempotencyKey,
+                  speakerType: data.speakerType,
+                },
+              });
+              if (existing) return { message: existing, created: false as const };
             }
-            return insert(tx);
+            if (options.turnToken !== undefined) {
+              // A stale turn whose lease was taken over must not write into a
+              // transcript that now belongs to the newer turn.
+              const session = await tx.interviewSession.findUnique({
+                where: { sessionId },
+                select: { turnToken: true },
+              });
+              if (session?.turnToken !== options.turnToken) throw new TurnLeaseLostError();
+            }
+            if (options.requireActiveSession) {
+              const session = await tx.interviewSession.findUnique({
+                where: { sessionId },
+                select: { status: true },
+              });
+              if (session?.status !== "active") {
+                throw new InterviewError(
+                  "invalid_state",
+                  "This interview is not accepting turns.",
+                );
+              }
+            }
+            // An existing reply already answered the candidate, so returning it
+            // also bypasses the expected-unit check — the unit may have closed
+            // after that reply was stored.
+            if (options.candidateIdempotencyKey !== undefined) {
+              // The reply is a NEW row: the candidate it answers must still
+              // exist. A newer turn may have rolled it back after this turn's
+              // transcript read, and inserting the reply would orphan it.
+              const candidate = await tx.conversationMessage.findFirst({
+                where: {
+                  sessionId,
+                  idempotencyKey: options.candidateIdempotencyKey,
+                  speakerType: "candidate",
+                },
+                select: { messageId: true },
+              });
+              if (!candidate) throw new CandidateRolledBackError();
+            }
+            if (options.expectedOpenUnitId !== undefined) {
+              // Re-read the unit inside the lock: a realtime writer may have
+              // committed the next question after the caller's transcript read.
+              const unit = await tx.interviewAssessmentUnit.findFirst({
+                where: {
+                  assessmentUnitId: options.expectedOpenUnitId,
+                  sessionId,
+                  status: "open",
+                },
+                select: { assessmentUnitId: true },
+              });
+              if (!unit) throw new UnitConflictError();
+            }
+            return { message: await insert(tx), created: true as const };
           })
-        : await insert(db);
-      return { message, created: true };
+        : { message: await insert(db), created: true as const };
+      return outcome;
     } catch (error) {
       const isDuplicate =
         error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002";
@@ -539,9 +680,19 @@ async function appendMessage(
       const duplicateIdempotency = isDuplicate && violation.includes("idempotency");
       if (duplicateIdempotency) {
         // A concurrent duplicate insert: return the winner instead of a 500.
-        const existing = await db.conversationMessage.findFirst({
-          where: { sessionId, idempotencyKey: data.idempotencyKey ?? undefined },
-        });
+        // Only a row of the same speaker is this write's idempotent outcome; a
+        // same-key row from another speaker is a collision, never a replay.
+        const existing = data.idempotencyKey
+          ? await db.conversationMessage.findFirst({
+              where: {
+                sessionId,
+                // Exact key only: the winner of THIS write used the same exact
+                // key, so a legacy alias can only be a different row.
+                idempotencyKey: data.idempotencyKey,
+                speakerType: data.speakerType,
+              },
+            })
+          : null;
         if (existing) return { message: existing, created: false };
       }
       const duplicateSequence = isDuplicate && violation.includes("sequence");
@@ -647,7 +798,79 @@ export function createRoomStore(): RoomStore {
         evaluationMode: session.evaluationMode,
         runtimeMode: session.runtimeMode,
         status: session.status,
+        plannedQuestions: session.plannedQuestions.map((question) => question.questionText),
       };
+    },
+
+    async claimTurnLease(sessionId) {
+      return db.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT session_id FROM interview_session WHERE session_id = ${sessionId}::uuid FOR UPDATE`;
+        const session = await tx.interviewSession.findUnique({
+          where: { sessionId },
+          select: { turnToken: true, turnStartedAt: true },
+        });
+        if (!session) return null;
+        // The DB clock is authoritative for BOTH the renewal timestamp and the
+        // expiry check. Application clocks can skew between instances, which
+        // would otherwise expire a live lease and allow a premature takeover.
+        // `clock_timestamp()` is sampled AFTER the session-row lock above:
+        // `now()` is transaction-start time, so a claim that queued behind a
+        // long write would count the lock wait as elapsed lease time. Return
+        // epoch milliseconds so the value is independent of the DB's display
+        // timezone and the driver's timestamp parsing.
+        const [clock] = await tx.$queryRaw<Array<{ now_ms: bigint }>>`
+          SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint AS now_ms
+        `;
+        const now = new Date(Number(clock.now_ms));
+        // A live lease blocks the new turn; an expired one is taken over, which
+        // is how a crashed turn stops fencing the session forever.
+        if (
+          session.turnToken &&
+          session.turnStartedAt &&
+          now.getTime() - session.turnStartedAt.getTime() < TURN_LEASE_TTL_MS
+        ) {
+          return null;
+        }
+        const token = randomUUID();
+        await tx.interviewSession.update({
+          where: { sessionId },
+          data: { turnToken: token, turnStartedAt: now },
+        });
+        return token;
+      });
+    },
+
+    async assertTurnLease(sessionId, token) {
+      await db.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT session_id FROM interview_session WHERE session_id = ${sessionId}::uuid FOR UPDATE`;
+        const session = await tx.interviewSession.findUnique({
+          where: { sessionId },
+          select: { turnToken: true },
+        });
+        if (session?.turnToken !== token) throw new TurnLeaseLostError();
+        // Renew on the same authoritative DB clock the expiry check uses, so
+        // skew between application instances cannot shorten the 120-second TTL.
+        // Sample `clock_timestamp()` after taking the lock: `now()` would be
+        // the transaction-start time and include any wait for the row lock.
+        const [clock] = await tx.$queryRaw<Array<{ now_ms: bigint }>>`
+          SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint AS now_ms
+        `;
+        await tx.interviewSession.update({
+          where: { sessionId },
+          data: { turnStartedAt: new Date(Number(clock.now_ms)) },
+        });
+      });
+    },
+
+    async releaseTurnLease(sessionId, token) {
+      await db.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT session_id FROM interview_session WHERE session_id = ${sessionId}::uuid FOR UPDATE`;
+        // Only the current owner may clear the lease; a takeover's token wins.
+        await tx.interviewSession.updateMany({
+          where: { sessionId, turnToken: token },
+          data: { turnToken: null, turnStartedAt: null },
+        });
+      });
     },
 
     async messages(sessionId) {
@@ -660,6 +883,8 @@ export function createRoomStore(): RoomStore {
           messageKind: true,
           contentText: true,
           assessmentUnitId: true,
+          idempotencyKey: true,
+          terminalDecision: true,
         },
       });
       return rows.map((message) => ({
@@ -668,6 +893,8 @@ export function createRoomStore(): RoomStore {
         messageKind: message.messageKind,
         contentText: message.contentText,
         assessmentUnitId: message.assessmentUnitId,
+        hasIdempotencyKey: message.idempotencyKey !== null,
+        terminalDecision: message.terminalDecision,
       }));
     },
 
@@ -689,6 +916,51 @@ export function createRoomStore(): RoomStore {
         messageKind: message.messageKind,
         contentText: message.contentText,
         assessmentUnitId: message.assessmentUnitId,
+        // Found BY its key, so the row is always keyed.
+        hasIdempotencyKey: true,
+      };
+    },
+
+    async findReplyByKey(sessionId, idempotencyKey, candidateSequenceNumber) {
+      const rows = await db.conversationMessage.findMany({
+        where: {
+          sessionId,
+          idempotencyKey: { in: replyKeyLookupKeys(idempotencyKey) },
+          speakerType: "interviewer",
+        },
+        orderBy: { sequenceNumber: "asc" },
+        select: {
+          sequenceNumber: true,
+          speakerType: true,
+          messageKind: true,
+          contentText: true,
+          assessmentUnitId: true,
+          terminalDecision: true,
+          idempotencyKey: true,
+        },
+      });
+      // New replies are written under the exact prefixed key, which client ids
+      // cannot express. A bare legacy digest can, so trust it only when it is
+      // the answer's immediate successor — the order the typed path wrote it.
+      // This keeps pre-prefix replies replayable without letting a realtime
+      // interviewer row be replayed as this turn's typed reply.
+      const exact = rows.find((row) => row.idempotencyKey === idempotencyKey);
+      const legacy = rows.find(
+        (row) =>
+          row.idempotencyKey !== idempotencyKey &&
+          candidateSequenceNumber !== undefined &&
+          row.sequenceNumber === candidateSequenceNumber + 1,
+      );
+      const message = exact ?? legacy;
+      if (!message) return null;
+      return {
+        sequenceNumber: message.sequenceNumber,
+        speakerType: message.speakerType,
+        messageKind: message.messageKind,
+        contentText: message.contentText,
+        assessmentUnitId: message.assessmentUnitId,
+        hasIdempotencyKey: true,
+        terminalDecision: message.terminalDecision,
       };
     },
 
@@ -711,7 +983,7 @@ export function createRoomStore(): RoomStore {
       return current.status === "active" ? ("already_active" as const) : ("rejected" as const);
     },
 
-    async appendCandidate(sessionId, contentText, idempotencyKey, assessmentUnitId) {
+    async appendCandidate(sessionId, contentText, idempotencyKey, assessmentUnitId, options) {
       const result = await appendMessage(
         sessionId,
         {
@@ -721,7 +993,7 @@ export function createRoomStore(): RoomStore {
           idempotencyKey: idempotencyKey ?? null,
           assessmentUnitId,
         },
-        { requireActiveSession: true },
+        { requireActiveSession: true, turnToken: options?.turnToken },
       );
       return {
         entry: {
@@ -730,31 +1002,125 @@ export function createRoomStore(): RoomStore {
           messageKind: result.message.messageKind,
           contentText: result.message.contentText,
           assessmentUnitId: result.message.assessmentUnitId,
+          hasIdempotencyKey: result.message.idempotencyKey !== null,
         },
         created: result.created,
       };
     },
 
-    async appendInterviewer(sessionId, contentText, messageKind, assessmentUnitId) {
-      const result = await appendMessage(sessionId, {
-        speakerType: "interviewer",
-        messageKind,
-        contentText,
-        assessmentUnitId,
-      });
+    async appendInterviewer(
+      sessionId,
+      contentText,
+      messageKind,
+      assessmentUnitId,
+      idempotencyKey,
+      expectedOpenUnitId,
+      options,
+    ) {
+      const result = await appendMessage(
+        sessionId,
+        {
+          speakerType: "interviewer",
+          messageKind,
+          contentText,
+          idempotencyKey: idempotencyKey ?? null,
+          assessmentUnitId,
+          terminalDecision: options?.terminalDecision ?? null,
+        },
+        {
+          requireActiveSession: true,
+          // A follow-up must still belong to the unit this turn answered. The
+          // check and the insert share the session-row lock, so a realtime
+          // question committed after the transcript read wins instead of
+          // receiving a follow-up on the unit it just closed.
+          expectedOpenUnitId: expectedOpenUnitId ?? undefined,
+          turnToken: options?.turnToken,
+          candidateIdempotencyKey: options?.candidateIdempotencyKey,
+        },
+      );
       return {
-        sequenceNumber: result.message.sequenceNumber,
-        speakerType: result.message.speakerType,
-        messageKind: result.message.messageKind,
-        contentText: result.message.contentText,
-        assessmentUnitId: result.message.assessmentUnitId,
+        entry: {
+          sequenceNumber: result.message.sequenceNumber,
+          speakerType: result.message.speakerType,
+          messageKind: result.message.messageKind,
+          contentText: result.message.contentText,
+          assessmentUnitId: result.message.assessmentUnitId,
+          hasIdempotencyKey: result.message.idempotencyKey !== null,
+          terminalDecision: result.message.terminalDecision,
+        },
+        created: result.created,
       };
     },
 
     /** Opens the next assessment unit and stores its first question atomically. */
-    async appendInterviewerWithNewUnit(sessionId, contentText) {
+    async appendInterviewerWithNewUnit(
+      sessionId,
+      contentText,
+      expectedPrimaryCount,
+      idempotencyKey,
+      options,
+    ) {
       return db.$transaction(async (tx) => {
         await tx.$queryRaw`SELECT session_id FROM interview_session WHERE session_id = ${sessionId}::uuid FOR UPDATE`;
+        // A concurrent instance with the same retry key may already have stored
+        // this reply. Return it instead of opening a second unit; the session
+        // row lock makes this check and the insert one serialised operation.
+        // This precedes the status check: the stored reply is still the
+        // idempotent outcome when a completion landed before the recheck.
+        if (idempotencyKey) {
+          const existing = await tx.conversationMessage.findFirst({
+            where: {
+              sessionId,
+              // Exact key only: a legacy bare digest is client-writable through
+              // the realtime transcript route and must not satisfy this write.
+              idempotencyKey,
+              speakerType: "interviewer",
+            },
+            select: {
+              sequenceNumber: true,
+              speakerType: true,
+              messageKind: true,
+              contentText: true,
+              assessmentUnitId: true,
+              terminalDecision: true,
+            },
+          });
+          if (existing) {
+            return {
+              entry: {
+                sequenceNumber: existing.sequenceNumber,
+                speakerType: existing.speakerType,
+                messageKind: existing.messageKind,
+                contentText: existing.contentText,
+                assessmentUnitId: existing.assessmentUnitId,
+                hasIdempotencyKey: true,
+                terminalDecision: existing.terminalDecision,
+              },
+              created: false,
+            };
+          }
+        }
+        if (options?.turnToken !== undefined) {
+          const session = await tx.interviewSession.findUnique({
+            where: { sessionId },
+            select: { turnToken: true },
+          });
+          if (session?.turnToken !== options.turnToken) throw new TurnLeaseLostError();
+        }
+        if (options?.candidateIdempotencyKey !== undefined) {
+          // A NEW primary question may only answer a candidate row that still
+          // exists; a newer turn may have rolled it back while this turn was
+          // generating.
+          const candidate = await tx.conversationMessage.findFirst({
+            where: {
+              sessionId,
+              idempotencyKey: options.candidateIdempotencyKey,
+              speakerType: "candidate",
+            },
+            select: { messageId: true },
+          });
+          if (!candidate) throw new CandidateRolledBackError();
+        }
         // Re-check status under the same row lock as appendRealtimeMessage: a
         // completion that committed while the answer was generated must not
         // add a primary question or open a unit on a finished interview.
@@ -764,6 +1130,16 @@ export function createRoomStore(): RoomStore {
         });
         if (session?.status !== "active") {
           throw new InterviewError("invalid_state", "This interview is not accepting turns.");
+        }
+        // The caller generated its reply from a snapshot of the primary-question
+        // count. Re-check it under the lock: an opening and a typed turn (or two
+        // concurrent turns) that both saw zero primaries must not both persist
+        // the first planned question.
+        if (expectedPrimaryCount !== undefined) {
+          const storedPrimaryCount = await tx.conversationMessage.count({
+            where: { sessionId, messageKind: "primary_question" },
+          });
+          if (storedPrimaryCount !== expectedPrimaryCount) throw new UnitConflictError();
         }
         await tx.interviewAssessmentUnit.updateMany({
           where: { sessionId, status: "open" },
@@ -788,15 +1164,22 @@ export function createRoomStore(): RoomStore {
             speakerType: "interviewer",
             messageKind: "primary_question",
             contentText,
+            idempotencyKey: idempotencyKey ?? null,
             assessmentUnitId: unit.assessmentUnitId,
+            terminalDecision: options?.terminalDecision ?? null,
           },
         });
         return {
-          sequenceNumber: message.sequenceNumber,
-          speakerType: message.speakerType,
-          messageKind: message.messageKind,
-          contentText: message.contentText,
-          assessmentUnitId: message.assessmentUnitId,
+          entry: {
+            sequenceNumber: message.sequenceNumber,
+            speakerType: message.speakerType,
+            messageKind: message.messageKind,
+            contentText: message.contentText,
+            assessmentUnitId: message.assessmentUnitId,
+            hasIdempotencyKey: message.idempotencyKey !== null,
+            terminalDecision: message.terminalDecision,
+          },
+          created: true,
         };
       });
     },
@@ -839,6 +1222,7 @@ export function createRoomStore(): RoomStore {
         messageKind: message.messageKind,
         contentText: message.contentText,
         assessmentUnitId: message.assessmentUnitId,
+        hasIdempotencyKey: true,
       });
 
       // Finalized live lines arrive concurrently with each other and with the
@@ -999,22 +1383,101 @@ export function createRoomStore(): RoomStore {
       await db.interviewAssessmentUnit.delete({ where: { assessmentUnitId: unitId } });
     },
 
-    async complete(sessionId) {
-      // Conditional write: only an active interview completes, and the row lock
-      // this update takes is ordered against the candidate-insert transaction,
-      // so a completion that wins rejects the insert instead of the insert
-      // landing on an already-completed session.
-      await db.interviewSession.updateMany({
-        where: { sessionId, status: "active" },
-        data: { status: "completed", completedAt: new Date() },
+    async complete(sessionId, options) {
+      return db.$transaction(async (tx) => {
+        // Take the same session-row lock as appendInterviewerWithNewUnit and
+        // appendRealtimeMessage. A question committed by another instance can
+        // no longer land between the newer-question check and this status write.
+        await tx.$queryRaw`SELECT session_id FROM interview_session WHERE session_id = ${sessionId}::uuid FOR UPDATE`;
+        const session = await tx.interviewSession.findUnique({
+          where: { sessionId },
+          select: { status: true, turnToken: true },
+        });
+        // Distinguish another request's completion from every other inactive
+        // state: a turn that loses to that completion is still terminal (the
+        // client ends the call), while a failed/abandoned room is not.
+        if (session?.status === "completed") return "already_completed" as const;
+        if (session?.status !== "active") return "not_active" as const;
+        // Completion is a write too: a stale turn whose lease was taken over
+        // must not end an interview now owned by a newer turn.
+        if (options?.turnToken !== undefined && session.turnToken !== options.turnToken) {
+          throw new TurnLeaseLostError();
+        }
+        if (options?.afterCandidateSequence !== undefined) {
+          const newerMessage = await tx.conversationMessage.findFirst({
+            where: {
+              sessionId,
+              sequenceNumber: { gt: options.afterCandidateSequence },
+              OR: [
+                { messageKind: "primary_question" },
+                { messageKind: "follow_up_question" },
+                { speakerType: "candidate" },
+              ],
+            },
+            select: { messageId: true },
+          });
+          // A newer question (primary or follow-up), or a newer answer from a
+          // later turn, means the room has moved on: leave it active instead of
+          // ending on a stale closing acknowledgement. A legitimate closing is
+          // stored as an acknowledgement and does not block completion.
+          if (newerMessage) return "superseded" as const;
+        }
+        await tx.interviewSession.update({
+          where: { sessionId },
+          data: { status: "completed", completedAt: new Date() },
+        });
+        return "completed" as const;
       });
     },
 
-    async rollbackCandidate(sessionId, idempotencyKey) {
-      const result = await db.conversationMessage.deleteMany({
-        where: { sessionId, idempotencyKey, speakerType: "candidate" },
+    async rollbackCandidate(sessionId, idempotencyKey, options) {
+      return db.$transaction(async (tx) => {
+        // Serialise with the reply write, which takes the same session-row lock.
+        // The caller's earlier reply lookup can miss a reply that another
+        // instance commits before this delete; under the lock the two are
+        // ordered, so an existing reply always wins over the rollback.
+        await tx.$queryRaw`SELECT session_id FROM interview_session WHERE session_id = ${sessionId}::uuid FOR UPDATE`;
+        if (options?.turnToken !== undefined) {
+          // Fence the delete on the DB turn lease inside the same locked
+          // transaction as the reply check. A stale attempt whose lease was
+          // taken over must not delete a candidate a newer turn now owns.
+          const session = await tx.interviewSession.findUnique({
+            where: { sessionId },
+            select: { turnToken: true },
+          });
+          if (session?.turnToken !== options.turnToken) throw new TurnLeaseLostError();
+        }
+        if (options?.unlessReplyKey) {
+          const rows = await tx.conversationMessage.findMany({
+            where: {
+              sessionId,
+              // A pre-prefix reply lives under a bare digest, and deleting its
+              // candidate would lose an already-answered turn. The realtime
+              // transcript route refuses that exact client-id form (64 lowercase
+              // hex), so no live client can create a row that blocks here; new
+              // writes still match by their exact prefixed key.
+              idempotencyKey: { in: replyKeyLookupKeys(options.unlessReplyKey) },
+              speakerType: "interviewer",
+            },
+            select: { idempotencyKey: true, sequenceNumber: true },
+          });
+          // The exact key always identifies this turn's reply, but a bare
+          // legacy digest is also a valid realtime client id: it is trusted
+          // only as the candidate's immediate successor. A pre-candidate row
+          // with that digest must never block deleting an unanswered candidate.
+          const reply = rows.some(
+            (row) =>
+              row.idempotencyKey === options.unlessReplyKey ||
+              (options.candidateSequenceNumber !== undefined &&
+                row.sequenceNumber === options.candidateSequenceNumber + 1),
+          );
+          if (reply) return false;
+        }
+        const result = await tx.conversationMessage.deleteMany({
+          where: { sessionId, idempotencyKey, speakerType: "candidate" },
+        });
+        return result.count > 0;
       });
-      return result.count > 0;
     },
   };
 }

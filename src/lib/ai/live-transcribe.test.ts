@@ -74,10 +74,10 @@ describe("openLiveTranscription", () => {
     expect(setup.setup.realtimeInputConfig).toEqual({
       automaticActivityDetection: {
         endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
-        silenceDurationMs: 800,
+        silenceDurationMs: 2000,
       },
     });
-    expect(setup.setup.inputAudioTranscription).toEqual({});
+    expect(setup.setup.inputAudioTranscription).toEqual({ mode: "SMART" });
     expect(JSON.stringify(setup)).not.toContain("language");
 
     // Interim hypotheses stream live, separately from the final transcript.
@@ -150,5 +150,63 @@ describe("openLiveTranscription", () => {
     expect(onReady).not.toHaveBeenCalled();
     expect(partials).toEqual([]);
     expect(session.ready).toBe(false);
+  });
+
+  it("reports the input utterance boundary from finished or turnComplete", async () => {
+    const onFinal = vi.fn();
+    const session = openLiveTranscription(route, {
+      onTranscript: () => undefined,
+      onFinal,
+      onError: () => undefined,
+      onClose: () => undefined,
+    });
+    const socket = FakeSocket.instances[0]!;
+    socket.emit("open");
+
+    socket.emit("message", {
+      data: JSON.stringify({
+        serverContent: { inputTranscription: { text: "final words", finished: true } },
+      }),
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(onFinal).toHaveBeenLastCalledWith();
+
+    socket.emit("message", {
+      data: JSON.stringify({ serverContent: { turnComplete: true } }),
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(onFinal).toHaveBeenCalledTimes(2);
+    session.close();
+  });
+
+  it("reports a completion-only turn with generationComplete", async () => {
+    const onFinal = vi.fn();
+    const transcripts: string[] = [];
+    const session = openLiveTranscription(route, {
+      onTranscript: (text) => transcripts.push(text),
+      onFinal,
+      onError: () => undefined,
+      onClose: () => undefined,
+    });
+    const socket = FakeSocket.instances[0]!;
+    socket.emit("open");
+
+    // Live Transcription can send the authoritative text without
+    // `finished: true`, then close the turn with `generationComplete`.
+    socket.emit("message", {
+      data: JSON.stringify({
+        serverContent: { inputTranscription: { text: "completion only" } },
+      }),
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(transcripts).toEqual(["completion only"]);
+    expect(onFinal).not.toHaveBeenCalled();
+
+    socket.emit("message", {
+      data: JSON.stringify({ serverContent: { generationComplete: true } }),
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(onFinal).toHaveBeenCalledTimes(1);
+    session.close();
   });
 });

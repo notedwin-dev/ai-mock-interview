@@ -1,9 +1,8 @@
 import Link from "next/link";
 import { requireAccount } from "@/lib/auth/guard";
 import { getActiveRuntimeMode, listProviderConfigurations } from "@/lib/providers/config";
-import { selectRuntime } from "@/lib/interview/runtime";
-import { VoiceGenerationRoom } from "@/components/interview/VoiceGenerationRoom";
-import { ComposedVoiceGenerationRoom } from "@/components/interview/ComposedVoiceGenerationRoom";
+import { plannerRuntimeMode, selectRuntime } from "@/lib/interview/runtime";
+import { PlannerRoom } from "@/components/interview/PlannerRoom";
 
 // Auth uses connection(); keep this per-request so the Suspense stream settles.
 export const instant = false;
@@ -34,17 +33,13 @@ export default async function GeneratePage() {
     );
   }
 
-  if (activeMode === "custom") {
-    return (
-      <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-6 lg:px-8">
-        <ComposedVoiceGenerationRoom />
-      </main>
-    );
-  }
-
+  // Branch on the RESOLVED runtime, not the raw account column: a legacy
+  // account with activeRuntimeMode = null and validated custom rows resolves to
+  // custom, and must get the composed planner regardless of the stored value.
+  const plannerMode = plannerRuntimeMode(runtime.mode);
   return (
     <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-6 lg:px-8">
-      <VoiceGenerationRoom />
+      <PlannerRoom mode={plannerMode} />
     </main>
   );
 }

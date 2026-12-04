@@ -37,6 +37,23 @@ describe("token-scoped room turns API", () => {
     );
   });
 
+  it("forwards an explicit no-unit binding unchanged", async () => {
+    const result = { messages: [], endCall: false, created: true };
+    mocks.runRoomTurn.mockResolvedValue(result);
+    const body = {
+      contentText: "my answer",
+      idempotencyKey: "turn-1",
+      expectedUnitId: null,
+    };
+    const response = await POST(request(body), ctx);
+    expect(response.status).toBe(200);
+    expect(mocks.runRoomTurn).toHaveBeenCalledWith(
+      TOKEN,
+      body,
+      expect.objectContaining({ deferTts: true }),
+    );
+  });
+
   it("GET refuses an invalid or revoked link", async () => {
     mocks.resolveInvitation.mockResolvedValue(null);
     const response = await GET(new Request("http://localhost/x"), ctx);

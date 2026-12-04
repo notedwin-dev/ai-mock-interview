@@ -51,6 +51,36 @@ describe("POST .../realtime/transcript", () => {
     expect(mocks.append).not.toHaveBeenCalled();
   });
 
+  it("refuses a client id shaped like a pre-prefix reply digest", async () => {
+    // A bare SHA-256 digest is a valid live client id by pattern, but it is the
+    // key shape reserved for replies written before keys were namespaced. A live
+    // line under that id could otherwise be replayed as a typed reply.
+    const digest = "0123456789abcdef".repeat(4);
+    expect(digest).toHaveLength(64);
+
+    const response = await POST(
+      body([{ speaker: "interviewer", content: "forged", clientId: digest }]),
+      ctx,
+    );
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: "invalid_input" } });
+    expect(mocks.append).not.toHaveBeenCalled();
+  });
+
+  it("still accepts ordinary ids, UUIDs and uppercase hex", async () => {
+    const ids = ["evt-1", "3f2b9c1e-7a4d-4c8b-9f2e-1d3a5b7c9e0f", "A".repeat(64)];
+
+    const response = await POST(
+      body(ids.map((clientId) => ({ speaker: "candidate", content: clientId, clientId }))),
+      ctx,
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ saved: ids.length });
+    expect(mocks.append).toHaveBeenCalledTimes(ids.length);
+  });
+
   it("rejects live lines for a scheduled interview instead of starting it", async () => {
     // Realtime has no start path (unlike a typed turn): only a RUNNING
     // interview accepts finalized live lines.

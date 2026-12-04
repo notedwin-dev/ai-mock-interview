@@ -1,11 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearPendingQuietGrace,
-  createFinalRevisionTracker,
   createQuietCommitter,
   nextDraftText,
   QUIET_COMMIT_MS,
-} from "./ComposedVoiceGenerationRoom";
+} from "./quiet-committer";
 
 interface Commit {
   text: string;
@@ -43,20 +42,20 @@ describe("composed stream quiet-commit grace", () => {
   it("auto-extends the timer with the NEW text on every partial/transcript", async () => {
     const { committer, commits } = setup();
     committer.arm("A", "g1");
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(QUIET_COMMIT_MS - 200);
     committer.refresh("B"); // a newer interim/final draft restarts the grace
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(commits).toEqual([]); // 2000 ms elapsed, but only 1000 ms since B
-    await vi.advanceTimersByTimeAsync(500);
+    await vi.advanceTimersByTimeAsync(QUIET_COMMIT_MS - 100);
+    expect(commits).toEqual([]); // elapsed total is larger, but B's grace is live
+    await vi.advanceTimersByTimeAsync(100);
     expect(commits).toEqual([{ text: "B", id: "g1" }]);
   });
 
   it("never lets a stale timer submit a superseded draft twice", async () => {
     const { committer, commits } = setup();
     committer.arm("A", "g1");
-    await vi.advanceTimersByTimeAsync(1400);
+    await vi.advanceTimersByTimeAsync(QUIET_COMMIT_MS - 100);
     committer.refresh("B");
-    await vi.advanceTimersByTimeAsync(1400);
+    await vi.advanceTimersByTimeAsync(QUIET_COMMIT_MS - 100);
     committer.refresh("C");
     await vi.advanceTimersByTimeAsync(QUIET_COMMIT_MS);
     expect(commits).toEqual([{ text: "C", id: "g1" }]);
@@ -73,7 +72,7 @@ describe("composed stream quiet-commit grace", () => {
     expect(commits).toEqual([{ text: "Decisive answer", id: "g1" }]);
   });
 
-  it("manual Done speaking uses the armed text when the draft was cleared", async () => {
+  it("manual commit uses the armed text when the draft was cleared", async () => {
     const { committer, commits } = setup();
     committer.arm("A", "g1");
     // A non-decisive final keeps the text in the quiet timer, not the caption.
@@ -118,19 +117,19 @@ describe("composed stream quiet-commit grace", () => {
     // The room captures the prefix ONCE at the boundary. Every later provider
     // update is cumulative for the new segment and must not extend the prefix.
     const boundaryPrefix = committer.armedText();
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(QUIET_COMMIT_MS - 100);
 
     const firstUpdate = nextDraftText("Second", boundaryPrefix);
     expect(firstUpdate).toBe("First segment Second");
     committer.refresh(firstUpdate);
-    await vi.advanceTimersByTimeAsync(500);
+    await vi.advanceTimersByTimeAsync(100);
 
     const secondUpdate = nextDraftText("Second segment", boundaryPrefix);
     expect(secondUpdate).toBe("First segment Second segment");
     committer.refresh(secondUpdate);
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(QUIET_COMMIT_MS - 100);
     expect(commits).toEqual([]); // grace re-armed, not left to expire
-    await vi.advanceTimersByTimeAsync(500);
+    await vi.advanceTimersByTimeAsync(100);
     expect(commits).toEqual([{ text: "First segment Second segment", id: "g1" }]);
   });
 
@@ -149,37 +148,19 @@ describe("composed stream quiet-commit grace", () => {
     expect(nextDraftText("Second", null)).toBe("Second");
     expect(nextDraftText("  Second  ", "")).toBe("Second");
   });
-});
 
-describe("decisive final revision binding", () => {
-  it("commits a matching revision", () => {
-    const tracker = createFinalRevisionTracker();
-    tracker.observe(1);
-    expect(tracker.canCommit(1)).toBe(true);
-    tracker.markSubmitted(1);
+  it("does not repeat the prefix when the cumulative update adds punctuation", () => {
+    // Regression: "Hello world" + "Hello world," became "Hello world Hello world,".
+    expect(nextDraftText("Hello world,", "Hello world")).toBe("Hello world,");
+    expect(nextDraftText("Hello world!", "Hello world")).toBe("Hello world!");
+    expect(nextDraftText("Hello world.", "Hello world")).toBe("Hello world.");
+    expect(nextDraftText("Hello world?", "Hello world")).toBe("Hello world?");
   });
 
-  it("ignores a decisive reply for a stale revision", () => {
-    const tracker = createFinalRevisionTracker();
-    tracker.observe(1);
-    tracker.observe(2); // a later provider final superseded it
-    expect(tracker.canCommit(1)).toBe(false);
-    expect(tracker.canCommit(2)).toBe(true);
-  });
-
-  it("ignores a duplicate decisive reply for an already-submitted revision", () => {
-    const tracker = createFinalRevisionTracker();
-    tracker.observe(1);
-    tracker.markSubmitted(1);
-    expect(tracker.canCommit(1)).toBe(false);
-  });
-
-  it("starts clean when a new server stream resets revisions", () => {
-    const tracker = createFinalRevisionTracker();
-    tracker.observe(4);
-    tracker.markSubmitted(4);
-    tracker.reset();
-    tracker.observe(4);
-    expect(tracker.canCommit(4)).toBe(true);
+  it("does not repeat the prefix when the cumulative update uses extra spaces", () => {
+    expect(nextDraftText("Hello world  again", "Hello world")).toBe("Hello world  again");
+    expect(nextDraftText("Hello world   .", "Hello world")).toBe("Hello world   .");
+    // A genuinely new segment after the boundary is still appended once.
+    expect(nextDraftText("Second", "Hello world")).toBe("Hello world Second");
   });
 });

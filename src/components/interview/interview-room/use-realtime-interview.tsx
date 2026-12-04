@@ -1,50 +1,39 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Loader2, MessageSquare, X } from "lucide-react";
+import { Loader2 } from "lucide-react";
 import { Room, RoomEvent, Track, type RemoteParticipant } from "livekit-client";
 import { EndInterviewButton } from "@/components/interview/EndInterviewButton";
-import { useOverlayFocusTrap } from "@/components/interview/use-overlay-focus-trap";
-import { VoiceRoomPanels } from "@/components/interview/VoiceRoomPanels";
-import { readDevicePreferences, saveDevicePreferences } from "@/lib/interview/device-preferences";
+import type { VoiceRoomShellProps } from "@/components/interview/VoiceRoomShell";
+import {
+  readStoredDevicePreferences,
+  realtimeInterviewPreferences,
+  saveDevicePreferences,
+} from "@/lib/interview/device-preferences";
 import { setBrowserMicEnabled } from "@/lib/interview/livekit-mic";
 import { applyLatestMuteIntent } from "@/lib/interview/mute-intent";
 import { CAPTION_TOPIC } from "@/lib/interview/generation-contract.mjs";
 import type { TranscriptEntry } from "@/lib/interview/room";
+import {
+  applyCaptionFrame,
+  createTranscriptPollGuard,
+  latestCaption,
+  parseCaptionFramePacket,
+  type CaptionFrame,
+  type CaptionSpeaker,
+} from "@/lib/interview/interview-room/realtime-captions";
 
 /**
- * LiveKit WebRTC interview room. The invitation token is exchanged server-side
- * for a room-scoped participant credential; only the microphone is published —
- * the camera is never an AI input.
- *
- * The call transport is LiveKit; this component is the candidate's one room UI:
- * two participant panels, AI states and an independently openable live
- * conversation overlay backed by the token-scoped transcript.
+ * LiveKit realtime interview adapter. The invitation token is exchanged
+ * server-side for a room-scoped participant credential; only the microphone is
+ * published — the camera is never an AI input.
  */
 type RoomStatus = "idle" | "connecting" | "connected" | "reconnecting";
-type CaptionSpeaker = "agent" | "candidate";
-
-/** One caption frame, keyed by its stable provider item id. */
-type CaptionFrame = {
-  speaker: CaptionSpeaker;
-  itemId: string;
-  text: string;
-  isFinal: boolean;
-  /** Producer-supplied content order for this item (not arrival order). */
-  revision?: number;
-  /** Monotonic arrival order, used to pick the newest line per speaker. */
-  sequence: number;
-};
 
 /** Bound the whole transcript request, including the body read. */
 const TRANSCRIPT_POLL_TIMEOUT_MS = 10_000;
 
-// PR #13's local track helper and GHOST class are superseded: PR #14 moved the
-// helper to `@/lib/interview/livekit-mic` (setBrowserMicEnabled, imported above)
-// and the class to the shared `btn-ghost`. The transcript deadline above stays.
-
-
-export function WebRTCRoom({
+export function useRealtimeInterview({
   token,
   sessionId,
   jobRole,
@@ -54,28 +43,29 @@ export function WebRTCRoom({
   sessionId: string;
   jobRole: string;
   autoJoin?: boolean;
-}) {
+}): VoiceRoomShellProps {
   const roomRef = useRef<Room | null>(null);
   const audioRef = useRef<HTMLDivElement | null>(null);
-  const overlayRef = useRef<HTMLDivElement | null>(null);
   const leavingRef = useRef(false);
+  // Set in effect setup and cleared in cleanup so a queued auto-join cannot
+  // fetch a token or create a room after the component unmounted.
+  const mountedRef = useRef(false);
   const didAutoJoinRef = useRef(false);
   // Latest mute intent, including toggles made while a token request or a
   // connection is still in flight. The saved preference is only the initial
   // value; the ref is what the joining flow must re-read before publishing.
-  const muteIntentRef = useRef(false);
+  // No stored decision means muted: a direct room link is not consent.
+  const muteIntentRef = useRef(true);
   // Sequence of mute toggles, so an older in-flight operation cannot apply
   // its result over a newer intent.
   const muteToggleRef = useRef(0);
-  // Only the newest transcript request may replace the displayed messages.
-  const transcriptRequestRef = useRef(0);
-  // At most one transcript request in flight: a new poll must not invalidate
-  // a request that is still loading.
-  const transcriptInFlightRef = useRef(false);
+  // Only the newest transcript request may replace the displayed messages and
+  // at most one request may be in flight.
+  const transcriptPollRef = useRef(createTranscriptPollGuard());
   const [status, setStatus] = useState<RoomStatus>("idle");
   const [joined, setJoined] = useState(false);
   const [participants, setParticipants] = useState<string[]>([]);
-  const [muted, setMuted] = useState(false);
+  const [muted, setMuted] = useState(true);
   const [ended, setEnded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -88,18 +78,21 @@ export function WebRTCRoom({
   const [isAgentSpeaking, setIsAgentSpeaking] = useState(false);
   const [isUserSpeaking, setIsUserSpeaking] = useState(false);
 
-  useEffect(() => () => {
-    leavingRef.current = true;
-    void roomRef.current?.disconnect();
-    roomRef.current = null;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      leavingRef.current = true;
+      void roomRef.current?.disconnect();
+      roomRef.current = null;
+    };
   }, []);
 
   const loadTranscript = useCallback(async () => {
+    const request = transcriptPollRef.current.begin();
     // Serialize polls: starting a newer request must not discard an older one
     // that is still in flight (and may be the only successful response).
-    if (transcriptInFlightRef.current) return;
-    transcriptInFlightRef.current = true;
-    const request = ++transcriptRequestRef.current;
+    if (request === null) return;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), TRANSCRIPT_POLL_TIMEOUT_MS);
     try {
@@ -112,13 +105,13 @@ export function WebRTCRoom({
       // Keep the stale-response guard after parsing so older data can never
       // replace messages already applied by a newer request. An aborted read
       // throws above and releases the slot in finally for the next poll.
-      if (request !== transcriptRequestRef.current) return;
+      if (!transcriptPollRef.current.isLatest(request)) return;
       setMessages(body.messages ?? []);
     } catch {
       // Network error or deadline expiry: the next poll retries.
     } finally {
       clearTimeout(timeout);
-      transcriptInFlightRef.current = false;
+      transcriptPollRef.current.end();
     }
   }, [token]);
 
@@ -131,12 +124,6 @@ export function WebRTCRoom({
       clearTimeout(prime);
     };
   }, [loadTranscript]);
-
-  /** Overlay dialog: focus in, Escape to close, focus back to the opener. */
-  // PR #14's shared hook owns the dialog behaviour; PR #13's refinement (focus
-  // a real control rather than the panel so Shift+Tab stays trapped) is folded
-  // into that hook for both interview rooms.
-  useOverlayFocusTrap(overlayOpen, overlayRef, () => setOverlayOpen(false));
 
   const refreshParticipants = useCallback((room: Room) => {
     setParticipants([...room.remoteParticipants.values()].map((p: RemoteParticipant) => p.identity));
@@ -151,54 +138,25 @@ export function WebRTCRoom({
    * `sequence` is arrival order only — the producer's per-item `revision` is
    * the sole ordering signal for competing drafts of the same item.
    */
-  const applyCaptionFrame = useCallback(
-    (frame: {
-      speaker: CaptionSpeaker;
-      itemId: string;
-      text: string;
-      isFinal: boolean;
-      revision?: number;
-    }) => {
+  const applyFrame = useCallback(
+    (frame: Parameters<typeof applyCaptionFrame>[1]) => {
       const sequence = ++captionSequenceRef.current;
-      setCaptions((current) => {
-        const previous = current[frame.itemId];
-        // A late draft must never overwrite a final for the same item.
-        if (previous?.isFinal && !frame.isFinal) return current;
-        if (previous) {
-          // Reject older content: arrival sequence is not content order.
-          if (
-            frame.revision !== undefined &&
-            previous.revision !== undefined &&
-            frame.revision < previous.revision
-          ) {
-            return current;
-          }
-          // A shorter non-final frame is only a valid auto-correction when the
-          // producer's revision proves it is newer than the held draft.
-          if (
-            !frame.isFinal &&
-            frame.text.length < previous.text.length &&
-            !(
-              frame.revision !== undefined &&
-              previous.revision !== undefined &&
-              frame.revision > previous.revision
-            )
-          ) {
-            return current;
-          }
-        }
-        return { ...current, [frame.itemId]: { ...frame, sequence } };
-      });
+      setCaptions((current) => applyCaptionFrame(current, frame, sequence));
     },
     [],
   );
 
   const join = useCallback(async () => {
+    // A queued auto-join must not start work for an unmounted room.
+    if (!mountedRef.current) return;
     setError(null);
     setNotice(null);
     setStatus("connecting");
     leavingRef.current = false;
-    const preferences = readDevicePreferences();
+    // Only an explicit stored choice is consent to publish. No stored choice
+    // (direct room link, cleared session) joins muted; the readDevicePreferences
+    // default of muted:false is a form value, not a decision.
+    const preferences = realtimeInterviewPreferences(readStoredDevicePreferences());
     // Never carry a stale mute state across a rejoin. The stored preference is
     // the initial intent; the ref stays authoritative while the token request
     // and connection are pending.
@@ -218,9 +176,9 @@ export function WebRTCRoom({
         return;
       }
       const body = (await response.json()) as { url: string; token: string };
-      // The user may have left while the token request was in flight. Do not
-      // create a room (or open the microphone) for an unmounted component.
-      if (leavingRef.current) return;
+      // The user may have left (or the component unmounted) while the token
+      // request was in flight. Do not create a room or open the microphone.
+      if (!mountedRef.current || leavingRef.current) return;
       // The token route has already activated the session; expose End even if
       // the LiveKit connection itself cannot be established.
       setJoined(true);
@@ -249,38 +207,10 @@ export function WebRTCRoom({
       room.on(RoomEvent.DataReceived, (payload, _participant, _kind, topic) => {
         if (topic !== CAPTION_TOPIC) return;
         try {
-          const parsed = JSON.parse(new TextDecoder().decode(payload)) as {
-            speaker?: unknown;
-            itemId?: unknown;
-            text?: unknown;
-            isFinal?: unknown;
-            revision?: unknown;
-          };
-          // A missing/invalid revision is treated as "no ordering signal":
-          // safer than trusting arrival order for same-item corrections.
-          const revision =
-            typeof parsed.revision === "number" &&
-            Number.isSafeInteger(parsed.revision) &&
-            parsed.revision >= 0
-              ? parsed.revision
-              : undefined;
-          // Ignore malformed or incomplete packets; never let them clear or
-          // corrupt a live caption line.
-          if (
-            (parsed.speaker === "agent" || parsed.speaker === "candidate") &&
-            typeof parsed.itemId === "string" &&
-            parsed.itemId.length > 0 &&
-            typeof parsed.text === "string" &&
-            typeof parsed.isFinal === "boolean"
-          ) {
-            applyCaptionFrame({
-              speaker: parsed.speaker,
-              itemId: parsed.itemId,
-              text: parsed.text,
-              isFinal: parsed.isFinal,
-              revision,
-            });
-          }
+          const frame = parseCaptionFramePacket(
+            JSON.parse(new TextDecoder().decode(payload)),
+          );
+          if (frame) applyFrame(frame);
         } catch {
           // Ignore malformed caption packets.
         }
@@ -309,7 +239,7 @@ export function WebRTCRoom({
       // A leave during connect cannot be handled by the unmount cleanup (it
       // only sees a still-null roomRef). Release this room before enabling the
       // microphone so audio cannot stay live after the candidate left.
-      if (leavingRef.current) {
+      if (!mountedRef.current || leavingRef.current) {
         await room.disconnect();
         return;
       }
@@ -336,7 +266,7 @@ export function WebRTCRoom({
       setError("The live room could not be reached. Check the server configuration.");
       setStatus("idle");
     }
-  }, [token, loadTranscript, refreshParticipants, applyCaptionFrame]);
+  }, [token, loadTranscript, refreshParticipants, applyFrame]);
 
   // "Join now" in the waiting room is the single join action: connect
   // immediately on arrival, without asking the candidate to click again.
@@ -346,8 +276,12 @@ export function WebRTCRoom({
     // Drop the one-shot flag from the URL before connecting.
     window.history.replaceState(null, "", `/interview/${token}/room`);
     // A microtask cannot be cancelled by the route-transition cleanup that
-    // previously swallowed the deferred join.
-    queueMicrotask(() => void join());
+    // previously swallowed the deferred join, so re-check mount state when it
+    // actually runs.
+    queueMicrotask(() => {
+      if (!mountedRef.current) return;
+      void join();
+    });
   }, [autoJoin, token, join]);
 
   async function leave() {
@@ -389,22 +323,17 @@ export function WebRTCRoom({
   }
 
   function saveMutePreference(nextMuted: boolean) {
-    const current = readDevicePreferences();
+    const current = realtimeInterviewPreferences(readStoredDevicePreferences());
     saveDevicePreferences({ ...current, muted: nextMuted });
   }
 
   /** Newest frame for a speaker across all turns (finals and drafts alike). */
-  function latestCaption(speaker: CaptionSpeaker): string {
-    let newest: CaptionFrame | null = null;
-    for (const frame of Object.values(captions)) {
-      if (frame.speaker !== speaker) continue;
-      if (!newest || frame.sequence > newest.sequence) newest = frame;
-    }
-    return newest?.text ?? "";
+  function latestCaptionFor(speaker: CaptionSpeaker): string {
+    return latestCaption(captions, speaker);
   }
 
-  const agentCaption = latestCaption("agent");
-  const candidateCaption = latestCaption("candidate");
+  const agentCaption = latestCaptionFor("agent");
+  const candidateCaption = latestCaptionFor("candidate");
 
   const aiState =
     status === "connected" || status === "reconnecting"
@@ -413,107 +342,83 @@ export function WebRTCRoom({
         : "Waiting for the interviewer"
       : "Not connected";
 
-  if (ended) {
-    return (
-      <section aria-label="Interview room" className="flex flex-col gap-3 rounded-2xl border border-emerald-400/40 bg-surface p-5 text-sm text-ink">
-        The interview has ended. Your transcript has been saved.
-      </section>
-    );
-  }
-
-  return (
-    <div className="flex min-h-[calc(100vh-2rem)] flex-col gap-4">
-      <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-surface px-5 py-3">
-        <div>
-          <h1 className="font-display text-lg font-semibold text-ink">Mock Interview for {jobRole}</h1>
-          <p className="mt-1 text-xs text-ink-muted">
-            {status === "connected"
-              ? `Connected · ${participants.length} other participant(s)`
-              : status === "connecting"
-                ? "Connecting…"
-                : status === "reconnecting"
-                  ? "Reconnecting…"
-                  : "Voice session not joined"}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button type="button" onClick={() => setOverlayOpen((open) => !open)} className="btn-ghost">
-            {overlayOpen ? <X className="h-4 w-4" aria-hidden /> : <MessageSquare className="h-4 w-4" aria-hidden />}
-            {overlayOpen ? "Hide conversation" : "Open conversation"}
+  return {
+    title: `Mock Interview for ${jobRole}`,
+    subtitle:
+      status === "connected"
+        ? `Connected · ${participants.length} other participant(s)`
+        : status === "connecting"
+          ? "Connecting…"
+          : status === "reconnecting"
+            ? "Reconnecting…"
+            : "Voice session not joined",
+    headerActions: joined ? (
+      <div className="flex flex-wrap items-center gap-2">
+        {status === "idle" ? (
+          <button
+            type="button"
+            onClick={() => void join()}
+            className="inline-flex h-10 items-center gap-2 rounded-full border border-line px-5 text-sm font-semibold text-ink-soft"
+          >
+            Rejoin call
           </button>
-          {joined ? (
-            <div className="flex flex-wrap items-center gap-2">
-              {status === "idle" ? (
-                <button
-                  type="button"
-                  onClick={() => void join()}
-                  className="inline-flex h-10 items-center gap-2 rounded-full border border-line px-5 text-sm font-semibold text-ink-soft"
-                >
-                  Rejoin call
-                </button>
-              ) : null}
-              <EndInterviewButton
-                token={token}
-                feedbackHref={`/dashboard/interview/${sessionId}/feedback`}
-                onEnded={() => {
-                  setEnded(true);
-                  void leave();
-                }}
-              />
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => void join()}
-              disabled={status === "connecting"}
-              className="inline-flex h-10 items-center gap-2 rounded-full bg-emerald-400 px-5 text-sm font-semibold text-emerald-950 disabled:opacity-60"
-            >
-              {status === "connecting" ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : null}
-              Join WebRTC call
-            </button>
-          )}
-        </div>
-      </section>
-
-      <VoiceRoomPanels
-        isAgentSpeaking={isAgentSpeaking}
-        isUserSpeaking={isUserSpeaking}
-        muted={muted}
-        agentCaption={agentCaption}
-        candidateCaption={candidateCaption}
-        onToggleMute={() => void toggleMute()}
-        agentState={aiState}
-      />
-
-      <div ref={audioRef} aria-hidden />
-      {notice ? <p className="text-xs text-amber-300" role="status">{notice}</p> : null}
-      {error ? <p className="text-sm text-red-400" role="alert">{error}</p> : null}
-
-      {overlayOpen ? (
-        <div className="fixed inset-0 z-50 flex justify-end bg-black/60" role="dialog" aria-modal="true" aria-labelledby="conversation-heading">
-          <button type="button" aria-label="Close conversation" onClick={() => setOverlayOpen(false)} className="absolute inset-0 cursor-default" />
-          <div ref={overlayRef} tabIndex={-1} className="relative z-10 flex h-full w-full max-w-md flex-col gap-3 overflow-y-auto border-l border-line bg-surface p-5 outline-none">
-            <div className="flex items-center justify-between">
-              <h2 id="conversation-heading" className="font-display text-lg font-semibold text-ink">Conversation</h2>
-              <button type="button" onClick={() => setOverlayOpen(false)} className="btn-ghost">Close</button>
-            </div>
-            {messages.length === 0 ? (
-              <p className="text-sm text-ink-muted">The conversation will appear here as it happens.</p>
-            ) : (
-              <div className="flex flex-col gap-2">
-                {messages.map((message) => (
-                  <div key={message.sequenceNumber} className={`max-w-[90%] rounded-2xl px-4 py-2 text-sm ${message.speakerType === "candidate" ? "self-end bg-emerald-400/15 text-ink" : "self-start bg-raised text-ink-soft"}`}>
-                    <span className="mb-0.5 block text-[10px] uppercase tracking-wide text-ink-muted">
-                      {message.speakerType === "candidate" ? "You" : "AI"}
-                    </span>
-                    {message.contentText}
-                  </div>
-                ))}
+        ) : null}
+        <EndInterviewButton
+          token={token}
+          feedbackHref={`/dashboard/interview/${sessionId}/feedback`}
+          onEnded={() => {
+            setEnded(true);
+            void leave();
+          }}
+        />
+      </div>
+    ) : (
+      <button
+        type="button"
+        onClick={() => void join()}
+        disabled={status === "connecting"}
+        className="inline-flex h-10 items-center gap-2 rounded-full bg-emerald-400 px-5 text-sm font-semibold text-emerald-950 disabled:opacity-60"
+      >
+        {status === "connecting" ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : null}
+        Join WebRTC call
+      </button>
+    ),
+    isAgentSpeaking,
+    isUserSpeaking,
+    muted,
+    agentCaption,
+    candidateCaption,
+    onToggleMute: () => void toggleMute(),
+    agentState: aiState,
+    micActive: !muted,
+    audioHostRef: audioRef,
+    notices: notice ? <p className="text-xs text-amber-300" role="status">{notice}</p> : undefined,
+    error,
+    ended: ended
+      ? {
+          message: "The interview has ended. Your transcript has been saved.",
+          variant: "replace",
+        }
+      : undefined,
+    overlay: {
+      open: overlayOpen,
+      onToggle: () => setOverlayOpen((open) => !open),
+      headingId: "conversation-heading",
+      ariaLabel: "Live transcription",
+      emptyMessage: "The conversation will appear here as it happens.",
+      children:
+        messages.length === 0 ? undefined : (
+          <div className="flex flex-col gap-2">
+            {messages.map((message) => (
+              <div key={message.sequenceNumber} className={`max-w-[90%] rounded-2xl px-4 py-2 text-sm ${message.speakerType === "candidate" ? "self-end bg-emerald-400/15 text-ink" : "self-start bg-raised text-ink-soft"}`}>
+                <span className="mb-0.5 block text-[10px] uppercase tracking-wide text-ink-muted">
+                  {message.speakerType === "candidate" ? "You" : "AI"}
+                </span>
+                {message.contentText}
               </div>
-            )}
+            ))}
           </div>
-        </div>
-      ) : null}
-    </div>
-  );
+        ),
+    },
+  };
 }

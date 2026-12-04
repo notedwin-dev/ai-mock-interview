@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { pickServingRow, type ProviderConfigSummary } from "@/lib/providers/config";
-import { buildRealtimeLaunchInput, selectRuntime } from "./runtime";
+import { buildRealtimeLaunchInput, plannerRuntimeMode, selectRuntime } from "./runtime";
 
 function row(
   providerName: string,
@@ -171,6 +171,21 @@ describe("selectRuntime (ADR-006 mutually exclusive runtimes)", () => {
       "custom",
     );
     expect(serving?.userProviderConfigurationId).toBe("validated-mixed");
+  });
+});
+
+describe("plannerRuntimeMode", () => {
+  it("follows the resolved runtime when a legacy account has no stored mode", () => {
+    const runtime = selectRuntime(readyCustomRows(), null);
+    expect(runtime.mode).toBe("custom");
+    // The generate page used to check activeMode === "custom" (null here) and
+    // rendered the realtime planner even though selectRuntime chose custom.
+    expect(plannerRuntimeMode(runtime.mode)).toBe("custom");
+  });
+
+  it("maps realtime and none to the realtime planner", () => {
+    expect(plannerRuntimeMode("realtime")).toBe("realtime");
+    expect(plannerRuntimeMode("none")).toBe("realtime");
   });
 });
 

@@ -214,6 +214,13 @@ model InterviewSession {
   /// retries. A partial unique index on (user_id, creation_idempotency_key)
   /// lives in the idempotent_turns migration (Prisma cannot express it here).
   creationIdempotencyKey  String?   @map("creation_idempotency_key") @db.VarChar(100)
+  /// DB-backed per-session turn lease. `turn_started_at` older than the
+  /// 120-second TTL only makes the lease ELIGIBLE for takeover: the current
+  /// `turn_token` remains authoritative and may renew or authorize writes until
+  /// another turn replaces it. Replacing the token fences the former holder out
+  /// of every append and completion.
+  turnToken               String?   @map("turn_token") @db.VarChar(64)
+  turnStartedAt           DateTime? @map("turn_started_at") @db.Timestamptz(6)
   createdAt               DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   startedAt               DateTime? @map("started_at") @db.Timestamptz(6)
   completedAt             DateTime? @map("completed_at") @db.Timestamptz(6)
@@ -223,10 +230,11 @@ model InterviewSession {
   category         InterviewCategory          @relation(fields: [categoryId], references: [categoryId], onDelete: Restrict)
   questionTemplate InterviewQuestionTemplate? @relation(fields: [questionTemplateId], references: [templateId], onDelete: Restrict)
 
-  messages  ConversationMessage[]
-  units     InterviewAssessmentUnit[]
-  evaluation InterviewEvaluation?
-  recordings MediaRecording[]
+  messages         ConversationMessage[]
+  units            InterviewAssessmentUnit[]
+  plannedQuestions InterviewPlannedQuestion[]
+  evaluation       InterviewEvaluation?
+  recordings       MediaRecording[]
 
   @@index([userId, createdAt(sort: Desc)])
   @@index([userId, scheduledAt])
@@ -267,6 +275,10 @@ model ConversationMessage {
   contentText       String  @map("content_text")
   candidateInputMode String? @map("candidate_input_mode") @db.VarChar(20)
   idempotencyKey    String? @map("idempotency_key") @db.VarChar(100)
+  /// Terminal decision made when an interviewer reply was generated. Durable
+  /// so a retry after a restart still knows whether the stored farewell ended
+  /// the interview; legacy rows keep null and fall back to inference.
+  terminalDecision  Boolean? @map("terminal_decision")
 
   session        InterviewSession          @relation(fields: [sessionId], references: [sessionId], onDelete: Cascade)
   assessmentUnit InterviewAssessmentUnit?  @relation(fields: [assessmentUnitId], references: [assessmentUnitId], onDelete: SetNull)
@@ -291,6 +303,22 @@ model InterviewAssessmentUnit {
 
   @@unique([sessionId, unitNumber])
   @@map("interview_assessment_unit")
+}
+
+/// Primary questions generated when the candidate confirms the interview
+/// details. The room asks these in order and never invents a replacement
+/// primary question on demand (FR-INTERVIEW-002/007).
+model InterviewPlannedQuestion {
+  plannedQuestionId String   @id @default(dbgenerated("gen_random_uuid()")) @map("planned_question_id") @db.Uuid
+  sessionId         String   @map("session_id") @db.Uuid
+  questionNumber    Int      @map("question_number")
+  questionText      String   @map("question_text")
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  session InterviewSession @relation(fields: [sessionId], references: [sessionId], onDelete: Cascade)
+
+  @@unique([sessionId, questionNumber])
+  @@map("interview_planned_question")
 }
 
 model InterviewEvaluation {

@@ -75,6 +75,7 @@ export async function findActiveSessionByToken(
   runtimeMode: string;
   status: string;
   scheduledAt: Date | null;
+  plannedQuestions: Array<{ questionText: string }>;
 } | null> {
   // Shared validator from the runtime batch; TOKEN_PATTERN stays exported for
   // callers that still describe the raw shape. Malformed tokens never hit the DB.
@@ -97,6 +98,10 @@ export async function findActiveSessionByToken(
       runtimeMode: true,
       status: true,
       scheduledAt: true,
+      plannedQuestions: {
+        orderBy: { questionNumber: "asc" },
+        select: { questionText: true },
+      },
     },
   });
 }

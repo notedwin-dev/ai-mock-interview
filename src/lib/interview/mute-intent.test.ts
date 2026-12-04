@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { acquisitionTrackEnabled, applyLatestMuteIntent } from "./mute-intent";
+import {
+  acquisitionTrackEnabled,
+  applyLatestMuteIntent,
+  micFailureIsCurrent,
+} from "./mute-intent";
 
 /** Participant stand-in whose own state updates like LiveKit's does. */
 function participant(initial = false, onSet?: () => void) {
@@ -104,5 +108,55 @@ describe("acquisitionTrackEnabled", () => {
     expect(acquisitionTrackEnabled(() => muted)).toBe(true);
     muted = true; // Mute clicked while getUserMedia was pending
     expect(acquisitionTrackEnabled(() => muted)).toBe(false);
+  });
+});
+
+describe("micFailureIsCurrent", () => {
+  it("keeps a startup failure when no newer toggle took over", () => {
+    expect(micFailureIsCurrent(2, 2)).toBe(true);
+  });
+
+  it("drops a startup failure that a newer Unmute already superseded", async () => {
+    let muted = false;
+    let toggle = 0;
+    const startupToggle = toggle;
+    const pending: Array<{ enabled: boolean; settle: () => void; fail: () => void }> = [];
+    const room = {
+      isMicrophoneEnabled: false,
+      setMicrophoneEnabled(enabled: boolean) {
+        return new Promise<unknown>((resolve, reject) => {
+          pending.push({
+            enabled,
+            settle: () => {
+              room.isMicrophoneEnabled = enabled;
+              resolve(undefined);
+            },
+            fail: () => reject(new Error("permission denied")),
+          });
+        });
+      },
+    };
+
+    // The startup publication is pending when the candidate clicks Mute and
+    // then Unmute; the newer Unmute publishes and succeeds first.
+    const startup = applyLatestMuteIntent(room, () => muted);
+    expect(pending.map((call) => call.enabled)).toEqual([true]);
+    muted = true;
+    toggle += 1;
+    muted = false;
+    toggle += 1;
+    const newer = applyLatestMuteIntent(room, () => muted);
+    expect(pending.map((call) => call.enabled)).toEqual([true, true]);
+
+    pending[1]!.settle();
+    expect(await newer).toBe(true);
+    expect(room.isMicrophoneEnabled).toBe(true);
+
+    // The older startup publication now fails. It must not own the UI: the
+    // newest toggle is Unmute, so no forced mute or microphone error.
+    pending[0]!.fail();
+    expect(await startup).toBe(false);
+    expect(micFailureIsCurrent(startupToggle, toggle)).toBe(false);
+    expect(room.isMicrophoneEnabled).toBe(true);
   });
 });

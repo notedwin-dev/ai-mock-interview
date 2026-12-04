@@ -75,7 +75,10 @@ describe("synthesizeSpeech", () => {
     // Omitting the header silently serves the PAID s2.1-pro — never do that.
     expect(calls[0]!.headers["model"]).toBe("s2.1-pro-free");
     expect(calls[0]!.headers["authorization"]).toBe("Bearer sk-secret");
-    expect(JSON.parse(calls[0]!.body)).toEqual({ text: "Hello", format: "mp3" });
+    expect(JSON.parse(calls[0]!.body)).toEqual({
+      text: "[warm and conversational] Hello",
+      format: "mp3",
+    });
   });
 
   it("openai preset: OpenAI-compatible /audio/speech with Bearer key and exact model", async () => {
@@ -328,7 +331,7 @@ describe("synthesizeSpeech", () => {
     // belongs in the JSON body's reference_id instead.
     expect(calls[0]!.headers["model"]).toBe("s2.1-pro-free");
     expect(JSON.parse(calls[0]!.body)).toEqual({
-      text: "Hi",
+      text: "[warm and conversational] Hi",
       format: "mp3",
       reference_id: "official-voice-id",
     });

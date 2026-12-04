@@ -1,0 +1,262 @@
+import WebSocket from "ws";
+import { decodeMsgpack, encodeMsgpack } from "@/lib/providers/msgpack";
+import { assertTtsWireSupported, TtsError, withFishStyle, type TtsRoute } from "./tts";
+
+/**
+ * Fish Audio live TTS (`wss://api.fish.audio/v1/tts/live`).
+ *
+ * The unary `/v1/tts` endpoint waits for the whole reply before returning any
+ * audio. Fish documents a bidirectional MessagePack session instead: send a
+ * `start` frame, stream `text` frames, flush each sentence, and receive `audio`
+ * chunks as they are generated. The runtime previously only used the unary
+ * wire; the capability probe already used the WebSocket wire, so this module
+ * reuses the same codec and exact model header.
+ *
+ * The provider key is used only for this socket and never leaves the server.
+ */
+
+const FISH_TTS_LIVE_PATH = "/v1/tts/live";
+const SAMPLE_RATE = 24_000;
+const DEFAULT_TIMEOUT_MS = 30_000;
+
+/** Minimal socket surface needed here; the `ws` client satisfies it. */
+export interface FishTtsSocket {
+  readyState: number;
+  send(data: Uint8Array): void;
+  close(code?: number, reason?: string): void;
+  terminate(): void;
+  on(event: "open" | "message" | "error" | "close", listener: (payload?: unknown) => void): void;
+  removeAllListeners?(): void;
+}
+
+export interface FishTtsStreamOptions {
+  onAudio: (chunk: Uint8Array) => void;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  socketFactory?: (url: string, headers: Record<string, string>) => FishTtsSocket;
+}
+
+/**
+ * Splits a reply into speech-sized chunks without cutting mid-word. A 180-char
+ * cap keeps the first TextEvent small enough for low time-to-first-audio while
+ * preserving sentence punctuation for prosody.
+ */
+const SENTENCE_TERMINATORS = new Set([".", "!", "?", "。", "！", "？"]);
+
+/**
+ * A run of terminators belongs to the sentence (`Wait...`, `Really?!`). An
+ * ASCII terminator only ends the sentence when whitespace or the end of the
+ * text follows, so operator-heavy or dotted tokens (`!!value`, `foo.bar`,
+ * `3.14`) are never cut in half. CJK terminators do not need whitespace.
+ */
+function splitSentences(text: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    if (!SENTENCE_TERMINATORS.has(text[index]!)) continue;
+    let end = index + 1;
+    while (end < text.length && SENTENCE_TERMINATORS.has(text[end]!)) end += 1;
+    const next = text[end];
+    const cjk = /[。！？]/.test(text.slice(index, end));
+    if (cjk || next === undefined || /\s/.test(next)) {
+      const piece = text.slice(start, end).trim();
+      if (piece) parts.push(piece);
+      start = end;
+    }
+    index = end - 1;
+  }
+  const tail = text.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+export function splitSpeechChunks(text: string, maxChars = 180): string[] {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+  const sentences = splitSentences(trimmed);
+  const chunks: string[] = [];
+  for (const sentence of sentences) {
+    let remaining = sentence.trim();
+    while (remaining.length > maxChars) {
+      let cut = remaining.lastIndexOf(" ", maxChars);
+      if (cut < Math.floor(maxChars / 2)) cut = maxChars;
+      chunks.push(remaining.slice(0, cut).trim());
+      remaining = remaining.slice(cut).trim();
+    }
+    if (remaining) chunks.push(remaining);
+  }
+  return chunks;
+}
+
+function fishTtsUrl(route: TtsRoute): string {
+  const base = new URL(route.baseUrl);
+  const protocol = base.protocol === "https:" ? "wss:" : "ws:";
+  return `${protocol}//${base.host}${FISH_TTS_LIVE_PATH}`;
+}
+
+function asAudioBytes(value: unknown): Uint8Array | null {
+  if (value instanceof Uint8Array) return value;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  return null;
+}
+
+export async function streamFishTts(
+  route: TtsRoute,
+  text: string,
+  options: FishTtsStreamOptions,
+): Promise<void> {
+  // The streamed wire must enforce the same catalogue gate as unary synthesis:
+  // an unrecognised Fish model would otherwise open a live paid session and
+  // could be silently served by a different model than the configured one.
+  assertTtsWireSupported(route);
+  const chunks = splitSpeechChunks(withFishStyle(text, route.modelId));
+  if (chunks.length === 0) {
+    throw new TtsError("invalid_audio", "There is no text to synthesize.");
+  }
+  // Abort events are not replayed to listeners registered later, so a request
+  // that was cancelled while the route resolved its provider must never open a
+  // socket at all.
+  if (options.signal?.aborted) {
+    throw new TtsError("generation_failed", "The voice stream was cancelled.");
+  }
+
+  const url = fishTtsUrl(route);
+  const headers = {
+    authorization: `Bearer ${route.apiKey}`,
+    model: route.modelId,
+  };
+  const socket = options.socketFactory
+    ? options.socketFactory(url, headers)
+    : (new WebSocket(url, { headers }) as unknown as FishTtsSocket);
+
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  let settled = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let abortListener: (() => void) | null = null;
+
+  return await new Promise<void>((resolve, reject) => {
+    /** Clear the deadline and abort hook; socket listeners are handled below. */
+    const clearPending = () => {
+      if (timer) clearTimeout(timer);
+      timer = null;
+      if (abortListener && options.signal) {
+        options.signal.removeEventListener("abort", abortListener);
+      }
+      abortListener = null;
+    };
+    /**
+     * Drop the stream handlers but keep a terminal `error` listener until the
+     * socket reports `close`: `ws` schedules an asynchronous `error` when a
+     * CONNECTING socket is closed (and a reset can error after `finish`), and
+     * an unhandled `error` event would terminate the server worker.
+     */
+    const detachUntilClose = () => {
+      socket.removeAllListeners?.();
+      socket.on("error", () => undefined);
+      socket.on("close", () => socket.removeAllListeners?.());
+    };
+    const closeSocket = () => {
+      detachUntilClose();
+      try {
+        socket.close();
+      } catch {
+        // Already closed.
+        socket.removeAllListeners?.();
+      }
+    };
+    const fail = (message: string) => {
+      if (settled) return;
+      settled = true;
+      clearPending();
+      closeSocket();
+      reject(new TtsError("generation_failed", message));
+    };
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearPending();
+      detachUntilClose();
+      resolve();
+    };
+
+    timer = setTimeout(
+      () => fail("The configured voice provider did not finish streaming this turn."),
+      timeoutMs,
+    );
+    abortListener = () => {
+      fail("The voice stream was cancelled.");
+      try {
+        socket.terminate();
+      } catch {
+        // Already closed.
+      }
+    };
+    options.signal?.addEventListener("abort", abortListener, { once: true });
+
+    socket.on("open", () => {
+      try {
+        socket.send(
+          encodeMsgpack({
+            event: "start",
+            request: {
+              // Fish requires `text`, but the live session sends the actual
+              // content through TextEvents.
+              text: "",
+              format: "pcm",
+              sample_rate: SAMPLE_RATE,
+              chunk_length: 100,
+              latency: "low",
+              ...(route.voiceId ? { reference_id: route.voiceId } : {}),
+            },
+          }),
+        );
+        for (const chunk of chunks) {
+          socket.send(encodeMsgpack({ event: "text", text: chunk }));
+          // Flush each sentence so the first audio arrives before the whole
+          // reply has been generated; without it the server buffers by
+          // chunk_length and the candidate hears silence.
+          socket.send(encodeMsgpack({ event: "flush" }));
+        }
+        socket.send(encodeMsgpack({ event: "stop" }));
+      } catch {
+        fail("The configured voice provider could not start the voice stream.");
+      }
+    });
+
+    socket.on("message", (payload) => {
+      const bytes = asAudioBytes(payload);
+      if (!bytes) return;
+      let frame: Record<string, unknown> | null;
+      try {
+        frame = decodeMsgpack(bytes);
+      } catch {
+        return; // Ignore malformed provider frames; the timeout still bounds us.
+      }
+      if (!frame) return;
+      const event = typeof frame.event === "string" ? frame.event.toLowerCase() : "";
+      if (event === "audio") {
+        const audio = asAudioBytes(frame.audio);
+        if (audio && audio.byteLength > 0) options.onAudio(audio);
+        return;
+      }
+      if (event === "finish") {
+        const reason = typeof frame.reason === "string" ? frame.reason.toLowerCase() : "";
+        if (reason === "stop") finish();
+        else fail("The configured voice provider could not synthesize this turn.");
+        return;
+      }
+      if (event === "error") {
+        fail("The configured voice provider could not synthesize this turn.");
+      }
+    });
+
+    socket.on("error", () => {
+      fail("The configured voice provider could not be reached.");
+    });
+    socket.on("close", () => {
+      // A provider may close immediately after `finish`; that path already
+      // resolved. An unexpected close is a failure.
+      if (!settled) fail("The configured voice provider closed the voice stream.");
+    });
+  });
+}

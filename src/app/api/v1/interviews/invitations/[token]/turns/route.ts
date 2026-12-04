@@ -69,6 +69,9 @@ export async function POST(
         // boundary. In custom mode a missing/unsupported TTS route fails the
         // turn with a setup-required envelope; realtime rooms do not use
         // this route at all.
+        // Fish voice is streamed by the browser after the text lands; other
+        // providers keep the unary audio in this response.
+        deferTts: true,
         tts: {
           resolveRoute: async (userId: string): Promise<ProviderRoute | null> => {
             try {
@@ -79,6 +82,7 @@ export async function POST(
                 baseUrl: resolved.baseUrl,
                 modelId: resolved.modelId,
                 apiKey: resolved.apiKey,
+                voiceId: resolved.voiceId,
               };
             } catch {
               return null;

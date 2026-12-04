@@ -3,6 +3,7 @@ import { InterviewError } from "./service";
 import {
   assertEditableSession,
   editableDetailsSchema,
+  effectiveTechStack,
   isEditableSession,
   parseScheduledAt,
 } from "./scheduling";
@@ -109,6 +110,22 @@ describe("isEditableSession", () => {
         expect(() => assertEditableSession(session)).toThrow(InterviewError);
       }
     }
+  });
+});
+
+describe("effectiveTechStack", () => {
+  it("uses submitted topics, including an explicit empty list", () => {
+    expect(effectiveTechStack(["Go"], ["React"])).toEqual(["Go"]);
+    expect(effectiveTechStack([], ["React"])).toEqual([]);
+  });
+
+  it("keeps the stored session topics when an edit omits them", () => {
+    expect(effectiveTechStack(undefined, ["React", 3, "TypeScript"])).toEqual([
+      "React",
+      "TypeScript",
+    ]);
+    expect(effectiveTechStack(undefined, null)).toEqual([]);
+    expect(effectiveTechStack(undefined, { not: "a list" })).toEqual([]);
   });
 });
 

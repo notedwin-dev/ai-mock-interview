@@ -17,7 +17,11 @@
     "db:migrate": "prisma migrate dev",
     "db:deploy": "prisma migrate deploy",
     "db:studio": "prisma studio",
+    "seed:dev": "node scripts/seed-dev-account.mjs",
     "agent": "node scripts/livekit-agent.mjs start",
+    "probe:smart-transcription": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/probes/smart-transcription-probe.mjs",
+    "probe:fish-asr": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/probes/fish-realtime-asr-probe.mjs",
+    "probe:fish-tts": "node scripts/probes/fish-tts-smoke.mjs",
     "agent:deploy": "docker build -f agents/Dockerfile -t aimis-agent . && lk agent deploy --image aimis-agent"
   },
   "dependencies": {

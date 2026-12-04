@@ -14,6 +14,10 @@ type Helpers = {
   REALTIME_INPUT_CONFIG: {
     automaticActivityDetection: { endOfSpeechSensitivity: string; silenceDurationMs: number };
   };
+  REALTIME_TRANSCRIPTION_CONFIG: {
+    inputAudioTranscription: { mode: string };
+    outputAudioTranscription: object;
+  };
   TURN_HANDLING: {
     endpointing: { mode: string; minDelay: number; maxDelay: number };
   };
@@ -58,11 +62,15 @@ describe("turn ending patience", () => {
     expect(helpers.REALTIME_INPUT_CONFIG).toEqual({
       automaticActivityDetection: {
         endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
-        silenceDurationMs: 800,
+        silenceDurationMs: 1200,
       },
     });
+    expect(helpers.REALTIME_TRANSCRIPTION_CONFIG).toEqual({
+      inputAudioTranscription: { mode: "SMART" },
+      outputAudioTranscription: {},
+    });
     expect(helpers.TURN_HANDLING).toEqual({
-      endpointing: { mode: "fixed", minDelay: 800, maxDelay: 4000 },
+      endpointing: { mode: "fixed", minDelay: 800, maxDelay: 1200 },
     });
   });
 });

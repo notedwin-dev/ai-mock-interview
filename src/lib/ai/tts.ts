@@ -85,6 +85,18 @@ export interface TtsDeps {
   fetchImpl?: typeof fetch;
 }
 
+/**
+ * Fish Audio S2 models understand bracketed delivery cues. The plain reply is
+ * otherwise read with a flat neutral tone; this adds a light interviewer
+ * persona without changing the transcript. S1 uses a different, deprecated
+ * syntax and is left untouched.
+ */
+export function withFishStyle(text: string, modelId: string): string {
+  const id = modelId.toLowerCase();
+  if (!(id.startsWith("s2") || id.includes("drama-3"))) return text;
+  return `[warm and conversational] ${text}`;
+}
+
 function hostOf(baseUrl: string): string {
   try {
     return new URL(baseUrl).hostname.toLowerCase();
@@ -100,7 +112,7 @@ function hostOf(baseUrl: string): string {
  * named "ElevenLabs" would be validated on Gemini's native wire and then sent
  * an ElevenLabs-shaped request at synthesis time.
  */
-function isFishAudio(route: TtsRoute): boolean {
+export function isFishAudio(route: TtsRoute): boolean {
   const host = hostOf(route.baseUrl);
   return (
     (route.providerType === "preset" && route.providerName === "fish-audio") ||
@@ -257,7 +269,7 @@ export async function synthesizeSpeech(
       model: route.modelId,
     };
     body = JSON.stringify({
-      text,
+      text: withFishStyle(text, route.modelId),
       format: "mp3",
       ...(route.voiceId ? { reference_id: route.voiceId } : {}),
     });

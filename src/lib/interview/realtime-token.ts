@@ -51,6 +51,27 @@ export interface RealtimeTokenResult {
 }
 
 /**
+ * Google's Live transcription config accepts a cleanup `mode`. The AI SDK's
+ * shared realtime type predates it and only declares model/language/prompt, so
+ * keep the narrower shared shape and extend it here without weakening the rest
+ * of the session config.
+ */
+export interface GoogleAudioTranscriptionConfig {
+  model?: string;
+  language?: string;
+  prompt?: string;
+  mode?: "SMART" | "VERBATIM";
+}
+
+export type LiveSessionConfigShape = Omit<
+  Experimental_RealtimeSessionConfig,
+  "inputAudioTranscription" | "outputAudioTranscription"
+> & {
+  inputAudioTranscription?: GoogleAudioTranscriptionConfig;
+  outputAudioTranscription?: GoogleAudioTranscriptionConfig;
+};
+
+/**
  * The one live-session config shared by the server (baked into the client
  * secret at token creation — Google requires the full session config there)
  * and the browser (sent as `session-update` over the WebSocket). Built once
@@ -59,7 +80,7 @@ export interface RealtimeTokenResult {
  */
 export interface LiveSessionConfig {
   instructions: string;
-  sessionConfig: Experimental_RealtimeSessionConfig;
+  sessionConfig: LiveSessionConfigShape;
 }
 
 /**
@@ -67,9 +88,11 @@ export interface LiveSessionConfig {
  * content): transcription flags stay enabled, instructions are supplied by
  * the caller when a real interview is being configured.
  */
-const SESSION_CONFIG: Experimental_RealtimeSessionConfig = {
+const SESSION_CONFIG: LiveSessionConfigShape = {
   outputModalities: ["audio"],
-  inputAudioTranscription: {},
+  // Candidate input only: SMART cleanup for the interview transcript. The
+  // interviewer's output transcription stays VERBATIM.
+  inputAudioTranscription: { mode: "SMART" },
   outputAudioTranscription: {},
 };
 
@@ -96,7 +119,7 @@ interface RealtimeProvider {
   experimental_realtime: {
     getToken(options: {
       model: string;
-      sessionConfig?: Experimental_RealtimeSessionConfig;
+      sessionConfig?: LiveSessionConfigShape;
       expiresAfterSeconds?: number;
     }): Promise<RealtimeTokenResult>;
   };

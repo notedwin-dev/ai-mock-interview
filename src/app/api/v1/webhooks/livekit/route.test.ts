@@ -5,10 +5,17 @@ import { AccessToken } from "livekit-server-sdk";
 const mocks = vi.hoisted(() => ({
   findUnique: vi.fn(async () => ({ status: "scheduled" as string })),
   updateMany: vi.fn(async () => ({ count: 1 })),
+  update: vi.fn(async () => ({})),
+  queryRaw: vi.fn(async () => []),
+  transaction: vi.fn(),
 }));
 
 vi.mock("@/lib/db", () => ({
-  db: { interviewSession: { findUnique: mocks.findUnique, updateMany: mocks.updateMany } },
+  db: {
+    interviewSession: { findUnique: mocks.findUnique, updateMany: mocks.updateMany },
+    $queryRaw: mocks.queryRaw,
+    $transaction: mocks.transaction,
+  },
 }));
 
 import { POST } from "./route";
@@ -31,6 +38,14 @@ describe("POST /api/v1/webhooks/livekit", () => {
     process.env["LIVEKIT_API_SECRET"] = API_SECRET;
     mocks.findUnique.mockResolvedValue({ status: "scheduled" });
     mocks.updateMany.mockResolvedValue({ count: 1 });
+    mocks.update.mockResolvedValue({});
+    mocks.queryRaw.mockResolvedValue([]);
+    mocks.transaction.mockImplementation(async (fn) =>
+      fn({
+        $queryRaw: mocks.queryRaw,
+        interviewSession: { findUnique: mocks.findUnique, update: mocks.update },
+      }),
+    );
   });
 
   it("rejects a webhook without a signature", async () => {
@@ -96,9 +111,10 @@ describe("POST /api/v1/webhooks/livekit", () => {
       }),
     );
     expect(response.status).toBe(204);
-    expect(mocks.updateMany).toHaveBeenCalledWith(
+    expect(mocks.queryRaw).toHaveBeenCalled();
+    expect(mocks.update).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { sessionId: SESSION_ID, status: "active" },
+        where: { sessionId: SESSION_ID },
         data: expect.objectContaining({ status: "completed" }),
       }),
     );
