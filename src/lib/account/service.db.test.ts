@@ -1,0 +1,119 @@
+import { PrismaPg } from "@prisma/adapter-pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { PrismaClient } from "@/generated/prisma/client";
+import { exportAccountData, purgeExpiredAccount } from "./service";
+
+/**
+ * Integration coverage for the account export (FR-AUTH deletion grace): the
+ * export must succeed against the real schema and include profile, resume
+ * metadata and interviews without ever selecting provider credentials. The
+ * mocked unit test cannot catch a drifted column or a serialisation failure.
+ */
+
+const TEST_DATABASE_URL = process.env["TEST_DATABASE_URL"];
+const d = describe.skipIf(!TEST_DATABASE_URL);
+
+d("account export (integration)", () => {
+  let db: PrismaClient;
+
+  beforeAll(() => {
+    db = new PrismaClient({ adapter: new PrismaPg({ connectionString: TEST_DATABASE_URL! }) });
+  });
+
+  afterAll(async () => {
+    await db.$disconnect();
+  });
+
+  it("exports account, profile, resume metadata and sessions without credentials", async () => {
+    const account = await db.userAccount.create({
+      data: {
+        email: `export-${Date.now().toString(36)}@example.com`,
+        passwordHash: "argon2id-test-hash",
+        accountRole: "candidate",
+      },
+    });
+
+    try {
+      await db.candidateProfile.create({
+        data: {
+          userId: account.userId,
+          displayName: "Export Test",
+          skillsJson: ["TypeScript"],
+          educationJson: [],
+          experienceJson: [],
+          portfolioLinksJson: [],
+        },
+      });
+      await db.candidateResume.create({
+        data: {
+          profileUserId: account.userId,
+          originalFileName: "export.pdf",
+          storageKey: `resumes/${account.userId}/export`,
+          mimeType: "application/pdf",
+          fileSizeBytes: 2048n,
+        },
+      });
+
+      const exported = (await exportAccountData(account.userId)) as {
+        account: { email: string };
+        resumes: Array<{ fileSizeBytes: number }>;
+        sessions: unknown[];
+      } & Record<string, unknown>;
+
+      expect(exported.account.email).toBe(account.email);
+      expect(exported.resumes).toHaveLength(1);
+      expect(exported.resumes[0]!.fileSizeBytes).toBe(2048);
+      expect(exported.sessions).toEqual([]);
+      // BigInt must not survive into the JSON attachment the route builds.
+      expect(() =>
+        JSON.stringify(exported, (_key, value) =>
+          typeof value === "bigint" ? value.toString() : value,
+        ),
+      ).not.toThrow();
+      // Provider credentials are deliberately excluded from the export.
+      expect(exported).not.toHaveProperty("providerConfigurations");
+      expect(JSON.stringify(exported)).not.toContain("encryptedApiKey");
+    } finally {
+      await db.userAccount.delete({ where: { userId: account.userId } });
+    }
+  });
+
+  it("permanently purges an expired pending account and its profile and resume rows", async () => {
+    const account = await db.userAccount.create({
+      data: {
+        email: `purge-${Date.now().toString(36)}@example.com`,
+        passwordHash: "argon2id-test-hash",
+        accountRole: "candidate",
+        accountStatus: "pending_deletion",
+        deletionRequestedAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000),
+        deletionDeadlineAt: new Date(Date.now() - 24 * 60 * 60 * 1000),
+      },
+    });
+    await db.candidateProfile.create({
+      data: {
+        userId: account.userId,
+        displayName: "Purge Test",
+        skillsJson: [],
+        educationJson: [],
+        experienceJson: [],
+        portfolioLinksJson: [],
+      },
+    });
+    await db.candidateResume.create({
+      data: {
+        profileUserId: account.userId,
+        originalFileName: "purge.pdf",
+        storageKey: `resumes/${account.userId}/does-not-exist`,
+        mimeType: "application/pdf",
+        fileSizeBytes: 10n,
+      },
+    });
+
+    await expect(purgeExpiredAccount(account.userId)).resolves.toBe(true);
+    expect(await db.userAccount.findUnique({ where: { userId: account.userId } })).toBeNull();
+    expect(await db.candidateProfile.findUnique({ where: { userId: account.userId } })).toBeNull();
+    expect(await db.candidateResume.count({ where: { profileUserId: account.userId } })).toBe(0);
+    // A second purge is a no-op (idempotent background retry).
+    await expect(purgeExpiredAccount(account.userId)).resolves.toBe(false);
+  });
+});

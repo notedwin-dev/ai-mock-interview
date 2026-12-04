@@ -36,7 +36,7 @@ export function AccountDeletionPanel({
   async function requestDeletion() {
     if (
       !window.confirm(
-        "Request account deletion? Your account and interviews become inaccessible immediately. You have 7 days to cancel.",
+        "Request account deletion? Your dashboard access is suspended immediately. You have 7 days to cancel, and interview links you already shared stay active until the deadline.",
       )
     ) {
       return;
@@ -125,10 +125,11 @@ export function AccountDeletionPanel({
         ) : (
           <>
             <p className="mt-2 max-w-2xl text-sm text-ink-muted">
-              Requesting deletion removes access immediately and permanently
-              deletes the account, profile, resumes, interviews, transcripts and
-              evaluations after a 7-day grace period. You can cancel during the
-              grace period.
+              Requesting deletion suspends dashboard access immediately and
+              permanently deletes the account, profile, resumes, interviews,
+              transcripts and evaluations after a 7-day grace period. Interview
+              links you already shared stay active until the deadline. You can
+              cancel during the grace period.
             </p>
             <button
               type="button"
