@@ -152,6 +152,23 @@ Refer to Notion for complete implementation requirements.
 - Run `pnpm verify` before opening any PR (see §7). Merge gates: a passing
   CI `verify` run, CodeRabbit review resolved, and owner approval. No direct
   pushes to `main` or `staging`.
+- **Worktree branches:** create worktrees from `staging`, not `main`. Worktrees
+  are short-lived verification/refactor environments; `staging` is the integration
+  line where all feature work lands before promotion to `main`.
+- **Worktrees and git-ignored local files:** before starting work in a newly
+  created worktree, copy the locally required git-ignored paths from the main
+  repository working tree into the worktree — at minimum `docs/` and
+  `.opencode/` (including `.opencode/commands/` and agent definitions). They are
+  intentionally untracked, but they are required context for documentation,
+  local commands and agent definitions. Keep the worktree copies local; never
+  stage or commit them, and never replace the main-repo copies with a worktree
+  copy.
+- **MCP tool allowlists:** when an MCP server exposes tools you never use
+  (calendar, memory, skills, YouTube, etc.), restrict it with `permissions`
+  deny/allow rules in `opencode.jsonc` so agents cannot call tools your plan
+  doesn't support. Tool allowlists are per-machine config (git-ignored), not
+  repo changes — apply them to your global `~/.config/opencode/opencode.jsonc`
+  and to any project `opencode.json` that loads the server.
 
 ## 10. Completion Report
 
