@@ -155,7 +155,7 @@ describe("account deletion service", () => {
     });
 
     await expect(purgeExpiredAccount(USER_ID)).resolves.toBe(false);
-    expect(mocks.deleteAccount).not.toHaveBeenCalled();
+    expect(mocks.deleteMany).not.toHaveBeenCalled();
   });
 
   it("exports account, resume metadata and sessions", async () => {

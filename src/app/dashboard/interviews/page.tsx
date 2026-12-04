@@ -15,7 +15,8 @@ async function HistoryContent({
 }) {
   const { account } = await requireAccount({ role: "candidate" });
   const rawPage = Number((await searchParams).page ?? "1");
-  const requestedPage = Number.isFinite(rawPage) && rawPage > 0 ? Math.floor(rawPage) : 1;
+  const requestedPage =
+    Number.isFinite(rawPage) && rawPage > 0 ? Math.max(1, Math.floor(rawPage)) : 1;
 
   // Count first so an out-of-range URL (e.g. the last item on page 2 was
   // deleted) lands on the last real page instead of showing "No interviews".

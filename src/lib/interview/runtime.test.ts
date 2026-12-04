@@ -167,7 +167,7 @@ describe("selectRuntime (ADR-006 mutually exclusive runtimes)", () => {
 
   it("prefers a dedicated realtime row over a mixed row, matching outbound routing", () => {
     const rows = [
-      row("mixed", {
+      row("openai", {
         realtime: { modelId: "mixed-live" },
         llm: { modelId: "mixed-llm" },
       }),
