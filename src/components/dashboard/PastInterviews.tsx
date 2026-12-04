@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { Calendar } from "lucide-react";
+import { ResumeInterviewButton } from "@/components/dashboard/ResumeInterviewButton";
 
 /**
  * "Your past interviews": real sessions as a restrained card grid. Completed
@@ -110,17 +111,21 @@ export function PastInterviews({ sessions }: SessionLogProps) {
                     Scheduled for {DATE_FORMAT.format(new Date(session.scheduledAt))}
                   </p>
                 ) : null}
-                <Link
-                  href={session.invitationPath
-                    ? `${session.invitationPath}${session.status === "active" ? "/room" : "/waiting"}`
-                    : `/dashboard/interview/${session.sessionId}`}
-                  className="inline-flex h-9 w-fit items-center justify-center rounded-full bg-emerald-400 px-4 text-xs font-semibold text-emerald-950 transition-colors hover:bg-emerald-300">
-                  {!session.invitationPath
-                    ? "Open interview"
-                    : session.status === "active"
+                {session.invitationPath ? (
+                  <Link
+                    href={`${session.invitationPath}${session.status === "active" ? "/room" : "/waiting"}`}
+                    className="inline-flex h-9 w-fit items-center justify-center rounded-full bg-emerald-400 px-4 text-xs font-semibold text-emerald-950 transition-colors hover:bg-emerald-300">
+                    {session.status === "active"
                       ? "Return to interview"
                       : "Go to waiting room"}
-                </Link>
+                  </Link>
+                ) : (
+                  <ResumeInterviewButton
+                    sessionId={session.sessionId}
+                    active={session.status === "active"}
+                    className="inline-flex h-9 w-fit items-center justify-center rounded-full bg-emerald-400 px-4 text-xs font-semibold text-emerald-950 transition-colors hover:bg-emerald-300 disabled:opacity-60"
+                  />
+                )}
               </div>
             )}
           </li>

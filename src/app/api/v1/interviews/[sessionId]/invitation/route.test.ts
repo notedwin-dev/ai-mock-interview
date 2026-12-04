@@ -44,7 +44,9 @@ describe("POST /api/v1/interviews/[sessionId]/invitation", () => {
     const response = await POST(request({ action: "reissue" }), context);
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ invitation: issued });
-    expect(mocks.issueInvitation).toHaveBeenCalledWith(USER_ID, SESSION_ID);
+    expect(mocks.issueInvitation).toHaveBeenCalledWith(USER_ID, SESSION_ID, {
+      allowActive: true,
+    });
   });
 
   it("revokes a link and reports foreign sessions as missing", async () => {

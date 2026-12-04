@@ -114,10 +114,21 @@ export function SetupForm({ categories, configurations }: SetupFormProps) {
         body: JSON.stringify(parsed.data),
       });
       const body = (await response.json().catch(() => null)) as
-        | { session?: { sessionId?: string }; error?: { code: string; message: string } }
+        | {
+            session?: {
+              sessionId?: string;
+              invitation?: { path?: string };
+            };
+            error?: { code: string; message: string };
+          }
         | null;
       if (response.status === 201 && body?.session?.sessionId) {
-        router.push(`/dashboard/interview/${body.session.sessionId}`);
+        const invitationPath = body.session.invitation?.path;
+        router.push(
+          invitationPath
+            ? `${invitationPath}/waiting`
+            : `/dashboard/interview/${body.session.sessionId}`,
+        );
         return;
       }
       setSubmitError(

@@ -9,10 +9,7 @@ import {
 import { db } from "@/lib/db";
 // Combined: the runtime-batch route snapshot (runtime-mode selection) and our
 // review fixes (idempotent creation, locked transcript appends) both stay.
-import {
-  getActiveRuntimeMode,
-  listProviderConfigurations,
-} from "@/lib/providers/config";
+import { listProviderConfigurations } from "@/lib/providers/config";
 import { getPresetAdapter } from "@/lib/providers/registry";
 import { selectRuntime } from "./runtime";
 import {
@@ -226,9 +223,12 @@ export async function loadOwnedSession(
  */
 async function selectRouteSnapshot(
   userId: string,
+  requestedMode: RuntimeMode,
 ): Promise<{ snapshot: ProviderRouteSnapshot; runtimeMode: RuntimeMode }> {
-  const activeMode = await getActiveRuntimeMode(userId);
-  const runtime = selectRuntime(await listProviderConfigurations(userId), activeMode);
+  const runtime = selectRuntime(
+    await listProviderConfigurations(userId),
+    requestedMode === "preset_realtime" ? "realtime" : "custom",
+  );
   if (!runtime.ready || !runtime.row) {
     throw new InterviewError(
       "provider_route_missing",
@@ -363,7 +363,10 @@ export async function createInterviewSession(
   // Combine: the runtime snapshot (which runtime actually has a usable route)
   // wins over the candidate's requested mode, while idempotent creation and
   // the generation fields from both sides are preserved.
-  const { snapshot: providerRouteSnapshot, runtimeMode } = await selectRouteSnapshot(userId);
+  const { snapshot: providerRouteSnapshot, runtimeMode } = await selectRouteSnapshot(
+    userId,
+    parsed.runtimeMode,
+  );
 
   // The manual setup form is also a confirmation form: generate its fixed
   // primary-question set before the session row exists, so a provider failure

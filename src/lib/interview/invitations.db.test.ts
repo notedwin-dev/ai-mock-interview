@@ -120,6 +120,23 @@ d("invitation links (TT-21)", () => {
     expect((await resolveInvitation(second.token))?.sessionId).toBe(session.sessionId);
   });
 
+  it("reopens a running interview for its owner without resetting its status", async () => {
+    const session = await makeSession({ status: "active", startedAt: new Date() });
+
+    await expect(issueInvitation(ownerId, session.sessionId)).rejects.toMatchObject({
+      code: "invalid_state",
+    });
+
+    const issued = await issueInvitation(ownerId, session.sessionId, { allowActive: true });
+    const resolved = await resolveInvitation(issued.token);
+    expect(resolved?.status).toBe("active");
+    expect(resolved?.sessionId).toBe(session.sessionId);
+    const stored = await db.interviewSession.findUniqueOrThrow({
+      where: { sessionId: session.sessionId },
+    });
+    expect(stored.status).toBe("active");
+  });
+
   it("scopes issue and revoke to the owning candidate", async () => {
     const session = await makeSession();
     await expect(issueInvitation(otherId, session.sessionId)).rejects.toMatchObject({ code: "not_found" });
