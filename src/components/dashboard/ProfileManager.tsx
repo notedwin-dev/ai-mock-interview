@@ -1,8 +1,63 @@
 "use client";
 
 import { useRef, useState } from "react";
+import { Eye, EyeOff, Link2, Plus, X } from "lucide-react";
 
 const RESUME_CONSENT_VERSION = "2026-11";
+
+const EXTERNAL_LINK_KINDS = [
+  {
+    value: "linkedin",
+    label: "LinkedIn",
+    placeholder: "https://linkedin.com/in/you",
+    host: "linkedin.com",
+  },
+  {
+    value: "github",
+    label: "GitHub",
+    placeholder: "https://github.com/you",
+    host: "github.com",
+  },
+  {
+    value: "devto",
+    label: "dev.to",
+    placeholder: "https://dev.to/you",
+    host: "dev.to",
+  },
+  {
+    value: "devpost",
+    label: "Devpost",
+    placeholder: "https://devpost.com/you",
+    host: "devpost.com",
+  },
+  {
+    value: "website",
+    label: "Website",
+    placeholder: "https://your-website.com",
+    host: "",
+  },
+] as const;
+
+type ExternalLinkKind = (typeof EXTERNAL_LINK_KINDS)[number]["value"];
+
+interface ExternalLinkEntry {
+  kind: ExternalLinkKind;
+  url: string;
+}
+
+function externalLinkKindFor(url: string): ExternalLinkKind {
+  const lower = url.toLowerCase();
+  const match = EXTERNAL_LINK_KINDS.find(
+    (option) => option.host && lower.includes(option.host),
+  );
+  return match?.value ?? "website";
+}
+
+function normalizeExternalLinkUrl(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  return /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+}
 
 interface EducationEntry {
   institution: string;
@@ -53,14 +108,14 @@ interface ProfileManagerProps {
   initialResumes: ResumeData[];
 }
 
-const CARD = "rounded-2xl border border-line bg-surface p-6";
+const CARD = "min-w-0 rounded-2xl border border-line bg-surface p-4 sm:p-6";
 const LABEL = "text-sm font-medium text-ink-soft";
 const PRIMARY =
-  "inline-flex h-10 cursor-pointer items-center justify-center rounded-full bg-emerald-400 px-5 text-sm font-semibold text-emerald-950 outline-none transition-all hover:bg-emerald-300 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:cursor-not-allowed disabled:opacity-60";
+  "inline-flex min-h-11 cursor-pointer items-center justify-center rounded-full bg-emerald-400 px-5 text-sm font-semibold text-emerald-950 outline-none transition-all hover:bg-emerald-300 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:cursor-not-allowed disabled:opacity-60";
 const SECONDARY =
-  "inline-flex h-9 cursor-pointer items-center justify-center rounded-full border border-line px-4 text-sm text-ink outline-none transition-colors hover:bg-surface-muted focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:cursor-not-allowed disabled:opacity-60";
+  "inline-flex min-h-11 cursor-pointer items-center justify-center rounded-full border border-line px-4 text-sm text-ink outline-none transition-colors hover:bg-surface-muted focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:cursor-not-allowed disabled:opacity-60";
 const DANGER =
-  "inline-flex h-9 cursor-pointer items-center justify-center rounded-full border border-red-500/40 px-4 text-sm text-red-300 outline-none transition-colors hover:bg-red-500/10 focus-visible:ring-2 focus-visible:ring-red-400 disabled:cursor-not-allowed disabled:opacity-60";
+  "inline-flex min-h-11 cursor-pointer items-center justify-center rounded-full border border-red-500/40 px-4 text-sm text-red-300 outline-none transition-colors hover:bg-red-500/10 focus-visible:ring-2 focus-visible:ring-red-400 disabled:cursor-not-allowed disabled:opacity-60";
 
 async function errorMessage(response: Response): Promise<string> {
   const body = (await response.json().catch(() => null)) as
@@ -76,25 +131,21 @@ function splitSkills(value: string): string[] {
     .filter(Boolean);
 }
 
-function splitLinks(value: string): string[] {
-  return value
-    .split(/[\n,]/)
-    .map((link) => link.trim())
-    .filter(Boolean);
-}
-
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+const RESUME_DATE_FORMAT = new Intl.DateTimeFormat("en-AU", {
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+  timeZone: "UTC",
+});
+
 function formatDate(value: string): string {
-  return new Date(value).toLocaleDateString(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  });
+  return RESUME_DATE_FORMAT.format(new Date(value));
 }
 
 export function ProfileManager({
@@ -111,8 +162,12 @@ export function ProfileManager({
     initialProfile?.professionalSummary ?? "",
   );
   const [skills, setSkills] = useState(initialProfile?.skills.join(", ") ?? "");
-  const [portfolioLinks, setPortfolioLinks] = useState(
-    initialProfile?.portfolioLinks.join("\n") ?? "",
+  const [externalLinks, setExternalLinks] = useState<ExternalLinkEntry[]>(
+    () =>
+      initialProfile?.portfolioLinks.map((url) => ({
+        kind: externalLinkKindFor(url),
+        url,
+      })) ?? [],
   );
   const [education, setEducation] = useState<EducationEntry[]>(
     (initialProfile?.education ?? []).map((entry) => ({
@@ -145,6 +200,28 @@ export function ProfileManager({
   function clearProfileMessages() {
     setProfileError(null);
     setProfileNotice(null);
+  }
+
+  function updateExternalLink(index: number, patch: Partial<ExternalLinkEntry>) {
+    setExternalLinks((current) =>
+      current.map((link, linkIndex) =>
+        linkIndex === index ? { ...link, ...patch } : link,
+      ),
+    );
+  }
+
+  function addExternalLink() {
+    setExternalLinks((current) =>
+      current.length >= 10
+        ? current
+        : [...current, { kind: "website", url: "" }],
+    );
+  }
+
+  function removeExternalLink(index: number) {
+    setExternalLinks((current) =>
+      current.filter((_, linkIndex) => linkIndex !== index),
+    );
   }
 
   async function saveProfile() {
@@ -187,7 +264,9 @@ export function ProfileManager({
           ...(entry.period.trim() ? { period: entry.period.trim() } : {}),
           ...(entry.summary.trim() ? { summary: entry.summary.trim() } : {}),
         })),
-      portfolioLinks: splitLinks(portfolioLinks),
+      portfolioLinks: externalLinks
+        .map((link) => normalizeExternalLinkUrl(link.url))
+        .filter(Boolean),
     };
 
     setSavingProfile(true);
@@ -211,15 +290,15 @@ export function ProfileManager({
     }
   }
 
-  async function changeVisibility() {
-    if (!profile) return;
+  async function changeVisibility(visibility: "private" | "public") {
+    if (!profile || profile.visibility === visibility) return;
     clearProfileMessages();
     setChangingVisibility(true);
     try {
       const response = await fetch("/api/v1/profile/visibility", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ visibility: isPublic ? "private" : "public" }),
+        body: JSON.stringify({ visibility }),
       });
       if (!response.ok) {
         setProfileError(await errorMessage(response));
@@ -333,20 +412,79 @@ export function ProfileManager({
       <p className="text-sm text-ink-muted">Signed in as {email}.</p>
 
       <section className={CARD} aria-labelledby="profile-details-heading">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div>
-            <h2 id="profile-details-heading" className="font-display text-lg font-semibold text-ink">
-              Candidate profile
-            </h2>
-            <p className="mt-1 max-w-xl text-sm text-ink-muted">
-              This information is used for recruiter discovery only when you make
-              the profile public. It is never shared automatically.
-            </p>
+        <div>
+          <h2 id="profile-details-heading" className="font-display text-lg font-semibold text-ink">
+            Candidate profile
+          </h2>
+          <p className="mt-1 max-w-xl text-sm text-ink-muted">
+            This information is used for recruiter discovery only when you make
+            the profile public. It is never shared automatically.
+          </p>
+        </div>
+
+        <div className="mt-5 rounded-2xl border border-line bg-raised/40 p-4">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex min-w-0 items-start gap-3">
+              <span className="mt-0.5 grid h-10 w-10 shrink-0 place-items-center rounded-full bg-surface text-ink-muted">
+                {isPublic ? <Eye size={18} /> : <EyeOff size={18} />}
+              </span>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-sm font-semibold text-ink">Profile visibility</p>
+                  <span
+                    className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${
+                      isPublic
+                        ? "bg-emerald-400/15 text-emerald-300"
+                        : "bg-surface-muted text-ink-muted"
+                    }`}
+                  >
+                    {isPublic ? "Public" : "Private"}
+                  </span>
+                </div>
+                <p className="mt-1 text-xs text-ink-muted">
+                  {isPublic
+                    ? "Recruiters can discover your profile and shared resumes."
+                    : "Private by default. Recruiters cannot find you until you switch to public."}
+                </p>
+              </div>
+            </div>
+            <div
+              role="group"
+              aria-label="Profile visibility"
+              className="grid min-h-11 shrink-0 grid-cols-2 gap-1 rounded-full border border-line bg-surface p-1 sm:w-56"
+            >
+              <button
+                type="button"
+                aria-pressed={!isPublic}
+                disabled={!profile || changingVisibility}
+                className={`rounded-full px-3 text-xs font-medium transition-colors ${
+                  !isPublic
+                    ? "bg-emerald-400 text-emerald-950"
+                    : "text-ink-muted hover:text-ink"
+                } disabled:cursor-not-allowed disabled:opacity-60`}
+                onClick={() => changeVisibility("private")}
+              >
+                Private
+              </button>
+              <button
+                type="button"
+                aria-pressed={isPublic}
+                disabled={!profile || changingVisibility}
+                className={`rounded-full px-3 text-xs font-medium transition-colors ${
+                  isPublic
+                    ? "bg-emerald-400 text-emerald-950"
+                    : "text-ink-muted hover:text-ink"
+                } disabled:cursor-not-allowed disabled:opacity-60`}
+                onClick={() => changeVisibility("public")}
+              >
+                Public
+              </button>
+            </div>
           </div>
-          {profile ? (
-            <span className="rounded-full border border-line px-3 py-1 text-xs text-ink-muted">
-              {isPublic ? "Public" : "Private"}
-            </span>
+          {!profile ? (
+            <p className="mt-3 text-xs text-ink-muted">
+              Save your profile first, then choose who can discover it.
+            </p>
           ) : null}
         </div>
 
@@ -396,7 +534,7 @@ export function ProfileManager({
             </label>
             <textarea
               id="profile-summary"
-              className="field min-h-28"
+              className="field-area min-h-28"
               value={professionalSummary}
               maxLength={2000}
               onChange={(event) => setProfessionalSummary(event.target.value)}
@@ -418,7 +556,7 @@ export function ProfileManager({
         </div>
 
         <div className="mt-8">
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <h3 className="font-display text-base font-semibold text-ink">Education</h3>
             <button
               type="button"
@@ -430,6 +568,7 @@ export function ProfileManager({
                 ])
               }
             >
+              <Plus size={16} aria-hidden="true" />
               Add education
             </button>
           </div>
@@ -438,7 +577,7 @@ export function ProfileManager({
               <p className="text-sm text-ink-muted">No education entries yet.</p>
             ) : null}
             {education.map((entry, index) => (
-              <div key={index} className="grid gap-3 rounded-xl border border-line p-4 sm:grid-cols-3">
+              <div key={index} className="grid min-w-0 gap-3 rounded-xl border border-line p-3 sm:grid-cols-3 sm:p-4">
                 <input
                   className="field"
                   aria-label={`Institution ${index + 1}`}
@@ -471,9 +610,9 @@ export function ProfileManager({
                     )
                   }
                 />
-                <div className="flex gap-2">
+                <div className="flex min-w-0 items-center gap-2">
                   <input
-                    className="field"
+                    className="field min-w-0 flex-1"
                     aria-label={`Education period ${index + 1}`}
                     placeholder="2022-2026"
                     value={entry.period}
@@ -490,7 +629,7 @@ export function ProfileManager({
                   />
                   <button
                     type="button"
-                    className={SECONDARY}
+                    className={`${SECONDARY} shrink-0`}
                     aria-label={`Remove education ${index + 1}`}
                     onClick={() =>
                       setEducation((current) =>
@@ -507,8 +646,13 @@ export function ProfileManager({
         </div>
 
         <div className="mt-8">
-          <div className="flex items-center justify-between gap-3">
-            <h3 className="font-display text-base font-semibold text-ink">Experience</h3>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="font-display text-base font-semibold text-ink">Experience</h3>
+              <p className="mt-1 text-xs text-ink-muted">
+                Keep the most recent role first.
+              </p>
+            </div>
             <button
               type="button"
               className={SECONDARY}
@@ -519,6 +663,7 @@ export function ProfileManager({
                 ])
               }
             >
+              <Plus size={16} aria-hidden="true" />
               Add experience
             </button>
           </div>
@@ -527,75 +672,23 @@ export function ProfileManager({
               <p className="text-sm text-ink-muted">No experience entries yet.</p>
             ) : null}
             {experience.map((entry, index) => (
-              <div key={index} className="grid gap-3 rounded-xl border border-line p-4 sm:grid-cols-2">
-                <input
-                  className="field"
-                  aria-label={`Organisation ${index + 1}`}
-                  placeholder="Organisation"
-                  value={entry.organisation}
-                  maxLength={120}
-                  onChange={(event) =>
-                    setExperience((current) =>
-                      current.map((item, itemIndex) =>
-                        itemIndex === index
-                          ? { ...item, organisation: event.target.value }
-                          : item,
-                      ),
-                    )
-                  }
-                />
-                <input
-                  className="field"
-                  aria-label={`Role ${index + 1}`}
-                  placeholder="Role"
-                  value={entry.role}
-                  maxLength={120}
-                  onChange={(event) =>
-                    setExperience((current) =>
-                      current.map((item, itemIndex) =>
-                        itemIndex === index
-                          ? { ...item, role: event.target.value }
-                          : item,
-                      ),
-                    )
-                  }
-                />
-                <input
-                  className="field"
-                  aria-label={`Experience period ${index + 1}`}
-                  placeholder="2025-2026"
-                  value={entry.period}
-                  maxLength={60}
-                  onChange={(event) =>
-                    setExperience((current) =>
-                      current.map((item, itemIndex) =>
-                        itemIndex === index
-                          ? { ...item, period: event.target.value }
-                          : item,
-                      ),
-                    )
-                  }
-                />
-                <div className="flex gap-2">
-                  <input
-                    className="field"
-                    aria-label={`Experience summary ${index + 1}`}
-                    placeholder="Short summary"
-                    value={entry.summary}
-                    maxLength={500}
-                    onChange={(event) =>
-                      setExperience((current) =>
-                        current.map((item, itemIndex) =>
-                          itemIndex === index
-                            ? { ...item, summary: event.target.value }
-                            : item,
-                        ),
-                      )
-                    }
-                  />
+              <div
+                key={index}
+                className="min-w-0 rounded-2xl border border-line bg-raised/30 p-4 sm:p-5"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-semibold text-ink">
+                      {entry.role.trim() || `Experience ${index + 1}`}
+                    </p>
+                    <p className="mt-0.5 truncate text-xs text-ink-muted">
+                      {entry.organisation.trim() || "Organisation"}
+                      {entry.period.trim() ? ` · ${entry.period.trim()}` : ""}
+                    </p>
+                  </div>
                   <button
                     type="button"
-                    className={SECONDARY}
+                    className="grid h-11 w-11 shrink-0 place-items-center rounded-full border border-line text-ink-muted transition-colors hover:border-red-500/40 hover:text-red-300 focus-visible:ring-2 focus-visible:ring-red-400"
                     aria-label={`Remove experience ${index + 1}`}
                     onClick={() =>
                       setExperience((current) =>
@@ -603,26 +696,178 @@ export function ProfileManager({
                       )
                     }
                   >
-                    Remove
+                    <X size={16} aria-hidden="true" />
                   </button>
+                </div>
+
+                <div className="mt-4 grid min-w-0 gap-3 sm:grid-cols-2">
+                  <label className="flex min-w-0 flex-col gap-1.5">
+                    <span className={LABEL}>Role</span>
+                    <input
+                      className="field"
+                      placeholder="Frontend Engineer"
+                      value={entry.role}
+                      maxLength={120}
+                      onChange={(event) =>
+                        setExperience((current) =>
+                          current.map((item, itemIndex) =>
+                            itemIndex === index
+                              ? { ...item, role: event.target.value }
+                              : item,
+                          ),
+                        )
+                      }
+                    />
+                  </label>
+                  <label className="flex min-w-0 flex-col gap-1.5">
+                    <span className={LABEL}>Organisation</span>
+                    <input
+                      className="field"
+                      placeholder="Company or project"
+                      value={entry.organisation}
+                      maxLength={120}
+                      onChange={(event) =>
+                        setExperience((current) =>
+                          current.map((item, itemIndex) =>
+                            itemIndex === index
+                              ? { ...item, organisation: event.target.value }
+                              : item,
+                          ),
+                        )
+                      }
+                    />
+                  </label>
+                </div>
+
+                <div className="mt-3 grid min-w-0 gap-3 sm:grid-cols-[minmax(0,0.6fr)_minmax(0,1.4fr)]">
+                  <label className="flex min-w-0 flex-col gap-1.5">
+                    <span className={LABEL}>Period</span>
+                    <input
+                      className="field"
+                      placeholder="2025-2026"
+                      value={entry.period}
+                      maxLength={60}
+                      onChange={(event) =>
+                        setExperience((current) =>
+                          current.map((item, itemIndex) =>
+                            itemIndex === index
+                              ? { ...item, period: event.target.value }
+                              : item,
+                          ),
+                        )
+                      }
+                    />
+                  </label>
+                  <label className="flex min-w-0 flex-col gap-1.5">
+                    <span className={LABEL}>Highlights</span>
+                    <input
+                      className="field"
+                      placeholder="What did you build or improve?"
+                      value={entry.summary}
+                      maxLength={500}
+                      onChange={(event) =>
+                        setExperience((current) =>
+                          current.map((item, itemIndex) =>
+                            itemIndex === index
+                              ? { ...item, summary: event.target.value }
+                              : item,
+                          ),
+                        )
+                      }
+                    />
+                  </label>
                 </div>
               </div>
             ))}
           </div>
         </div>
 
-        <div className="mt-8 flex flex-col gap-1.5">
-          <label htmlFor="profile-links" className={LABEL}>
-            Portfolio links
-          </label>
-          <textarea
-            id="profile-links"
-            className="field min-h-24"
-            value={portfolioLinks}
-            placeholder={"https://github.com/you\nhttps://your-portfolio.example"}
-            onChange={(event) => setPortfolioLinks(event.target.value)}
-          />
-          <p className="text-xs text-ink-muted">One link per line (max 10).</p>
+        <div className="mt-8">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 className="font-display text-base font-semibold text-ink">External links</h3>
+              <p className="mt-1 text-xs text-ink-muted">
+                Add the profiles you want a recruiter to open.
+              </p>
+            </div>
+            <button
+              type="button"
+              className={SECONDARY}
+              disabled={externalLinks.length >= 10}
+              onClick={addExternalLink}
+            >
+              <Plus size={16} aria-hidden="true" />
+              Add link
+            </button>
+          </div>
+
+          <div className="mt-3 flex flex-col gap-2">
+            {externalLinks.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-line px-4 py-5">
+                <p className="text-sm text-ink-muted">
+                  No links yet. Add LinkedIn, GitHub, dev.to, Devpost or your website.
+                </p>
+              </div>
+            ) : null}
+            {externalLinks.map((link, index) => {
+              const option =
+                EXTERNAL_LINK_KINDS.find((item) => item.value === link.kind) ??
+                EXTERNAL_LINK_KINDS[4];
+              return (
+                <div
+                  key={index}
+                  className="flex min-w-0 flex-col gap-2 rounded-xl border border-line bg-raised/30 p-3 sm:flex-row sm:items-center"
+                >
+                  <div className="relative min-w-0 sm:w-44">
+                    <Link2
+                      className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-ink-muted"
+                      size={16}
+                      aria-hidden="true"
+                    />
+                    <select
+                      className="field w-full appearance-none pl-10"
+                      aria-label={`Link type ${index + 1}`}
+                      value={link.kind}
+                      onChange={(event) =>
+                        updateExternalLink(index, {
+                          kind: event.target.value as ExternalLinkKind,
+                        })
+                      }
+                    >
+                      {EXTERNAL_LINK_KINDS.map((item) => (
+                        <option key={item.value} value={item.value}>
+                          {item.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <input
+                    type="url"
+                    inputMode="url"
+                    className="field min-w-0 flex-1"
+                    aria-label={`${option.label} URL`}
+                    placeholder={option.placeholder}
+                    value={link.url}
+                    maxLength={500}
+                    onChange={(event) =>
+                      updateExternalLink(index, { url: event.target.value })
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="grid h-11 w-11 shrink-0 place-items-center rounded-full border border-line text-ink-muted transition-colors hover:border-red-500/40 hover:text-red-300 focus-visible:ring-2 focus-visible:ring-red-400"
+                    aria-label={`Remove ${option.label} link`}
+                    onClick={() => removeExternalLink(index)}
+                  >
+                    <X size={16} aria-hidden="true" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+          <p className="mt-2 text-xs text-ink-muted">
+            Up to 10 links. Missing https:// is added automatically.
+          </p>
         </div>
 
         {profileError ? (
@@ -636,33 +881,15 @@ export function ProfileManager({
           </p>
         ) : null}
 
-        <div className="mt-6 flex flex-wrap gap-3">
+        <div className="mt-6">
           <button
             type="button"
-            className={PRIMARY}
+            className={`${PRIMARY} w-full sm:w-auto`}
             disabled={savingProfile || !displayName.trim()}
             onClick={saveProfile}
           >
             {savingProfile ? "Saving…" : "Save profile"}
           </button>
-          {profile ? (
-            <button
-              type="button"
-              className={SECONDARY}
-              disabled={changingVisibility}
-              onClick={changeVisibility}
-            >
-              {changingVisibility
-                ? "Updating…"
-                : isPublic
-                  ? "Make profile private"
-                  : "Make profile public"}
-            </button>
-          ) : (
-            <p className="self-center text-xs text-ink-muted">
-              Save the profile before changing visibility.
-            </p>
-          )}
         </div>
       </section>
 
@@ -686,12 +913,12 @@ export function ProfileManager({
                 ref={fileInputRef}
                 type="file"
                 accept=".pdf,.doc,.docx,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                className="block w-full text-sm text-ink-soft file:mr-3 file:cursor-pointer file:rounded-full file:border-0 file:bg-emerald-400 file:px-4 file:py-2 file:text-sm file:font-semibold file:text-emerald-950"
+                className="block w-full min-w-0 text-sm text-ink-soft file:mr-3 file:cursor-pointer file:rounded-full file:border-0 file:bg-emerald-400 file:px-4 file:py-2 file:text-sm file:font-semibold file:text-emerald-950"
                 onChange={(event) => setResumeFile(event.target.files?.[0] ?? null)}
               />
               <button
                 type="button"
-                className={PRIMARY}
+                className={`${PRIMARY} w-full shrink-0 sm:w-auto`}
                 disabled={uploading}
                 onClick={uploadResume}
               >
@@ -774,7 +1001,7 @@ export function ProfileManager({
           Export your data or request account deletion with a 7-day cancellation
           period.
         </p>
-        <a className={`${SECONDARY} mt-4`} href="/account/deletion">
+        <a className={`${SECONDARY} mt-4 w-full sm:w-auto`} href="/account/deletion">
           Manage account and data
         </a>
       </section>
