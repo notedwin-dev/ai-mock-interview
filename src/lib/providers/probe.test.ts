@@ -9,6 +9,7 @@ import {
   elevenLabsRealtimeFrameVerdict,
   fishAsrFrameVerdict,
   fishTtsFrameVerdict,
+  googleLiveFrameVerdict,
   openAiRealtimeFrameVerdict,
   type ProbeDeps,
 } from "./probe";
@@ -2047,6 +2048,43 @@ describe("openAiRealtimeFrameVerdict", () => {
     expect(openAiRealtimeFrameVerdict(JSON.stringify({ type: "response.created" }))).toEqual({
       kind: "ignored",
     });
+  });
+
+  it("reads error.type and error.code independently", () => {
+    // A generic `invalid_request_error` type used to mask the specific code.
+    expect(
+      openAiRealtimeFrameVerdict(
+        JSON.stringify({
+          type: "error",
+          error: { type: "invalid_request_error", code: "invalid_api_key" },
+        }),
+      ),
+    ).toMatchObject({ kind: "rejected", message: expect.stringContaining("credential") });
+    expect(
+      openAiRealtimeFrameVerdict(
+        JSON.stringify({
+          type: "error",
+          error: { type: "invalid_request_error", code: "rate_limit_exceeded" },
+        }),
+      ),
+    ).toMatchObject({ kind: "rejected", message: expect.stringContaining("rate-limited") });
+  });
+});
+
+describe("googleLiveFrameVerdict", () => {
+  it("accepts setup acknowledgement and server content, rejects errors", () => {
+    expect(googleLiveFrameVerdict(JSON.stringify({ setupComplete: {} }))).toEqual({
+      kind: "accepted",
+    });
+    expect(
+      googleLiveFrameVerdict(JSON.stringify({ serverContent: { turnComplete: false } })),
+    ).toEqual({ kind: "accepted" });
+    expect(
+      googleLiveFrameVerdict(
+        JSON.stringify({ error: { code: 401, message: "API key not valid" } }),
+      ),
+    ).toEqual({ kind: "rejected", message: "The streaming session setup did not succeed." });
+    expect(googleLiveFrameVerdict(JSON.stringify({}))).toEqual({ kind: "ignored" });
   });
 });
 

@@ -19,7 +19,9 @@ export async function GET(): Promise<Response> {
 }
 
 export async function POST(): Promise<Response> {
-  const account = await requireApiAccount();
+  // A retried request must be able to read its own pending state instead of
+  // being rejected as unauthenticated (lost response after a successful POST).
+  const account = await requireApiAccount({ allowPendingDeletion: true });
   if (!account) return jsonError(401, "unauthenticated", "Sign in first.");
   try {
     return Response.json({

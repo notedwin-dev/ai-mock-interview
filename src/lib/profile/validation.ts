@@ -51,17 +51,24 @@ export const profileInputSchema = z
       .trim()
       .min(1, "Display name is required.")
       .max(100, "Display name must be at most 100 characters."),
-    headline: z.string().trim().max(160, "Headline must be at most 160 characters.").optional(),
+    headline: z
+      .string()
+      .trim()
+      .max(160, "Headline must be at most 160 characters.")
+      .optional()
+      .transform((value) => (value ? value : undefined)),
     professionalSummary: z
       .string()
       .trim()
       .max(2000, "Professional summary must be at most 2000 characters.")
-      .optional(),
+      .optional()
+      .transform((value) => (value ? value : undefined)),
     targetRole: z
       .string()
       .trim()
       .max(150, "Target role must be at most 150 characters.")
-      .optional(),
+      .optional()
+      .transform((value) => (value ? value : undefined)),
     skills: z.array(skillSchema).max(30, "At most 30 skills.").default([]),
     education: z.array(educationSchema).max(15, "At most 15 education entries.").default([]),
     experience: z.array(experienceSchema).max(15, "At most 15 experience entries.").default([]),

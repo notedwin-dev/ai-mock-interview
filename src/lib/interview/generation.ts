@@ -382,7 +382,7 @@ export async function confirmGeneration(
       evaluationMode: config.strictness,
       category: config.category,
       categoryName: category.categoryName,
-    });
+    }, session.runtimeMode === "preset_realtime" ? "realtime" : "custom");
   } catch {
     if (session.runtimeMode === "custom") {
       // A concurrent request may have confirmed this exact configuration while

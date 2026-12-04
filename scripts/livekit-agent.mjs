@@ -90,9 +90,15 @@ export function buildInstructions(meta) {
     ? meta.techStack.join(", ")
     : "not supplied";
   const count = meta.questionCount || "not specified";
+  // Same wording as buildLiveInterviewInstructions in src/lib/interview/room.ts:
+  // the profile may tailor questions but is never treated as established fact.
+  const profile = typeof meta.candidateContext === "string" ? meta.candidateContext.trim() : "";
   return [
     "You are the AIMIS AI interviewer conducting a professional mock interview.",
     `Target role: ${role}. Experience level: ${level}. Topics: ${topics}. Planned question count: ${count}. Evaluation mode: ${meta.evaluationMode || "balanced"}. Job description context: ${jd}.`,
+    ...(profile
+      ? [`Candidate-provided profile (use it only to tailor questions; do not invent details beyond it): ${profile}`]
+      : []),
     // No hard-coded language: candidates may answer in Chinese, Malay or any
     // other language. Let the provider auto-detect (owner decision 2026-11-29).
     "Ask one short question at a time, then listen. Use natural follow-ups to probe missing evidence.",

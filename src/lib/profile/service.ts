@@ -229,28 +229,78 @@ function toSharedResumeSummary(row: CandidateResume): SharedResumeSummary {
 export async function listPublicProfiles(
   input: { query?: string; limit?: number } = {},
 ): Promise<PublicProfileSummary[]> {
+  const { where, limit } = publicProfileQuery(input);
+  const rows = await db.candidateProfile.findMany({
+    where,
+    orderBy: [{ updatedAt: "desc" }, { userId: "asc" }],
+    take: limit,
+  });
+  return rows.map(toPublicProfileSummary);
+}
+
+function publicProfileQuery(input: { query?: string; limit?: number }) {
   const query = (input.query ?? "").trim().slice(0, 100);
   const limit = Math.min(Math.max(input.limit ?? 20, 1), PUBLIC_DISCOVERY_LIMIT);
-  const rows = await db.candidateProfile.findMany({
+  return {
+    limit,
     where: {
-      visibility: "public",
+      visibility: "public" as const,
       user: { accountStatus: "active" },
       ...(query
         ? {
             OR: [
-              { displayName: { contains: query, mode: "insensitive" } },
-              { headline: { contains: query, mode: "insensitive" } },
+              { displayName: { contains: query, mode: "insensitive" as const } },
+              { headline: { contains: query, mode: "insensitive" as const } },
             ],
           }
         : {}),
     },
-    orderBy: [{ updatedAt: "desc" }, { userId: "asc" }],
-    take: limit,
-  });
-  return rows.map((row) => ({
+  };
+}
+
+function toPublicProfileSummary(row: Parameters<typeof toSummary>[0]): PublicProfileSummary {
+  return {
     userId: row.userId,
     ...toPublicProjection(toSummary(row)),
-  }));
+  };
+}
+
+export interface PublicProfilePage {
+  profiles: PublicProfileSummary[];
+  total: number;
+  page: number;
+  totalPages: number;
+}
+
+/**
+ * Paginated discovery for the recruiter page: the same consent allowlist as
+ * `listPublicProfiles`, plus a total so an empty page is never shown instead
+ * of the last real page.
+ */
+export async function listPublicProfilesPage(input: {
+  query?: string;
+  page?: number;
+  pageSize?: number;
+}): Promise<PublicProfilePage> {
+  const { where, limit } = publicProfileQuery({
+    query: input.query,
+    limit: input.pageSize ?? 20,
+  });
+  const total = await db.candidateProfile.count({ where });
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+  const page = Math.min(Math.max(Math.floor(input.page ?? 1) || 1, 1), totalPages);
+  const rows = await db.candidateProfile.findMany({
+    where,
+    orderBy: [{ updatedAt: "desc" }, { userId: "asc" }],
+    skip: (page - 1) * limit,
+    take: limit,
+  });
+  return {
+    profiles: rows.map(toPublicProfileSummary),
+    total,
+    page,
+    totalPages,
+  };
 }
 
 /**

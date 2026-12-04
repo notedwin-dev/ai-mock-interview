@@ -16,6 +16,7 @@ describe("dispatchInterviewerAgent", () => {
         inviteToken: "invite",
         jobRole: "Backend Engineer",
         jobDescription: "APIs",
+        candidateContext: "Candidate profile: 5 years of backend work.",
         realtime: {
           providerName: "google",
           modelId: "gemini-3.8-live-extended-thinking",
@@ -37,6 +38,7 @@ describe("dispatchInterviewerAgent", () => {
     expect(JSON.parse(options.metadata)).toMatchObject({
       role: "interviewer",
       sessionId: "session-1", jobRole: "Backend Engineer", inviteToken: "invite",
+      candidateContext: "Candidate profile: 5 years of backend work.",
       realtime: {
         providerName: "google",
         modelId: "gemini-3.8-live-extended-thinking",

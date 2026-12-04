@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { listPublicProfiles } from "@/lib/profile/service";
+import { listPublicProfilesPage } from "@/lib/profile/service";
 
 export const instant = false;
 
@@ -14,7 +14,18 @@ export default async function RecruiterDiscoveryPage({
   const params = await searchParams;
   const rawQuery = params["q"];
   const query = typeof rawQuery === "string" ? rawQuery : undefined;
-  const profiles = await listPublicProfiles({ query });
+  const rawPage = params["page"];
+  const requestedPage = Number(typeof rawPage === "string" ? rawPage : "1");
+  const { profiles, page, totalPages } = await listPublicProfilesPage({
+    query,
+    page: Number.isFinite(requestedPage) ? requestedPage : 1,
+  });
+  const pageHref = (target: number) => {
+    const search = new URLSearchParams();
+    if (query) search.set("q", query);
+    search.set("page", String(target));
+    return `/recruiter?${search.toString()}`;
+  };
 
   return (
     <main className="mx-auto w-full max-w-4xl flex-1 px-6 py-8 lg:py-12">
@@ -73,6 +84,39 @@ export default async function RecruiterDiscoveryPage({
           ))}
         </ul>
       )}
+
+      {totalPages > 1 ? (
+        <nav
+          aria-label="Discovery pages"
+          className="mt-8 flex flex-wrap items-center justify-between gap-3 text-sm"
+        >
+          {page > 1 ? (
+            <Link
+              href={pageHref(page - 1)}
+              prefetch={false}
+              className="inline-flex h-9 items-center rounded-full border border-line px-4 text-ink outline-none transition-colors hover:bg-surface-muted focus-visible:ring-2 focus-visible:ring-emerald-400"
+            >
+              Previous
+            </Link>
+          ) : (
+            <span aria-hidden="true" />
+          )}
+          <span className="text-ink-muted">
+            Page {page} of {totalPages}
+          </span>
+          {page < totalPages ? (
+            <Link
+              href={pageHref(page + 1)}
+              prefetch={false}
+              className="inline-flex h-9 items-center rounded-full border border-line px-4 text-ink outline-none transition-colors hover:bg-surface-muted focus-visible:ring-2 focus-visible:ring-emerald-400"
+            >
+              Next
+            </Link>
+          ) : (
+            <span aria-hidden="true" />
+          )}
+        </nav>
+      ) : null}
     </main>
   );
 }

@@ -369,8 +369,11 @@ export function openAiRealtimeFrameVerdict(frame: string | null): ServerFrameVer
     object.error && typeof object.error === "object"
       ? (object.error as { type?: unknown; code?: unknown })
       : null;
-  const errorType = String(error?.type ?? error?.code ?? "").toLowerCase();
-  const signal = `${type} ${errorType}`;
+  // `type` and `code` are independent fields: a generic `invalid_request_error`
+  // type must not mask an auth/rate-limit `code`.
+  const errorType = typeof error?.type === "string" ? error.type.toLowerCase() : "";
+  const errorCode = typeof error?.code === "string" ? error.code.toLowerCase() : "";
+  const signal = `${type} ${errorType} ${errorCode}`;
   if (/quota|rate[ _-]?limit|resource_exhausted|\b429\b/.test(signal)) {
     return { kind: "rejected", message: "The provider rate-limited the streaming session." };
   }
@@ -380,7 +383,7 @@ export function openAiRealtimeFrameVerdict(frame: string | null): ServerFrameVer
       message: "The provider rejected the streaming session credential.",
     };
   }
-  if (type === "error" || /error/.test(errorType)) {
+  if (type === "error" || errorType.length > 0 || errorCode.length > 0) {
     return { kind: "rejected", message: "The streaming session setup did not succeed." };
   }
   if (
@@ -391,6 +394,56 @@ export function openAiRealtimeFrameVerdict(frame: string | null): ServerFrameVer
     return { kind: "accepted" };
   }
   return { kind: "ignored" };
+}
+
+/**
+ * Gemini Live acknowledges setup with a `setupComplete` frame and then sends
+ * `serverContent`. The live probe must require one of those, so an error frame
+ * is a failure instead of "the provider sent something".
+ */
+export function googleLiveFrameVerdict(frame: string | null): ServerFrameVerdict {
+  if (!frame) return { kind: "ignored" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(frame);
+  } catch {
+    return { kind: "ignored" };
+  }
+  if (!parsed || typeof parsed !== "object") return { kind: "ignored" };
+  const object = parsed as {
+    setupComplete?: unknown;
+    serverContent?: unknown;
+    error?: unknown;
+  };
+  if (object.error) {
+    return { kind: "rejected", message: "The streaming session setup did not succeed." };
+  }
+  if (object.setupComplete !== undefined || object.serverContent !== undefined) {
+    return { kind: "accepted" };
+  }
+  return { kind: "ignored" };
+}
+
+/**
+ * Fixed, category-preserving failure text for a WebSocket probe. The stream
+ * probe's `detail` may echo provider text that was only prefix-redacted, so the
+ * public result never forwards it.
+ */
+function streamFailureDetail(errorCode: ProbeErrorCode | undefined): string {
+  switch (errorCode) {
+    case "authentication_failed":
+      return "The provider rejected the streaming session credential.";
+    case "rate_limited":
+      return "The provider rate-limited the streaming session.";
+    case "network_unreachable":
+      return "The provider streaming endpoint could not be reached.";
+    case "model_unsupported":
+      return "The provider does not support the selected streaming model.";
+    case "endpoint_not_found":
+      return "The provider streaming endpoint was not found.";
+    default:
+      return "The streaming session setup did not succeed.";
+  }
 }
 
 /**
@@ -865,7 +918,7 @@ export async function probeProviderConfiguration(
                   modelsDiscovered: null,
                   selectedModelAccepted: null,
                   errorCode: stream.errorCode,
-                  detail: stream.detail,
+                  detail: streamFailureDetail(stream.errorCode),
                 },
           );
           continue;

@@ -10,6 +10,20 @@ export interface AccountDeletionState {
   deadlineAt: string | null;
 }
 
+/**
+ * Typed deletion failures so the route can answer with a stable status code
+ * instead of a generic 500 (the grace period ending is a conflict, not a bug).
+ */
+export class AccountDeletionError extends Error {
+  constructor(
+    readonly code: "not_found" | "deletion_expired",
+    message: string,
+  ) {
+    super(message);
+    this.name = "AccountDeletionError";
+  }
+}
+
 function toDeletionState(account: {
   accountStatus: string;
   deletionRequestedAt: Date | null;
@@ -70,8 +84,15 @@ export async function requestAccountDeletion(
 export async function cancelAccountDeletion(
   userId: string,
 ): Promise<AccountDeletionState> {
-  await db.userAccount.updateMany({
-    where: { userId, accountStatus: "pending_deletion" },
+  const now = new Date();
+  const result = await db.userAccount.updateMany({
+    // Only a request whose grace period is still open can be cancelled; after
+    // the deadline the pending request is final and the purge owns the row.
+    where: {
+      userId,
+      accountStatus: "pending_deletion",
+      deletionDeadlineAt: { gt: now },
+    },
     data: {
       accountStatus: "active",
       deletionRequestedAt: null,
@@ -80,7 +101,17 @@ export async function cancelAccountDeletion(
     },
   });
   const state = await getAccountDeletionState(userId);
-  if (!state) throw new Error("Account not found.");
+  if (!state) {
+    throw new AccountDeletionError("not_found", "Account not found.");
+  }
+  if (result.count === 0 && state.status === "pending_deletion") {
+    // Pending with an elapsed (or missing) deadline: cancellation is refused
+    // so a racing purge cannot reactivate an account mid-deletion.
+    throw new AccountDeletionError(
+      "deletion_expired",
+      "The deletion grace period has ended; this account can no longer be restored.",
+    );
+  }
   return state;
 }
 
@@ -110,14 +141,26 @@ export async function purgeExpiredAccount(userId: string): Promise<boolean> {
       session.recordings.map((recording) => recording.storageKey),
     ),
   ];
-  await db.userAccount.delete({ where: { userId } });
+  // Conditional delete: if the owner cancelled the request (or a new request
+  // replaced the observed deadline) between the read and this write, nothing
+  // is removed and the new account state wins.
+  const deleted = await db.userAccount.deleteMany({
+    where: {
+      userId,
+      accountStatus: "pending_deletion",
+      deletionDeadlineAt: account.deletionDeadlineAt,
+    },
+  });
+  if (deleted.count === 0) return false;
 
   const objectStore = getObjectStore();
   for (const storageKey of storageKeys) {
     try {
       await objectStore.deleteObject(storageKey);
     } catch {
-      // The account is already gone; a leftover object has no owner reference.
+      // The account row is already gone; the key is no longer reachable from
+      // the database. Durable retry queues are tracked in docs/RISKS.md.
+      console.error("account purge: object deletion failed after account removal");
     }
   }
   return true;

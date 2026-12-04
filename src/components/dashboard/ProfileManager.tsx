@@ -226,16 +226,25 @@ export function ProfileManager({
 
   async function saveProfile() {
     clearProfileMessages();
-    const incompleteEducation = education.some(
-      (entry) =>
-        (entry.institution.trim() || entry.qualification.trim()) &&
-        (!entry.institution.trim() || !entry.qualification.trim()),
-    );
-    const incompleteExperience = experience.some(
-      (entry) =>
-        (entry.organisation.trim() || entry.role.trim()) &&
-        (!entry.organisation.trim() || !entry.role.trim()),
-    );
+    if (savingProfile || changingVisibility) return;
+    // A row counts as "touched" once any of its fields (including optional
+    // period/summary text) has content; touched rows must satisfy the required
+    // fields so optional-only text is never silently dropped.
+    const incompleteEducation = education.some((entry) => {
+      const touched = Boolean(
+        entry.institution.trim() || entry.qualification.trim() || entry.period.trim(),
+      );
+      return touched && !(entry.institution.trim() && entry.qualification.trim());
+    });
+    const incompleteExperience = experience.some((entry) => {
+      const touched = Boolean(
+        entry.organisation.trim() ||
+          entry.role.trim() ||
+          entry.period.trim() ||
+          entry.summary.trim(),
+      );
+      return touched && !(entry.organisation.trim() && entry.role.trim());
+    });
     if (incompleteEducation || incompleteExperience) {
       setProfileError("Complete or remove the partially filled education and experience rows.");
       return;
@@ -243,11 +252,11 @@ export function ProfileManager({
 
     const body = {
       displayName: displayName.trim(),
-      ...(headline.trim() ? { headline: headline.trim() } : {}),
-      ...(targetRole.trim() ? { targetRole: targetRole.trim() } : {}),
-      ...(professionalSummary.trim()
-        ? { professionalSummary: professionalSummary.trim() }
-        : {}),
+      // PUT replaces the profile: send the fields even when empty so clearing
+      // them is persisted instead of leaving the previous value behind.
+      headline: headline.trim(),
+      targetRole: targetRole.trim(),
+      professionalSummary: professionalSummary.trim(),
       skills: splitSkills(skills),
       education: education
         .filter((entry) => entry.institution.trim() && entry.qualification.trim())
@@ -291,7 +300,7 @@ export function ProfileManager({
   }
 
   async function changeVisibility(visibility: "private" | "public") {
-    if (!profile || profile.visibility === visibility) return;
+    if (!profile || profile.visibility === visibility || changingVisibility || savingProfile) return;
     clearProfileMessages();
     setChangingVisibility(true);
     try {
@@ -417,8 +426,9 @@ export function ProfileManager({
             Candidate profile
           </h2>
           <p className="mt-1 max-w-xl text-sm text-ink-muted">
-            This information is used for recruiter discovery only when you make
-            the profile public. It is never shared automatically.
+            This information personalizes your mock interviews when you start
+            one. Recruiters can discover it only when you make the profile
+            public, and resume sharing is a separate consent.
           </p>
         </div>
 
@@ -456,7 +466,7 @@ export function ProfileManager({
               <button
                 type="button"
                 aria-pressed={!isPublic}
-                disabled={!profile || changingVisibility}
+                disabled={!profile || changingVisibility || savingProfile}
                 className={`rounded-full px-3 text-xs font-medium transition-colors ${
                   !isPublic
                     ? "bg-emerald-400 text-emerald-950"
@@ -469,7 +479,7 @@ export function ProfileManager({
               <button
                 type="button"
                 aria-pressed={isPublic}
-                disabled={!profile || changingVisibility}
+                disabled={!profile || changingVisibility || savingProfile}
                 className={`rounded-full px-3 text-xs font-medium transition-colors ${
                   isPublic
                     ? "bg-emerald-400 text-emerald-950"
@@ -885,7 +895,7 @@ export function ProfileManager({
           <button
             type="button"
             className={`${PRIMARY} w-full sm:w-auto`}
-            disabled={savingProfile || !displayName.trim()}
+            disabled={savingProfile || changingVisibility || !displayName.trim()}
             onClick={saveProfile}
           >
             {savingProfile ? "Saving…" : "Save profile"}

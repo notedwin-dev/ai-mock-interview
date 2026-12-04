@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { z } from "zod";
 import { getPublicProfileDetail } from "@/lib/profile/service";
 
 export const instant = false;
@@ -7,13 +8,16 @@ export const instant = false;
 /**
  * Recruiter profile view (FR-RECRUITER-003): allowlisted fields only, plus
  * resumes the candidate explicitly shared. A profile that stops being public
- * (or whose owner starts deletion) is a 404 here, matching the API.
+ * (or whose owner starts deletion) is a 404 here, matching the API. Only a
+ * malformed id is treated as missing; an unexpected database failure must
+ * surface as an error instead of masquerading as a deleted profile.
  */
 export default async function RecruiterProfilePage({
   params,
 }: PageProps<"/recruiter/[userId]">) {
   const { userId } = await params;
-  const profile = await getPublicProfileDetail(userId).catch(() => null);
+  if (!z.uuid().safeParse(userId).success) notFound();
+  const profile = await getPublicProfileDetail(userId);
   if (!profile) notFound();
 
   return (

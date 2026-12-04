@@ -4,6 +4,7 @@ const mocks = vi.hoisted(() => ({
   updateMany: vi.fn(),
   findUnique: vi.fn(),
   deleteAccount: vi.fn(),
+  deleteMany: vi.fn(),
   findResumes: vi.fn(),
   findSessions: vi.fn(),
   deleteObject: vi.fn(),
@@ -15,6 +16,7 @@ vi.mock("@/lib/db", () => ({
       updateMany: mocks.updateMany,
       findUnique: mocks.findUnique,
       delete: mocks.deleteAccount,
+      deleteMany: mocks.deleteMany,
     },
     candidateResume: { findMany: mocks.findResumes },
     interviewSession: { findMany: mocks.findSessions },
@@ -75,7 +77,11 @@ describe("account deletion service", () => {
     const state = await cancelAccountDeletion(USER_ID);
 
     expect(mocks.updateMany).toHaveBeenCalledWith({
-      where: { userId: USER_ID, accountStatus: "pending_deletion" },
+      where: {
+        userId: USER_ID,
+        accountStatus: "pending_deletion",
+        deletionDeadlineAt: { gt: expect.any(Date) },
+      },
       data: {
         accountStatus: "active",
         deletionRequestedAt: null,
@@ -86,21 +92,58 @@ describe("account deletion service", () => {
     expect(state.status).toBe("active");
   });
 
-  it("purges only expired pending accounts and removes resume objects", async () => {
+  it("refuses to cancel after the grace period has ended", async () => {
+    mocks.updateMany.mockResolvedValue({ count: 0 });
     mocks.findUnique.mockResolvedValue({
       accountStatus: "pending_deletion",
-      deletionDeadlineAt: new Date(Date.now() - 1_000),
+      deletionRequestedAt: new Date("2026-01-01T00:00:00Z"),
+      deletionDeadlineAt: new Date("2026-01-08T00:00:00Z"),
+    });
+
+    await expect(cancelAccountDeletion(USER_ID)).rejects.toMatchObject({
+      code: "deletion_expired",
+    });
+    // The state read is only for the decision; nothing was restored.
+    expect(mocks.updateMany).toHaveBeenCalledTimes(1);
+    expect(mocks.findUnique).toHaveBeenCalledTimes(1);
+  });
+
+  it("purges only expired pending accounts and removes resume objects", async () => {
+    const deadline = new Date(Date.now() - 1_000);
+    mocks.findUnique.mockResolvedValue({
+      accountStatus: "pending_deletion",
+      deletionDeadlineAt: deadline,
       candidateProfile: { resumes: [{ storageKey: "resumes/a.pdf" }] },
       sessions: [
         { recordings: [{ storageKey: "recordings/interview-1.webm" }] },
       ],
     });
+    mocks.deleteMany.mockResolvedValue({ count: 1 });
     mocks.deleteObject.mockResolvedValue(undefined);
 
     await expect(purgeExpiredAccount(USER_ID)).resolves.toBe(true);
-    expect(mocks.deleteAccount).toHaveBeenCalledWith({ where: { userId: USER_ID } });
+    expect(mocks.deleteMany).toHaveBeenCalledWith({
+      where: {
+        userId: USER_ID,
+        accountStatus: "pending_deletion",
+        deletionDeadlineAt: deadline,
+      },
+    });
     expect(mocks.deleteObject).toHaveBeenCalledWith("resumes/a.pdf");
     expect(mocks.deleteObject).toHaveBeenCalledWith("recordings/interview-1.webm");
+  });
+
+  it("does not remove objects when the conditional delete loses the race", async () => {
+    mocks.findUnique.mockResolvedValue({
+      accountStatus: "pending_deletion",
+      deletionDeadlineAt: new Date(Date.now() - 1_000),
+      candidateProfile: { resumes: [{ storageKey: "resumes/a.pdf" }] },
+      sessions: [],
+    });
+    mocks.deleteMany.mockResolvedValue({ count: 0 });
+
+    await expect(purgeExpiredAccount(USER_ID)).resolves.toBe(false);
+    expect(mocks.deleteObject).not.toHaveBeenCalled();
   });
 
   it("keeps an expired request that is not pending", async () => {

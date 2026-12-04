@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { useRouter } from "next/navigation";
 import type { AccountDeletionState } from "@/lib/account/service";
 
 interface AccountDeletionPanelProps {
@@ -30,6 +31,7 @@ export function AccountDeletionPanel({
   const [deletion, setDeletion] = useState(initialDeletion);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const router = useRouter();
 
   const pending = deletion.status === "pending_deletion";
 
@@ -51,6 +53,7 @@ export function AccountDeletionPanel({
       }
       const result = (await response.json()) as { deletion: AccountDeletionState };
       setDeletion(result.deletion);
+      router.refresh();
     } catch {
       setError("The deletion request could not be saved. Try again.");
     } finally {
@@ -69,6 +72,7 @@ export function AccountDeletionPanel({
       }
       const result = (await response.json()) as { deletion: AccountDeletionState };
       setDeletion(result.deletion);
+      router.refresh();
     } catch {
       setError("The deletion request could not be cancelled. Try again.");
     } finally {

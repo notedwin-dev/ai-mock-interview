@@ -153,8 +153,34 @@ describe("selectRuntime (ADR-006 mutually exclusive runtimes)", () => {
     expect(selectRuntime(rows, "custom")).toMatchObject({ mode: "none", ready: false });
   });
 
-  it("agrees with outbound routing when an unvalidated dedicated TTS row shadows a validated mixed row", () => {
-    // A newer unvalidated dedicated row used to win outbound TTS while
+  it("keeps an explicit realtime request in realtime mode when no realtime row is admitted", () => {
+    // Falling through to the custom planner showed the ASR/LLM/TTS setup error
+    // even though the account asked for the native realtime agent.
+    const result = selectRuntime(readyCustomRows(), "realtime");
+    expect(result).toMatchObject({
+      mode: "realtime",
+      ready: false,
+      servingProvider: null,
+      row: null,
+    });
+  });
+
+  it("prefers a dedicated realtime row over a mixed row, matching outbound routing", () => {
+    const rows = [
+      row("mixed", {
+        realtime: { modelId: "mixed-live" },
+        llm: { modelId: "mixed-llm" },
+      }),
+      row("google", { realtime: { modelId: "gemini-live" } }),
+    ];
+    expect(selectRuntime(rows, "realtime")).toMatchObject({
+      mode: "realtime",
+      ready: true,
+      servingProvider: "google",
+    });
+  });
+
+  it("agrees with outbound routing when an unvalidated dedicated TTS row shadows a validated mixed row", () => {    // A newer unvalidated dedicated row used to win outbound TTS while
     // readiness selected the validated mixed row. Both must pick the same row.
     const rows = [
       row("newer-dedicated-tts", { tts: { modelId: "unvalidated-tts" } }, {

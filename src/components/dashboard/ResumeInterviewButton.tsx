@@ -29,10 +29,13 @@ export function ResumeInterviewButton({
         },
       );
       const body = (await response.json().catch(() => null)) as
-        | { invitation?: { path?: string }; error?: { message?: string } }
+        | { invitation?: { path?: string; status?: string }; error?: { message?: string } }
         | null;
       if (response.ok && body?.invitation?.path) {
-        router.push(`${body.invitation.path}${active ? "/room" : "/waiting"}`);
+        // Use the status the server just reported: an interview may have
+        // started or finished since this page rendered.
+        const started = body.invitation.status === "active";
+        router.push(`${body.invitation.path}${started ? "/room" : "/waiting"}`);
         return;
       }
       setError(

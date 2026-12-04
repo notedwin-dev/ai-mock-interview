@@ -849,7 +849,7 @@ export async function listProviderConfigurations(
 export async function resolveForOutboundCall(
   userId: string,
   capability: Capability,
-  options: { ignoreActiveMode?: boolean } = {},
+  options: { ignoreActiveMode?: boolean; mode?: RuntimeMode | null } = {},
 ): Promise<ProviderRoute> {
   const parsedUser = parseUserId(userId);
   if (!CAPABILITIES.includes(capability)) {
@@ -861,9 +861,12 @@ export async function resolveForOutboundCall(
   // failed/unvalidated credential are filtered before the dedicated pool is
   // built (always for realtime, and for every interview capability in custom
   // mode); see pickServingRow().
-  const activeMode = options.ignoreActiveMode
-    ? null
-    : await getActiveRuntimeMode(parsedUser);
+  const activeMode =
+    options.mode !== undefined
+      ? options.mode
+      : options.ignoreActiveMode
+        ? null
+        : await getActiveRuntimeMode(parsedUser);
   const rows = await db.userProviderConfiguration.findMany({
     where: { userId: parsedUser, isEnabled: true },
     // Latest configuration first; a validated connection still wins below.

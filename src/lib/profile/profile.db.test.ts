@@ -63,7 +63,7 @@ d("candidate profile service (integration)", () => {
   /** candidate_resume.profile_user_id is an FK to candidate_profile. */
   async function createUserWithProfile(): Promise<string> {
     const userId = await createUser();
-    await saveOwnProfile(userId, { displayName: "Jane Doe" });
+    await saveOwnProfile(userId, validProfile);
     return userId;
   }
 
@@ -382,6 +382,7 @@ d("candidate profile service (integration)", () => {
     expect(results[0]!.displayName).toBe("Jane Doe");
     // Private fields never leak into a discovery card.
     expect(JSON.stringify(results)).not.toContain("Five years of API work");
+    expect(JSON.stringify(results)).not.toContain("Senior Backend Engineer");
     expect(results.some((profile) => profile.userId === privateUser)).toBe(false);
   });
 
