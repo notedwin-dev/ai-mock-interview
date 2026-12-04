@@ -1116,14 +1116,17 @@ export function useComposedInterview({
             });
             if (fallbackSequence !== null) {
               void playInterviewerAudio(fallbackSequence);
-            } else if (storedOpeningSequence === null && opening !== null) {
-              const body = (await opening.json().catch(() => null)) as
-                | { error?: { message?: string } }
-                | null;
+            } else if (storedOpeningSequence === null) {
+              const body = opening
+                ? ((await opening.json().catch(() => null)) as {
+                    error?: { message?: string };
+                  } | null)
+                : null;
               // Reading the error body is another async boundary. A typed turn
               // may have completed, or the candidate may have ended the room,
               // while it was pending; the obsolete opening error must not cover
-              // the newer question.
+              // the newer question. A rejected POST has no body, but the
+              // candidate still needs the startup guidance.
               if (
                 loadedTranscriptStillApplies({
                   active,

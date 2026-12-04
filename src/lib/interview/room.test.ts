@@ -3292,9 +3292,16 @@ describe("runRoomTurn", () => {
     const seeded = await store.appendInterviewerWithNewUnit(state().sessionId, "Q1?", 0);
     const unitId = seeded.entry.assessmentUnitId;
     if (!unitId) throw new Error("expected an assessment unit");
-    await store.appendCandidate(state().sessionId, "answer A", "turn-1", unitId);
+    const answer = await store.appendCandidate(
+      state().sessionId,
+      "answer A",
+      "turn-1",
+      unitId,
+    );
+    const complete = vi.fn(store.complete);
     const storeWithSpy = {
       ...store,
+      complete,
       async appendInterviewer(
         sessionId: string,
         contentText: string,
@@ -3350,6 +3357,11 @@ describe("runRoomTurn", () => {
       true,
     );
     expect(result.deferredInterviewerSequenceNumber).toBeNull();
+    expect(complete).toHaveBeenCalledTimes(1);
+    expect(complete).toHaveBeenCalledWith(state().sessionId, {
+      afterCandidateSequence: answer.entry.sequenceNumber,
+      turnToken: expect.any(String),
+    });
     expect(state().status).toBe("active");
   });
 

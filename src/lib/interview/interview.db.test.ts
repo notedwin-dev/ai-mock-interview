@@ -1207,8 +1207,13 @@ d("interview session service (integration)", () => {
     vi.setSystemTime(realNow + TURN_LEASE_TTL_MS + 60_000);
     try {
       // An older but still-inside-TTL timestamp makes a no-op "renewal"
-      // observable: the stored value must move forward, not stay put.
-      const staleRenewalAt = new Date(realNow - 30_000);
+      // observable: the stored value must move forward, not stay put. Seed it
+      // from PostgreSQL time so an application clock behind the database cannot
+      // make the lease look expired before renewal is exercised.
+      const [staleClock] = await db.$queryRaw<Array<{ now_ms: bigint }>>`
+        SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint AS now_ms
+      `;
+      const staleRenewalAt = new Date(Number(staleClock.now_ms) - 30_000);
       await db.interviewSession.update({
         where: { sessionId },
         data: { turnStartedAt: staleRenewalAt },
