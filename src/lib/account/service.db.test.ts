@@ -1,3 +1,7 @@
+import { randomUUID } from "node:crypto";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PrismaClient } from "@/generated/prisma/client";
@@ -15,12 +19,22 @@ const d = describe.skipIf(!TEST_DATABASE_URL);
 
 d("account export (integration)", () => {
   let db: PrismaClient;
+  let storageRoot: string;
 
   beforeAll(() => {
     db = new PrismaClient({ adapter: new PrismaPg({ connectionString: TEST_DATABASE_URL! }) });
   });
 
+  beforeAll(async () => {
+    // Point the real local-volume store at a temp root; the purge test below
+    // proves resume bytes are removed, not just database rows.
+    storageRoot = await mkdtemp(path.join(tmpdir(), "aimis-test-storage-"));
+    process.env["STORAGE_LOCAL_ROOT"] = storageRoot;
+  });
+
   afterAll(async () => {
+    delete process.env["STORAGE_LOCAL_ROOT"];
+    await rm(storageRoot, { recursive: true, force: true });
     await db.$disconnect();
   });
 
@@ -78,7 +92,7 @@ d("account export (integration)", () => {
     }
   });
 
-  it("permanently purges an expired pending account and its profile and resume rows", async () => {
+  it("permanently purges an expired pending account, its rows and resume bytes", async () => {
     const account = await db.userAccount.create({
       data: {
         email: `purge-${Date.now().toString(36)}@example.com`,
@@ -99,13 +113,17 @@ d("account export (integration)", () => {
         portfolioLinksJson: [],
       },
     });
+    const storageKey = `resumes/${account.userId}/${randomUUID()}`;
+    const filePath = path.join(storageRoot, ...storageKey.split("/"));
+    await mkdir(path.dirname(filePath), { recursive: true });
+    await writeFile(filePath, "resume-bytes");
     await db.candidateResume.create({
       data: {
         profileUserId: account.userId,
         originalFileName: "purge.pdf",
-        storageKey: `resumes/${account.userId}/does-not-exist`,
+        storageKey,
         mimeType: "application/pdf",
-        fileSizeBytes: 10n,
+        fileSizeBytes: 12n,
       },
     });
 
@@ -113,6 +131,7 @@ d("account export (integration)", () => {
     expect(await db.userAccount.findUnique({ where: { userId: account.userId } })).toBeNull();
     expect(await db.candidateProfile.findUnique({ where: { userId: account.userId } })).toBeNull();
     expect(await db.candidateResume.count({ where: { profileUserId: account.userId } })).toBe(0);
+    await expect(access(filePath)).rejects.toThrow();
     // A second purge is a no-op (idempotent background retry).
     await expect(purgeExpiredAccount(account.userId)).resolves.toBe(false);
   });
