@@ -1,4 +1,5 @@
 import { Suspense } from "react";
+import Link from "next/link";
 import { requireAccount } from "@/lib/auth/guard";
 import { db } from "@/lib/db";
 import {
@@ -194,7 +195,14 @@ async function DashboardContent() {
             <span className="text-xs text-ink-muted">
               Could not load sessions
             </span>
-          ) : null}
+          ) : (
+            <Link
+              href="/dashboard/interviews"
+              className="text-sm text-emerald-300 underline decoration-emerald-300/50 underline-offset-4"
+            >
+              View all
+            </Link>
+          )}
         </div>
         <div className="mt-4">
           {sessionsFailed ? (

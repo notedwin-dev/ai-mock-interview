@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { Calendar } from "lucide-react";
 import { ResumeInterviewButton } from "@/components/dashboard/ResumeInterviewButton";
+import { DeleteInterviewButton } from "@/components/dashboard/DeleteInterviewButton";
 
 /**
  * "Your past interviews": real sessions as a restrained card grid. Completed
@@ -15,6 +16,7 @@ const STATUS_WORDS: Record<string, { word: string; dot: string; text: string }> 
 };
 
 interface SessionLogProps {
+  allowDelete?: boolean;
   sessions: Array<{
     sessionId: string;
     jobRole: string;
@@ -36,7 +38,7 @@ const DATE_FORMAT = new Intl.DateTimeFormat("en-GB", {
   minute: "2-digit",
 });
 
-export function PastInterviews({ sessions }: SessionLogProps) {
+export function PastInterviews({ sessions, allowDelete = false }: SessionLogProps) {
   if (sessions.length === 0) {
     return (
       <div className="rounded-2xl border border-dashed border-line bg-surface/50 px-6 py-10 text-center">
@@ -98,11 +100,17 @@ export function PastInterviews({ sessions }: SessionLogProps) {
                   className="inline-flex h-9 items-center justify-center rounded-full border border-line px-4 text-xs font-semibold text-ink-soft transition-colors hover:border-ink-muted hover:text-ink">
                   View transcript
                 </Link>
+                <a
+                  href={`/api/v1/interviews/${session.sessionId}/transcript`}
+                  className="inline-flex h-9 items-center justify-center rounded-full border border-line px-4 text-xs font-semibold text-ink-soft transition-colors hover:border-ink-muted hover:text-ink">
+                  Download
+                </a>
                 <Link
                   href="/dashboard/interview/generate"
                   className="inline-flex h-9 items-center justify-center rounded-full border border-line px-4 text-xs font-semibold text-ink-soft transition-colors hover:border-ink-muted hover:text-ink">
                   Retake Interview
                 </Link>
+                {allowDelete ? <DeleteInterviewButton sessionId={session.sessionId} /> : null}
               </div>
             ) : (
               <div className="flex flex-col gap-2">

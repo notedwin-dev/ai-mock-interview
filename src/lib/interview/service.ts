@@ -33,6 +33,8 @@ import {
   UnitConflictError,
 } from "./unit-conflict";
 import { replyKeyLookupKeys } from "./reply-key";
+import { loadCandidateContext } from "@/lib/profile/context";
+import { getObjectStore } from "@/lib/storage";
 import {
   interviewSetupSchema,
   typedTurnSchema,
@@ -788,9 +790,11 @@ export function createRoomStore(): RoomStore {
     async context(token) {
       const session = await findActiveSessionByToken(token);
       if (!session) return null;
+      const candidateContext = await loadCandidateContext(session.userId);
       return {
         sessionId: session.sessionId,
         userId: session.userId,
+        candidateContext,
         jobRole: session.jobRole,
         jobDescription: session.jobDescription,
         experienceLevel: session.experienceLevel,
@@ -1506,4 +1510,22 @@ export async function getOwnInterviewTranscript(
     ),
     messages: rows.map(toMessageSummary),
   };
+}
+
+export async function deleteOwnInterview(userId: string, sessionId: string): Promise<void> {
+  const session = await loadOwnedSession(userId, sessionId);
+  const recordings = await db.mediaRecording.findMany({
+    where: { sessionId: session.sessionId },
+    select: { storageKey: true },
+  });
+  await db.interviewSession.delete({ where: { sessionId: session.sessionId } });
+
+  const objectStore = getObjectStore();
+  for (const recording of recordings) {
+    try {
+      await objectStore.deleteObject(recording.storageKey);
+    } catch {
+      // The session metadata is gone; an orphaned object is not user-visible.
+    }
+  }
 }
