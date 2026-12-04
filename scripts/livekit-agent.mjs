@@ -85,16 +85,19 @@ export function buildInstructions(meta) {
   ].join(" ");
 }
 
-function sessionFor(instructions) {
+function sessionFor(instructions, realtime) {
+  const modelId = realtime?.modelId ?? REALTIME_MODEL;
+  const apiKey = realtime?.apiKey ?? process.env.GOOGLE_GENERATIVE_AI_API_KEY;
+  if (!apiKey) throw new Error("No Gemini credential is available for the agent.");
   // Gemini Live extended-thinking models require an explicit thinking level;
   // non-thinking models must omit it entirely (per Gemini Live docs).
-  const thinkingOptions = REALTIME_MODEL.includes("thinking")
+  const thinkingOptions = modelId.includes("thinking")
     ? { thinkingConfig: { thinkingLevel: "low" } }
     : {};
   return new voice.AgentSession({
     llm: new google.beta.realtime.RealtimeModel({
-      model: REALTIME_MODEL,
-      apiKey: process.env.GOOGLE_GENERATIVE_AI_API_KEY,
+      model: modelId,
+      apiKey,
       instructions,
       // Do not pin `language`: candidates may speak Chinese/Malay and the
       // provider auto-detects per turn (owner decision 2026-11-29).
@@ -420,7 +423,10 @@ export async function runGeneratorJob(ctx, meta) {
 export async function runInterviewerJob(ctx, meta) {
   const publish = captionPublisher(ctx);
   const resolveCandidateId = candidateIdResolver();
-  const session = sessionFor(buildInstructions(meta));
+  if (!meta.realtime?.modelId || !meta.realtime?.apiKey) {
+    throw new Error("The interview dispatch is missing its realtime agent configuration.");
+  }
+  const session = sessionFor(buildInstructions(meta), meta.realtime);
   let queue = Promise.resolve();
   let lineCounter = 0;
 

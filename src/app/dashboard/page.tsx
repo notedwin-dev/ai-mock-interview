@@ -79,6 +79,54 @@ async function loadRecentSessions(userId: string): Promise<RecentSessionRow[]> {
   }));
 }
 
+interface PerformanceSummary {
+  completed: number;
+  evaluated: number;
+  averageScore: number | null;
+  recent: Array<{
+    sessionId: string;
+    jobRole: string;
+    score: number;
+    completedAt: Date;
+  }>;
+}
+
+async function loadPerformance(userId: string): Promise<PerformanceSummary> {
+  const [completed, evaluations] = await Promise.all([
+    db.interviewSession.count({ where: { userId, status: "completed" } }),
+    db.interviewEvaluation.findMany({
+      where: { session: { userId }, evaluationStatus: "completed" },
+      orderBy: { completedAt: "desc" },
+      take: 30,
+      select: {
+        overallScore: true,
+        completedAt: true,
+        session: { select: { sessionId: true, jobRole: true } },
+      },
+    }),
+  ]);
+  const scored = evaluations.flatMap((evaluation) =>
+    evaluation.overallScore === null || !evaluation.completedAt
+      ? []
+      : [{
+          sessionId: evaluation.session.sessionId,
+          jobRole: evaluation.session.jobRole,
+          score: Number(evaluation.overallScore),
+          completedAt: evaluation.completedAt,
+        }],
+  );
+  const averageScore =
+    scored.length === 0
+      ? null
+      : scored.reduce((total, entry) => total + entry.score, 0) / scored.length;
+  return {
+    completed,
+    evaluated: scored.length,
+    averageScore,
+    recent: scored.slice(0, 5),
+  };
+}
+
 interface UpcomingSessionRow {
   sessionId: string;
   jobRole: string;
@@ -132,11 +180,13 @@ async function DashboardContent() {
 
   let recentSessions: RecentSessionRow[] = [];
   let upcomingSessions: UpcomingSessionRow[] = [];
+  let performance: PerformanceSummary | null = null;
   let sessionsFailed = false;
   try {
-    [recentSessions, upcomingSessions] = await Promise.all([
+    [recentSessions, upcomingSessions, performance] = await Promise.all([
       loadRecentSessions(account.userId),
       loadUpcomingSessions(account.userId),
+      loadPerformance(account.userId),
     ]);
   } catch {
     sessionsFailed = true;
@@ -157,6 +207,63 @@ async function DashboardContent() {
         runtimeProvider={runtime.servingProvider}
         runtimeRequiredCapabilities={runtime.requiredCapabilities}
       />
+
+      <section aria-labelledby="performance-heading">
+        <h2
+          id="performance-heading"
+          className="font-display text-xl font-semibold tracking-tight text-ink"
+        >
+          Performance
+        </h2>
+        {performance === null || performance.evaluated === 0 ? (
+          <p className="mt-4 rounded-2xl border border-line bg-raised/40 p-5 text-sm text-ink-muted">
+            Complete an interview and open its feedback report to start building
+            your score history.
+          </p>
+        ) : (
+          <div className="mt-4 grid gap-4 lg:grid-cols-[1fr_1.4fr]">
+            <div className="grid grid-cols-3 gap-3">
+              <div className="rounded-2xl border border-line bg-raised/40 p-4">
+                <p className="text-xs text-ink-muted">Completed</p>
+                <p className="mt-2 font-display text-2xl font-semibold text-ink">
+                  {performance.completed}
+                </p>
+              </div>
+              <div className="rounded-2xl border border-line bg-raised/40 p-4">
+                <p className="text-xs text-ink-muted">Evaluated</p>
+                <p className="mt-2 font-display text-2xl font-semibold text-ink">
+                  {performance.evaluated}
+                </p>
+              </div>
+              <div className="rounded-2xl border border-line bg-raised/40 p-4">
+                <p className="text-xs text-ink-muted">Average</p>
+                <p className="mt-2 font-display text-2xl font-semibold text-ink">
+                  {performance.averageScore?.toFixed(1) ?? "—"}
+                  <span className="text-sm font-normal text-ink-muted"> / 5</span>
+                </p>
+              </div>
+            </div>
+            <div className="rounded-2xl border border-line bg-raised/40 p-4">
+              <p className="text-xs text-ink-muted">Recent scores</p>
+              <ul className="mt-3 space-y-2">
+                {performance.recent.map((entry) => (
+                  <li key={entry.sessionId} className="flex items-center gap-3 text-sm">
+                    <span className="w-9 shrink-0 font-mono text-emerald-300">
+                      {entry.score.toFixed(1)}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-ink">
+                      {entry.jobRole}
+                    </span>
+                    <span className="shrink-0 text-xs text-ink-muted">
+                      {entry.completedAt.toLocaleDateString()}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        )}
+      </section>
 
       <section aria-labelledby="upcoming-sessions-heading">
         <div className="flex items-baseline justify-between gap-4">

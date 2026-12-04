@@ -33,6 +33,13 @@ export interface RoomContext {
   candidateContext?: string | null;
   /** Runtime chosen when the interview was created, used for mode-conflict errors. */
   runtimeMode?: string;
+  /** Route snapshotted at creation; live rooms must not drift to a newer row. */
+  providerSnapshot?: {
+    providerName: string;
+    providerType: string;
+    modelId: string;
+    capability: string;
+  } | null;
   status: string;
   /** Fixed primary questions generated at confirmation, in ask order. */
   plannedQuestions?: string[];

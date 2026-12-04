@@ -2,7 +2,9 @@ import { jsonError } from "@/lib/api/respond";
 import { getLiveKitConfig, participantIdentity } from "@/lib/livekit/env";
 import { dispatchInterviewerAgent } from "@/lib/interview/livekit-dispatch";
 import { mintParticipantToken } from "@/lib/interview/livekit-token";
+import { realtimeWireFor } from "@/lib/interview/realtime-token";
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
+import { resolveForOutboundCall } from "@/lib/providers/config";
 
 /**
  * POST .../webrtc/token — a token-scoped LiveKit participant credential for
@@ -20,6 +22,38 @@ export async function POST(
     if (!interview || (interview.status !== "scheduled" && interview.status !== "active")) {
       return jsonError(404, "invitation_not_found", "This interview link is not available.");
     }
+
+    let realtimeRoute;
+    try {
+      realtimeRoute = await resolveForOutboundCall(interview.userId, "realtime", {
+        ignoreActiveMode: true,
+      });
+    } catch {
+      return jsonError(
+        409,
+        "realtime_not_configured",
+        "No enabled realtime agent is configured for this interview.",
+      );
+    }
+    if (
+      interview.providerSnapshot &&
+      (realtimeRoute.providerName !== interview.providerSnapshot.providerName ||
+        realtimeRoute.modelId !== interview.providerSnapshot.modelId)
+    ) {
+      return jsonError(
+        409,
+        "realtime_provider_changed",
+        "The realtime agent configured for this interview is no longer available.",
+      );
+    }
+    if (realtimeWireFor(realtimeRoute) !== "google") {
+      return jsonError(
+        409,
+        "realtime_provider_unsupported",
+        "This realtime provider is not supported by the live room yet.",
+      );
+    }
+
     let config;
     try {
       config = getLiveKitConfig();
@@ -62,6 +96,11 @@ export async function POST(
           experienceLevel: interview.experienceLevel,
           techStack: interview.techStack,
           questionCount: interview.questionCount,
+          realtime: {
+            providerName: realtimeRoute.providerName,
+            modelId: realtimeRoute.modelId,
+            apiKey: realtimeRoute.apiKey,
+          },
         },
         config,
       );

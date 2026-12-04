@@ -11,7 +11,17 @@ const roomClient = { createRoom: vi.fn(async () => ({})) };
 describe("dispatchInterviewerAgent", () => {
   it("dispatches once with the interview context in metadata", async () => {
     const result = await dispatchInterviewerAgent(
-      { room: "session-1", inviteToken: "invite", jobRole: "Backend Engineer", jobDescription: "APIs" },
+      {
+        room: "session-1",
+        inviteToken: "invite",
+        jobRole: "Backend Engineer",
+        jobDescription: "APIs",
+        realtime: {
+          providerName: "google",
+          modelId: "gemini-3.8-live-extended-thinking",
+          apiKey: "realtime-key",
+        },
+      },
       { url: "wss://project.livekit.cloud", apiKey: "key", apiSecret: "secret" },
       { createClient: () => dispatchClient as never, createRoomClient: () => roomClient as never },
     );
@@ -27,6 +37,11 @@ describe("dispatchInterviewerAgent", () => {
     expect(JSON.parse(options.metadata)).toMatchObject({
       role: "interviewer",
       sessionId: "session-1", jobRole: "Backend Engineer", inviteToken: "invite",
+      realtime: {
+        providerName: "google",
+        modelId: "gemini-3.8-live-extended-thinking",
+        apiKey: "realtime-key",
+      },
     });
   });
 

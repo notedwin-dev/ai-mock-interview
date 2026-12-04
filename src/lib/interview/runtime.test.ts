@@ -27,7 +27,7 @@ function readyCustomRows(): ProviderConfigSummary[] {
   return [
     row("speech-input", { asr: { modelId: "asr-1" } }),
     row("openrouter", { llm: { modelId: "baidu/ernie-5.5-flash-preview:free" } }),
-    row("fish-audio", { tts: { modelId: "s2.1-pro-free" } }),
+    row("fish-audio", { tts: { modelId: "s3-pro-free" } }),
   ];
 }
 
@@ -61,7 +61,7 @@ describe("selectRuntime (ADR-006 mutually exclusive runtimes)", () => {
 
   it("reports every missing custom capability, not just the LLM", () => {
     const result = selectRuntime([
-      row("fish", { tts: { modelId: "s2.1-pro-free" } }),
+      row("fish", { tts: { modelId: "s3-pro-free" } }),
       row("scorer", { scorer: { modelId: "gpt" } }),
     ]);
     expect(result).toMatchObject({ mode: "custom", ready: false });
@@ -125,6 +125,13 @@ describe("selectRuntime (ADR-006 mutually exclusive runtimes)", () => {
       mode: "realtime",
       servingProvider: "google",
     });
+  });
+
+  it("does not launch a realtime row the LiveKit worker cannot run", () => {
+    const result = selectRuntime([
+      row("openai", { realtime: { modelId: "gpt-live-1.1" } }),
+    ]);
+    expect(result).toMatchObject({ mode: "none", ready: false, row: null });
   });
 
   it("does not launch a realtime session on an unvalidated credential", () => {

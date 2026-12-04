@@ -14,7 +14,11 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import type { Capability, ModelSuggestion } from "@/lib/providers/registry";
-import { REALTIME_PROVIDERS, realtimeModelFor } from "@/lib/providers/realtime-models";
+import {
+  isRealtimeRoomProvider,
+  REALTIME_PROVIDERS,
+  realtimeModelFor,
+} from "@/lib/providers/realtime-models";
 import { PRESET_ADAPTERS, PRESET_MODEL_SUGGESTIONS } from "@/lib/providers/registry";
 import type { ProviderConfigSummary, RuntimeMode } from "@/lib/providers/config";
 import { scopeModelsToCapability } from "@/lib/providers/model-capability";
@@ -832,10 +836,12 @@ function ModeSelector({
           </p>
           <div className="mt-5 grid grid-cols-2 gap-3">
             {REALTIME_PROVIDERS.map((spec) => (
-              <div key={spec.providerName} className={`flex flex-col items-center gap-2 rounded-2xl border border-line bg-raised/40 p-3 text-center ${spec.modelId ? "" : "opacity-50"}`}>
+              <div key={spec.providerName} className={`flex flex-col items-center gap-2 rounded-2xl border border-line bg-raised/40 p-3 text-center ${spec.modelId && isRealtimeRoomProvider(spec.providerName) ? "" : "opacity-50"}`}>
                 <MonogramTile providerName={spec.providerName} monogram={spec.monogram} />
                 <span className="text-xs text-ink">{spec.title}</span>
-                {spec.modelId ? null : <span className="text-[10px] text-ink-muted">Unavailable</span>}
+                {spec.modelId && isRealtimeRoomProvider(spec.providerName) ? null : (
+                  <span className="text-[10px] text-ink-muted">Unavailable</span>
+                )}
               </div>
             ))}
           </div>
@@ -899,7 +905,9 @@ function PreconfiguredModePanel(props: PreconfiguredModePanelProps) {
       </h2>
       <p className="mt-1 text-sm text-ink-muted">
         Pick one native agent. Its model is fixed by the administrator; only a
-        credential is required.
+        credential is required. The deployed LiveKit room currently runs Gemini
+        Realtime; other providers stay unavailable until their worker adapter
+        exists.
       </p>
       <div className="mt-5 grid gap-4 sm:grid-cols-2">
         {REALTIME_PROVIDERS.map((spec) => {
@@ -912,7 +920,8 @@ function PreconfiguredModePanel(props: PreconfiguredModePanelProps) {
               row.providerName === spec.providerName &&
               Boolean(row.capabilities.realtime),
           );
-          const available = Boolean(spec.modelId);
+          const available =
+            Boolean(spec.modelId) && isRealtimeRoomProvider(spec.providerName);
           return (
             <div key={spec.providerName} className="rounded-2xl border border-line bg-raised/40 p-4">
               <div className="flex items-start gap-3">

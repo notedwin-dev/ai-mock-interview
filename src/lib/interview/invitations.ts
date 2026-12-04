@@ -73,6 +73,7 @@ export async function findActiveSessionByToken(
   categoryNameSnapshot: string;
   evaluationMode: string;
   runtimeMode: string;
+  providerRouteSnapshot: unknown;
   status: string;
   scheduledAt: Date | null;
   plannedQuestions: Array<{ questionText: string }>;
@@ -96,6 +97,7 @@ export async function findActiveSessionByToken(
       categoryNameSnapshot: true,
       evaluationMode: true,
       runtimeMode: true,
+      providerRouteSnapshot: true,
       status: true,
       scheduledAt: true,
       plannedQuestions: {

@@ -64,6 +64,16 @@ export function realtimeModelFor(providerName: string): string | null {
   return REALTIME_PROVIDERS.find((spec) => spec.providerName === providerName)?.modelId ?? null;
 }
 
+/**
+ * The deployed LiveKit interviewer worker currently speaks the Google Live
+ * protocol only. Other realtime rows stay in the catalogue for their stored
+ * credentials, but they must not be treated as a launchable room and must
+ * never fall back to Gemini silently.
+ */
+export function isRealtimeRoomProvider(providerName: string): boolean {
+  return providerName === "google";
+}
+
 /** Forces the admin model for realtime rows; all other capabilities are untouched. */
 export function applyRealtimeModelRules(
   capabilities: Partial<Record<Capability, { modelId: string }>>,

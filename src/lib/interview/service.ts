@@ -804,6 +804,14 @@ export function createRoomStore(): RoomStore {
         questionCount: session.questionCount,
         evaluationMode: session.evaluationMode,
         runtimeMode: session.runtimeMode,
+        providerSnapshot: session.providerRouteSnapshot
+          ? (session.providerRouteSnapshot as unknown as {
+              providerName: string;
+              providerType: string;
+              modelId: string;
+              capability: string;
+            })
+          : null,
         status: session.status,
         plannedQuestions: session.plannedQuestions.map((question) => question.questionText),
       };
