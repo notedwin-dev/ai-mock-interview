@@ -45,8 +45,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .next/cache
-          key: next-cache-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          # The commit SHA lets a source-only change save a refreshed snapshot;
+          # the restore prefixes let it reuse the previous one until then.
+          key: next-cache-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
           restore-keys: |
+            next-cache-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
             next-cache-${{ runner.os }}-
 
       - name: Build

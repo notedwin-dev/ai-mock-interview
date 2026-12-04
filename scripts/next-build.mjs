@@ -18,6 +18,7 @@
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 const ANSI = /\u001b\[[0-9;]*m/g;
 
@@ -92,22 +93,32 @@ function scanFile(file) {
 
 function run() {
   const nextBin = path.join("node_modules", "next", "dist", "bin", "next");
-  const child = spawn(process.execPath, [nextBin, "build"], {
+  // Forward any extra flags (for example `--profile`) to `next build`, so the
+  // wrapper keeps the CLI contract it replaced. A leading `build` is accepted
+  // for symmetry with `next build` but not forwarded twice. `--scan` is handled
+  // below and never reaches this function.
+  const rawArgs = process.argv.slice(2);
+  const forwarded = rawArgs[0] === "build" ? rawArgs.slice(1) : rawArgs;
+  const child = spawn(process.execPath, [nextBin, "build", ...forwarded], {
     stdio: ["inherit", "pipe", "pipe"],
   });
 
   const collected = [];
 
   const forward = (stream, target) => {
+    // Decoding per chunk can split a multi-byte character (for example the
+    // warning marker "⚠") across chunks, which would hide the warning.
+    const decoder = new StringDecoder("utf8");
     let buffered = "";
     stream.on("data", (chunk) => {
       target.write(chunk);
-      buffered += chunk.toString();
+      buffered += decoder.write(chunk);
       const parts = buffered.split(/\r?\n/);
       buffered = parts.pop() ?? "";
       collected.push(...parts);
     });
     stream.on("end", () => {
+      buffered += decoder.end();
       if (buffered) collected.push(buffered);
     });
   };
