@@ -254,7 +254,6 @@ export const PRESET_MODEL_SUGGESTIONS: Readonly<
     tts: [
       { modelId: "s3-pro", note: "Current model; improved pronunciation and phoneme control" },
       { modelId: "s3-pro-free", note: "Free tier (launch offer)" },
-      { modelId: "s2.1-pro-free", note: "Free developer option" },
       { modelId: "s2.1-pro", note: "Legacy" },
       { modelId: "s2-pro", note: "Legacy" },
       { modelId: "drama-3" },

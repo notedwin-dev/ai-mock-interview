@@ -393,11 +393,13 @@ describe("synthesizeSpeech", () => {
     expect(calls).toHaveLength(0);
 
     // The documented list is still accepted, including the legacy s1 model
-    // (retires 31 Dec 2026) and both free tiers while Fish still serves them.
+    // (retires 31 Dec 2026). The expired s2.1-pro-free tier is rejected.
     expect(() => assertTtsWireSupported(fishRoute)).not.toThrow();
     expect(() => assertTtsWireSupported({ ...fishRoute, modelId: "s3-pro" })).not.toThrow();
     expect(() => assertTtsWireSupported({ ...fishRoute, modelId: "s3-pro-free" })).not.toThrow();
-    expect(() => assertTtsWireSupported({ ...fishRoute, modelId: "s2.1-pro-free" })).not.toThrow();
+    expect(() => assertTtsWireSupported({ ...fishRoute, modelId: "s2.1-pro-free" })).toThrowError(
+      expect.objectContaining({ code: "unsupported_provider" }),
+    );
     expect(() => assertTtsWireSupported({ ...fishRoute, modelId: "s1" })).not.toThrow();
     // Custom OpenAI-compatible ids stay unrestricted.
     expect(() =>
