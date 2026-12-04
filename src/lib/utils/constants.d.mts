@@ -8,6 +8,8 @@
 
 export const AIMIS_REALTIME_MODEL_ID: string;
 export const AIMIS_ELEVENLABS_REALTIME_MODEL_ID: string;
+export const AIMIS_ELEVENLABS_REALTIME_BASE_URL: string;
+export const AIMIS_REALTIME_ROOM_PROVIDERS: readonly string[];
 
 export const XI_API_KEY_HEADER: string;
 export const X_GOOG_API_KEY_HEADER: string;

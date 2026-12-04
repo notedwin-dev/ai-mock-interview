@@ -1,10 +1,15 @@
 import { jsonError } from "@/lib/api/respond";
 import { getLiveKitConfig, participantIdentity } from "@/lib/livekit/env";
-import { dispatchInterviewerAgent } from "@/lib/interview/livekit-dispatch";
+import { dispatchInterviewerAgent, type DispatchContext } from "@/lib/interview/livekit-dispatch";
 import { mintParticipantToken } from "@/lib/interview/livekit-token";
-import { realtimeWireFor } from "@/lib/interview/realtime-token";
+import { createRealtimeToken } from "@/lib/interview/realtime-token";
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
 import { resolveForOutboundCall } from "@/lib/providers/config";
+import {
+  realtimeRoomProviderFor,
+  realtimeRoomUnavailableReason,
+} from "@/lib/providers/realtime-models";
+import { AIMIS_ELEVENLABS_REALTIME_BASE_URL } from "@/lib/utils/constants";
 
 /**
  * POST .../webrtc/token — a token-scoped LiveKit participant credential for
@@ -46,12 +51,42 @@ export async function POST(
         "The realtime agent configured for this interview is no longer available.",
       );
     }
-    if (realtimeWireFor(realtimeRoute) !== "google") {
+    const roomProvider = realtimeRoomProviderFor(
+      realtimeRoute.providerName,
+      realtimeRoute.baseUrl,
+    );
+    if (!roomProvider) {
       return jsonError(
         409,
         "realtime_provider_unsupported",
-        "This realtime provider is not supported by the live room yet.",
+        realtimeRoomUnavailableReason(realtimeRoute.providerName) ??
+          "This realtime provider is not supported by the live room yet.",
       );
+    }
+
+    // ElevenLabs gets a short-lived client secret instead of the stored key.
+    // Its OpenAI-compatible secret expires after 10 minutes; LiveKit reuses the
+    // credential on reconnect, so a reconnect after expiry fails the session.
+    // This is a documented limitation until a scoped re-mint path exists.
+    let realtime: DispatchContext["realtime"];
+    try {
+      if (roomProvider === "elevenlabs") {
+        const secret = await createRealtimeToken(realtimeRoute);
+        realtime = {
+          providerName: roomProvider,
+          modelId: realtimeRoute.modelId,
+          apiKey: secret.token,
+          baseURL: AIMIS_ELEVENLABS_REALTIME_BASE_URL,
+        };
+      } else {
+        realtime = {
+          providerName: roomProvider,
+          modelId: realtimeRoute.modelId,
+          apiKey: realtimeRoute.apiKey,
+        };
+      }
+    } catch {
+      return jsonError(502, "realtime_setup_failed", "The interviewer voice could not be started.");
     }
 
     let config;
@@ -96,11 +131,7 @@ export async function POST(
           experienceLevel: interview.experienceLevel,
           techStack: interview.techStack,
           questionCount: interview.questionCount,
-          realtime: {
-            providerName: realtimeRoute.providerName,
-            modelId: realtimeRoute.modelId,
-            apiKey: realtimeRoute.apiKey,
-          },
+          realtime,
         },
         config,
       );

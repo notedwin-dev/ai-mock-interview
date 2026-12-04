@@ -110,7 +110,7 @@ export function selectRuntime(
   const realtime =
     activeMode === null || activeMode === "realtime"
       ? bestServingRow(
-          scoped.filter((row) => isRealtimeRoomProvider(row.providerName)),
+          scoped.filter((row) => isRealtimeRoomProvider(row.providerName, row.baseUrl)),
           "realtime",
         )
       : null;

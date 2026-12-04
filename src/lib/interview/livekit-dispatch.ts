@@ -23,7 +23,10 @@ export interface DispatchContext {
   realtime?: {
     providerName: string;
     modelId: string;
+    /** Stored provider key, or a short-lived secret for ElevenLabs. */
     apiKey: string;
+    /** ElevenLabs' OpenAI-compatible realtime endpoint; omitted otherwise. */
+    baseURL?: string;
   };
 }
 

@@ -45,6 +45,34 @@ describe("dispatchInterviewerAgent", () => {
     });
   });
 
+  it("carries the ElevenLabs compatibility base URL with the short-lived secret", async () => {
+    await dispatchInterviewerAgent(
+      {
+        room: "session-2",
+        inviteToken: "invite-2",
+        jobRole: "Backend Engineer",
+        jobDescription: null,
+        realtime: {
+          providerName: "elevenlabs",
+          modelId: "eleven_realtime_v1_mini",
+          apiKey: "client-secret",
+          baseURL: "https://api.elevenlabs.io/v1/convai/realtime",
+        },
+      },
+      { url: "wss://project.livekit.cloud", apiKey: "key", apiSecret: "secret" },
+      { createClient: () => dispatchClient as never, createRoomClient: () => roomClient as never },
+    );
+    const [, , options] = dispatchClient.createDispatch.mock.calls.at(-1) as unknown as [
+      string, string, { metadata: string },
+    ];
+    expect(JSON.parse(options.metadata).realtime).toEqual({
+      providerName: "elevenlabs",
+      modelId: "eleven_realtime_v1_mini",
+      apiKey: "client-secret",
+      baseURL: "https://api.elevenlabs.io/v1/convai/realtime",
+    });
+  });
+
   it("ignores LiveKit Cloud auto-dispatch and creates our named agent once", async () => {
     dispatchClient.listDispatch.mockResolvedValueOnce([{ id: "cloud-auto", agentName: "", metadata: "" }] as never);
     const result = await dispatchInterviewerAgent(

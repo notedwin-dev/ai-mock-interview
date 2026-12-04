@@ -9,6 +9,7 @@ import {
   elevenLabsRealtimeFrameVerdict,
   fishAsrFrameVerdict,
   fishTtsFrameVerdict,
+  openAiRealtimeFrameVerdict,
   type ProbeDeps,
 } from "./probe";
 import { encryptApiKey } from "./encryption";
@@ -552,24 +553,60 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
     }
   });
 
-  it("skips realtime even on a probeable preset while still validating the row's other capabilities", async () => {
+  it("probes OpenAI realtime on the native wire and validates the row", async () => {
+    const { factory, sockets } = makeSocketFactory({
+      serverFrame: { type: "session.created" },
+    });
     const result = await runProbe(
       configRow({
         providerType: "preset",
         providerName: "openai",
         baseUrl: null,
-        capabilitiesJson: { llm: { modelId: "test-model" }, realtime: { modelId: "realtime-model" } },
+        capabilitiesJson: {
+          llm: { modelId: "test-model" },
+          realtime: { modelId: "gpt-realtime" },
+        },
       }),
       jsonFetch([
         { match: /\/models$/, status: 200, body: { data: [{ id: "test-model" }] } },
         { match: /\/chat\/completions$/, status: 200, body: { id: "chatcmpl-ping" } },
       ]),
+      { socketFactory: factory },
     );
     const byCapability = new Map(result.capabilities.map((r) => [r.capability, r]));
     expect(byCapability.get("llm")).toMatchObject({ status: "validated" });
-    expect(byCapability.get("realtime")).toMatchObject({ status: "skipped" });
-    // A skipped capability keeps the whole row unvalidated (status-neutral).
-    expect(result.credentialStatus).toBe("unvalidated");
+    expect(byCapability.get("realtime")).toMatchObject({
+      status: "validated",
+      credentialValid: true,
+    });
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0]!.url).toBe("wss://api.openai.com/v1/realtime?model=gpt-realtime");
+    expect(sockets[0]!.headers?.authorization).toBe("Bearer sk-plaintext-secret");
+    expect(sockets[0]!.readyState).toBe(3);
+    expect(result.credentialStatus).toBe("valid");
+  });
+
+  it("starts a GPT-Live session on /live/sessions with an exact model", async () => {
+    const { factory, sockets } = makeSocketFactory({
+      serverFrame: { type: "session.started" },
+    });
+    const result = await runProbe(
+      configRow({
+        providerType: "preset",
+        providerName: "openai",
+        baseUrl: null,
+        capabilitiesJson: { realtime: { modelId: "gpt-live-1.1" } },
+      }),
+      jsonFetch([]),
+      { socketFactory: factory },
+    );
+    expect(sockets[0]!.url).toBe("wss://api.openai.com/v1/live/sessions");
+    const start = JSON.parse(Buffer.from(sockets[0]!.sent[0] as Uint8Array).toString("utf8"));
+    expect(start).toMatchObject({
+      type: "session.start",
+      session: { model: "gpt-live-1.1" },
+    });
+    expect(result.capabilities[0]).toMatchObject({ status: "validated" });
   });
 
   it("probes every enabled capability and validates only when all pass", async () => {
@@ -1979,6 +2016,37 @@ describe("elevenLabsRealtimeFrameVerdict", () => {
     });
     expect(elevenLabsRealtimeFrameVerdict(null)).toEqual({ kind: "ignored" });
     expect(elevenLabsRealtimeFrameVerdict("not json")).toEqual({ kind: "ignored" });
+  });
+});
+
+describe("openAiRealtimeFrameVerdict", () => {
+  it("accepts both native OpenAI setup acknowledgements", () => {
+    for (const type of ["session.created", "session.updated", "session.started"]) {
+      expect(openAiRealtimeFrameVerdict(JSON.stringify({ type }))).toEqual({
+        kind: "accepted",
+      });
+    }
+  });
+
+  it("classifies auth, quota and generic errors without echoing provider text", () => {
+    expect(
+      openAiRealtimeFrameVerdict(
+        JSON.stringify({ type: "error", error: { code: "invalid_api_key" } }),
+      ),
+    ).toMatchObject({ kind: "rejected", message: expect.stringContaining("credential") });
+    expect(
+      openAiRealtimeFrameVerdict(
+        JSON.stringify({ type: "error", error: { type: "rate_limit_exceeded" } }),
+      ),
+    ).toMatchObject({ kind: "rejected", message: expect.stringContaining("rate-limited") });
+    expect(
+      openAiRealtimeFrameVerdict(
+        JSON.stringify({ type: "error", error: { message: "sk-secret leaked" } }),
+      ),
+    ).toEqual({ kind: "rejected", message: "The streaming session setup did not succeed." });
+    expect(openAiRealtimeFrameVerdict(JSON.stringify({ type: "response.created" }))).toEqual({
+      kind: "ignored",
+    });
   });
 });
 

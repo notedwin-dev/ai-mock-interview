@@ -905,9 +905,10 @@ function PreconfiguredModePanel(props: PreconfiguredModePanelProps) {
       </h2>
       <p className="mt-1 text-sm text-ink-muted">
         Pick one native agent. Its model is fixed by the administrator; only a
-        credential is required. The deployed LiveKit room currently runs Gemini
-        Realtime; other providers stay unavailable until their worker adapter
-        exists.
+        credential is required. The deployed LiveKit room runs Gemini Live,
+        OpenAI realtime, or ElevenLabs&apos; OpenAI-compatible realtime wire.
+        Fish Audio is unavailable there: its LiveKit support is a Python
+        STT+TTS cascade, not Live 3 full duplex.
       </p>
       <div className="mt-5 grid gap-4 sm:grid-cols-2">
         {REALTIME_PROVIDERS.map((spec) => {
