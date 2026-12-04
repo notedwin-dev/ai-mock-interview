@@ -166,6 +166,47 @@ export async function purgeExpiredAccount(userId: string): Promise<boolean> {
   return true;
 }
 
+export interface PurgeSweepResult {
+  /** Pending-deletion accounts whose deadline had passed when claimed. */
+  scanned: number;
+  purged: number;
+  failed: number;
+}
+
+/**
+ * Scheduled sweep for FR-AUTH-009 (ADR-0004: job state lives on the domain
+ * row). The account row *is* the queued job, so no separate queue table is
+ * required: purgeExpiredAccount re-validates status and deadline before each
+ * delete, which makes overlapping or retried sweeps safe.
+ */
+export async function purgeExpiredAccounts(limit = 50): Promise<PurgeSweepResult> {
+  const bounded = Math.min(Math.max(limit, 1), 200);
+  const candidates = await db.userAccount.findMany({
+    where: {
+      accountStatus: "pending_deletion",
+      deletionDeadlineAt: { lte: new Date() },
+    },
+    orderBy: { deletionDeadlineAt: "asc" },
+    take: bounded,
+    select: { userId: true },
+  });
+
+  let purged = 0;
+  let failed = 0;
+  for (const { userId } of candidates) {
+    try {
+      if (await purgeExpiredAccount(userId)) purged += 1;
+    } catch {
+      // One broken account must not stop the sweep; the next run retries it
+      // because the row is still pending and still past its deadline.
+      failed += 1;
+      console.error("account purge sweep: one account failed to purge");
+    }
+  }
+
+  return { scanned: candidates.length, purged, failed };
+}
+
 export async function exportAccountData(userId: string): Promise<unknown> {
   const account = await db.userAccount.findUnique({
     where: { userId },

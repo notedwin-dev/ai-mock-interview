@@ -5,7 +5,7 @@ import path from "node:path";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PrismaClient } from "@/generated/prisma/client";
-import { exportAccountData, purgeExpiredAccount } from "./service";
+import { exportAccountData, purgeExpiredAccount, purgeExpiredAccounts } from "./service";
 
 /**
  * Integration coverage for the account export (FR-AUTH deletion grace): the
@@ -134,5 +134,50 @@ d("account export (integration)", () => {
     await expect(access(filePath)).rejects.toThrow();
     // A second purge is a no-op (idempotent background retry).
     await expect(purgeExpiredAccount(account.userId)).resolves.toBe(false);
+  });
+
+  it("sweeps expired accounts but leaves active and not-yet-due accounts alone", async () => {
+    const now = Date.now();
+    const expired = await db.userAccount.create({
+      data: {
+        email: `sweep-expired-${now.toString(36)}@example.com`,
+        passwordHash: "argon2id-test-hash",
+        accountRole: "candidate",
+        accountStatus: "pending_deletion",
+        deletionRequestedAt: new Date(now - 8 * 24 * 60 * 60 * 1000),
+        deletionDeadlineAt: new Date(now - 60 * 60 * 1000),
+      },
+    });
+    const notYetDue = await db.userAccount.create({
+      data: {
+        email: `sweep-pending-${now.toString(36)}@example.com`,
+        passwordHash: "argon2id-test-hash",
+        accountRole: "candidate",
+        accountStatus: "pending_deletion",
+        deletionRequestedAt: new Date(now - 24 * 60 * 60 * 1000),
+        deletionDeadlineAt: new Date(now + 2 * 24 * 60 * 60 * 1000),
+      },
+    });
+    const active = await db.userAccount.create({
+      data: {
+        email: `sweep-active-${now.toString(36)}@example.com`,
+        passwordHash: "argon2id-test-hash",
+        accountRole: "candidate",
+      },
+    });
+
+    try {
+      const result = await purgeExpiredAccounts(200);
+
+      expect(result.failed).toBe(0);
+      expect(result.purged).toBeGreaterThanOrEqual(1);
+      expect(await db.userAccount.findUnique({ where: { userId: expired.userId } })).toBeNull();
+      expect(await db.userAccount.findUnique({ where: { userId: notYetDue.userId } })).not.toBeNull();
+      expect(await db.userAccount.findUnique({ where: { userId: active.userId } })).not.toBeNull();
+    } finally {
+      await db.userAccount.deleteMany({
+        where: { userId: { in: [notYetDue.userId, active.userId] } },
+      });
+    }
   });
 });
