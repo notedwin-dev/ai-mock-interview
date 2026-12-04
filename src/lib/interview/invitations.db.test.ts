@@ -329,7 +329,7 @@ d("invitation links (TT-21)", () => {
         tts: {
           resolveRoute: async () => ({
             providerName: "fish-audio", providerType: "preset", baseUrl: "https://api.fish.audio",
-            modelId: "s2.1-pro-free", apiKey: "k",
+            modelId: "s3-pro-free", apiKey: "k",
           }),
           synthesize: async () => ({ bytes: new Uint8Array([1, 2, 3]), mimeType: "audio/mpeg" as const }),
         },

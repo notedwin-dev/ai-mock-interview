@@ -773,7 +773,7 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
         providerType: "preset",
         providerName: "fish-audio",
         baseUrl: null,
-        capabilitiesJson: { tts: { modelId: "s2.1-pro-free" } },
+        capabilitiesJson: { tts: { modelId: "s3-pro-free" } },
       }),
       jsonFetch([]), // streaming probe must not touch any HTTP wire
       { socketFactory: factory },
@@ -787,7 +787,7 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
     expect(socket.headers?.authorization).toBe("Bearer sk-plaintext-secret");
     // The exact configured model id must travel in the connection header:
     // Fish silently serves the PAID s2.1-pro when the header is omitted.
-    expect(socket.headers?.model).toBe("s2.1-pro-free");
+    expect(socket.headers?.model).toBe("s3-pro-free");
     const frame = Buffer.from(socket.sent[0] as Uint8Array).toString("utf8");
     expect(frame).toContain("start");
     expect(frame).toContain("ping");
@@ -846,7 +846,7 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
         providerType: "preset",
         providerName: "fish-audio",
         baseUrl: null,
-        capabilitiesJson: { tts: { modelId: "s2.1-pro-free" } },
+        capabilitiesJson: { tts: { modelId: "s3-pro-free" } },
       }),
       fetchImpl,
       { socketFactory: makeSocketFactory({ failWith: "socket unavailable" }).factory },
@@ -893,7 +893,7 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
         providerType: "preset",
         providerName: "fish-audio",
         baseUrl: null,
-        capabilitiesJson: { tts: { modelId: "s2.1-pro-free" } },
+        capabilitiesJson: { tts: { modelId: "s3-pro-free" } },
       }),
       fetchImpl,
       {
@@ -1020,7 +1020,7 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
         providerType: "custom",
         providerName: "fish-byok",
         baseUrl: "https://api.fish.audio",
-        capabilitiesJson: { tts: { modelId: "s2.1-pro-free" } },
+        capabilitiesJson: { tts: { modelId: "s3-pro-free" } },
       }),
       jsonFetch([]), // no HTTP wire for a fish-shaped row
       { socketFactory: factory },
@@ -1030,7 +1030,7 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
     expect(sockets).toHaveLength(1);
     const socket = sockets[0]!;
     expect(socket.url).toBe("wss://api.fish.audio/v1/tts/live");
-    expect(socket.headers?.model).toBe("s2.1-pro-free");
+    expect(socket.headers?.model).toBe("s3-pro-free");
     expect(socket.readyState).toBe(3);
     expect(result.capabilities[0]).toMatchObject({ status: "validated" });
     expect(result.credentialStatus).toBe("valid");
@@ -1159,7 +1159,7 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
         providerType: "preset",
         providerName: "fish-audio",
         baseUrl: null,
-        capabilitiesJson: { tts: { modelId: "s2.1-pro-free" } },
+        capabilitiesJson: { tts: { modelId: "s3-pro-free" } },
       }),
       // WS failure now falls back to the native HTTP TTS wire; the 402 is
       // returned there after the socket path is unavailable.
