@@ -238,20 +238,27 @@ export const PRESET_MODEL_SUGGESTIONS: Readonly<
     ],
   },
   "fish-audio": {
-    // Native ASR catalogue (Context7-verified, 2026-11-26). Both entries use
-    // the batch POST /v1/asr wire the runtime speaks. The WSS-only realtime
-    // model is intentionally not suggested here: selecting it would leave the
-    // candidate with no usable runtime ASR adapter.
+    // Native catalogue (official docs, verified 2026-12-03). `transcribe-2-pro`
+    // uses the batch POST /v1/asr wire the runtime speaks; the legacy batch
+    // models stay selectable until Fish retires them. The WSS-only realtime
+    // models (`transcribe-stream-*`) are intentionally not suggested here:
+    // selecting one would leave the candidate with no usable runtime ASR
+    // adapter, because the runtime has not implemented Fish's streaming wire.
     asr: [
-      { modelId: "transcribe-1-pro", note: "Batch; emotion and vocal-event cues" },
-      { modelId: "transcribe-1" },
+      { modelId: "transcribe-2-pro", note: "Batch; speaker diarization and audio-event tags" },
+      { modelId: "transcribe-1-pro", note: "Legacy batch; emotion and vocal-event cues" },
+      { modelId: "transcribe-1", note: "Deprecated; retires 31 Dec 2026" },
     ],
+    // S3 Pro keeps the same native POST /v1/tts wire (model selected by the
+    // `model` header) and accepts a separate voice `reference_id`.
     tts: [
-      { modelId: "s2.1-pro" },
+      { modelId: "s3-pro", note: "Current model; improved pronunciation and phoneme control" },
+      { modelId: "s3-pro-free", note: "Free tier (launch offer)" },
       { modelId: "s2.1-pro-free", note: "Free developer option" },
-      { modelId: "s2-pro" },
+      { modelId: "s2.1-pro", note: "Legacy" },
+      { modelId: "s2-pro", note: "Legacy" },
       { modelId: "drama-3" },
-      { modelId: "s1", note: "Retires 31 Dec 2026" },
+      { modelId: "s1", note: "Legacy; retires 31 Dec 2026" },
     ],
   },
   deepseek: {

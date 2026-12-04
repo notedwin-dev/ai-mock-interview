@@ -17,7 +17,7 @@ const fishRoute: TtsRoute = {
   providerName: "fish-audio",
   providerType: "preset",
   baseUrl: "https://api.fish.audio",
-  modelId: "s2.1-pro-free",
+  modelId: "s3-pro-free",
   apiKey: "sk-secret",
 };
 
@@ -73,10 +73,10 @@ describe("synthesizeSpeech", () => {
     expect(calls).toHaveLength(1);
     expect(calls[0]!.url).toBe("https://api.fish.audio/v1/tts");
     // Omitting the header silently serves the PAID s2.1-pro — never do that.
-    expect(calls[0]!.headers["model"]).toBe("s2.1-pro-free");
+    expect(calls[0]!.headers["model"]).toBe("s3-pro-free");
     expect(calls[0]!.headers["authorization"]).toBe("Bearer sk-secret");
     expect(JSON.parse(calls[0]!.body)).toEqual({
-      text: "[warm and conversational] Hello",
+      text: "Hello",
       format: "mp3",
     });
   });
@@ -329,9 +329,9 @@ describe("synthesizeSpeech", () => {
     // The header selects the BILLED synthesis model — a voice id there would
     // be unrecognised and silently fall back to the paid s2.1-pro. The voice
     // belongs in the JSON body's reference_id instead.
-    expect(calls[0]!.headers["model"]).toBe("s2.1-pro-free");
+    expect(calls[0]!.headers["model"]).toBe("s3-pro-free");
     expect(JSON.parse(calls[0]!.body)).toEqual({
-      text: "[warm and conversational] Hi",
+      text: "Hi",
       format: "mp3",
       reference_id: "official-voice-id",
     });
@@ -392,8 +392,12 @@ describe("synthesizeSpeech", () => {
     );
     expect(calls).toHaveLength(0);
 
-    // The documented list is still accepted, including s1 (retires 31 Dec 2026).
+    // The documented list is still accepted, including the legacy s1 model
+    // (retires 31 Dec 2026) and both free tiers while Fish still serves them.
     expect(() => assertTtsWireSupported(fishRoute)).not.toThrow();
+    expect(() => assertTtsWireSupported({ ...fishRoute, modelId: "s3-pro" })).not.toThrow();
+    expect(() => assertTtsWireSupported({ ...fishRoute, modelId: "s3-pro-free" })).not.toThrow();
+    expect(() => assertTtsWireSupported({ ...fishRoute, modelId: "s2.1-pro-free" })).not.toThrow();
     expect(() => assertTtsWireSupported({ ...fishRoute, modelId: "s1" })).not.toThrow();
     // Custom OpenAI-compatible ids stay unrestricted.
     expect(() =>

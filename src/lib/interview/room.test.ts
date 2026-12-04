@@ -3445,7 +3445,7 @@ describe("runRoomTurn", () => {
       resolveRoute: async () => llmRoute,
       generate: async () => ({ interviewerText: "Tell me more.", messageKind: "follow_up_question" as const, endCall: false }),
     };
-    const ttsRoute: ProviderRoute = { providerName: "fish-audio", providerType: "preset", baseUrl: "https://api.fish.audio", modelId: "s2.1-pro-free", apiKey: "k" };
+    const ttsRoute: ProviderRoute = { providerName: "fish-audio", providerType: "preset", baseUrl: "https://api.fish.audio", modelId: "s3-pro-free", apiKey: "k" };
 
     const withAudio = await runRoomTurn(TOKEN, { contentText: "my answer" }, {
       ...base,
@@ -3575,7 +3575,7 @@ describe("runRoomTurn", () => {
   it("replays a stored custom-mode reply after TTS configuration is removed before the retry", async () => {
     const { store, messages } = fakeStore({ ...context, runtimeMode: "custom" });
     const ttsRoute: ProviderRoute = {
-      providerName: "fish-audio", providerType: "preset", baseUrl: "https://api.fish.audio", modelId: "s2.1-pro-free", apiKey: "k",
+      providerName: "fish-audio", providerType: "preset", baseUrl: "https://api.fish.audio", modelId: "s3-pro-free", apiKey: "k",
     };
     const generate = vi.fn(async () => ({
       interviewerText: "Stored question?", messageKind: "primary_question" as const, endCall: false,
@@ -3634,7 +3634,7 @@ describe("runRoomTurn", () => {
   it("keeps the exact wire MIME type for an audio-bearing custom-mode turn", async () => {
     const { store } = fakeStore({ ...context, runtimeMode: "custom" });
     const ttsRoute: ProviderRoute = {
-      providerName: "fish-audio", providerType: "preset", baseUrl: "https://api.fish.audio", modelId: "s2.1-pro-free", apiKey: "k",
+      providerName: "fish-audio", providerType: "preset", baseUrl: "https://api.fish.audio", modelId: "s3-pro-free", apiKey: "k",
     };
     const result = await runRoomTurn(TOKEN, { contentText: "my answer" }, {
       store,
