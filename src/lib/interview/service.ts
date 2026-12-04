@@ -1410,14 +1410,16 @@ export function createRoomStore(): RoomStore {
               sequenceNumber: { gt: options.afterCandidateSequence },
               OR: [
                 { messageKind: "primary_question" },
+                { messageKind: "follow_up_question" },
                 { speakerType: "candidate" },
               ],
             },
             select: { messageId: true },
           });
-          // A newer question, or a newer answer from a later turn, means the
-          // room has moved on: leave it active instead of ending on a stale
-          // closing acknowledgement.
+          // A newer question (primary or follow-up), or a newer answer from a
+          // later turn, means the room has moved on: leave it active instead of
+          // ending on a stale closing acknowledgement. A legitimate closing is
+          // stored as an acknowledgement and does not block completion.
           if (newerMessage) return "superseded" as const;
         }
         await tx.interviewSession.update({
@@ -1446,7 +1448,7 @@ export function createRoomStore(): RoomStore {
           if (session?.turnToken !== options.turnToken) throw new TurnLeaseLostError();
         }
         if (options?.unlessReplyKey) {
-          const reply = await tx.conversationMessage.findFirst({
+          const rows = await tx.conversationMessage.findMany({
             where: {
               sessionId,
               // A pre-prefix reply lives under a bare digest, and deleting its
@@ -1457,8 +1459,18 @@ export function createRoomStore(): RoomStore {
               idempotencyKey: { in: replyKeyLookupKeys(options.unlessReplyKey) },
               speakerType: "interviewer",
             },
-            select: { messageId: true },
+            select: { idempotencyKey: true, sequenceNumber: true },
           });
+          // The exact key always identifies this turn's reply, but a bare
+          // legacy digest is also a valid realtime client id: it is trusted
+          // only as the candidate's immediate successor. A pre-candidate row
+          // with that digest must never block deleting an unanswered candidate.
+          const reply = rows.some(
+            (row) =>
+              row.idempotencyKey === options.unlessReplyKey ||
+              (options.candidateSequenceNumber !== undefined &&
+                row.sequenceNumber === options.candidateSequenceNumber + 1),
+          );
           if (reply) return false;
         }
         const result = await tx.conversationMessage.deleteMany({

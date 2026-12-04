@@ -418,6 +418,47 @@ d("interview session service (integration)", () => {
     expect(row.status).toBe("active");
   });
 
+  it("refuses completion when a later interviewer follow-up exists", async () => {
+    const userId = await createUser();
+    const { sessionId } = await createStartedSession(userId);
+    const store = createRoomStore();
+
+    const q1 = await store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0, "reply-q1");
+    const unitId = q1.entry.assessmentUnitId;
+    if (!unitId) throw new Error("expected an assessment unit");
+    const candidate = await store.appendCandidate(sessionId, "answer", "candidate-1", unitId);
+    await store.appendInterviewer(sessionId, "follow up", "follow_up_question", unitId);
+
+    // An unanswered follow-up is a newer question: the closing turn is stale.
+    expect(
+      await store.complete(sessionId, {
+        afterCandidateSequence: candidate.entry.sequenceNumber,
+      }),
+    ).toBe("superseded");
+    expect(
+      (await db.interviewSession.findUniqueOrThrow({ where: { sessionId } })).status,
+    ).toBe("active");
+  });
+
+  it("completes when the later row is a closing acknowledgement", async () => {
+    const userId = await createUser();
+    const { sessionId } = await createStartedSession(userId);
+    const store = createRoomStore();
+
+    const q1 = await store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0, "reply-q1");
+    const unitId = q1.entry.assessmentUnitId;
+    if (!unitId) throw new Error("expected an assessment unit");
+    const candidate = await store.appendCandidate(sessionId, "answer", "candidate-1", unitId);
+    await store.appendInterviewer(sessionId, "Thanks!", "acknowledgement", unitId);
+
+    // A legitimate closing acknowledgement does not supersede completion.
+    expect(
+      await store.complete(sessionId, {
+        afterCandidateSequence: candidate.entry.sequenceNumber,
+      }),
+    ).toBe("completed");
+  });
+
   it("rechecks a saved reply under the lock before rejecting a closed unit", async () => {
     const userId = await createUser();
     const { sessionId } = await createStartedSession(userId);
@@ -741,7 +782,7 @@ d("interview session service (integration)", () => {
     if (!unitId) throw new Error("expected an assessment unit");
 
     const candidateKey = "candidate-pre-prefix";
-    await store.appendCandidate(sessionId, "answered", candidateKey, unitId);
+    const answered = await store.appendCandidate(sessionId, "answered", candidateKey, unitId);
     await store.appendInterviewer(
       sessionId,
       "legacy reply",
@@ -753,23 +794,58 @@ d("interview session service (integration)", () => {
     );
 
     // Rollback takes the reply key in its new (prefixed) form; the stored row
-    // predates the prefix, so preservation must recognise the bare alias too.
+    // predates the prefix, so preservation must recognise the bare alias at the
+    // candidate's immediate successor position.
     expect(
       await store.rollbackCandidate(sessionId, candidateKey, {
         unlessReplyKey: replyIdempotencyKey(candidateKey),
+        candidateSequenceNumber: answered.entry.sequenceNumber,
       }),
     ).toBe(false);
     expect((await store.findCandidateByKey(sessionId, candidateKey))?.contentText).toBe("answered");
 
     // Control: without a saved reply the same rollback removes the candidate.
     const unansweredKey = "candidate-unanswered";
-    await store.appendCandidate(sessionId, "unanswered", unansweredKey, unitId);
+    const unanswered = await store.appendCandidate(sessionId, "unanswered", unansweredKey, unitId);
     expect(
       await store.rollbackCandidate(sessionId, unansweredKey, {
         unlessReplyKey: replyIdempotencyKey(unansweredKey),
+        candidateSequenceNumber: unanswered.entry.sequenceNumber,
       }),
     ).toBe(true);
     expect(await store.findCandidateByKey(sessionId, unansweredKey)).toBeNull();
+  });
+
+  it("ignores a bare-digest interviewer row written before the candidate", async () => {
+    const userId = await createUser();
+    const { sessionId } = await createStartedSession(userId);
+    const store = createRoomStore();
+
+    const q1 = await store.appendInterviewerWithNewUnit(sessionId, "Q1?", 0, "reply-q1");
+    const unitId = q1.entry.assessmentUnitId;
+    if (!unitId) throw new Error("expected an assessment unit");
+
+    const candidateKey = "candidate-not-yet-answered";
+    // A realtime client can write an interviewer line under the bare legacy
+    // digest form before the typed answer is stored. That earlier row is not the
+    // candidate's reply and must not block its rollback.
+    await store.appendInterviewer(
+      sessionId,
+      "earlier client line",
+      "follow_up_question",
+      unitId,
+      legacyReplyIdempotencyKey(candidateKey),
+      unitId,
+    );
+    const candidate = await store.appendCandidate(sessionId, "answer", candidateKey, unitId);
+
+    expect(
+      await store.rollbackCandidate(sessionId, candidateKey, {
+        unlessReplyKey: replyIdempotencyKey(candidateKey),
+        candidateSequenceNumber: candidate.entry.sequenceNumber,
+      }),
+    ).toBe(true);
+    expect(await store.findCandidateByKey(sessionId, candidateKey)).toBeNull();
   });
 
   it("refuses a follow-up once its assessment unit is no longer open", async () => {
@@ -1130,6 +1206,13 @@ d("interview session service (integration)", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(realNow + TURN_LEASE_TTL_MS + 60_000);
     try {
+      // An older but still-inside-TTL timestamp makes a no-op "renewal"
+      // observable: the stored value must move forward, not stay put.
+      const staleRenewalAt = new Date(realNow - 30_000);
+      await db.interviewSession.update({
+        where: { sessionId },
+        data: { turnStartedAt: staleRenewalAt },
+      });
       expect(await store.claimTurnLease(sessionId)).toBeNull();
       // assertTurnLease renews the lease; renew on the DB clock, not the app's.
       await expect(store.assertTurnLease(sessionId, token!)).resolves.toBeUndefined();
@@ -1140,6 +1223,7 @@ d("interview session service (integration)", () => {
       const dbNow = Number(clock.now_ms);
       const session = await db.interviewSession.findUniqueOrThrow({ where: { sessionId } });
       const renewedAt = session.turnStartedAt!.getTime();
+      expect(renewedAt).toBeGreaterThan(staleRenewalAt.getTime());
       expect(renewedAt).toBeGreaterThanOrEqual(dbNow - 60_000);
       // The skewed app clock is 180s ahead, so a `new Date()` renewal fails here.
       expect(renewedAt).toBeLessThanOrEqual(dbNow + 5_000);

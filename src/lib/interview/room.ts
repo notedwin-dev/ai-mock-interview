@@ -166,9 +166,10 @@ export interface RoomStore {
   rollbackUnit(unitId: string): Promise<void>;
   /**
    * Completes the session under the same row lock used by question writes.
-   * With `afterCandidateSequence`, completion is refused while any primary
-   * question or candidate answer exists after that candidate, so a question or
-   * newer answer committed during the turn can never be closed unanswered.
+   * With `afterCandidateSequence`, completion is refused while any primary or
+   * follow-up question or candidate answer exists after that candidate, so a
+   * question or newer answer committed during the turn can never be closed
+   * unanswered. A closing acknowledgement does not block completion.
    */
   complete(
     sessionId: string,
@@ -185,7 +186,11 @@ export interface RoomStore {
    * key the candidate is preserved and the call returns false, so a conflict
    * recovery can replay the stored reply instead of deleting an answer that
    * already has a response. The reply save path takes the same row lock, so the
-   * check is ordered against it.
+   * check is ordered against it. The exact key always identifies the reply; a
+   * pre-prefix bare-digest alias is trusted only when `candidateSequenceNumber`
+   * is supplied and the alias row is that candidate's immediate successor.
+   * Without `candidateSequenceNumber` only the exact key matches, so a stray
+   * bare-digest row cannot block an unanswered candidate's deletion.
    *
    * With `turnToken`, the delete is fenced on the DB turn lease inside that same
    * locked transaction: a stale attempt whose lease was taken over throws
@@ -194,7 +199,11 @@ export interface RoomStore {
   rollbackCandidate(
     sessionId: string,
     idempotencyKey: string,
-    options?: { unlessReplyKey?: string; turnToken?: string },
+    options?: {
+      unlessReplyKey?: string;
+      turnToken?: string;
+      candidateSequenceNumber?: number;
+    },
   ): Promise<boolean>;
   /** Appends one finalized native-realtime line (idempotent on clientId). */
   appendRealtimeMessage(
@@ -618,19 +627,30 @@ async function replayStoredReply(
   // existed has no association: accept the adjacent interviewer row as this
   // turn's saved follow-up only while the stored rows themselves identify it as
   // legacy. A keyed adjacent reply belongs to another turn — adjacency alone
-  // must never replay it as this candidate's answer.
+  // must never replay it as this candidate's answer. Later rows do not by
+  // themselves invalidate that identity; they only stop the reply from being
+  // the tail, which completion and audio eligibility check separately below.
   if (!associated) {
     if (recordedDecision) {
       if (!decisionMatchesReply) return null;
     } else if (
       candidate.hasIdempotencyKey !== true ||
       next?.speakerType !== "interviewer" ||
-      next.hasIdempotencyKey !== false ||
-      // A keyed primary question is a newer turn's opening, not this answer's
-      // saved follow-up: treating it as a replay would swallow the new question.
-      // The keyless check above is the discriminator — a legacy keyless primary
-      // question may be exactly this deployment-spanning answer's saved reply.
-      hasLaterMessages
+      next.hasIdempotencyKey !== false
+    ) {
+      return null;
+    }
+    // Once the transcript has advanced, a keyless primary question is a newer
+    // turn's opening, not this answer's saved legacy reply: replaying it would
+    // swallow the newer question. A keyless follow-up or closing acknowledgement
+    // remains identifiable as this answer's reply. This holds even when a
+    // cached decision happens to match the adjacent row.
+    if (
+      hasLaterMessages &&
+      next?.speakerType === "interviewer" &&
+      next.hasIdempotencyKey === false &&
+      next.messageKind !== "follow_up_question" &&
+      next.messageKind !== "acknowledgement"
     ) {
       return null;
     }
@@ -1052,6 +1072,7 @@ export async function runRoomTurn(
             ? replyIdempotencyKey(parsed.idempotencyKey)
             : undefined,
           turnToken: sessionClaim,
+          candidateSequenceNumber: candidate.entry.sequenceNumber,
         });
       } catch (error) {
         mapWriteConflict(error);
@@ -1371,6 +1392,7 @@ async function completeTurn(
         {
           unlessReplyKey: replyKey,
           turnToken: parts.sessionTurnToken,
+          candidateSequenceNumber: parts.candidateSequenceNumber,
         },
       );
       if (!rolledBack) {
@@ -1514,6 +1536,7 @@ async function completeTurn(
         {
           unlessReplyKey: replyKey,
           turnToken: parts.sessionTurnToken,
+          candidateSequenceNumber: parts.candidateSequenceNumber,
         },
       );
       if (!rolledBack) {
@@ -1577,6 +1600,7 @@ async function completeTurn(
         {
           unlessReplyKey: replyKey,
           turnToken: parts.sessionTurnToken,
+          candidateSequenceNumber: parts.candidateSequenceNumber,
         },
       );
       if (!rolledBack) {
@@ -1661,15 +1685,30 @@ async function completeTurn(
     audioBase64 = null;
     audioMimeType = null;
   }
+  // Read the response snapshot this turn actually returns ONCE. A later
+  // question stored during synthesis or the completion write makes this reply
+  // no longer the transcript tail: playing its inline audio (or naming it for
+  // deferred playback) would speak an older question over the newer transcript
+  // the client receives.
+  const messages = await store.messages(context.sessionId);
+  const replyIsTail =
+    replySequenceNumber !== null &&
+    messages.at(-1)?.sequenceNumber === replySequenceNumber;
+  if (!replyIsTail) {
+    audioBase64 = null;
+    audioMimeType = null;
+  }
   return {
-    messages: await store.messages(context.sessionId),
+    messages,
     endCall: endCall && completed,
     created,
     audioBase64,
     audioMimeType,
     // A rejected (superseded) closing acknowledgement has no farewell audio to
-    // stream; every other stored reply may be streamed when audio is absent.
+    // stream; every other stored reply may be streamed when audio is absent,
+    // but only while it is still the tail of the transcript this response
+    // returns.
     deferredInterviewerSequenceNumber:
-      endCall && !completed ? null : replySequenceNumber,
+      endCall && !completed ? null : replyIsTail ? replySequenceNumber : null,
   };
 }
