@@ -34,7 +34,7 @@ const fishRoute: AsrRoute = {
   providerName: "fish-audio",
   providerType: "preset",
   baseUrl: "https://api.fish.audio",
-  modelId: "transcribe-1-pro",
+  modelId: "transcribe-2-pro",
   apiKey: "fish-secret-key",
 };
 
@@ -61,7 +61,7 @@ describe("transcribeAudio", () => {
     expect(calls).toHaveLength(1);
     expect(calls[0]!.url).toBe("https://api.fish.audio/v1/asr");
     expect(calls[0]!.headers["authorization"]).toBe("Bearer fish-secret-key");
-    expect(calls[0]!.headers["model"]).toBe("transcribe-1-pro");
+    expect(calls[0]!.headers["model"]).toBe("transcribe-2-pro");
     const form = calls[0]!.body as FormData;
     expect(form.get("audio")).toBeInstanceOf(File);
     expect(form.get("model")).toBeNull(); // model travels in the header
@@ -74,7 +74,7 @@ describe("transcribeAudio", () => {
     await transcribeAudio(route, new Uint8Array([1]), "audio/wav", { fetchImpl });
 
     expect(calls[0]!.url).toBe("https://api.fish.audio/v1/asr");
-    expect(calls[0]!.headers["model"]).toBe("transcribe-1-pro");
+    expect(calls[0]!.headers["model"]).toBe("transcribe-2-pro");
   });
 
   it("google preset: inline base64 audio to Gemini's documented interactions endpoint", async () => {

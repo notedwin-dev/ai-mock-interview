@@ -78,7 +78,7 @@ class ConnectingSocket implements FishTtsSocket {
 
 describe("Fish live TTS", () => {
   it("adds a warm delivery cue only on S2-family models", () => {
-    expect(withFishStyle("Hello.", "s2.1-pro-free")).toBe(
+    expect(withFishStyle("Hello.", "s2.1-pro")).toBe(
       "[warm and conversational] Hello.",
     );
     expect(withFishStyle("Hello.", "s2-pro")).toContain("[warm and conversational]");

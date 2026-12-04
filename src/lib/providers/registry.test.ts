@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CAPABILITIES, getPresetAdapter, PRESET_ADAPTERS, PRESET_MODEL_LIST_WIRES } from "./registry";
+import { CAPABILITIES, getPresetAdapter, PRESET_ADAPTERS, PRESET_MODEL_LIST_WIRES, PRESET_MODEL_SUGGESTIONS } from "./registry";
 import { evaluateBaseUrl } from "./ssrf";
 
 describe("provider adapter registry", () => {
@@ -79,5 +79,19 @@ describe("provider adapter registry", () => {
     });
     // Presets without an override use the OpenAI-shaped GET /models.
     expect(PRESET_MODEL_LIST_WIRES["openai"]).toBeUndefined();
+  });
+
+  it("suggests the current Fish Audio S3 Pro TTS and batch transcription models", () => {
+    const fish = PRESET_MODEL_SUGGESTIONS["fish-audio"];
+    const tts = (fish.tts ?? []).map((model) => model.modelId);
+    const asr = (fish.asr ?? []).map((model) => model.modelId);
+
+    expect(tts).toContain("s3-pro");
+    expect(tts).toContain("s3-pro-free");
+    expect(tts).not.toContain("s2.1-pro-free");
+    expect(asr).toContain("transcribe-2-pro");
+    // The WSS-only model has no runtime ASR adapter yet, so it must not be
+    // offered as a capability choice that would fail at interview time.
+    expect(asr).not.toContain("transcribe-stream-2");
   });
 });
