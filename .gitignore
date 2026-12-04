@@ -63,3 +63,7 @@ next-env.d.ts
 
 # reference images
 docs/design/references/**/*.png
+
+# Local build/verify logs and diagram scratch renders (never committed)
+*.log
+/diagrams/
