@@ -41,7 +41,16 @@ export function appendCaptionLine(
   const text = next.text.trim();
   if (!text) return current;
   const last = current[current.length - 1];
-  if (last && last.speaker === next.speaker && last.text === text) return current;
+  // Two finalized items can carry the same words ("Yes"); only a repeat of the
+  // same item is a duplicate. Item-less frames keep the text-only check.
+  if (
+    last &&
+    last.speaker === next.speaker &&
+    last.text === text &&
+    (last.itemId === undefined || next.itemId === undefined || last.itemId === next.itemId)
+  ) {
+    return current;
+  }
   const line: CaptionConversationLine = { speaker: next.speaker, text };
   if (next.itemId !== undefined) line.itemId = next.itemId;
   return [...current, line];

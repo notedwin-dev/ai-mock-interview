@@ -396,6 +396,10 @@ const CUMULATIVE_STALE_MIN_WORDS = 6;
  * Index in `incoming` where a trailing repeat of the committed text begins, or
  * -1. A provider that appends the previous answer to the new one (instead of
  * the other way round) would otherwise mingle two answers into one.
+ *
+ * The repeat must start a new segment: `Junior frontend engineer. Mixed
+ * interview.` repeats a whole previous answer, while `I prefer a mixed
+ * interview.` merely ends with the same two words and is one sentence.
  */
 function cumulativeTrailingRepeatCut(
   committed: readonly CumulativeWord[],
@@ -408,6 +412,14 @@ function cumulativeTrailingRepeatCut(
     if (incoming[start + offset]!.normalized !== committed[offset]!.normalized) return -1;
   }
   return start;
+}
+
+/** True when `text` ends at a sentence or segment boundary. */
+function endsAtSegmentBoundary(text: string): boolean {
+  const trimmed = text.trimEnd();
+  if (!trimmed) return false;
+  const last = Array.from(trimmed).at(-1) ?? "";
+  return /[.!?…。！？｡]/u.test(last) || last === "\u2014";
 }
 
 /**
@@ -519,9 +531,14 @@ export function reduceCumulativeSnapshot(
     // committing two answers as one.
     const repeat = cumulativeTrailingRepeatCut(committed, incomingWords);
     if (repeat !== -1) {
-      const lead = raw.slice(0, incomingWords[repeat]!.start).trim();
-      if (cumulativeWords(lead).length >= CUMULATIVE_SUFFIX_MIN_WORDS) {
-        return { kind: "tail", delta: lead };
+      const lead = raw.slice(0, incomingWords[repeat]!.start);
+      // Only a repeat that starts a new sentence is the reordered-answer shape;
+      // a sentence that merely ends with the same words keeps them.
+      if (
+        endsAtSegmentBoundary(lead) &&
+        cumulativeWords(lead).length >= CUMULATIVE_SUFFIX_MIN_WORDS
+      ) {
+        return { kind: "tail", delta: lead.trim() };
       }
     }
     // Only anchor inside a snapshot that still carries the committed opening.

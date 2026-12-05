@@ -531,6 +531,10 @@ export function useComposedPlanner(): VoiceRoomShellProps {
   // Stops the mic-level analyser. Called on mute, handshake failure and unmount
   // so the AudioContext never outlives the capture it measures.
   const micLevelStopRef = useRef<(() => void) | null>(null);
+  // The context created on the tap, owned here until the monitor takes it over.
+  // Without this, stopping the mic while the permission prompt is still pending
+  // leaves the context open until the prompt settles (which may be never).
+  const micLevelCtxRef = useRef<AudioContext | null>(null);
 
   /** Single typed-draft setter that keeps the synchronous retry check fresh. */
   const setTypedDraft = useCallback((value: string) => {
@@ -541,6 +545,11 @@ export function useComposedPlanner(): VoiceRoomShellProps {
   const stopMicLevel = useCallback(() => {
     micLevelStopRef.current?.();
     micLevelStopRef.current = null;
+    // A context still owned here never reached the monitor (the permission
+    // prompt was abandoned), so nothing else will close it.
+    const pendingCtx = micLevelCtxRef.current;
+    micLevelCtxRef.current = null;
+    if (pendingCtx) closeMicAudioContext(pendingCtx);
   }, []);
 
   /** Stop and release unary audio before another reply owns the speaker. */
@@ -890,6 +899,9 @@ export function useComposedPlanner(): VoiceRoomShellProps {
     // analyser reads silence and the speaking pulse never lights even though
     // capture works. The monitor is wired to the stream once permission lands.
     const levelCtx = createMicAudioContext();
+    // Owned by the ref until the monitor takes over, so stopping the mic during
+    // the permission prompt releases it instead of leaking an open context.
+    micLevelCtxRef.current = levelCtx;
     try {
       // Ask for the microphone on the tap itself. Mobile Safari treats the
       // user gesture as transient: awaiting the SSE handshake first can make
@@ -897,6 +909,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (isStale()) {
         stream.getTracks().forEach((track) => track.stop());
+        micLevelCtxRef.current = null;
         closeMicAudioContext(levelCtx);
         return;
       }
@@ -906,6 +919,9 @@ export function useComposedPlanner(): VoiceRoomShellProps {
         ? startMicLevelMonitor(levelCtx, stream, setIsUserSpeaking)
         : () => undefined;
       micLevelStopRef.current = stopLevel;
+      // The monitor owns the context now; stopMicLevel releases it through
+      // `stopLevel`, not through the pending-startup ref.
+      micLevelCtxRef.current = null;
       // Preliminary teardown releases the microphone even if the bridge
       // handshake fails before the full teardown is installed.
       teardownRef.current = () => {
@@ -1286,12 +1302,14 @@ export function useComposedPlanner(): VoiceRoomShellProps {
       setMicOn(true);
     } catch {
       if (isStale()) {
+        micLevelCtxRef.current = null;
         closeMicAudioContext(levelCtx);
         return;
       }
       teardownRef.current?.();
       teardownRef.current = null;
       // No teardown may have been installed yet, so close the context here too.
+      micLevelCtxRef.current = null;
       closeMicAudioContext(levelCtx);
       setError("Microphone access was denied. Type your answer below instead.");
     } finally {

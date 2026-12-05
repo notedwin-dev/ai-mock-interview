@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { subtractCommittedText } from "./cumulative-transcript";
+import { reduceCumulativeSnapshot, subtractCommittedText } from "./cumulative-transcript";
 
 describe("subtractCommittedText", () => {
   it("returns the whole incoming text when nothing was committed", () => {
@@ -153,5 +153,30 @@ describe("subtractCommittedText", () => {
         `${second} I also reviewed pull requests.`,
       ),
     ).toBe("I also reviewed pull requests.");
+  });
+});
+
+describe("reduceCumulativeSnapshot", () => {
+  it("keeps only the new answer when the provider appends the old one", () => {
+    expect(
+      reduceCumulativeSnapshot("Mixed interview.", "Mixed interview.", "Junior frontend engineer. Mixed interview."),
+    ).toEqual({ kind: "tail", delta: "Junior frontend engineer." });
+  });
+
+  it("keeps a restarted answer that merely ends with the committed words", () => {
+    // "a mixed interview" is one sentence; the repeat is not a separate answer.
+    expect(
+      reduceCumulativeSnapshot("Mixed interview.", "Mixed interview.", "I prefer a mixed interview."),
+    ).toEqual({ kind: "restart", delta: "I prefer a mixed interview." });
+    expect(
+      reduceCumulativeSnapshot("Software engineer.", "Software engineer.", "I am a software engineer."),
+    ).toEqual({ kind: "restart", delta: "I am a software engineer." });
+  });
+
+  it("ignores a re-sent older cumulative", () => {
+    const committed = "I used Vue for the frontend. I wrote component tests for the design system.";
+    expect(
+      reduceCumulativeSnapshot(committed, committed, "I used Vue for the frontend."),
+    ).toEqual({ kind: "stale" });
   });
 });
