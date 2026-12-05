@@ -416,6 +416,99 @@ describe("ASR live-stream route", () => {
     });
   });
 
+  it("does not let a re-sent older cumulative become another answer", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+    const first = "Recently I have been building a project called IMIS.";
+    const second = "IMIS is an AI mock interview system, and I am the solo developer.";
+
+    callbacks.onTranscript?.(first);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: first });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: first });
+
+    expect((await POST(postRequest(streamId, B), ctx)).status).toBe(200);
+    callbacks.onTranscript?.(`${first} ${second}`);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: second });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: second });
+
+    // The provider re-sends the cumulative as it stood before the second
+    // answer (a stale or rolled-back hypothesis). Every word of it was already
+    // committed, so it must not become a third answer and must not move the
+    // provider cursor backwards.
+    callbacks.onTranscript?.(first);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const third = "We also reviewed pull requests together.";
+    callbacks.onTranscript?.(`${first} ${second} ${third}`);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+
+    // Nothing was emitted for the replay: the third answer follows the second
+    // directly and contains only its own words.
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: third });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: third });
+  });
+
+  it("reduces a revised cumulative to only the new tail", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+    const committed =
+      "I used Vue for the frontend and wrote component tests for the whole design system.";
+
+    callbacks.onTranscript?.(committed);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: committed });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: committed });
+
+    // SMART re-decodes the committed words as context grows: the answer is the
+    // same, but one earlier word changed, so an exact prefix match is gone and
+    // the whole session transcript must not replay as the next answer.
+    expect((await POST(postRequest(streamId, B), ctx)).status).toBe(200);
+    const tail = "I also reviewed pull requests.";
+    callbacks.onTranscript?.(
+      `I used React for the frontend and wrote component tests for the whole design system. ${tail}`,
+    );
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: tail });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: tail });
+  });
+
+  it("keeps the whole answer when the provider restarts its cumulative", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+    const committed = "I used Vue for the frontend and wrote component tests.";
+
+    callbacks.onTranscript?.(committed);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: committed });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: committed });
+
+    // The provider dropped its cumulative text and started a new transcript
+    // buffer. This answer shares nothing with the committed one, so all of it
+    // is new speech.
+    expect((await POST(postRequest(streamId, B), ctx)).status).toBe(200);
+    const restarted = "My favourite framework is React because the ecosystem is mature.";
+    callbacks.onTranscript?.(restarted);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: restarted });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: restarted });
+  });
+
   it("keeps repeated opening words when a finalized delta follows an incomplete segment", async () => {
     const { streamId, reader, decoder } = await startBridge();
     expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);

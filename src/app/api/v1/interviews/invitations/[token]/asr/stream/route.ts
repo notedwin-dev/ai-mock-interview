@@ -67,6 +67,13 @@ interface StreamSession {
    */
   segmentCumulative: string;
   providerBaseline: string;
+  /**
+   * Furthest provider cumulative snapshot accepted for this bridge. It is kept
+   * across provider boundaries (unlike `providerBaseline`, which only moves at
+   * a boundary) so a stale or rolled-back snapshot cannot rewind the cursor and
+   * replay answers that were already committed.
+   */
+  providerWatermark: string;
   /** PCM captured since the last provider boundary (the active segment). */
   segmentAudio: Buffer[];
   /**
@@ -467,6 +474,121 @@ function combineTranscript(previous: string, next: string): string {
   return `${before} ${incoming}`;
 }
 
+/** Lower-case letters and digits only: stale-snapshot comparison ignores formatting. */
+function comparableTranscript(text: string): string {
+  let comparable = "";
+  for (const char of text) {
+    if (/[\p{L}\p{N}]/u.test(char)) comparable += char.toLowerCase();
+  }
+  return comparable;
+}
+
+interface CumulativeWord {
+  /** UTF-16 index where this word starts in the provider text. */
+  start: number;
+  /** Lower-case word used for alignment. */
+  normalized: string;
+}
+
+function cumulativeWords(text: string): CumulativeWord[] {
+  const words: CumulativeWord[] = [];
+  for (const match of text.matchAll(/[\p{L}\p{N}]+/gu)) {
+    words.push({ start: match.index ?? 0, normalized: match[0].toLowerCase() });
+  }
+  return words;
+}
+
+/** Longest trailing run of committed words searched for inside a new snapshot. */
+const CUMULATIVE_ANCHOR_MAX_WORDS = 12;
+/** Shortest anchor trusted to locate where the committed text ends. */
+const CUMULATIVE_ANCHOR_MIN_WORDS = 6;
+
+/**
+ * Index in `incoming` just past the earliest occurrence of the longest trailing
+ * run of `committed` words, or -1 when no run of the minimum length occurs.
+ */
+function cumulativeAnchorCut(
+  committed: readonly CumulativeWord[],
+  incoming: readonly CumulativeWord[],
+): number {
+  const longest = Math.min(
+    CUMULATIVE_ANCHOR_MAX_WORDS,
+    committed.length,
+    incoming.length,
+  );
+  for (let size = longest; size >= CUMULATIVE_ANCHOR_MIN_WORDS; size -= 1) {
+    const anchor = committed.slice(committed.length - size);
+    for (let start = 0; start + size <= incoming.length; start += 1) {
+      let matches = true;
+      for (let offset = 0; offset < size; offset += 1) {
+        if (incoming[start + offset]!.normalized !== anchor[offset]!.normalized) {
+          matches = false;
+          break;
+        }
+      }
+      if (matches) return start + size;
+    }
+  }
+  return -1;
+}
+
+/** How a provider cumulative snapshot relates to what this bridge already has. */
+type CumulativeReduction =
+  /** Words after the committed prefix: the new tail of the open answer. */
+  | { kind: "tail"; delta: string }
+  /** The snapshot repeats already-delivered text only; it contributes nothing. */
+  | { kind: "stale" }
+  /** The provider restarted its cumulative; the snapshot is a whole new answer. */
+  | { kind: "restart"; delta: string };
+
+/**
+ * Reduce a provider cumulative snapshot to the words that are new speech.
+ *
+ * `subtractCommittedText` aligns the committed prefix exactly and returns the
+ * whole incoming text once SMART has revised a word inside it. On a long-lived
+ * bridge that fallback replays every earlier answer into the next one, which is
+ * how committed answers leak into later transcripts. The guards below keep one
+ * contribution per spoken word without losing a restarted answer:
+ *  - a snapshot that only repeats text the provider already delivered (a stale
+ *    or rolled-back hypothesis) is not new speech;
+ *  - a snapshot whose trailing committed words are still intact (a SMART
+ *    revision left them untouched) yields only what follows them;
+ *  - otherwise the provider restarted its cumulative, so the whole snapshot is
+ *    the new answer.
+ */
+function reduceCumulativeSnapshot(
+  baseline: string,
+  watermark: string,
+  raw: string,
+): CumulativeReduction {
+  const delta = subtractCommittedText(baseline, raw);
+  if (delta !== raw) return { kind: "tail", delta };
+
+  if (watermark) {
+    const delivered = comparableTranscript(watermark);
+    const incoming = comparableTranscript(raw);
+    if (
+      incoming.length > 0 &&
+      incoming.length < delivered.length &&
+      delivered.startsWith(incoming)
+    ) {
+      return { kind: "stale" };
+    }
+  }
+
+  if (baseline) {
+    const incoming = cumulativeWords(raw);
+    const cut = cumulativeAnchorCut(cumulativeWords(baseline), incoming);
+    if (cut !== -1) {
+      const next = incoming[cut];
+      const tail = next ? raw.slice(next.start).trim() : "";
+      return tail ? { kind: "tail", delta: tail } : { kind: "stale" };
+    }
+  }
+
+  return { kind: "restart", delta: raw };
+}
+
 function emitTranscript(entry: StreamSession, text: string): void {
   const trimmed = text.trim();
   if (!trimmed) return;
@@ -808,12 +930,23 @@ export async function GET(
               // tail belongs to this answer; the rest was already committed
               // (or is already part of the open answer).
               const raw = text.trim();
+              if (!raw) return;
+              const reduction = reduceCumulativeSnapshot(
+                entry.providerBaseline,
+                entry.providerWatermark,
+                raw,
+              );
+              if (reduction.kind === "stale") {
+                // A rolled-back snapshot must not rewind the cursor, clear the
+                // open segment or re-emit words that were already delivered.
+                return;
+              }
               entry.segmentCumulative = raw;
-              const delta = subtractCommittedText(entry.providerBaseline, raw);
-              entry.segmentTranscript = delta;
-              if (!delta) return;
+              entry.providerWatermark = raw;
+              entry.segmentTranscript = reduction.delta;
+              if (!reduction.delta) return;
               entry.push(
-                `data: ${JSON.stringify({ type: "partial", text: appendTranscript(captionText(entry), delta) })}\n\n`,
+                `data: ${JSON.stringify({ type: "partial", text: appendTranscript(captionText(entry), reduction.delta) })}\n\n`,
               );
             },
             onFinal: () => {
@@ -896,6 +1029,7 @@ export async function GET(
           segmentTranscript: "",
           segmentCumulative: "",
           providerBaseline: "",
+          providerWatermark: "",
           segmentAudio: [],
           finalizingAudio: null,
           turnSegments: [],
