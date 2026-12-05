@@ -49,6 +49,11 @@ import {
   parseLiveBridgeEvent,
 } from "@/lib/interview/interview-room/live-bridge";
 import { canShowEndedState, endCallPlan } from "@/lib/interview/interview-room/end-call";
+import {
+  appendPendingSegment,
+  EMPTY_PENDING_ANSWER,
+  takePendingAnswer,
+} from "@/lib/interview/interview-room/pending-answer";
 import { canRetryLiveAnswer, interviewTranscriptLines, latestUnitId, messageKindLabel } from "@/lib/interview/interview-room/messages";
 import {
   capturedTurnResult,
@@ -99,6 +104,13 @@ type LiveBridgeFinalizeScope = {
  * interviewer briefly instead of cutting the reply off.
  */
 export const PARTIAL_RESTORE_DELAY_MS = 1_200;
+
+/**
+ * Safety net for a buffered answer whose decisive boundary never arrives
+ * (provider outage while the semantic gate runs, or a server without the gate).
+ * The decisive event normally lands within a second of the provider boundary.
+ */
+export const PENDING_ANSWER_FALLBACK_MS = 6_000;
 
 export interface BargeInActions {
   duck: () => void;
@@ -1647,6 +1659,45 @@ export function useComposedInterview({
     setMuteIntent(!mutedRef.current);
   }
 
+  /**
+   * Provider segments of the answer the candidate is still dictating. They are
+   * joined here and submitted once, when the server's semantic gate closes the
+   * answer, so one spoken answer stays one assessment unit.
+   */
+  const pendingAnswerRef = useRef<{ generation: number; text: string }>(EMPTY_PENDING_ANSWER);
+  const pendingAnswerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  function clearPendingAnswerTimer() {
+    if (pendingAnswerTimerRef.current) {
+      clearTimeout(pendingAnswerTimerRef.current);
+      pendingAnswerTimerRef.current = null;
+    }
+  }
+
+  /**
+   * Safety net for a decision that never returns (provider outage mid-gate):
+   * submit the buffered answer instead of losing it. The decisive boundary
+   * normally arrives long before this.
+   */
+  function armPendingAnswerFallback(generation: number) {
+    clearPendingAnswerTimer();
+    if (!PENDING_ANSWER_FALLBACK_MS) return;
+    pendingAnswerTimerRef.current = setTimeout(() => {
+      pendingAnswerTimerRef.current = null;
+      flushPendingAnswer(generation);
+    }, PENDING_ANSWER_FALLBACK_MS);
+  }
+
+  /** Commit the buffered segments as this answer's single turn. */
+  function flushPendingAnswer(generation: number) {
+    clearPendingAnswerTimer();
+    const taken = takePendingAnswer(pendingAnswerRef.current, generation);
+    pendingAnswerRef.current = taken.pending;
+    if (!taken.text) return;
+    setLiveCaption("");
+    void submitLiveTranscript(taken.text, generation, {});
+  }
+
   /** Feed a live-transcription result into the interview as a candidate turn. */
   async function submitLiveTranscript(
     text: string,
@@ -1657,8 +1708,7 @@ export function useComposedInterview({
       /** Terminal transcript from a bridge draining after mic-off. */
       draining?: boolean;
     } = {},
-  ) {
-    let contentText = text.trim();
+  ) {    let contentText = text.trim();
     const retry = options.retry;
     const isRetry = retry !== undefined;
     const isDraining = options.draining === true;
@@ -1975,9 +2025,22 @@ export function useComposedInterview({
           // The final answer may arrive after the candidate restarted the mic;
           // the old bridge is draining, so submit it as room-lifetime work
           // without accepting its later drafts.
-          void submitLiveTranscript(data.text, generation, {
-            draining,
-          });
+          if (draining) {
+            void submitLiveTranscript(data.text, generation, { draining });
+            return;
+          }
+          // Hold the segments of this answer until the server's semantic gate
+          // says the candidate finished. Posting per provider final cut answers
+          // at every pause: the first part committed, the interview advanced,
+          // and the rest was attached to the next question or rejected.
+          pendingAnswerRef.current = appendPendingSegment(
+            pendingAnswerRef.current,
+            generation,
+            data.text,
+          );
+          armPendingAnswerFallback(generation);
+        } else if (data.type === "final") {
+          if (data.decisive) flushPendingAnswer(generation);
         } else if (data.type === "error") {
           if (!liveBridgeEventOwnsUi({
             current: isCurrent,
@@ -2408,6 +2471,16 @@ export function useComposedInterview({
     // finalize a second bridge (and receive its transcript) first; the earlier
     // generation's slot still owns the earlier sequence.
     terminalAnswerSlots.reserve(scope?.generation ?? recordingGenerationRef.current);
+    // A buffered answer that was still being dictated is final now: submit it
+    // through the terminal slot so the provider's last transcript merges into
+    // the same POST instead of becoming a second answer.
+    const drainedGeneration = scope?.generation ?? recordingGenerationRef.current;
+    const pendingBeforeDrain = takePendingAnswer(pendingAnswerRef.current, drainedGeneration);
+    pendingAnswerRef.current = pendingBeforeDrain.pending;
+    clearPendingAnswerTimer();
+    if (pendingBeforeDrain.text) {
+      void submitLiveTranscript(pendingBeforeDrain.text, drainedGeneration, { draining: true });
+    }
     const drain = finalizeLiveBridge(scope);
     const prior = bridgeDrainRef.current;
     const barrier = prior ? prior.then(() => drain, () => drain) : drain;

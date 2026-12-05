@@ -152,6 +152,15 @@ function pcmWindow(bytes: number, fill = 1): string {
   return Buffer.alloc(bytes, fill).toString("base64");
 }
 
+/** ~600 ms of speech-level PCM, so the continued-speaking guard fires. */
+function loudPcm(bytes = 19_200): string {
+  const buffer = Buffer.alloc(bytes);
+  for (let index = 0; index + 1 < bytes; index += 2) {
+    buffer.writeInt16LE((index / 2) % 2 === 0 ? 5_000 : -5_000, index);
+  }
+  return buffer.toString("base64");
+}
+
 function consent(granted: boolean) {
   mocks.findUnique.mockResolvedValue({ audioProcessingConsentAt: granted ? new Date() : null });
 }
@@ -224,6 +233,12 @@ describe("composed ASR live-stream route", () => {
     });
     mocks.opened.at(-1)!.callbacks.onFinal?.();
     expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
+    // No consent means no semantic gate, so the boundary itself is decisive.
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "final",
+      decisive: true,
+      revision: 1,
+    });
 
     // The planner showed this shape: SMART emits the new answer in front of the
     // previous one, so committing the snapshot whole would send both as one turn.
@@ -477,6 +492,45 @@ describe("composed ASR live-stream route", () => {
       expect(await readEvent(reader, decoder)).toEqual({
         type: "partial",
         text: "Still thinking",
+        revision: 1,
+      });
+    });
+
+    it("keeps the answer open while the candidate is still speaking", async () => {
+      consent(true);
+      let release: ((value: unknown) => void) | null = null;
+      mocks.decideTurnCompletion.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            release = resolve as (value: unknown) => void;
+          }) as never,
+      );
+      const { streamId, reader, decoder } = await startGate();
+      await postGate(streamId, A);
+      mocks.opened.at(-1)!.callbacks.onPartial?.("I led the migration");
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "partial",
+        text: "I led the migration",
+      });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
+
+      // The candidate keeps talking while the gate is still running.
+      await postGate(streamId, loudPcm());
+      release!({
+        complete: true,
+        scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
+        decidedAt: 1,
+      });
+      await flush();
+
+      // No decisive boundary: the next final judges the whole answer, so the
+      // rest of it cannot land on the following question.
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "partial",
+        text: "I led the migration",
         revision: 1,
       });
     });

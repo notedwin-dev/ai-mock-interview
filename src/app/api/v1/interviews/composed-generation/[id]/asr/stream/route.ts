@@ -11,7 +11,7 @@ import { reduceCumulativeSnapshot } from "@/lib/interview/cumulative-transcript"
 import { getDecisionsApiKey } from "@/lib/interview/decisions-env";
 import { assertComposedOwner, GenerationError } from "@/lib/interview/generation";
 import { createStreamOrder } from "@/lib/interview/stream-order";
-import { decideTurnCompletion } from "@/lib/interview/turn-decision";
+import { continuedSpeaking } from "@/lib/interview/pcm-speech";import { decideTurnCompletion } from "@/lib/interview/turn-decision";
 import { resolveForOutboundCall } from "@/lib/providers/config";
 import { ASR_STREAM_MAX_AGE_MS } from "@/lib/utils/constants";
 
@@ -241,9 +241,11 @@ async function handleFinal(id: string): Promise<void> {
     return;
   }
   // No decision is pending: an empty buffer (or no consent) keeps the original
-  // timed-grace flow and closes the answer at this provider boundary.
+  // timed-grace flow and closes the answer at this provider boundary. Without a
+  // gate the boundary is the only evidence there is, so it is decisive.
   if (!entry.turnDecisionEnabled || audio.length === 0) {
     closeAnswer();
+    entry.push(sse({ type: "final", decisive: true, revision }));
     return;
   }
   entry.decisionInFlight = true;
@@ -260,12 +262,25 @@ async function handleFinal(id: string): Promise<void> {
     // baseline or emit a decisive event: the client ignores that revision, and
     // closing here would drop the newer segment from later gate transcripts.
     if (revision !== entry.revision) return;
-    // A failed/rate-limited decision keeps the plain `final` above as-is.
+    // A failed/rate-limited decision keeps the plain `final` above as-is, and
+    // still closes the answer: without a gate the boundary is the evidence.
     if (!decision) {
       closeAnswer();
+      entry.push(sse({ type: "final", decisive: true, revision }));
       return;
     }
     if (decision.complete) {
+      // The gate judges the audio captured before this request. When the
+      // candidate carried on talking while it ran, the answer is not finished:
+      // closing here would advance the interview mid-sentence, and the rest of
+      // the answer would land on the next question. Keep the turn open and let
+      // the next boundary judge the whole answer.
+      if (continuedSpeaking(entry.audioChunks)) {
+        if (segmentText) {
+          entry.push(sse({ type: "partial", text: segmentText, revision }));
+        }
+        return;
+      }
       closeAnswer();
       entry.push(sse({ type: "final", decisive: true, revision }));
     } else {
