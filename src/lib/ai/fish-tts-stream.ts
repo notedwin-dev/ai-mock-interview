@@ -70,13 +70,23 @@ export interface FishTtsStreamOptions {
 const SENTENCE_TERMINATORS = new Set([".", "!", "?", "。", "！", "？"]);
 
 /**
+ * A speech chunk plus the boundary that follows it. `separator` is true only
+ * when the splitter removed whitespace at that boundary; a forced cut inside a
+ * token (no whitespace to remove) must not gain a space.
+ */
+interface SpeechChunk {
+  text: string;
+  separator: boolean;
+}
+
+/**
  * A run of terminators belongs to the sentence (`Wait...`, `Really?!`). An
  * ASCII terminator only ends the sentence when whitespace or the end of the
  * text follows, so operator-heavy or dotted tokens (`!!value`, `foo.bar`,
  * `3.14`) are never cut in half. CJK terminators do not need whitespace.
  */
-function splitSentences(text: string): string[] {
-  const parts: string[] = [];
+function splitSentences(text: string): SpeechChunk[] {
+  const parts: SpeechChunk[] = [];
   let start = 0;
   for (let index = 0; index < text.length; index += 1) {
     if (!SENTENCE_TERMINATORS.has(text[index]!)) continue;
@@ -86,32 +96,44 @@ function splitSentences(text: string): string[] {
     const cjk = /[。！？]/.test(text.slice(index, end));
     if (cjk || next === undefined || /\s/.test(next)) {
       const piece = text.slice(start, end).trim();
-      if (piece) parts.push(piece);
+      // ASCII sentences are separated by whitespace, which the trim above
+      // removes; CJK sentences run together and must not gain a space.
+      if (piece) parts.push({ text: piece, separator: /\s/.test(next ?? "") });
       start = end;
     }
     index = end - 1;
   }
   const tail = text.slice(start).trim();
-  if (tail) parts.push(tail);
+  if (tail) parts.push({ text: tail, separator: false });
   return parts;
 }
 
-export function splitSpeechChunks(text: string, maxChars = 180): string[] {
+/**
+ * Boundary-aware splitter shared by the public helper and the live wire.
+ * `separator` records whether the cut dropped whitespace, so the emit loop can
+ * restore one space at word boundaries without corrupting a forced cut.
+ */
+function splitSpeechChunkParts(text: string, maxChars = 180): SpeechChunk[] {
   const trimmed = text.trim();
   if (!trimmed) return [];
   const sentences = splitSentences(trimmed);
-  const chunks: string[] = [];
+  const chunks: SpeechChunk[] = [];
   for (const sentence of sentences) {
-    let remaining = sentence.trim();
+    let remaining = sentence.text.trim();
     while (remaining.length > maxChars) {
-      let cut = remaining.lastIndexOf(" ", maxChars);
-      if (cut < Math.floor(maxChars / 2)) cut = maxChars;
-      chunks.push(remaining.slice(0, cut).trim());
+      const wordCut = remaining.lastIndexOf(" ", maxChars);
+      const forced = wordCut < Math.floor(maxChars / 2);
+      const cut = forced ? maxChars : wordCut;
+      chunks.push({ text: remaining.slice(0, cut).trim(), separator: !forced });
       remaining = remaining.slice(cut).trim();
     }
-    if (remaining) chunks.push(remaining);
+    if (remaining) chunks.push({ text: remaining, separator: sentence.separator });
   }
   return chunks;
+}
+
+export function splitSpeechChunks(text: string, maxChars = 180): string[] {
+  return splitSpeechChunkParts(text, maxChars).map((chunk) => chunk.text);
 }
 
 function fishTtsUrl(route: TtsRoute): string {
@@ -135,7 +157,7 @@ export async function streamFishTts(
   // an unrecognised Fish model would otherwise open a live paid session and
   // could be silently served by a different model than the configured one.
   assertTtsWireSupported(route);
-  const chunks = splitSpeechChunks(withFishStyle(text, route.modelId));
+  const chunks = splitSpeechChunkParts(withFishStyle(text, route.modelId));
   if (chunks.length === 0) {
     throw new TtsError("invalid_audio", "There is no text to synthesize.");
   }
@@ -267,14 +289,15 @@ export async function streamFishTts(
           }),
         );
         // Text events have no whitespace contract of their own: Fish expects the
-        // client to send the spaces between words, and `splitSpeechChunks`
-        // trims each chunk. Put one separator back after every frame except the
-        // last, so a split mid-sentence stays `alpha alpha` instead of
-        // `alphaalpha` and `there. How` does not become `there.How`. The final
-        // frame carries no trailing space, so the reply never ends in one that
-        // the provider could read as a pause.
+        // client to send the spaces between words, and the splitter trims each
+        // chunk. Put a separator back only where the split actually removed
+        // whitespace, so `alpha alpha` stays `alphaalpha`-free and `there. How`
+        // does not become `there.How`, while a forced cut inside an unbroken
+        // token (a URL, say) is rejoined with nothing. The final frame carries
+        // no trailing space, so the reply never ends in one that the provider
+        // could read as a pause.
         for (const [index, chunk] of chunks.entries()) {
-          const text = index < chunks.length - 1 ? `${chunk} ` : chunk;
+          const text = index < chunks.length - 1 && chunk.separator ? `${chunk.text} ` : chunk.text;
           socket.send(encodeMsgpack({ event: "text", text }));
         }
         // One flush for the whole reply: Fish starts a separate synthesis job

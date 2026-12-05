@@ -259,6 +259,29 @@ describe("Fish live TTS", () => {
   });
 
   /**
+   * A token longer than the window has no whitespace to cut at, so the splitter
+   * forces a cut inside it. No separator was removed there, so the frames must
+   * rejoin exactly; adding a space would hand Fish a corrupted URL.
+   */
+  it("does not add a space at a forced cut inside a long token", async () => {
+    const socket = new FakeSocket();
+    const url = `https://example.com/${"a".repeat(170)}`;
+    expect(url.length).toBeGreaterThan(180);
+    await streamFishTts(
+      { ...route, modelId: "s1" },
+      url,
+      { onAudio: () => undefined, socketFactory: () => socket, stopGraceMs: 0 },
+    );
+
+    const texts = socket.sent
+      .map((bytes) => decodeMsgpack(bytes))
+      .filter((frame) => frame?.event === "text")
+      .map((frame) => String(frame?.text));
+    expect(texts.length).toBeGreaterThan(1);
+    expect(texts.join("")).toBe(url);
+  });
+
+  /**
    * The greeting stalled between sentences because each flush started its own
    * synthesis job. The reply is buffered and flushed once, and `stop` now waits
    * for the audio to go quiet so the tail is never cut.
