@@ -2,7 +2,7 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 
 /** Hermetic tests for the LiveKit agent's pure helpers (no worker connection). */
 type Helpers = {
-  buildInstructions: (meta: { jobRole?: string; jobDescription?: string | null }) => string;
+  buildInstructions: (meta: { jobRole?: string; jobDescription?: string | null; candidateContext?: unknown }) => string;
   itemText: (content: unknown) => string;
   parseTypedTurn: (
     payload: unknown,
@@ -65,6 +65,21 @@ describe("LiveKit interviewer agent", () => {
     expect(instructions).toContain("Design APIs");
     expect(instructions).toMatch(/never invent/i);
   });
+
+  it("uses candidate profile text only to tailor questions", () => {
+    const instructions = helpers.buildInstructions({ candidateContext: "  Maintains a library.  " });
+
+    expect(instructions).toMatch(
+      /Candidate-provided profile [^:]*only to tailor questions; do not invent details[^:]*: Maintains a library\./,
+    );
+  });
+
+  it.each([undefined, "  ", { summary: "Not plain text" }])(
+    "omits missing or non-text candidate context (%j)",
+    (candidateContext) => {
+      expect(helpers.buildInstructions({ candidateContext })).not.toContain("Candidate-provided profile");
+    },
+  );
 
   it("extracts plain text from chat content parts", () => {
     expect(helpers.itemText([{ type: "text", text: "Tell me more." }])).toBe("Tell me more.");

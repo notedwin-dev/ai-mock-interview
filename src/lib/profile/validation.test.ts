@@ -22,6 +22,26 @@ describe("profileInputSchema (FR-PROFILE-001/004)", () => {
     expect(parsed.portfolioLinks).toEqual([]);
   });
 
+  it("normalizes blanks for all optional career fields while preserving nonempty text", () => {
+    const fields = { headline: "", professionalSummary: " \n ", targetRole: "\t" };
+    const blank = profileInputSchema.parse({ ...base, ...fields });
+    expect(blank.headline).toBeUndefined();
+    expect(blank.professionalSummary).toBeUndefined();
+    expect(blank.targetRole).toBeUndefined();
+
+    const populated = profileInputSchema.parse({
+      ...base,
+      headline: " Engineer ",
+      professionalSummary: " Builds APIs. ",
+      targetRole: " Staff engineer ",
+    });
+    expect(populated).toMatchObject({
+      headline: "Engineer",
+      professionalSummary: "Builds APIs.",
+      targetRole: "Staff engineer",
+    });
+  });
+
   it("rejects a display name beyond the VARCHAR(100) column limit", () => {
     expect(() => profileInputSchema.parse({ displayName: "d".repeat(101) })).toThrow();
   });

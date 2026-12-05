@@ -37,7 +37,7 @@ vi.mock("./password", () => ({
   hashPassword: (password: string) => mocks.hashPassword(password),
 }));
 
-import { registerAction } from "./actions";
+import { authenticateAction, registerAction } from "./actions";
 
 function formData(role: string, withConsent: boolean): FormData {
   const data = new FormData();
@@ -73,7 +73,7 @@ describe("registerAction consent handling", () => {
     expect(mocks.candidateCreate).not.toHaveBeenCalled();
     expect(mocks.signIn).toHaveBeenCalledWith(
       "credentials",
-      expect.objectContaining({ email: "recruiter@example.com" }),
+      expect.objectContaining({ email: "recruiter@example.com", redirectTo: "/start" }),
     );
   });
 
@@ -98,5 +98,18 @@ describe("registerAction consent handling", () => {
       Date,
     );
     expect(mocks.candidateCreate).toHaveBeenCalledTimes(1);
+  });
+});
+
+it("sends a successful sign-in through the role-based landing page", async () => {
+  mocks.signIn.mockClear();
+  const input = formData("recruiter", false);
+
+  await authenticateAction({}, input);
+
+  expect(mocks.signIn).toHaveBeenCalledExactlyOnceWith("credentials", {
+    email: input.get("email"),
+    password: input.get("password"),
+    redirectTo: "/start",
   });
 });
