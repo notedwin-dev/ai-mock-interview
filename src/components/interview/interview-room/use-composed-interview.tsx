@@ -147,6 +147,33 @@ export function decidePendingAnswerDeadline(input: {
   return "flush";
 }
 
+/**
+ * The voice answer a typed submit supersedes, or null when no buffered speech
+ * is being dropped. The returned generation scopes an explicit "answer is
+ * superseded" marker: provider segments that still arrive for it belong to the
+ * dropped answer and must not refill the buffer or submit until its decisive
+ * boundary closes it. Without buffered text there is no late segment to reject,
+ * and text from an older generation was already handed to its drain.
+ */
+export function supersededVoiceAnswerGeneration(input: {
+  bufferedGeneration: number;
+  bufferedText: string;
+  currentGeneration: number;
+}): number | null {
+  if (!input.bufferedText.trim()) return null;
+  return input.bufferedGeneration === input.currentGeneration
+    ? input.currentGeneration
+    : null;
+}
+
+/** True when a provider speech event belongs to a typed-superseded answer. */
+export function belongsToSupersededVoiceAnswer(
+  supersededGeneration: number | null,
+  generation: number,
+): boolean {
+  return supersededGeneration !== null && supersededGeneration === generation;
+}
+
 export interface BargeInActions {
   duck: () => void;
   restore: () => void;
@@ -497,6 +524,9 @@ export type TerminalAnswerSlot = {
   texts: string[];
   /** The generation's finalizer has stopped admitting new transcripts. */
   closed: boolean;
+  /** A decisive boundary closed this answer. Later transcripts are the next
+   *  answer and must not merge into this still-unposted text. */
+  answerClosed: boolean;
 };
 
 export type TerminalAnswerDisposition = "owner" | "merged" | "ignored";
@@ -510,33 +540,61 @@ export type TerminalAnswerDisposition = "owner" | "merged" | "ignored";
  * cannot block later answers.
  *
  * A slot authorizes at most one POST. A later nonempty transcript for the same
- * generation is merged into the pending text while the slot is claimed, or
- * ignored once the POST has been dispatched, so the provider's split finals
- * cannot create a hidden second server answer. The settled record is retained
- * until the generation's finalizer closes it: a final that arrives after the
- * POST resolved still finds the same slot (and is ignored) instead of reserving
- * a new one and sending a second answer.
+ * answer is merged into the pending text while the slot is claimed, or ignored
+ * once the POST has been dispatched, so the provider's split finals cannot
+ * create a hidden second server answer. A decisive final closes the answer: a
+ * later completed answer gets its own ordered slot instead of being merged into
+ * text that has not been posted yet. The settled record is retained until the
+ * generation's finalizer closes it: a final that arrives after the POST
+ * resolved still finds the same slot (and is ignored) instead of reserving a
+ * new one and sending a second answer.
  */
 export function createTerminalAnswerSlots(options: {
   issueSequence: () => number;
   reserveGate: () => CapturePostGate;
 }) {
-  const slots = new Map<number, TerminalAnswerSlot>();
-  function reserve(generation: number): TerminalAnswerSlot {
-    // Keep returning the active record, including a settled one, until the
-    // finalizer closes the generation. Late finals must not create a new slot.
-    const existing = slots.get(generation);
-    if (existing) return existing;
+  // One ordered list per microphone generation: a drain can deliver more than
+  // one completed answer, and each decisive boundary starts a new slot.
+  const slots = new Map<number, TerminalAnswerSlot[]>();
+  function listFor(generation: number): TerminalAnswerSlot[] {
+    let list = slots.get(generation);
+    if (!list) {
+      list = [];
+      slots.set(generation, list);
+    }
+    return list;
+  }
+  function currentSlot(generation: number): TerminalAnswerSlot | undefined {
+    const list = slots.get(generation);
+    return list?.[list.length - 1];
+  }
+  function removeSlot(slot: TerminalAnswerSlot): void {
+    const list = slots.get(slot.generation);
+    if (!list) return;
+    const index = list.indexOf(slot);
+    if (index >= 0) list.splice(index, 1);
+    if (list.length === 0) slots.delete(slot.generation);
+  }
+  function createSlot(generation: number, state: TerminalAnswerState): TerminalAnswerSlot {
     const slot: TerminalAnswerSlot = {
       generation,
       sequence: options.issueSequence(),
       gate: options.reserveGate(),
-      state: "open",
+      state,
       texts: [],
       closed: false,
+      answerClosed: false,
     };
-    slots.set(generation, slot);
+    listFor(generation).push(slot);
     return slot;
+  }
+  function reserve(generation: number): TerminalAnswerSlot {
+    // Keep returning the active answer's record, including a settled one, until
+    // its decisive boundary (or the generation's finalizer) closes it. Late
+    // finals must not create a new slot, but a later answer may.
+    const existing = currentSlot(generation);
+    if (existing && !existing.answerClosed) return existing;
+    return createSlot(generation, "open");
   }
   function complete(slot: TerminalAnswerSlot, apply: () => void): boolean {
     if (slot.state === "settled") return false;
@@ -547,7 +605,7 @@ export function createTerminalAnswerSlots(options: {
     slot.gate.release();
     // Retain the settled record while the bridge may still deliver finals; the
     // finalizer deletes it. If the finalizer already ran, drop it now.
-    if (slot.closed && slots.get(slot.generation) === slot) slots.delete(slot.generation);
+    if (slot.closed) removeSlot(slot);
     return true;
   }
   return {
@@ -557,7 +615,16 @@ export function createTerminalAnswerSlots(options: {
       if (slot.state === "open") slot.state = "claimed";
       return slot;
     },
-    /** Offer a terminal transcript to its generation's single slot. */
+    /**
+     * A decisive final closed the current answer. It stays retained for any
+     * duplicate transcript, but the next nonempty transcript is a new answer
+     * with its own ordered slot and POST.
+     */
+    closeAnswer(generation: number): void {
+      const slot = currentSlot(generation);
+      if (slot) slot.answerClosed = true;
+    },
+    /** Offer a terminal transcript to its answer's single slot. */
     offerText(slot: TerminalAnswerSlot, text: string): TerminalAnswerDisposition {
       if (slot.state === "posted" || slot.state === "settled") return "ignored";
       if (slot.texts.length === 0) {
@@ -576,18 +643,27 @@ export function createTerminalAnswerSlots(options: {
     },
     complete,
     abandon(generation: number, apply: (slot: TerminalAnswerSlot) => void): boolean {
-      const slot = slots.get(generation);
-      if (!slot) return false;
-      // The finalizer has stopped admitting transcripts for this generation.
-      slot.closed = true;
-      if (slot.state !== "open") {
-        // A claimed/merging/posted slot owns its POST (or has already posted).
-        // Keep it until complete() so a final still in flight merges instead of
-        // reserving a second slot; an already settled slot is dropped now.
-        if (slot.state === "settled") slots.delete(generation);
-        return false;
+      const list = slots.get(generation);
+      if (!list) return false;
+      let completedOpen = false;
+      // The finalizer has stopped admitting transcripts for every answer this
+      // generation drained. Settle each unclaimed slot so a silent capture
+      // cannot block later answers, in sequence order.
+      for (const slot of [...list]) {
+        slot.closed = true;
+        if (slot.state === "settled") {
+          removeSlot(slot);
+          continue;
+        }
+        if (slot.state !== "open") {
+          // A claimed/merging/posted slot owns its POST (or has already posted).
+          // Keep it until complete() so a final still in flight merges instead
+          // of reserving a second slot for the same answer.
+          continue;
+        }
+        if (complete(slot, () => apply(slot))) completedOpen = true;
       }
-      return complete(slot, () => apply(slot));
+      return completedOpen;
     },
   };
 }
@@ -1490,6 +1566,17 @@ export function useComposedInterview({
     // when they were submitted, so they cannot be posted a second time.
     const buffered = pendingAnswerRef.current;
     if (buffered.text) {
+      // Late provider segments for this dropped answer must not refill the
+      // buffer: arm a generation-scoped marker until its decisive final closes
+      // the answer. Already-committed voice answers are untouched.
+      const supersededGeneration = supersededVoiceAnswerGeneration({
+        bufferedGeneration: buffered.generation,
+        bufferedText: buffered.text,
+        currentGeneration: recordingGenerationRef.current,
+      });
+      if (supersededGeneration !== null) {
+        supersededVoiceAnswerRef.current = { generation: supersededGeneration };
+      }
       pendingAnswerRef.current = EMPTY_PENDING_ANSWER;
       clearPendingAnswerTimer(buffered.generation);
       setLiveCaption("");
@@ -1719,6 +1806,14 @@ export function useComposedInterview({
    * since it was armed, so it cannot cut a candidate off mid-sentence.
    */
   const pendingAnswerActivityRef = useRef(0);
+  /**
+   * A typed submit drops an open voice answer without changing the microphone
+   * generation. Provider segments for that dropped answer can still arrive; the
+   * armed generation rejects them until its decisive boundary closes the answer,
+   * so leftover speech cannot refill the buffer or submit as a new answer. A
+   * newer microphone generation never matches and starts clean.
+   */
+  const supersededVoiceAnswerRef = useRef<{ generation: number } | null>(null);
 
   /**
    * Cancel the fallback deadline. With a generation, only that generation's
@@ -2061,6 +2156,15 @@ export function useComposedInterview({
           // Keep the bridge open: it must keep delivering transcripts.
           resolve("opened");
         } else if (data.type === "partial") {
+          // Speech from an answer a typed submit superseded belongs to the
+          // dropped answer: it must not publish a stale draft or duck the
+          // interviewer replying to the typed turn.
+          if (belongsToSupersededVoiceAnswer(
+            supersededVoiceAnswerRef.current?.generation ?? null,
+            generation,
+          )) {
+            return;
+          }
           // A draining bridge must not publish a stale draft over the new mic
           // session's caption. Only its terminal transcript is still useful.
           if (!liveBridgeEventOwnsUi({
@@ -2093,6 +2197,15 @@ export function useComposedInterview({
             interrupt: interruptInterviewer,
           });
         } else if (data.type === "transcript") {
+          // A typed submit superseded this voice answer. Its late segments must
+          // not enter the pending buffer, interrupt the typed reply, or submit
+          // once the decisive boundary arrives; the marker is disarmed there.
+          if (belongsToSupersededVoiceAnswer(
+            supersededVoiceAnswerRef.current?.generation ?? null,
+            generation,
+          )) {
+            return;
+          }
           // A draining bridge may still submit its terminal answer, but it must
           // not interrupt the closing reply or steal the new session's caption.
           const ownsUi = liveBridgeEventOwnsUi({
@@ -2129,12 +2242,31 @@ export function useComposedInterview({
           // A boundary arrived: its decisive owner (or the active drain)
           // publishes the answer, so the quiet-window deadline must stand down.
           clearPendingAnswerTimer(generation);
-          if (data.decisive && !draining) flushPendingAnswer(generation);
+          if (data.decisive) {
+            const superseded = supersededVoiceAnswerRef.current;
+            if (superseded?.generation === generation) {
+              // This answer is closed: later speech is a new answer and is
+              // accepted normally again.
+              supersededVoiceAnswerRef.current = null;
+            }
+            if (draining) {
+              // Preserve the boundary in the ordered slots: a later completed
+              // answer must not merge into this still-unposted text.
+              terminalAnswerSlots.closeAnswer(generation);
+            } else {
+              flushPendingAnswer(generation);
+            }
+          }
         } else if (data.type === "holding") {
           // The gate examined a provider boundary and kept the answer open. The
           // next quiet window gets a fresh deadline; this must not submit a
           // half-spoken answer while the candidate is still talking.
-          if (!draining) armPendingAnswerFallback(generation);
+          if (!draining && !belongsToSupersededVoiceAnswer(
+            supersededVoiceAnswerRef.current?.generation ?? null,
+            generation,
+          )) {
+            armPendingAnswerFallback(generation);
+          }
         } else if (data.type === "error") {
           if (!liveBridgeEventOwnsUi({
             current: isCurrent,
