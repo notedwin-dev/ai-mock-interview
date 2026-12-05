@@ -7,7 +7,7 @@ import {
 } from "@/lib/ai/live-transcribe";
 import { requireApiAccount } from "@/lib/auth/guard";
 import { db } from "@/lib/db";
-import { subtractCommittedText } from "@/lib/interview/cumulative-transcript";
+import { reduceCumulativeSnapshot } from "@/lib/interview/cumulative-transcript";
 import { getDecisionsApiKey } from "@/lib/interview/decisions-env";
 import { assertComposedOwner, GenerationError } from "@/lib/interview/generation";
 import { createStreamOrder } from "@/lib/interview/stream-order";
@@ -65,6 +65,9 @@ interface StreamEntry {
   segmentCumulative: string;
   /** Raw final seen at the previous provider boundary, used to strip its prefix. */
   providerBaseline: string;
+  /** Furthest raw snapshot already seen on this bridge, kept across boundaries so
+   * a re-sent older cumulative is recognised as a replay instead of new speech. */
+  providerWatermark: string;
   /** Raw final where the current answer began; kept while a turn stays open. */
   answerBaseline: string;
   /** Increments once per provider final so a decisive reply can be bound to
@@ -142,6 +145,7 @@ function clearTurnBuffer(entry: StreamEntry) {
   entry.transcript = "";
   entry.segmentCumulative = "";
   entry.providerBaseline = "";
+  entry.providerWatermark = "";
   entry.answerBaseline = "";
 }
 
@@ -168,21 +172,41 @@ async function handleFinal(id: string): Promise<void> {
   // stripped at the previous boundary, while the answer keeps everything since
   // the last *committed* boundary so an open turn can still be judged whole.
   const rawCumulative = entry.segmentCumulative.trim();
+  // The reducer strips the committed prefix and rejects provider shapes that
+  // would replay an earlier answer (a re-sent older cumulative, a snapshot that
+  // appends the committed answer after the new one, a SMART revision inside the
+  // committed span). `subtractCommittedText` alone returns the whole snapshot in
+  // those cases, which is how two answers ended up in one turn.
+  const answerReduction = rawCumulative
+    ? reduceCumulativeSnapshot(entry.answerBaseline, "", rawCumulative)
+    : null;
   const answerText =
-    (rawCumulative ? subtractCommittedText(entry.answerBaseline, rawCumulative) : "").trim() ||
-    entry.transcript.trim();
+    (answerReduction
+      ? answerReduction.kind === "stale"
+        ? ""
+        : answerReduction.delta
+      : ""
+    ).trim() || entry.transcript.trim();
   // This final's own new words. It is safe to send as the open-turn partial:
   // the client keeps its own fixed boundary prefix and appends this segment.
   // Never use `answerText` for the partial, because a stale decision may have
   // rewound `answerBaseline` while the client ignored that revision. An empty
   // segment stays empty: it must not resend older answer text as this turn's
   // new words, and the guard below suppresses its partial.
+  const segmentReduction = rawCumulative
+    ? reduceCumulativeSnapshot(entry.providerBaseline, entry.providerWatermark, rawCumulative)
+    : null;
   const segmentText = (
-    rawCumulative
-      ? subtractCommittedText(entry.providerBaseline, rawCumulative)
+    segmentReduction
+      ? segmentReduction.kind === "stale"
+        ? ""
+        : segmentReduction.delta
       : entry.transcript
   ).trim();
-  if (rawCumulative) entry.providerBaseline = rawCumulative;
+  if (rawCumulative) {
+    entry.providerBaseline = rawCumulative;
+    if (segmentReduction?.kind !== "stale") entry.providerWatermark = rawCumulative;
+  }
   // Take ownership of the buffer now: PCM arriving during the request belongs
   // to the NEXT turn decision, not to this one.
   const audio = entry.audioChunks;
@@ -447,9 +471,22 @@ export async function GET(
               if (live) live.segmentCumulative = text;
               // Providers may repeat the whole session in a SMART final. Emit
               // only this segment's new tail; the client stitches segments.
-              const delta = live ? subtractCommittedText(live.providerBaseline, text) : text;
+              // The reducer also refuses replayed or reordered snapshots, which
+              // is what kept an earlier answer inside the next one.
+              const reduction = live
+                ? reduceCumulativeSnapshot(live.providerBaseline, live.providerWatermark, text)
+                : null;
+              if (live && !reduction) {
+                // No bridge state (teardown raced this frame): keep the raw text.
+                live.transcript = text;
+                push(sse({ type: "transcript", text }));
+                return;
+              }
+              if (!live || !reduction || reduction.kind === "stale") return;
+              const delta = reduction.delta;
               if (!delta.trim()) return;
-              if (live) live.transcript = delta.trim();
+              live.transcript = delta.trim();
+              live.providerWatermark = text;
               push(sse({ type: "transcript", text: delta }));
             },
             // turnComplete is a final-turn signal, not a teardown signal: the
@@ -495,6 +532,7 @@ export async function GET(
           transcript: "",
           segmentCumulative: "",
           providerBaseline: "",
+          providerWatermark: "",
           answerBaseline: "",
           revision: 0,
           decisionInFlight: false,

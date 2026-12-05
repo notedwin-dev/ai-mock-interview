@@ -213,6 +213,27 @@ describe("composed ASR live-stream route", () => {
     expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
   });
 
+  it("does not let the previous answer ride along with the next one", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    await POST(postRequest(streamId, A), ctx);
+
+    mocks.opened.at(-1)!.callbacks.onTranscript?.("Mixed interview.");
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "Mixed interview.",
+    });
+    mocks.opened.at(-1)!.callbacks.onFinal?.();
+    expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
+
+    // The planner showed this shape: SMART emits the new answer in front of the
+    // previous one, so committing the snapshot whole would send both as one turn.
+    mocks.opened.at(-1)!.callbacks.onTranscript?.("Junior frontend engineer. Mixed interview.");
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "Junior frontend engineer.",
+    });
+  });
+
   it("rejects a relay from a different generation", async () => {
     const { streamId, session } = await startBridge();
     const foreign = await POST(postRequest(streamId, A), ctxOther);
