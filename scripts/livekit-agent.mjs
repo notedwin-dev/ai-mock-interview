@@ -76,8 +76,22 @@ export const TURN_HANDLING = {
  * missing value) falls back to APP_URL.
  */
 export function resolveAppBase(meta, env = process.env) {
-  const normalize = (value) =>
-    typeof value === "string" ? value.trim().replace(/\/+$/, "") : "";
+  // Compare canonical origins: the dispatcher sends `new URL(...).origin`, which
+  // lowercases the host and drops a default port, so an operator writing
+  // `https://aimis.staging.notedwin.dev:443` in ALLOWED_APP_URLS must still match.
+  const normalize = (value) => {
+    if (typeof value !== "string") return "";
+    const trimmed = value.trim();
+    if (!trimmed) return "";
+    try {
+      const url = new URL(trimmed);
+      if (url.protocol !== "http:" && url.protocol !== "https:") return "";
+      return url.origin;
+    } catch {
+      // Unparseable entries can never match a dispatched origin.
+      return "";
+    }
+  };
   const fallback = normalize(env.APP_URL) || "http://localhost:3000";
   const allowed = new Set(
     String(env.ALLOWED_APP_URLS ?? "")

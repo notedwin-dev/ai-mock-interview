@@ -107,6 +107,29 @@ describe("one agent, several app origins", () => {
       "https://aimis.staging.notedwin.dev",
     );
   });
+
+  it("compares canonical origins, so a default port or uppercase host still matches", () => {
+    const loose = {
+      APP_URL: "https://aimis.notedwin.dev",
+      ALLOWED_APP_URLS: "https://AIMIS.STAGING.notedwin.dev:443",
+    };
+    expect(helpers.resolveAppBase({ appBaseUrl: "https://aimis.staging.notedwin.dev" }, loose)).toBe(
+      "https://aimis.staging.notedwin.dev",
+    );
+    expect(
+      helpers.resolveAppBase(
+        { appBaseUrl: "https://aimis.staging.notedwin.dev:443" },
+        { APP_URL: "https://aimis.notedwin.dev", ALLOWED_APP_URLS: "https://aimis.staging.notedwin.dev" },
+      ),
+    ).toBe("https://aimis.staging.notedwin.dev");
+  });
+
+  it("rejects an allowlist entry that is not an http(s) origin", () => {
+    const env = { APP_URL: "https://aimis.notedwin.dev", ALLOWED_APP_URLS: "file:///etc/passwd" };
+    expect(helpers.resolveAppBase({ appBaseUrl: "file:///etc/passwd" }, env)).toBe(
+      "https://aimis.notedwin.dev",
+    );
+  });
 });
 
 describe("LiveKit interviewer agent", () => {

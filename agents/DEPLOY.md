@@ -137,24 +137,34 @@ Guard: that origin receives worker credentials, so the worker only honours a
 dispatched origin listed in the `ALLOWED_APP_URLS` agent secret. Anything else,
 including a missing value, falls back to `APP_URL`.
 
+Set one secret per invocation — a single `lk agent update` silently keeps only the
+last `--secrets` value, so passing two pairs at once leaves the allowlist unset:
+
 ```
-lk agent update --secrets \
-  "APP_URL=https://aimis.notedwin.dev" \
-  "ALLOWED_APP_URLS=https://aimis.notedwin.dev,https://aimis.staging.notedwin.dev" --yes
+lk agent update --secrets "APP_URL=https://aimis.notedwin.dev" --yes
+lk agent update --secrets "ALLOWED_APP_URLS=https://aimis.notedwin.dev,https://aimis.staging.notedwin.dev" --yes
+lk agent secrets        # confirm both rows exist
 ```
 
-Add `http://localhost:3000` to `ALLOWED_APP_URLS` only when you actually run the
-dev server on the same machine as the worker (a cloud worker cannot reach your
-laptop). Then set `APP_PUBLIC_URL=http://localhost:3000` in the local `.env` so a
-local interview dispatches to the local app rather than production.
+`lk agent update` rewrites `livekit.toml` and strips its comments; restore it with
+`git checkout -- livekit.toml` afterwards.
+
+For a worker you start yourself (`pnpm agent`), the allowlist belongs in **that
+process's** environment, not in the cloud secret: put
+`ALLOWED_APP_URLS=http://localhost:3000` and `APP_PUBLIC_URL=http://localhost:3000`
+in the local `.env` used to launch it. A local dispatch is otherwise refused and
+its callbacks fall back to whatever `APP_URL` names, which may be production.
 
 Per-deployment configuration:
 
 | environment | `APP_PUBLIC_URL` | in `ALLOWED_APP_URLS` |
 | --- | --- | --- |
-| production | `https://aimis.notedwin.dev` | yes |
-| staging | `https://aimis.staging.notedwin.dev` | yes |
-| local dev | `http://localhost:3000` | only for a same-machine worker |
+| production | `https://aimis.notedwin.dev` | yes (agent secret) |
+| staging | `https://aimis.staging.notedwin.dev` | yes (agent secret) |
+| local worker + local app | `http://localhost:3000` | yes, in the local `.env` |
+
+Origins are compared canonically, so a trailing slash, an explicit `:443` or an
+uppercase host in `ALLOWED_APP_URLS` still matches the dispatched origin.
 
 
 ## Related
