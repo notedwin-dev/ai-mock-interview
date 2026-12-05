@@ -30,6 +30,7 @@
     "@ai-sdk/google": "4.0.124",
     "@ai-sdk/openai-compatible": "3.0.94",
     "@ai-sdk/react": "4.0.183",
+    "@aws-sdk/client-s3": "3.1184.0",
     "@livekit/agents": "1.10.1",
     "@livekit/agents-plugin-google": "1.10.1",
     "@livekit/rtc-node": "1.2.3",
