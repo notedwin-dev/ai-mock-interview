@@ -58,6 +58,12 @@ export interface TranscriptEntry {
    */
   hasIdempotencyKey?: boolean;
   /**
+   * Caption item id published for this live line, so the client can reconcile a
+   * persisted turn with its own live caption by identity instead of by text.
+   * Null on typed turns and on rows written before captions carried ids.
+   */
+  captionItemId?: string | null;
+  /**
    * Durable terminal decision stored on an interviewer reply. Legacy rows have
    * null and fall back to the exact cached decision or count-at-reply inference.
    */
@@ -70,6 +76,11 @@ export interface RealtimeTranscriptMessage {
   contentText: string;
   /** Client-generated event id: repeated deliveries are idempotent. */
   clientId: string;
+  /**
+   * Identity of the caption frame this line was spoken as. Stored so a live
+   * caption (which is truncated for transport) still matches its own turn.
+   */
+  captionItemId?: string | null;
 }
 
 export type RoomCompletion =

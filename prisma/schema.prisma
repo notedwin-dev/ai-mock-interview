@@ -275,6 +275,11 @@ model ConversationMessage {
   contentText       String  @map("content_text")
   candidateInputMode String? @map("candidate_input_mode") @db.VarChar(20)
   idempotencyKey    String? @map("idempotency_key") @db.VarChar(100)
+  /// Realtime caption item id from the published caption frame. Lets a
+  /// persisted turn and its live caption reconcile by identity instead of by
+  /// text, so a truncated live copy or a repeated phrase still maps to its own
+  /// turn. Null on typed turns and on rows written before captions carried ids.
+  captionItemId     String? @map("caption_item_id") @db.VarChar(120)
   /// Terminal decision made when an interviewer reply was generated. Durable
   /// so a retry after a restart still knows whether the stored farewell ended
   /// the interview; legacy rows keep null and fall back to inference.

@@ -113,8 +113,11 @@ export function conversationLines(
 /**
  * Merge the persisted transcript with the live caption conversation for the
  * overlay. Persisted turns are always kept; a live caption is appended only
- * when no persisted turn already carries the same speaker and text. Matching
- * starts from the newest persisted turn so a repeated phrase ("Yes") resolves
+ * when no persisted turn already represents it. A caption id identifies its own
+ * turn, so a truncated live copy still matches (text matching alone cannot),
+ * and a repeated phrase ("Yes") maps to the turn it belongs to. Text matching
+ * remains as the fallback for turns persisted before captions carried ids.
+ * Matching starts from the newest persisted turn so a repeated phrase resolves
  * to its nearest occurrence instead of being dropped as an old duplicate.
  */
 export function reconcileCaptionHistory(
@@ -123,22 +126,30 @@ export function reconcileCaptionHistory(
 ): CaptionConversationLine[] {
   const matched = persisted.map(() => false);
   const appended: CaptionConversationLine[] = [];
-  for (const line of live) {
+  const findMatch = (line: CaptionConversationLine, byId: boolean): number => {
     const text = line.text.trim();
-    if (!text) continue;
-    let match = -1;
     for (let index = persisted.length - 1; index >= 0; index -= 1) {
       if (matched[index]) continue;
       const candidate = persisted[index];
-      if (candidate.speaker === line.speaker && candidate.text.trim() === text) {
-        match = index;
-        break;
+      if (candidate.speaker !== line.speaker) continue;
+      if (byId) {
+        if (!line.itemId || candidate.itemId !== line.itemId) continue;
+      } else if (candidate.text.trim() !== text) {
+        continue;
       }
+      return index;
     }
+    return -1;
+  };
+  for (const line of live) {
+    if (!line.text.trim()) continue;
+    // Identity first, then text: an id match survives truncation and repeats.
+    let match = findMatch(line, true);
+    if (match < 0) match = findMatch(line, false);
     if (match >= 0) {
       matched[match] = true;
     } else {
-      appended.push({ speaker: line.speaker, text });
+      appended.push({ speaker: line.speaker, text: line.text.trim(), itemId: line.itemId });
     }
   }
   return [...persisted, ...appended];

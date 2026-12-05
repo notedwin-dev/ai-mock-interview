@@ -350,6 +350,8 @@ export function useRealtimeInterview({
     messages.map((message) => ({
       speaker: message.speakerType === "candidate" ? ("candidate" as const) : ("agent" as const),
       text: message.contentText,
+      // Persisted turns carry the caption frame identity when the agent sent one.
+      itemId: message.captionItemId ?? undefined,
     })),
     captionConversation,
   );
