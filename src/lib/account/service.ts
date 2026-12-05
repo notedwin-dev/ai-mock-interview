@@ -122,54 +122,66 @@ export async function cancelAccountDeletion(
 }
 
 export async function purgeExpiredAccount(userId: string): Promise<boolean> {
-  const account = await db.userAccount.findUnique({
-    where: { userId },
-    select: {
-      accountStatus: true,
-      deletionDeadlineAt: true,
-      candidateProfile: {
-        select: { resumes: { select: { storageKey: true } } },
-      },
-      sessions: {
-        select: { recordings: { select: { storageKey: true } } },
-      },
-    },
-  });
-  if (!account) return false;
-  if (account.accountStatus !== "pending_deletion") return false;
-  if (!account.deletionDeadlineAt || account.deletionDeadlineAt.getTime() > Date.now()) {
-    return false;
-  }
-
-  const storageKeys = [
-    ...(account.candidateProfile?.resumes.map((resume) => resume.storageKey) ?? []),
-    ...account.sessions.flatMap((session) =>
-      session.recordings.map((recording) => recording.storageKey),
-    ),
-  ];
-  // Conditional delete: if the owner cancelled the request (or a new request
-  // replaced the observed deadline) between the read and this write, nothing
-  // is removed and the new account state wins.
-  const deleted = await db.userAccount.deleteMany({
-    where: {
-      userId,
-      accountStatus: "pending_deletion",
-      deletionDeadlineAt: account.deletionDeadlineAt,
-    },
-  });
-  if (deleted.count === 0) return false;
-
   const objectStore = getObjectStore();
-  for (const storageKey of storageKeys) {
-    try {
-      await objectStore.deleteObject(storageKey);
-    } catch {
-      // The account row is already gone; the key is no longer reachable from
-      // the database. Durable retry queues are tracked in docs/RISKS.md.
-      console.error("account purge: object deletion failed after account removal");
-    }
-  }
-  return true;
+  // One transaction owns the whole purge: the account row is locked, every
+  // stored object is deleted, and only then is the row (and its cascades)
+  // removed. Holding the lock stops a concurrent cancel from interleaving, and
+  // deleting objects first means a storage failure rolls the transaction back
+  // and leaves the account pending for the next sweep instead of removing the
+  // row and orphanings its files.
+  return db.$transaction(
+    async (tx) => {
+      const locked = await tx.$queryRaw<Array<{ user_id: string }>>`
+        SELECT user_id FROM user_account WHERE user_id = ${userId}::uuid FOR UPDATE
+      `;
+      if (locked.length === 0) return false;
+
+      const account = await tx.userAccount.findUnique({
+        where: { userId },
+        select: {
+          accountStatus: true,
+          deletionDeadlineAt: true,
+          candidateProfile: {
+            select: { resumes: { select: { storageKey: true } } },
+          },
+          sessions: {
+            select: { recordings: { select: { storageKey: true } } },
+          },
+        },
+      });
+      if (!account) return false;
+      if (account.accountStatus !== "pending_deletion") return false;
+      if (
+        !account.deletionDeadlineAt ||
+        account.deletionDeadlineAt.getTime() > Date.now()
+      ) {
+        return false;
+      }
+
+      const storageKeys = [
+        ...(account.candidateProfile?.resumes.map((resume) => resume.storageKey) ?? []),
+        ...account.sessions.flatMap((session) =>
+          session.recordings.map((recording) => recording.storageKey),
+        ),
+      ];
+      for (const storageKey of storageKeys) {
+        // Deliberately not caught: a failed delete aborts the transaction.
+        await objectStore.deleteObject(storageKey);
+      }
+
+      // Conditional delete kept as a second guard: the row must still be the
+      // pending request this transaction inspected.
+      const deleted = await tx.userAccount.deleteMany({
+        where: {
+          userId,
+          accountStatus: "pending_deletion",
+          deletionDeadlineAt: account.deletionDeadlineAt,
+        },
+      });
+      return deleted.count > 0;
+    },
+    { timeout: 15_000 },
+  );
 }
 
 export interface PurgeSweepResult {

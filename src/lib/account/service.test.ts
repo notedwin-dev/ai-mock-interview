@@ -8,20 +8,34 @@ const mocks = vi.hoisted(() => ({
   findResumes: vi.fn(),
   findSessions: vi.fn(),
   deleteObject: vi.fn(),
+  queryRaw: vi.fn(),
 }));
 
-vi.mock("@/lib/db", () => ({
-  db: {
+vi.mock("@/lib/db", () => {
+  const transactionClient = {
+    $queryRaw: mocks.queryRaw,
     userAccount: {
-      updateMany: mocks.updateMany,
       findUnique: mocks.findUnique,
-      delete: mocks.deleteAccount,
       deleteMany: mocks.deleteMany,
     },
-    candidateResume: { findMany: mocks.findResumes },
-    interviewSession: { findMany: mocks.findSessions },
-  },
-}));
+  };
+  return {
+    db: {
+      // The purge runs inside one interactive transaction; tests execute the
+      // callback against the same mocked client.
+      $transaction: (run: (client: typeof transactionClient) => unknown) =>
+        run(transactionClient),
+      userAccount: {
+        updateMany: mocks.updateMany,
+        findUnique: mocks.findUnique,
+        delete: mocks.deleteAccount,
+        deleteMany: mocks.deleteMany,
+      },
+      candidateResume: { findMany: mocks.findResumes },
+      interviewSession: { findMany: mocks.findSessions },
+    },
+  };
+});
 
 vi.mock("@/lib/storage", () => ({
   getObjectStore: () => ({ deleteObject: mocks.deleteObject }),
@@ -39,6 +53,7 @@ const USER_ID = "11111111-1111-4111-8111-111111111111";
 describe("account deletion service", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.queryRaw.mockResolvedValue([{ user_id: USER_ID }]);
   });
 
   it("schedules deletion with a seven-day deadline", async () => {
@@ -123,41 +138,43 @@ describe("account deletion service", () => {
     });
   });
 
-  it("purges only expired pending accounts and removes resume objects", async () => {
+  it("deletes stored objects inside the transaction before removing the row", async () => {
     const deadline = new Date(Date.now() - 1_000);
     mocks.findUnique.mockResolvedValue({
       accountStatus: "pending_deletion",
       deletionDeadlineAt: deadline,
       candidateProfile: { resumes: [{ storageKey: "resumes/a.pdf" }] },
-      sessions: [
-        { recordings: [{ storageKey: "recordings/interview-1.webm" }] },
-      ],
+      sessions: [],
     });
     mocks.deleteMany.mockResolvedValue({ count: 1 });
     mocks.deleteObject.mockResolvedValue(undefined);
 
     await expect(purgeExpiredAccount(USER_ID)).resolves.toBe(true);
-    expect(mocks.deleteMany).toHaveBeenCalledWith({
-      where: {
-        userId: USER_ID,
-        accountStatus: "pending_deletion",
-        deletionDeadlineAt: deadline,
-      },
-    });
+    expect(mocks.queryRaw).toHaveBeenCalled();
     expect(mocks.deleteObject).toHaveBeenCalledWith("resumes/a.pdf");
-    expect(mocks.deleteObject).toHaveBeenCalledWith("recordings/interview-1.webm");
+    expect(mocks.deleteObject.mock.invocationCallOrder[0]!).toBeLessThan(
+      mocks.deleteMany.mock.invocationCallOrder[0]!,
+    );
   });
 
-  it("does not remove objects when the conditional delete loses the race", async () => {
+  it("rolls the purge back when a stored object cannot be deleted", async () => {
     mocks.findUnique.mockResolvedValue({
       accountStatus: "pending_deletion",
       deletionDeadlineAt: new Date(Date.now() - 1_000),
       candidateProfile: { resumes: [{ storageKey: "resumes/a.pdf" }] },
       sessions: [],
     });
-    mocks.deleteMany.mockResolvedValue({ count: 0 });
+    mocks.deleteObject.mockRejectedValue(new Error("storage unavailable"));
+
+    await expect(purgeExpiredAccount(USER_ID)).rejects.toThrow("storage unavailable");
+    expect(mocks.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("does nothing when the account row cannot be locked", async () => {
+    mocks.queryRaw.mockResolvedValue([]);
 
     await expect(purgeExpiredAccount(USER_ID)).resolves.toBe(false);
+    expect(mocks.findUnique).not.toHaveBeenCalled();
     expect(mocks.deleteObject).not.toHaveBeenCalled();
   });
 
