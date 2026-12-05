@@ -580,6 +580,31 @@ describe("ASR live-stream route", () => {
     expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: restarted });
   });
 
+  it("strips the previous answer when the provider puts it at the end", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+    const previous = "Mixed interview.";
+
+    callbacks.onTranscript?.(previous);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: previous });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: previous });
+
+    // The provider re-sends the previous answer after the new one instead of
+    // before it. Committing the snapshot whole would attribute both answers to
+    // this turn.
+    expect((await POST(postRequest(streamId, B), ctx)).status).toBe(200);
+    const answer = "Junior frontend engineer.";
+    callbacks.onTranscript?.(`${answer} ${previous}`);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: answer });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: answer });
+  });
+
   it("keeps repeated opening words when a finalized delta follows an incomplete segment", async () => {
     const { streamId, reader, decoder } = await startBridge();
     expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);

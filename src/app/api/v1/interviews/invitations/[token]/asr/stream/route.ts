@@ -498,7 +498,26 @@ function cumulativeWords(text: string): CumulativeWord[] {
   return words;
 }
 
-/** Longest trailing run of committed words searched for inside a new snapshot. */
+/**
+ * Index in `incoming` where a trailing repeat of the committed text begins, or
+ * -1. A provider that appends the previous answer to the new one (instead of
+ * the other way round) would otherwise mingle two answers into one.
+ */
+function cumulativeTrailingRepeatCut(
+  committed: readonly CumulativeWord[],
+  incoming: readonly CumulativeWord[],
+): number {
+  if (committed.length < CUMULATIVE_SUFFIX_MIN_WORDS) return -1;
+  if (incoming.length <= committed.length) return -1;
+  const start = incoming.length - committed.length;
+  for (let offset = 0; offset < committed.length; offset += 1) {
+    if (incoming[start + offset]!.normalized !== committed[offset]!.normalized) return -1;
+  }
+  return start;
+}
+
+/** Shortest committed run that is treated as a repeated answer at the end. */
+const CUMULATIVE_SUFFIX_MIN_WORDS = 2;
 const CUMULATIVE_ANCHOR_MAX_WORDS = 12;
 /** Shortest anchor trusted to locate where the committed text ends. */
 const CUMULATIVE_ANCHOR_MIN_WORDS = 6;
@@ -612,6 +631,16 @@ function reduceCumulativeSnapshot(
 
   if (baseline) {
     const committed = cumulativeWords(baseline);
+    // A provider that appends the new answer in front of the previous one puts
+    // the committed answer at the end of the snapshot. Strip it instead of
+    // committing two answers as one.
+    const repeat = cumulativeTrailingRepeatCut(committed, incomingWords);
+    if (repeat !== -1) {
+      const lead = raw.slice(0, incomingWords[repeat]!.start).trim();
+      if (cumulativeWords(lead).length >= CUMULATIVE_SUFFIX_MIN_WORDS) {
+        return { kind: "tail", delta: lead };
+      }
+    }
     // Only anchor inside a snapshot that still carries the committed opening.
     // Otherwise the provider restarted and the snapshot is a new answer that
     // merely shares its tail with the committed text.
