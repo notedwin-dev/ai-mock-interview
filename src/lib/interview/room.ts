@@ -4,7 +4,7 @@ import { assertTtsWireSupported, isFishAudio, TtsError, type SynthesizedSpeech }
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
 import { CandidateRolledBackError, TurnLeaseLostError, UnitConflictError } from "@/lib/interview/unit-conflict";
 import { replyIdempotencyKey } from "@/lib/interview/reply-key";
-import { resolveForOutboundCall } from "@/lib/providers/config";
+import { resolveForOutboundCall, runtimeModeForSession } from "@/lib/providers/config";
 import type { ProviderRoute } from "@/lib/providers/provider-route";
 import { InterviewError } from "./service";
 import { DEFAULT_PRIMARY_QUESTIONS } from "./question-plan";
@@ -292,13 +292,16 @@ export type RoomLlmOutput = z.infer<typeof roomLlmOutputSchema>;
  * route keeps this optional only for non-custom (legacy/realtime) sessions.
  */
 export interface RoomTtsDeps {
-  resolveRoute: (userId: string) => Promise<ProviderRoute | null>;
+  // `sessionMode` is the interview's own runtime mode (see
+  // runtimeModeForSession); providers resolve against it rather than the
+  // account default so flipping the default cannot break live interviews.
+  resolveRoute: (userId: string, sessionMode?: string) => Promise<ProviderRoute | null>;
   synthesize: (route: ProviderRoute, text: string) => Promise<SynthesizedSpeech>;
 }
 
 export interface RoomDeps {
   store?: RoomStore;
-  resolveRoute?: (userId: string) => Promise<ProviderRoute>;
+  resolveRoute?: (userId: string, sessionMode?: string) => Promise<ProviderRoute>;
   generate?: (
     route: ProviderRoute,
     options: StructuredOptions<RoomLlmOutput>,
@@ -856,7 +859,7 @@ async function resolveRoomTtsRoute(
     "Speech output is not configured for this interview. Set up a validated voice-output provider in AI configuration before answering.";
   if (voiceRequired && !deps.tts) throw new RoomError("tts_unavailable", TTS_REQUIRED_MESSAGE);
   if (!deps.tts) return null;
-  const route = await deps.tts.resolveRoute(context.userId);
+  const route = await deps.tts.resolveRoute(context.userId, context.runtimeMode);
   if (!route && voiceRequired) throw new RoomError("tts_unavailable", TTS_REQUIRED_MESSAGE);
   if (route) {
     try {
@@ -1290,8 +1293,10 @@ async function completeTurn(
       endCall: false,
     };
   } else {
-    const route = await (deps.resolveRoute ?? (async (userId: string) => {
-      const resolved = await resolveForOutboundCall(userId, "llm");
+    const route = await (deps.resolveRoute ?? (async (userId: string, sessionMode?: string) => {
+      const resolved = await resolveForOutboundCall(userId, "llm", {
+        mode: runtimeModeForSession(sessionMode),
+      });
       return {
         providerName: resolved.providerName,
         providerType: resolved.providerType,
@@ -1299,7 +1304,7 @@ async function completeTurn(
         modelId: resolved.modelId,
         apiKey: resolved.apiKey,
       } satisfies ProviderRoute;
-    }))(context.userId);
+    }))(context.userId, context.runtimeMode);
     const generate = deps.generate ?? generateStructured;
     output = roomLlmOutputSchema.parse(
       await generate(route, {

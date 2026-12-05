@@ -3,7 +3,7 @@ import { z } from "zod";
 // describe the same structural route, so keep the narrower ASR seam.
 import { jsonError, parseJsonBody } from "@/lib/api/respond";
 import { AsrError, transcribeAudio, type AsrRoute } from "@/lib/ai/asr";
-import { resolveForOutboundCall } from "@/lib/providers/config";
+import { resolveForOutboundCall, runtimeModeForSession } from "@/lib/providers/config";
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
 
 /**
@@ -48,7 +48,9 @@ export async function POST(
 
     let resolved;
     try {
-      resolved = await resolveForOutboundCall(interview.userId, "asr");
+      resolved = await resolveForOutboundCall(interview.userId, "asr", {
+      mode: runtimeModeForSession(interview.runtimeMode),
+    });
     } catch {
       return jsonError(
         409,

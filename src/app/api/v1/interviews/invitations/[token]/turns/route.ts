@@ -5,7 +5,7 @@ import { LlmError } from "@/lib/ai/llm";
 import { synthesizeSpeech, TtsError } from "@/lib/ai/tts";
 import { ensureAndRunEvaluation } from "@/lib/evaluation/service";
 import type { ProviderRoute } from "@/lib/providers/provider-route";
-import { resolveForOutboundCall } from "@/lib/providers/config";
+import { resolveForOutboundCall, runtimeModeForSession } from "@/lib/providers/config";
 import { resolveInvitation } from "@/lib/interview/invitations";
 import { RoomError, runRoomTurn } from "@/lib/interview/room";
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
@@ -74,9 +74,14 @@ export async function POST(
       // providers keep the unary audio in this response.
       deferTts: true,
       tts: {
-        resolveRoute: async (userId: string): Promise<ProviderRoute | null> => {
+        resolveRoute: async (
+          userId: string,
+          sessionMode?: string,
+        ): Promise<ProviderRoute | null> => {
           try {
-            const resolved = await resolveForOutboundCall(userId, "tts");
+            const resolved = await resolveForOutboundCall(userId, "tts", {
+              mode: runtimeModeForSession(sessionMode),
+            });
             return {
               providerName: resolved.providerName,
               providerType: resolved.providerType,

@@ -15,7 +15,7 @@ import {
   decideBargeIn,
   decideTurnCompletion,
 } from "@/lib/interview/turn-decision";
-import { resolveForOutboundCall } from "@/lib/providers/config";
+import { resolveForOutboundCall, runtimeModeForSession } from "@/lib/providers/config";
 import { ASR_STREAM_MAX_AGE_MS } from "@/lib/utils/constants";
 import { z } from "zod";
 
@@ -717,7 +717,9 @@ export async function GET(
     if (!interview) return jsonError(404, "invitation_not_found", "This interview link is not available.");
     let resolved;
     try {
-      resolved = await resolveForOutboundCall(interview.userId, "asr");
+      resolved = await resolveForOutboundCall(interview.userId, "asr", {
+      mode: runtimeModeForSession(interview.runtimeMode),
+    });
     } catch {
       return jsonError(409, "voice_not_configured", "No speech-recognition provider is enabled.");
     }

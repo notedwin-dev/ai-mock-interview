@@ -479,6 +479,13 @@ d("provider configuration service (integration)", () => {
     await expect(resolveForOutboundCall(userId, "llm")).rejects.toMatchObject({
       code: "not_found",
     });
+    // The account default is for NEW interviews only. A caller inside an
+    // existing custom session passes that session's mode, so flipping the
+    // default to realtime cannot retroactively disable asr/llm/tts for it.
+    const customSession = await resolveForOutboundCall(userId, "llm", {
+      mode: "custom",
+    });
+    expect(customSession.modelId).toBeTruthy();
   });
 
   it("never resolves an unvalidated realtime credential for launch", async () => {
