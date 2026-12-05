@@ -28,6 +28,8 @@ export class InvitationError extends Error {
 export interface IssuedInvitation {
   token: string;
   path: string;
+  /** Session status after the issue, so the UI opens the right room view. */
+  status: string;
 }
 
 export interface InvitationView {
@@ -73,6 +75,7 @@ export async function findActiveSessionByToken(
   categoryNameSnapshot: string;
   evaluationMode: string;
   runtimeMode: string;
+  providerRouteSnapshot: unknown;
   status: string;
   scheduledAt: Date | null;
   plannedQuestions: Array<{ questionText: string }>;
@@ -96,6 +99,7 @@ export async function findActiveSessionByToken(
       categoryNameSnapshot: true,
       evaluationMode: true,
       runtimeMode: true,
+      providerRouteSnapshot: true,
       status: true,
       scheduledAt: true,
       plannedQuestions: {
@@ -109,41 +113,91 @@ export async function findActiveSessionByToken(
 async function loadOwned(userId: string, sessionId: string) {
   const session = await db.interviewSession.findFirst({
     where: { sessionId: parseSessionId(sessionId), userId },
-    select: { sessionId: true, status: true },
+    select: {
+      sessionId: true,
+      status: true,
+      invitationTokenHash: true,
+      invitationRevokedAt: true,
+    },
   });
   if (!session) throw new InvitationError("not_found", "Interview not found.");
   return session;
 }
 
-/** Issues (or replaces) the link and moves the interview to scheduled/ready. */
+/** Issues (or replaces) the link; `allowActive` reopens a running interview. */
 export async function issueInvitation(
   userId: string,
   sessionId: string,
+  options: { allowActive?: boolean } = {},
 ): Promise<IssuedInvitation> {
   const session = await loadOwned(userId, sessionId);
-  if (session.status === "active" || session.status === "completed") {
+  const activeAllowed = options.allowActive === true && session.status === "active";
+  if (session.status === "completed" || (session.status === "active" && !activeAllowed)) {
     throw new InvitationError("invalid_state", "A running or completed interview has no invitation link.");
   }
+  if (activeAllowed) {
+    // The agent is already posting transcript lines with the current token.
+    // Rotating it now would 404 those writes and lose the rest of the
+    // conversation, so reopening a running interview returns the existing
+    // link instead of minting a new one. The generation row is the stored
+    // source of that path (kept in sync on every rotation below).
+    const generation = await db.interviewGeneration.findFirst({
+      where: { sessionId: session.sessionId },
+      select: { invitationPath: true },
+    });
+    const storedPath = generation?.invitationPath ?? null;
+    const storedToken = storedPath?.startsWith("/interview/")
+      ? storedPath.slice("/interview/".length)
+      : "";
+    // Only a verifiable stored link can be reused. Sessions created before the
+    // path was persisted (or manual setups with no generation row) fall through
+    // to the legacy rotation below so "Resume" still works for them.
+    if (
+      session.invitationRevokedAt === null &&
+      storedPath &&
+      isInvitationToken(storedToken) &&
+      session.invitationTokenHash === hashInvitationToken(storedToken)
+    ) {
+      return { token: storedToken, path: storedPath, status: "active" };
+    }
+  }
   const token = createInvitationToken();
+  const path = invitationPath(token);
   // The permitted-status predicate is repeated in the atomic update: an
   // intervening lifecycle transition (the interview was started or completed
   // after the read) must not be overwritten back to scheduled. Reissue stays
   // permitted for every non-running status, as the guard above allows.
-  const updated = await db.interviewSession.updateMany({
-    where: {
-      sessionId: session.sessionId,
-      status: { notIn: ["active", "completed"] },
-    },
-    data: {
-      invitationTokenHash: hashInvitationToken(token),
-      invitationRevokedAt: null,
-      status: "scheduled",
-    },
+  //
+  // The generation row stores the history link, so rotating the token without
+  // rewriting the stored path leaves the dashboard showing a dead link. Both
+  // writes happen in one transaction.
+  const updated = await db.$transaction(async (tx) => {
+    const result = await tx.interviewSession.updateMany({
+      where: {
+        sessionId: session.sessionId,
+        status: activeAllowed ? { not: "completed" } : { notIn: ["active", "completed"] },
+      },
+      data: {
+        invitationTokenHash: hashInvitationToken(token),
+        invitationRevokedAt: null,
+        ...(activeAllowed ? {} : { status: "scheduled" }),
+      },
+    });
+    if (result.count === 0) return result;
+    await tx.interviewGeneration.updateMany({
+      where: { sessionId: session.sessionId },
+      data: { invitationPath: path },
+    });
+    return result;
   });
   if (updated.count === 0) {
     throw new InvitationError("invalid_state", "A running or completed interview has no invitation link.");
   }
-  return { token, path: invitationPath(token) };
+  return {
+    token,
+    path,
+    status: activeAllowed ? "active" : "scheduled",
+  };
 }
 
 /** Resolves a link to one interview's confirmation details — no auth, no privileges. */
@@ -172,9 +226,18 @@ export async function resolveInvitation(token: string): Promise<InvitationView |
 /** Invalidates the link. Safe to call twice. */
 export async function revokeInvitation(userId: string, sessionId: string): Promise<void> {
   const session = await loadOwned(userId, sessionId);
-  await db.interviewSession.update({
-    where: { sessionId: session.sessionId },
-    data: { invitationTokenHash: null, invitationRevokedAt: new Date() },
+  await db.$transaction(async (tx) => {
+    await tx.interviewSession.update({
+      where: { sessionId: session.sessionId },
+      data: { invitationTokenHash: null, invitationRevokedAt: new Date() },
+    });
+    // The dashboard links straight to the stored path, so a revoked link must
+    // not keep appearing in history. Clearing it sends the card back to the
+    // "Resume" action, which mints a fresh link on demand.
+    await tx.interviewGeneration.updateMany({
+      where: { sessionId: session.sessionId },
+      data: { invitationPath: null },
+    });
   });
 }
 

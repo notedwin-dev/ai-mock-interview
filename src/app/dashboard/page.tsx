@@ -1,4 +1,5 @@
 import { Suspense } from "react";
+import Link from "next/link";
 import { requireAccount } from "@/lib/auth/guard";
 import { db } from "@/lib/db";
 import {
@@ -78,6 +79,64 @@ async function loadRecentSessions(userId: string): Promise<RecentSessionRow[]> {
   }));
 }
 
+interface PerformanceSummary {
+  completed: number;
+  evaluated: number;
+  averageScore: number | null;
+  recent: Array<{
+    sessionId: string;
+    jobRole: string;
+    score: number;
+    completedAt: Date;
+  }>;
+}
+
+async function loadPerformance(userId: string): Promise<PerformanceSummary> {
+  const evaluationWhere = {
+    session: { userId },
+    evaluationStatus: "completed" as const,
+  };
+  const [completed, evaluated, average, recentEvaluations] = await Promise.all([
+    db.interviewSession.count({ where: { userId, status: "completed" } }),
+    db.interviewEvaluation.count({
+      where: { ...evaluationWhere, overallScore: { not: null } },
+    }),
+    db.interviewEvaluation.aggregate({
+      where: { ...evaluationWhere, overallScore: { not: null } },
+      _avg: { overallScore: true },
+    }),
+    db.interviewEvaluation.findMany({
+      where: { ...evaluationWhere, overallScore: { not: null } },
+      orderBy: { completedAt: "desc" },
+      take: 5,
+      select: {
+        overallScore: true,
+        completedAt: true,
+        session: { select: { sessionId: true, jobRole: true } },
+      },
+    }),
+  ]);
+  const recent = recentEvaluations.flatMap((evaluation) =>
+    evaluation.overallScore === null || !evaluation.completedAt
+      ? []
+      : [{
+          sessionId: evaluation.session.sessionId,
+          jobRole: evaluation.session.jobRole,
+          score: Number(evaluation.overallScore),
+          completedAt: evaluation.completedAt,
+        }],
+  );
+  return {
+    completed,
+    // Lifetime totals, not a capped sample: the recent list below is limited
+    // independently so the headline numbers stay account-wide.
+    evaluated,
+    averageScore:
+      average._avg.overallScore === null ? null : Number(average._avg.overallScore),
+    recent,
+  };
+}
+
 interface UpcomingSessionRow {
   sessionId: string;
   jobRole: string;
@@ -141,6 +200,16 @@ async function DashboardContent() {
     sessionsFailed = true;
   }
 
+  // Performance has its own failure boundary: a slow/failed aggregate must not
+  // hide the session lists (and vice versa).
+  let performance: PerformanceSummary | null = null;
+  let performanceFailed = false;
+  try {
+    performance = await loadPerformance(account.userId);
+  } catch {
+    performanceFailed = true;
+  }
+
   // A candidate needs one runtime: a native realtime agent or the custom
   // speech + interviewer + voice pipeline. All three custom capabilities must
   // be validated before launch; the scorer only gates reports.
@@ -156,6 +225,67 @@ async function DashboardContent() {
         runtimeProvider={runtime.servingProvider}
         runtimeRequiredCapabilities={runtime.requiredCapabilities}
       />
+
+      <section aria-labelledby="performance-heading">
+        <h2
+          id="performance-heading"
+          className="font-display text-xl font-semibold tracking-tight text-ink"
+        >
+          Performance
+        </h2>
+        {performanceFailed ? (
+          <p className="mt-4 rounded-2xl border border-line bg-raised/40 p-5 text-sm text-ink-muted">
+            Your performance summary could not be loaded. Try again in a moment.
+          </p>
+        ) : performance === null || performance.evaluated === 0 ? (
+          <p className="mt-4 rounded-2xl border border-line bg-raised/40 p-5 text-sm text-ink-muted">
+            Complete an interview and open its feedback report to start building
+            your score history.
+          </p>
+        ) : (
+          <div className="mt-4 grid gap-4 lg:grid-cols-[1fr_1.4fr]">
+            <div className="grid grid-cols-3 gap-3">
+              <div className="rounded-2xl border border-line bg-raised/40 p-4">
+                <p className="text-xs text-ink-muted">Completed</p>
+                <p className="mt-2 font-display text-2xl font-semibold text-ink">
+                  {performance.completed}
+                </p>
+              </div>
+              <div className="rounded-2xl border border-line bg-raised/40 p-4">
+                <p className="text-xs text-ink-muted">Evaluated</p>
+                <p className="mt-2 font-display text-2xl font-semibold text-ink">
+                  {performance.evaluated}
+                </p>
+              </div>
+              <div className="rounded-2xl border border-line bg-raised/40 p-4">
+                <p className="text-xs text-ink-muted">Average</p>
+                <p className="mt-2 font-display text-2xl font-semibold text-ink">
+                  {performance.averageScore?.toFixed(1) ?? "—"}
+                  <span className="text-sm font-normal text-ink-muted"> / 5</span>
+                </p>
+              </div>
+            </div>
+            <div className="rounded-2xl border border-line bg-raised/40 p-4">
+              <p className="text-xs text-ink-muted">Recent scores</p>
+              <ul className="mt-3 space-y-2">
+                {performance.recent.map((entry) => (
+                  <li key={entry.sessionId} className="flex items-center gap-3 text-sm">
+                    <span className="w-9 shrink-0 font-mono text-emerald-300">
+                      {entry.score.toFixed(1)}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-ink">
+                      {entry.jobRole}
+                    </span>
+                    <span className="shrink-0 text-xs text-ink-muted">
+                      {entry.completedAt.toLocaleDateString()}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        )}
+      </section>
 
       <section aria-labelledby="upcoming-sessions-heading">
         <div className="flex items-baseline justify-between gap-4">
@@ -194,7 +324,14 @@ async function DashboardContent() {
             <span className="text-xs text-ink-muted">
               Could not load sessions
             </span>
-          ) : null}
+          ) : (
+            <Link
+              href="/dashboard/interviews"
+              className="text-sm text-emerald-300 underline decoration-emerald-300/50 underline-offset-4"
+            >
+              View all
+            </Link>
+          )}
         </div>
         <div className="mt-4">
           {sessionsFailed ? (

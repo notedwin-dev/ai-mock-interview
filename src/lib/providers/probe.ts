@@ -350,6 +350,103 @@ export function elevenLabsRealtimeFrameVerdict(frame: string | null): ServerFram
 }
 
 /**
+ * OpenAI's native realtime wires acknowledge setup with `session.created`
+ * (Realtime) or `session.started` (GPT-Live). Error frames are sanitised the
+ * same way as the other streaming classifiers.
+ */
+export function openAiRealtimeFrameVerdict(frame: string | null): ServerFrameVerdict {
+  if (!frame) return { kind: "ignored" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(frame);
+  } catch {
+    return { kind: "ignored" };
+  }
+  if (!parsed || typeof parsed !== "object") return { kind: "ignored" };
+  const object = parsed as { type?: unknown; error?: unknown };
+  const type = typeof object.type === "string" ? object.type.toLowerCase() : "";
+  const error =
+    object.error && typeof object.error === "object"
+      ? (object.error as { type?: unknown; code?: unknown })
+      : null;
+  // `type` and `code` are independent fields: a generic `invalid_request_error`
+  // type must not mask an auth/rate-limit `code`.
+  const errorType = typeof error?.type === "string" ? error.type.toLowerCase() : "";
+  const errorCode = typeof error?.code === "string" ? error.code.toLowerCase() : "";
+  const signal = `${type} ${errorType} ${errorCode}`;
+  if (/quota|rate[ _-]?limit|resource_exhausted|\b429\b/.test(signal)) {
+    return { kind: "rejected", message: "The provider rate-limited the streaming session." };
+  }
+  if (/auth|unauthor|permission|invalid.?api.?key|\b401\b/.test(signal)) {
+    return {
+      kind: "rejected",
+      message: "The provider rejected the streaming session credential.",
+    };
+  }
+  if (type === "error" || errorType.length > 0 || errorCode.length > 0) {
+    return { kind: "rejected", message: "The streaming session setup did not succeed." };
+  }
+  if (
+    type === "session.created" ||
+    type === "session.updated" ||
+    type === "session.started"
+  ) {
+    return { kind: "accepted" };
+  }
+  return { kind: "ignored" };
+}
+
+/**
+ * Gemini Live acknowledges setup with a `setupComplete` frame and then sends
+ * `serverContent`. The live probe must require one of those, so an error frame
+ * is a failure instead of "the provider sent something".
+ */
+export function googleLiveFrameVerdict(frame: string | null): ServerFrameVerdict {
+  if (!frame) return { kind: "ignored" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(frame);
+  } catch {
+    return { kind: "ignored" };
+  }
+  if (!parsed || typeof parsed !== "object") return { kind: "ignored" };
+  const object = parsed as {
+    setupComplete?: unknown;
+    serverContent?: unknown;
+    error?: unknown;
+  };
+  if (object.error) {
+    return { kind: "rejected", message: "The streaming session setup did not succeed." };
+  }
+  if (object.setupComplete !== undefined || object.serverContent !== undefined) {
+    return { kind: "accepted" };
+  }
+  return { kind: "ignored" };
+}
+
+/**
+ * Fixed, category-preserving failure text for a WebSocket probe. The stream
+ * probe's `detail` may echo provider text that was only prefix-redacted, so the
+ * public result never forwards it.
+ */
+function streamFailureDetail(errorCode: ProbeErrorCode | undefined): string {
+  switch (errorCode) {
+    case "authentication_failed":
+      return "The provider rejected the streaming session credential.";
+    case "rate_limited":
+      return "The provider rate-limited the streaming session.";
+    case "network_unreachable":
+      return "The provider streaming endpoint could not be reached.";
+    case "model_unsupported":
+      return "The provider does not support the selected streaming model.";
+    case "endpoint_not_found":
+      return "The provider streaming endpoint was not found.";
+    default:
+      return "The streaming session setup did not succeed.";
+  }
+}
+
+/**
  * Fish Audio's WebSocket frames are MessagePack maps (Context7-verified), so
  * the first server frame must be decoded before any field is read. A generic
  * "any frame" success check would accept a `finish` with `reason: "error"`
@@ -567,6 +664,64 @@ const FISH_AUDIO_URL_RE = /^https?:\/\/(?:[^/]*\.)?fish\.audio(?:[/:]|$)/i;
  */
 const ELEVENLABS_API_HOST = "api.elevenlabs.io";
 const ANTHROPIC_API_HOST = "api.anthropic.com";
+const OPENAI_API_HOST = "api.openai.com";
+
+function isOpenAiRealtimeRow(
+  providerName: string,
+  providerType: string,
+  baseUrl: string,
+  modelId: string,
+): boolean {
+  if (!modelId) return false;
+  if (providerType === "preset" && providerName === "openai") return true;
+  return hostOf(baseUrl) === OPENAI_API_HOST;
+}
+
+/**
+ * Native OpenAI realtime uses two wires: `gpt-live-*` opens `/live/sessions`
+ * and starts a session frame; `gpt-realtime*` opens `/realtime?model=...` and
+ * acknowledges immediately. LiveKit's own models use the same endpoints.
+ */
+function openAiRealtimeSocket(
+  baseUrl: string,
+  modelId: string,
+  apiKey: string,
+): { url: string; headers: Record<string, string>; openFrame?: string } {
+  const url = new URL(baseUrl || "https://api.openai.com/v1");
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  let pathname = url.pathname.replace(/\/+$/, "");
+  const live = modelId.startsWith("gpt-live");
+  if (live) {
+    if (!pathname.endsWith("/live/sessions")) pathname = `${pathname}/live/sessions`;
+  } else {
+    if (!pathname.endsWith("/realtime")) pathname = `${pathname}/realtime`;
+    url.searchParams.set("model", modelId);
+  }
+  url.pathname = pathname;
+  return {
+    url: url.toString(),
+    headers: {
+      authorization: `Bearer ${apiKey}`,
+      "user-agent": "AIMIS capability probe",
+    },
+    ...(live
+      ? {
+          openFrame: JSON.stringify({
+            type: "session.start",
+            event_id: "aimis_probe",
+            session: {
+              model: modelId,
+              instructions: "Connectivity probe only.",
+              audio: {
+                format: { type: "audio/pcm", rate: 24000 },
+                output: { voice: "marin" },
+              },
+            },
+          }),
+        }
+      : {}),
+  };
+}
 
 function hostOf(url: string | null): string {
   if (!url) return "";
@@ -708,7 +863,14 @@ export async function probeProviderConfiguration(
         providerName: row.providerName,
         baseUrl: realtimeBase,
       });
-      const isNativeRealtime = Boolean(deps.realtimeToken) || realtimeWire !== null;
+      const isOpenAiRealtime = isOpenAiRealtimeRow(
+        row.providerName,
+        row.providerType,
+        realtimeBase,
+        settings.modelId,
+      );
+      const isNativeRealtime =
+        Boolean(deps.realtimeToken) || realtimeWire !== null || isOpenAiRealtime;
       if (!isNativeRealtime) {
         results.push({
           capability,
@@ -725,6 +887,42 @@ export async function probeProviderConfiguration(
       }
       try {
         const apiKey = decryptApiKey(new TextDecoder().decode(row.encryptedApiKey!));
+        if (isOpenAiRealtime) {
+          const target = openAiRealtimeSocket(realtimeBase, settings.modelId, apiKey);
+          const stream = await probeWebSocketSession({
+            url: target.url,
+            headers: target.headers,
+            ...(target.openFrame ? { openFrame: target.openFrame } : {}),
+            awaitServerFrame: true,
+            classifyFrame: openAiRealtimeFrameVerdict,
+            factory: socketFactory,
+          });
+          results.push(
+            stream.ok
+              ? {
+                  capability,
+                  status: "validated",
+                  endpointReachable: true,
+                  credentialValid: true,
+                  modelsDiscovered: null,
+                  selectedModelAccepted: null,
+                  detail: `${stream.detail} The native OpenAI realtime wire accepted the session.`,
+                }
+              : {
+                  capability,
+                  status: "failed",
+                  endpointReachable: stream.endpointReachable,
+                  credentialValid:
+                    stream.errorCode === "rate_limited" ||
+                    stream.errorCode === "provider_error",
+                  modelsDiscovered: null,
+                  selectedModelAccepted: null,
+                  errorCode: stream.errorCode,
+                  detail: streamFailureDetail(stream.errorCode),
+                },
+          );
+          continue;
+        }
         // The live token API needs a neutral session config (no interview
         // content). The real minter also receives the probe's injected fetch
         // so ElevenLabs' native client-secret mint stays hermetic in tests.
@@ -792,7 +990,14 @@ export async function probeProviderConfiguration(
                 // session.updated (type discriminator), not Scribe's message_type.
                 classifyFrame: elevenLabsRealtimeFrameVerdict,
               }
-            : {}),
+            : isGoogleSession
+              ? {
+                  // Gemini Live answers with setupComplete/serverContent and reports
+                  // setup failures as `error` frames; without this check an error
+                  // frame would be accepted as a valid session.
+                  classifyFrame: googleLiveFrameVerdict,
+                }
+              : {}),
           ...(openFrame ? { openFrame } : {}),
           awaitServerFrame: true,
           factory: socketFactory,
@@ -1098,6 +1303,9 @@ export async function probeProviderConfiguration(
                 inputAudioTranscription: {},
               },
             }),
+            // Same Gemini Live wire as realtime: setup errors must fail the probe
+            // instead of being accepted as "the provider sent something".
+            classifyFrame: googleLiveFrameVerdict,
             awaitServerFrame: true,
             factory: socketFactory,
           });

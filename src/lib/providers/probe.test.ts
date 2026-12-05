@@ -9,6 +9,8 @@ import {
   elevenLabsRealtimeFrameVerdict,
   fishAsrFrameVerdict,
   fishTtsFrameVerdict,
+  googleLiveFrameVerdict,
+  openAiRealtimeFrameVerdict,
   type ProbeDeps,
 } from "./probe";
 import { encryptApiKey } from "./encryption";
@@ -304,7 +306,9 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
         expiresAt: 1,
       };
     });
-    const { factory, sockets } = makeSocketFactory();
+    const { factory, sockets } = makeSocketFactory({
+      serverFrame: { setupComplete: {} },
+    });
     const row = configRow({
       providerType: "custom",
       providerName: "my-google-relay",
@@ -353,7 +357,9 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
   });
 
   it("attaches the minted Google realtime token to the socket URL", async () => {
-    const { factory, sockets } = makeSocketFactory();
+    const { factory, sockets } = makeSocketFactory({
+      serverFrame: { setupComplete: {} },
+    });
     const token = "auth_tokens/with spaces";
     const result = await runProbe(
       configRow({
@@ -378,6 +384,35 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
     );
     expect(sockets[0]!.headers).toBeUndefined();
     expect(result.capabilities[0]).toMatchObject({ status: "validated" });
+  });
+
+  it("rejects a Google realtime setup error frame instead of validating the credential", async () => {
+    const { factory } = makeSocketFactory({
+      serverFrame: { error: { code: 400, message: "invalid setup" } },
+    });
+    const result = await runProbe(
+      configRow({
+        providerType: "preset",
+        providerName: "google",
+        baseUrl: null,
+        capabilitiesJson: { realtime: { modelId: "gemini-3.1-flash-live-preview" } },
+      }),
+      jsonFetch([]),
+      {
+        realtimeToken: async () => ({
+          token: "auth_short",
+          url: "wss://generativelanguage.googleapis.com/ws/BidiGenerateContent",
+        }),
+        socketFactory: factory,
+      },
+    );
+    expect(result.capabilities[0]).toMatchObject({
+      capability: "realtime",
+      status: "failed",
+      endpointReachable: true,
+      errorCode: "provider_error",
+    });
+    expect(result.credentialStatus).not.toBe("valid");
   });
 
   it("fails ElevenLabs realtime when the socket reports an error instead of session.created", async () => {
@@ -552,24 +587,60 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
     }
   });
 
-  it("skips realtime even on a probeable preset while still validating the row's other capabilities", async () => {
+  it("probes OpenAI realtime on the native wire and validates the row", async () => {
+    const { factory, sockets } = makeSocketFactory({
+      serverFrame: { type: "session.created" },
+    });
     const result = await runProbe(
       configRow({
         providerType: "preset",
         providerName: "openai",
         baseUrl: null,
-        capabilitiesJson: { llm: { modelId: "test-model" }, realtime: { modelId: "realtime-model" } },
+        capabilitiesJson: {
+          llm: { modelId: "test-model" },
+          realtime: { modelId: "gpt-realtime" },
+        },
       }),
       jsonFetch([
         { match: /\/models$/, status: 200, body: { data: [{ id: "test-model" }] } },
         { match: /\/chat\/completions$/, status: 200, body: { id: "chatcmpl-ping" } },
       ]),
+      { socketFactory: factory },
     );
     const byCapability = new Map(result.capabilities.map((r) => [r.capability, r]));
     expect(byCapability.get("llm")).toMatchObject({ status: "validated" });
-    expect(byCapability.get("realtime")).toMatchObject({ status: "skipped" });
-    // A skipped capability keeps the whole row unvalidated (status-neutral).
-    expect(result.credentialStatus).toBe("unvalidated");
+    expect(byCapability.get("realtime")).toMatchObject({
+      status: "validated",
+      credentialValid: true,
+    });
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0]!.url).toBe("wss://api.openai.com/v1/realtime?model=gpt-realtime");
+    expect(sockets[0]!.headers?.authorization).toBe("Bearer sk-plaintext-secret");
+    expect(sockets[0]!.readyState).toBe(3);
+    expect(result.credentialStatus).toBe("valid");
+  });
+
+  it("starts a GPT-Live session on /live/sessions with an exact model", async () => {
+    const { factory, sockets } = makeSocketFactory({
+      serverFrame: { type: "session.started" },
+    });
+    const result = await runProbe(
+      configRow({
+        providerType: "preset",
+        providerName: "openai",
+        baseUrl: null,
+        capabilitiesJson: { realtime: { modelId: "gpt-live-1.1" } },
+      }),
+      jsonFetch([]),
+      { socketFactory: factory },
+    );
+    expect(sockets[0]!.url).toBe("wss://api.openai.com/v1/live/sessions");
+    const start = JSON.parse(Buffer.from(sockets[0]!.sent[0] as Uint8Array).toString("utf8"));
+    expect(start).toMatchObject({
+      type: "session.start",
+      session: { model: "gpt-live-1.1" },
+    });
+    expect(result.capabilities[0]).toMatchObject({ status: "validated" });
   });
 
   it("probes every enabled capability and validates only when all pass", async () => {
@@ -735,7 +806,7 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
         providerType: "preset",
         providerName: "fish-audio",
         baseUrl: null,
-        capabilitiesJson: { tts: { modelId: "s2.1-pro-free" } },
+        capabilitiesJson: { tts: { modelId: "s3-pro-free" } },
       }),
       jsonFetch([]), // streaming probe must not touch any HTTP wire
       { socketFactory: factory },
@@ -749,7 +820,7 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
     expect(socket.headers?.authorization).toBe("Bearer sk-plaintext-secret");
     // The exact configured model id must travel in the connection header:
     // Fish silently serves the PAID s2.1-pro when the header is omitted.
-    expect(socket.headers?.model).toBe("s2.1-pro-free");
+    expect(socket.headers?.model).toBe("s3-pro-free");
     const frame = Buffer.from(socket.sent[0] as Uint8Array).toString("utf8");
     expect(frame).toContain("start");
     expect(frame).toContain("ping");
@@ -808,7 +879,7 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
         providerType: "preset",
         providerName: "fish-audio",
         baseUrl: null,
-        capabilitiesJson: { tts: { modelId: "s2.1-pro-free" } },
+        capabilitiesJson: { tts: { modelId: "s3-pro-free" } },
       }),
       fetchImpl,
       { socketFactory: makeSocketFactory({ failWith: "socket unavailable" }).factory },
@@ -855,7 +926,7 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
         providerType: "preset",
         providerName: "fish-audio",
         baseUrl: null,
-        capabilitiesJson: { tts: { modelId: "s2.1-pro-free" } },
+        capabilitiesJson: { tts: { modelId: "s3-pro-free" } },
       }),
       fetchImpl,
       {
@@ -982,7 +1053,7 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
         providerType: "custom",
         providerName: "fish-byok",
         baseUrl: "https://api.fish.audio",
-        capabilitiesJson: { tts: { modelId: "s2.1-pro-free" } },
+        capabilitiesJson: { tts: { modelId: "s3-pro-free" } },
       }),
       jsonFetch([]), // no HTTP wire for a fish-shaped row
       { socketFactory: factory },
@@ -992,7 +1063,7 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
     expect(sockets).toHaveLength(1);
     const socket = sockets[0]!;
     expect(socket.url).toBe("wss://api.fish.audio/v1/tts/live");
-    expect(socket.headers?.model).toBe("s2.1-pro-free");
+    expect(socket.headers?.model).toBe("s3-pro-free");
     expect(socket.readyState).toBe(3);
     expect(result.capabilities[0]).toMatchObject({ status: "validated" });
     expect(result.credentialStatus).toBe("valid");
@@ -1121,7 +1192,7 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
         providerType: "preset",
         providerName: "fish-audio",
         baseUrl: null,
-        capabilitiesJson: { tts: { modelId: "s2.1-pro-free" } },
+        capabilitiesJson: { tts: { modelId: "s3-pro-free" } },
       }),
       // WS failure now falls back to the native HTTP TTS wire; the 402 is
       // returned there after the socket path is unavailable.
@@ -1197,7 +1268,9 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
   });
 
   it("probes a Gemini Live transcription model over WebSocket and closes the session", async () => {
-    const { factory, sockets } = makeSocketFactory();
+    const { factory, sockets } = makeSocketFactory({
+      serverFrame: { setupComplete: {} },
+    });
     const result = await runProbe(
       configRow({
         providerType: "preset",
@@ -1227,6 +1300,33 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
     expect(frame).toContain("models/gemini-3.5-transcribe-live");
     expect(socket.readyState).toBe(3);
     expect(result.capabilities[0]).toMatchObject({ status: "validated", endpointReachable: true });
+  });
+
+  it("rejects a Gemini Live transcription setup error frame", async () => {
+    const { factory } = makeSocketFactory({
+      serverFrame: { error: { code: 400, message: "invalid setup" } },
+    });
+    const result = await runProbe(
+      configRow({
+        providerType: "preset",
+        providerName: "google",
+        baseUrl: null,
+        capabilitiesJson: { asr: { modelId: "gemini-3.5-transcribe-live" } },
+      }),
+      jsonFetch([{
+        match: /\/v1beta\/models$/,
+        status: 200,
+        body: { models: [{ name: "models/gemini-3.5-transcribe-live" }] },
+      }]),
+      { socketFactory: factory },
+    );
+
+    expect(result.capabilities[0]).toMatchObject({
+      capability: "asr",
+      status: "failed",
+      endpointReachable: true,
+      errorCode: "provider_error",
+    });
   });
 
   it("probes google LLM/scorer on the OpenAI-compatible /v1beta/openai surface with Bearer auth", async () => {
@@ -1979,6 +2079,74 @@ describe("elevenLabsRealtimeFrameVerdict", () => {
     });
     expect(elevenLabsRealtimeFrameVerdict(null)).toEqual({ kind: "ignored" });
     expect(elevenLabsRealtimeFrameVerdict("not json")).toEqual({ kind: "ignored" });
+  });
+});
+
+describe("openAiRealtimeFrameVerdict", () => {
+  it("accepts both native OpenAI setup acknowledgements", () => {
+    for (const type of ["session.created", "session.updated", "session.started"]) {
+      expect(openAiRealtimeFrameVerdict(JSON.stringify({ type }))).toEqual({
+        kind: "accepted",
+      });
+    }
+  });
+
+  it("classifies auth, quota and generic errors without echoing provider text", () => {
+    expect(
+      openAiRealtimeFrameVerdict(
+        JSON.stringify({ type: "error", error: { code: "invalid_api_key" } }),
+      ),
+    ).toMatchObject({ kind: "rejected", message: expect.stringContaining("credential") });
+    expect(
+      openAiRealtimeFrameVerdict(
+        JSON.stringify({ type: "error", error: { type: "rate_limit_exceeded" } }),
+      ),
+    ).toMatchObject({ kind: "rejected", message: expect.stringContaining("rate-limited") });
+    expect(
+      openAiRealtimeFrameVerdict(
+        JSON.stringify({ type: "error", error: { message: "sk-secret leaked" } }),
+      ),
+    ).toEqual({ kind: "rejected", message: "The streaming session setup did not succeed." });
+    expect(openAiRealtimeFrameVerdict(JSON.stringify({ type: "response.created" }))).toEqual({
+      kind: "ignored",
+    });
+  });
+
+  it("reads error.type and error.code independently", () => {
+    // A generic `invalid_request_error` type used to mask the specific code.
+    expect(
+      openAiRealtimeFrameVerdict(
+        JSON.stringify({
+          type: "error",
+          error: { type: "invalid_request_error", code: "invalid_api_key" },
+        }),
+      ),
+    ).toMatchObject({ kind: "rejected", message: expect.stringContaining("credential") });
+    expect(
+      openAiRealtimeFrameVerdict(
+        JSON.stringify({
+          type: "error",
+          error: { type: "invalid_request_error", code: "rate_limit_exceeded" },
+        }),
+      ),
+    ).toMatchObject({ kind: "rejected", message: expect.stringContaining("rate-limited") });
+  });
+});
+
+describe("googleLiveFrameVerdict", () => {
+  it("accepts setup acknowledgement and server content, rejects errors", () => {
+    expect(googleLiveFrameVerdict(JSON.stringify({ setupComplete: {} }))).toEqual({
+      kind: "accepted",
+    });
+    expect(
+      googleLiveFrameVerdict(JSON.stringify({ serverContent: { turnComplete: false } })),
+    ).toEqual({ kind: "accepted" });
+    expect(
+      googleLiveFrameVerdict(
+        JSON.stringify({ error: { code: 401, message: "API key not valid" } }),
+      ),
+    ).toEqual({ kind: "rejected", message: "The streaming session setup did not succeed." });
+    expect(googleLiveFrameVerdict(JSON.stringify({}))).toEqual({ kind: "ignored" });
   });
 });
 

@@ -14,7 +14,11 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import type { Capability, ModelSuggestion } from "@/lib/providers/registry";
-import { REALTIME_PROVIDERS, realtimeModelFor } from "@/lib/providers/realtime-models";
+import {
+  isRealtimeRoomProvider,
+  REALTIME_PROVIDERS,
+  realtimeModelFor,
+} from "@/lib/providers/realtime-models";
 import { PRESET_ADAPTERS, PRESET_MODEL_SUGGESTIONS } from "@/lib/providers/registry";
 import type { ProviderConfigSummary, RuntimeMode } from "@/lib/providers/config";
 import { scopeModelsToCapability } from "@/lib/providers/model-capability";
@@ -25,6 +29,10 @@ import type {
   DiscoveryResult,
 } from "@/lib/providers/probe";
 import type { VoiceListResult } from "@/lib/providers/voice-catalog";
+
+const REALTIME_ROOM_PROVIDERS = REALTIME_PROVIDERS.filter((spec) =>
+  isRealtimeRoomProvider(spec.providerName),
+);
 
 /**
  * AI configuration experience. The page supports two mutually exclusive
@@ -831,11 +839,13 @@ function ModeSelector({
             model is fixed by the administrator — you only add a credential.
           </p>
           <div className="mt-5 grid grid-cols-2 gap-3">
-            {REALTIME_PROVIDERS.map((spec) => (
-              <div key={spec.providerName} className={`flex flex-col items-center gap-2 rounded-2xl border border-line bg-raised/40 p-3 text-center ${spec.modelId ? "" : "opacity-50"}`}>
+            {REALTIME_ROOM_PROVIDERS.map((spec) => (
+              <div key={spec.providerName} className="flex flex-col items-center gap-2 rounded-2xl border border-line bg-raised/40 p-3 text-center">
                 <MonogramTile providerName={spec.providerName} monogram={spec.monogram} />
                 <span className="text-xs text-ink">{spec.title}</span>
-                {spec.modelId ? null : <span className="text-[10px] text-ink-muted">Unavailable</span>}
+                {spec.modelId && isRealtimeRoomProvider(spec.providerName) ? null : (
+                  <span className="text-[10px] text-ink-muted">Unavailable</span>
+                )}
               </div>
             ))}
           </div>
@@ -899,10 +909,11 @@ function PreconfiguredModePanel(props: PreconfiguredModePanelProps) {
       </h2>
       <p className="mt-1 text-sm text-ink-muted">
         Pick one native agent. Its model is fixed by the administrator; only a
-        credential is required.
+        credential is required. The deployed LiveKit room runs Gemini Live,
+        OpenAI realtime, or ElevenLabs&apos; OpenAI-compatible realtime wire.
       </p>
       <div className="mt-5 grid gap-4 sm:grid-cols-2">
-        {REALTIME_PROVIDERS.map((spec) => {
+        {REALTIME_ROOM_PROVIDERS.map((spec) => {
           // Only a row that actually serves `realtime` is a configured agent:
           // the same provider may also have LLM/ASR/TTS rows, which must not
           // be shown here (their probe result has no realtime capability).
@@ -912,7 +923,8 @@ function PreconfiguredModePanel(props: PreconfiguredModePanelProps) {
               row.providerName === spec.providerName &&
               Boolean(row.capabilities.realtime),
           );
-          const available = Boolean(spec.modelId);
+          const available =
+            Boolean(spec.modelId) && isRealtimeRoomProvider(spec.providerName);
           return (
             <div key={spec.providerName} className="rounded-2xl border border-line bg-raised/40 p-4">
               <div className="flex items-start gap-3">

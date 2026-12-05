@@ -143,8 +143,14 @@ export async function generateQuestionPlan(
 export async function generateQuestionPlanForUser(
   userId: string,
   input: QuestionPlanInput,
+  /**
+   * The runtime the interview actually resolved. Planning must use that mode
+   * so a custom session on an account whose default is realtime still finds
+   * its text LLM route (and vice versa).
+   */
+  mode?: "realtime" | "custom",
 ): Promise<string[]> {
-  const route = await resolveForOutboundCall(userId, "llm");
+  const route = await resolveForOutboundCall(userId, "llm", { mode });
   return generateQuestionPlan(route, input);
 }
 

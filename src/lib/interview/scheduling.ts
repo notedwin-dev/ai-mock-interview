@@ -195,7 +195,7 @@ export async function editInterviewDetails(
       evaluationMode: details.evaluationMode,
       category: details.category,
       categoryName: category.categoryName,
-    });
+    }, session.runtimeMode === "preset_realtime" ? "realtime" : "custom");
   } catch {
     if (session.runtimeMode === "custom") {
       throw new InterviewError(

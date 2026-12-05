@@ -29,8 +29,17 @@ export interface RoomContext {
   techStack: string[];
   questionCount: number | null;
   evaluationMode: string;
+  /** Owner-provided profile background, used only to tailor questions. */
+  candidateContext?: string | null;
   /** Runtime chosen when the interview was created, used for mode-conflict errors. */
   runtimeMode?: string;
+  /** Route snapshotted at creation; live rooms must not drift to a newer row. */
+  providerSnapshot?: {
+    providerName: string;
+    providerType: string;
+    modelId: string;
+    capability: string;
+  } | null;
   status: string;
   /** Fixed primary questions generated at confirmation, in ask order. */
   plannedQuestions?: string[];
@@ -500,6 +509,9 @@ function roomInstructions(context: RoomContext, primaryCount: number): string {
   return [
     "You are the AIMIS AI interviewer in a live mock interview.",
     `Target role: ${context.jobRole}. Job description: ${context.jobDescription ?? "not supplied"}. Experience level: ${context.experienceLevel ?? "not supplied"}. Topics: ${context.techStack.join(", ") || "not supplied"}. Target question count: ${limit}. Evaluation mode: ${context.evaluationMode}.`,
+    context.candidateContext
+      ? `Candidate-provided profile (use it only to tailor questions; do not invent details beyond it): ${context.candidateContext}`
+      : "",
     "Ask short, focused questions and never invent facts about the candidate.",
     primaryCount === 0
       ? "This is the first turn. Greet the candidate in one short sentence, mention the evaluation mode, then ask the first interview question. Do not wait for the candidate to speak first."
@@ -532,6 +544,9 @@ export function buildLiveInterviewInstructions(context: RoomContext): string {
   return [
     "You are the AIMIS AI interviewer conducting a live voice mock interview.",
     `Target role: ${context.jobRole}. Job description: ${context.jobDescription ?? "not supplied"}. Experience level: ${context.experienceLevel ?? "not supplied"}. Topics: ${context.techStack.join(", ") || "not supplied"}. Evaluation mode: ${context.evaluationMode}.`,
+    context.candidateContext
+      ? `Candidate-provided profile (use it only to tailor questions; do not invent details beyond it): ${context.candidateContext}`
+      : "",
     "This is a mock interview: interview the candidate about the target role, not a real hiring decision.",
     "Ask short, focused questions one at a time and never invent facts about the candidate.",
     planned.length > 0

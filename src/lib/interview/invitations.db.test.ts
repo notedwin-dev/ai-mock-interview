@@ -101,6 +101,15 @@ d("invitation links (TT-21)", () => {
   it("revocation invalidates future access and is idempotent", async () => {
     const session = await makeSession();
     const issued = await issueInvitation(ownerId, session.sessionId);
+    await db.interviewGeneration.create({
+      data: {
+        userId: ownerId,
+        roomName: `room-${randomBytes(4).toString("hex")}`,
+        workerTokenHash: randomBytes(32).toString("hex"),
+        sessionId: session.sessionId,
+        invitationPath: issued.path,
+      },
+    });
     await revokeInvitation(ownerId, session.sessionId);
     await revokeInvitation(ownerId, session.sessionId);
 
@@ -108,6 +117,11 @@ d("invitation links (TT-21)", () => {
     const stored = await db.interviewSession.findUniqueOrThrow({ where: { sessionId: session.sessionId } });
     expect(stored.invitationTokenHash).toBeNull();
     expect(stored.invitationRevokedAt).not.toBeNull();
+    // The history card must stop linking a dead invitation path.
+    const generation = await db.interviewGeneration.findFirstOrThrow({
+      where: { sessionId: session.sessionId },
+    });
+    expect(generation.invitationPath).toBeNull();
   });
 
   it("reissuing replaces the old link", async () => {
@@ -118,6 +132,61 @@ d("invitation links (TT-21)", () => {
     expect(second.token).not.toBe(first.token);
     expect(await resolveInvitation(first.token)).toBeNull();
     expect((await resolveInvitation(second.token))?.sessionId).toBe(session.sessionId);
+  });
+
+  it("reopens a running interview for its owner without resetting its status", async () => {
+    const session = await makeSession({ status: "active", startedAt: new Date() });
+
+    await expect(issueInvitation(ownerId, session.sessionId)).rejects.toMatchObject({
+      code: "invalid_state",
+    });
+
+    const issued = await issueInvitation(ownerId, session.sessionId, { allowActive: true });
+    const resolved = await resolveInvitation(issued.token);
+    expect(resolved?.status).toBe("active");
+    expect(resolved?.sessionId).toBe(session.sessionId);
+    const stored = await db.interviewSession.findUniqueOrThrow({
+      where: { sessionId: session.sessionId },
+    });
+    expect(stored.status).toBe("active");
+  });
+
+  it("reuses the running link and keeps the transcript when reopening an interview", async () => {
+    const session = await makeSession();
+    const issued = await issueInvitation(ownerId, session.sessionId);
+    await db.interviewGeneration.create({
+      data: {
+        userId: ownerId,
+        roomName: `room-${randomBytes(4).toString("hex")}`,
+        workerTokenHash: randomBytes(32).toString("hex"),
+        sessionId: session.sessionId,
+        invitationPath: issued.path,
+      },
+    });
+    // The candidate has already started talking through this token.
+    await db.interviewSession.update({
+      where: { sessionId: session.sessionId },
+      data: { status: "active", startedAt: new Date() },
+    });
+    await db.conversationMessage.create({
+      data: {
+        sessionId: session.sessionId,
+        sequenceNumber: 1,
+        speakerType: "candidate",
+        messageKind: "candidate_response",
+        contentText: "An answer already on the record.",
+      },
+    });
+
+    const reopened = await issueInvitation(ownerId, session.sessionId, { allowActive: true });
+
+    // Rotating here would 404 the agent's transcript writes: same token, same path.
+    expect(reopened.token).toBe(issued.token);
+    expect(reopened.path).toBe(issued.path);
+    expect(await resolveInvitation(reopened.token)).not.toBeNull();
+    expect(
+      await db.conversationMessage.count({ where: { sessionId: session.sessionId } }),
+    ).toBe(1);
   });
 
   it("scopes issue and revoke to the owning candidate", async () => {
@@ -312,7 +381,7 @@ d("invitation links (TT-21)", () => {
         tts: {
           resolveRoute: async () => ({
             providerName: "fish-audio", providerType: "preset", baseUrl: "https://api.fish.audio",
-            modelId: "s2.1-pro-free", apiKey: "k",
+            modelId: "s3-pro-free", apiKey: "k",
           }),
           synthesize: async () => ({ bytes: new Uint8Array([1, 2, 3]), mimeType: "audio/mpeg" as const }),
         },

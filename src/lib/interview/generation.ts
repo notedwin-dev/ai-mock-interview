@@ -103,6 +103,23 @@ type CompletionRecord = Pick<
 >;
 
 /**
+ * A stored path can be cleared while the generation row survives: revoking the
+ * invitation nulls `invitationPath` (the history card must stop linking a dead
+ * token). Every replay path promises a usable string, so a missing path is an
+ * explicit, recoverable state instead of a silent `null` cast. The owner can
+ * mint a fresh link from the dashboard's Resume control.
+ */
+function requireInvitationPath(value: string | null): string {
+  if (!value) {
+    throw new GenerationError(
+      "invalid_state",
+      "The invitation link for this interview was revoked. Resume it from your dashboard.",
+    );
+  }
+  return value;
+}
+
+/**
  * The single owner of the one-interview-per-generation guarantee. Both the
  * worker completion (realtime planner) and the composed, owner-authenticated
  * completion claim the same row with one conditional write, so neither path can
@@ -118,7 +135,7 @@ async function claimAndComplete(
     if (!record.sessionId) {
       throw new GenerationError("invalid_state", "This generation has no interview to return.");
     }
-    return { invitationPath: record.invitationPath! };
+    return { invitationPath: requireInvitationPath(record.invitationPath) };
   }
 
   // The conditional write is the only gate. A fresh `completing` row is left
@@ -147,7 +164,7 @@ async function claimAndComplete(
       // than racing a second session.
       throw new GenerationError("invalid_state", "This generation is already completing; try again.");
     }
-    return { invitationPath: existing.invitationPath! };
+    return { invitationPath: requireInvitationPath(existing.invitationPath) };
   }
 
   try {
@@ -341,7 +358,10 @@ export async function confirmGeneration(
     // different configuration is a distinct outcome: it cannot rewrite the
     // session the candidate already reviewed.
     if (record.configJson != null && stableJson(record.configJson) === stableJson(config)) {
-      return { invitationPath: record.invitationPath!, sessionId: record.sessionId! };
+      return {
+        invitationPath: requireInvitationPath(record.invitationPath),
+        sessionId: record.sessionId,
+      };
     }
     throw new GenerationError(
       "invalid_state",
@@ -382,7 +402,7 @@ export async function confirmGeneration(
       evaluationMode: config.strictness,
       category: config.category,
       categoryName: category.categoryName,
-    });
+    }, session.runtimeMode === "preset_realtime" ? "realtime" : "custom");
   } catch {
     if (session.runtimeMode === "custom") {
       // A concurrent request may have confirmed this exact configuration while
@@ -460,5 +480,15 @@ export async function confirmGeneration(
     }
     return null;
   });
-  return replay ?? { invitationPath: record.invitationPath!, sessionId: record.sessionId! };
+  if (replay) return replay;
+  // Re-read the path: revocation clears it in a different transaction, so the
+  // record read at the top of this call may already be stale.
+  const confirmed = await db.interviewGeneration.findUniqueOrThrow({
+    where: { id },
+    select: { invitationPath: true },
+  });
+  return {
+    invitationPath: requireInvitationPath(confirmed.invitationPath),
+    sessionId,
+  };
 }

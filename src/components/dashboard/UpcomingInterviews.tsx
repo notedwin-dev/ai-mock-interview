@@ -4,6 +4,7 @@ import { useSyncExternalStore, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { CalendarClock, Loader2, Play } from "lucide-react";
+import { ResumeInterviewButton } from "@/components/dashboard/ResumeInterviewButton";
 
 /**
  * Candidate-owned interviews that have not started yet. Details remain
@@ -184,11 +185,11 @@ export function UpcomingInterviews({ sessions }: { sessions: UpcomingSession[] }
                     <Play className="h-3.5 w-3.5" aria-hidden /> Start now
                   </Link>
                 ) : (
-                  <Link
-                    href={`/dashboard/interview/${session.sessionId}`}
-                    className="inline-flex h-9 items-center rounded-full bg-emerald-400 px-4 text-xs font-semibold text-emerald-950">
-                    Open room
-                  </Link>
+                  <ResumeInterviewButton
+                    sessionId={session.sessionId}
+                    active={false}
+                    className="inline-flex h-9 items-center rounded-full bg-emerald-400 px-4 text-xs font-semibold text-emerald-950 disabled:opacity-60"
+                  />
                 )}
                 <Link
                   href={`/dashboard/interview/${session.sessionId}/edit`}

@@ -9,10 +9,7 @@ import {
 import { db } from "@/lib/db";
 // Combined: the runtime-batch route snapshot (runtime-mode selection) and our
 // review fixes (idempotent creation, locked transcript appends) both stay.
-import {
-  getActiveRuntimeMode,
-  listProviderConfigurations,
-} from "@/lib/providers/config";
+import { listProviderConfigurations } from "@/lib/providers/config";
 import { getPresetAdapter } from "@/lib/providers/registry";
 import { selectRuntime } from "./runtime";
 import {
@@ -36,6 +33,8 @@ import {
   UnitConflictError,
 } from "./unit-conflict";
 import { replyKeyLookupKeys } from "./reply-key";
+import { loadCandidateContext } from "@/lib/profile/context";
+import { getObjectStore } from "@/lib/storage";
 import {
   interviewSetupSchema,
   typedTurnSchema,
@@ -226,9 +225,12 @@ export async function loadOwnedSession(
  */
 async function selectRouteSnapshot(
   userId: string,
+  requestedMode: RuntimeMode,
 ): Promise<{ snapshot: ProviderRouteSnapshot; runtimeMode: RuntimeMode }> {
-  const activeMode = await getActiveRuntimeMode(userId);
-  const runtime = selectRuntime(await listProviderConfigurations(userId), activeMode);
+  const runtime = selectRuntime(
+    await listProviderConfigurations(userId),
+    requestedMode === "preset_realtime" ? "realtime" : "custom",
+  );
   if (!runtime.ready || !runtime.row) {
     throw new InterviewError(
       "provider_route_missing",
@@ -363,7 +365,10 @@ export async function createInterviewSession(
   // Combine: the runtime snapshot (which runtime actually has a usable route)
   // wins over the candidate's requested mode, while idempotent creation and
   // the generation fields from both sides are preserved.
-  const { snapshot: providerRouteSnapshot, runtimeMode } = await selectRouteSnapshot(userId);
+  const { snapshot: providerRouteSnapshot, runtimeMode } = await selectRouteSnapshot(
+    userId,
+    parsed.runtimeMode,
+  );
 
   // The manual setup form is also a confirmation form: generate its fixed
   // primary-question set before the session row exists, so a provider failure
@@ -381,7 +386,7 @@ export async function createInterviewSession(
         evaluationMode: parsed.evaluationMode,
         category: category.categoryCode,
         categoryName: category.categoryName,
-      });
+      }, runtimeMode === "preset_realtime" ? "realtime" : "custom");
     } catch {
       if (runtimeMode === "custom") {
         throw new InterviewError(
@@ -436,7 +441,11 @@ export async function createInterviewSession(
   }
   return {
     ...toSessionSummary(session, providerRouteSnapshot),
-    invitation: { token: invitationToken, path: invitationPath(invitationToken) },
+    invitation: {
+      token: invitationToken,
+      path: invitationPath(invitationToken),
+      status: session.status,
+    },
   };
 }
 
@@ -785,9 +794,11 @@ export function createRoomStore(): RoomStore {
     async context(token) {
       const session = await findActiveSessionByToken(token);
       if (!session) return null;
+      const candidateContext = await loadCandidateContext(session.userId);
       return {
         sessionId: session.sessionId,
         userId: session.userId,
+        candidateContext,
         jobRole: session.jobRole,
         jobDescription: session.jobDescription,
         experienceLevel: session.experienceLevel,
@@ -797,6 +808,14 @@ export function createRoomStore(): RoomStore {
         questionCount: session.questionCount,
         evaluationMode: session.evaluationMode,
         runtimeMode: session.runtimeMode,
+        providerSnapshot: session.providerRouteSnapshot
+          ? (session.providerRouteSnapshot as unknown as {
+              providerName: string;
+              providerType: string;
+              modelId: string;
+              capability: string;
+            })
+          : null,
         status: session.status,
         plannedQuestions: session.plannedQuestions.map((question) => question.questionText),
       };
@@ -1503,4 +1522,21 @@ export async function getOwnInterviewTranscript(
     ),
     messages: rows.map(toMessageSummary),
   };
+}
+
+export async function deleteOwnInterview(userId: string, sessionId: string): Promise<void> {
+  const session = await loadOwnedSession(userId, sessionId);
+  const recordings = await db.mediaRecording.findMany({
+    where: { sessionId: session.sessionId },
+    select: { storageKey: true },
+  });
+  // Delete the media before the metadata row: if storage fails, the session
+  // still references the recording and the owner can retry the deletion.
+  // (The local store treats an already-missing key as success, so a retry is
+  // safe after a partial failure.)
+  const objectStore = getObjectStore();
+  for (const recording of recordings) {
+    await objectStore.deleteObject(recording.storageKey);
+  }
+  await db.interviewSession.delete({ where: { sessionId: session.sessionId } });
 }

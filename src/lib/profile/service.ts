@@ -111,9 +111,12 @@ export async function saveOwnProfile(userId: string, input: unknown): Promise<Pr
 
   const data = {
     displayName: parsed.displayName,
-    headline: parsed.headline,
-    professionalSummary: parsed.professionalSummary,
-    targetRole: parsed.targetRole,
+    // PUT replaces the profile: clearing an optional field must clear it
+    // rather than leave the previous value behind (undefined is a no-op for
+    // Prisma updates).
+    headline: parsed.headline ?? null,
+    professionalSummary: parsed.professionalSummary ?? null,
+    targetRole: parsed.targetRole ?? null,
     // The zod contract guarantees JSON-serialisable payloads; the boundary
     // cast satisfies Prisma's InputJsonValue typing without loosening
     // runtime validation.
@@ -159,16 +162,205 @@ export async function setProfileVisibility(
 
 /**
  * Recruiter-facing projection (FR-PROFILE-003): null when the profile does
- * not exist or is private. Callers must additionally enforce recruiter role
- * and discovery rules at the route boundary.
+ * not exist, is private, or its owner is no longer active (a deletion request
+ * removes the profile from discovery during the grace period). Callers must
+ * additionally enforce recruiter role at the route boundary.
  */
 export async function getPublicProfile(userId: string): Promise<PublicProfileProjection | null> {
   z.uuid().parse(userId);
-  const row = await db.candidateProfile.findUnique({ where: { userId } });
-  if (!row || row.visibility !== "public") {
+  const row = await db.candidateProfile.findUnique({
+    where: { userId },
+    include: { user: { select: { accountStatus: true } } },
+  });
+  if (!row || row.visibility !== "public" || row.user.accountStatus !== "active") {
     return null;
   }
   return toPublicProjection(toSummary(row));
+}
+
+/** One public-discovery card: allowlisted fields plus the profile's public id. */
+export interface PublicProfileSummary extends PublicProfileProjection {
+  userId: string;
+}
+
+/** A resume the owner explicitly shared, as seen by a recruiter. */
+export interface SharedResumeSummary {
+  resumeId: string;
+  originalFileName: string;
+  mimeType: string;
+  fileSizeBytes: number;
+  sharedAt: string;
+}
+
+export interface PublicProfileDetail extends PublicProfileProjection {
+  sharedResumes: SharedResumeSummary[];
+}
+
+const PUBLIC_DISCOVERY_LIMIT = 50;
+
+/**
+ * The structural consent invariant, re-checked at read time rather than
+ * trusted from the row flag alone (FR-PROFILE-006, FR-RECRUITER-004).
+ */
+function isResumeShared(row: CandidateResume): boolean {
+  return (
+    row.isSharedWithRecruiters &&
+    row.sharingConsentedAt !== null &&
+    row.sharingConsentVersion !== null &&
+    row.sharingRevokedAt === null
+  );
+}
+
+function toSharedResumeSummary(row: CandidateResume): SharedResumeSummary {
+  return {
+    resumeId: row.resumeId,
+    originalFileName: row.originalFileName,
+    mimeType: row.mimeType,
+    fileSizeBytes: Number(row.fileSizeBytes),
+    sharedAt: (row.sharingConsentedAt ?? row.createdAt).toISOString(),
+  };
+}
+
+/**
+ * Recruiter discovery (FR-RECRUITER-002): only profiles explicitly published
+ * (`visibility = "public"`) whose owner account is active. Private profiles
+ * and accounts in the deletion grace period never enter the result set.
+ */
+export async function listPublicProfiles(
+  input: { query?: string; limit?: number } = {},
+): Promise<PublicProfileSummary[]> {
+  const { where, limit } = publicProfileQuery(input);
+  const rows = await db.candidateProfile.findMany({
+    where,
+    orderBy: [{ updatedAt: "desc" }, { userId: "asc" }],
+    take: limit,
+  });
+  return rows.map(toPublicProfileSummary);
+}
+
+function publicProfileQuery(input: { query?: string; limit?: number }) {
+  const query = (input.query ?? "").trim().slice(0, 100);
+  const limit = Math.min(Math.max(input.limit ?? 20, 1), PUBLIC_DISCOVERY_LIMIT);
+  return {
+    limit,
+    where: {
+      visibility: "public" as const,
+      user: { accountStatus: "active" },
+      ...(query
+        ? {
+            OR: [
+              { displayName: { contains: query, mode: "insensitive" as const } },
+              { headline: { contains: query, mode: "insensitive" as const } },
+            ],
+          }
+        : {}),
+    },
+  };
+}
+
+function toPublicProfileSummary(row: Parameters<typeof toSummary>[0]): PublicProfileSummary {
+  return {
+    userId: row.userId,
+    ...toPublicProjection(toSummary(row)),
+  };
+}
+
+export interface PublicProfilePage {
+  profiles: PublicProfileSummary[];
+  total: number;
+  page: number;
+  totalPages: number;
+}
+
+/**
+ * Paginated discovery for the recruiter page: the same consent allowlist as
+ * `listPublicProfiles`, plus a total so an empty page is never shown instead
+ * of the last real page.
+ */
+export async function listPublicProfilesPage(input: {
+  query?: string;
+  page?: number;
+  pageSize?: number;
+}): Promise<PublicProfilePage> {
+  const { where, limit } = publicProfileQuery({
+    query: input.query,
+    limit: input.pageSize ?? 20,
+  });
+  const total = await db.candidateProfile.count({ where });
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+  const page = Math.min(Math.max(Math.floor(input.page ?? 1) || 1, 1), totalPages);
+  const rows = await db.candidateProfile.findMany({
+    where,
+    orderBy: [{ updatedAt: "desc" }, { userId: "asc" }],
+    skip: (page - 1) * limit,
+    take: limit,
+  });
+  return {
+    profiles: rows.map(toPublicProfileSummary),
+    total,
+    page,
+    totalPages,
+  };
+}
+
+/**
+ * Recruiter profile detail: the same allowlist as discovery plus the metadata
+ * of resumes the candidate explicitly shared. Not-shared or revoked resumes
+ * are excluded in the query, so their existence is never revealed.
+ */
+export async function getPublicProfileDetail(
+  userId: string,
+): Promise<PublicProfileDetail | null> {
+  z.uuid().parse(userId);
+  const row = await db.candidateProfile.findUnique({
+    where: { userId },
+    include: {
+      user: { select: { accountStatus: true } },
+      resumes: {
+        where: { isSharedWithRecruiters: true, sharingRevokedAt: null },
+        orderBy: { createdAt: "desc" },
+      },
+    },
+  });
+  if (!row || row.visibility !== "public" || row.user.accountStatus !== "active") {
+    return null;
+  }
+  return {
+    ...toPublicProjection(toSummary(row)),
+    sharedResumes: row.resumes.filter(isResumeShared).map(toSharedResumeSummary),
+  };
+}
+
+/**
+ * Consent-gated recruiter download (FR-RECRUITER-004): the profile must still
+ * be public, the owner active and the resume still shared at request time.
+ * Revocation takes effect on the next request. Returns null for every
+ * non-eligible combination so callers cannot distinguish private from missing.
+ */
+export async function getSharedResumeForRecruiter(
+  profileUserId: string,
+  resumeId: string,
+): Promise<Pick<CandidateResume, "storageKey" | "mimeType" | "originalFileName"> | null> {
+  z.uuid().parse(profileUserId);
+  const parsedResumeId = z.uuid().parse(resumeId);
+  const row = await db.candidateResume.findFirst({
+    where: {
+      resumeId: parsedResumeId,
+      profileUserId,
+      isSharedWithRecruiters: true,
+      sharingRevokedAt: null,
+      profile: {
+        visibility: "public",
+        user: { accountStatus: "active" },
+      },
+    },
+  });
+  if (!row || !isResumeShared(row)) return null;
+  return {
+    storageKey: row.storageKey,
+    mimeType: row.mimeType,
+    originalFileName: row.originalFileName,
+  };
 }
 
 /** The owner's resume list, newest first. */

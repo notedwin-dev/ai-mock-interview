@@ -298,11 +298,42 @@ d("interview session service (integration)", () => {
     });
     const categoryId = await createCategory();
 
-    const session = await createInterviewSession(userId, setupInput(categoryId));
+    const session = await createInterviewSession(userId, {
+      ...setupInput(categoryId),
+      runtimeMode: "preset_realtime",
+    });
     expect(session.runtimeMode).toBe("preset_realtime");
     expect(session.providerRouteSnapshot).toMatchObject({
       capability: "realtime",
       modelId: "gemini-3.8-live-extended-thinking",
+    });
+  });
+
+  it("uses the setup form's runtime choice instead of the account default", async () => {
+    const userId = await createUser();
+    await createLlmConfig(userId);
+    const realtime = await createProviderConfiguration(userId, {
+      providerType: "preset",
+      providerName: "google",
+      apiKey: "sk-plaintext-secret",
+      capabilities: { realtime: { modelId: "gemini-3.8-live-extended-thinking" } },
+    });
+    await db.userProviderConfiguration.update({
+      where: { userProviderConfigurationId: realtime.userProviderConfigurationId },
+      data: { credentialStatus: "valid" },
+    });
+    await db.userAccount.update({
+      where: { userId },
+      data: { activeRuntimeMode: "realtime" },
+    });
+    const categoryId = await createCategory();
+
+    const session = await createInterviewSession(userId, setupInput(categoryId));
+
+    expect(session.runtimeMode).toBe("custom");
+    expect(session.providerRouteSnapshot).toMatchObject({
+      capability: "llm",
+      modelId: "test-model-1",
     });
   });
 

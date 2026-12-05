@@ -1,0 +1,213 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const mocks = vi.hoisted(() => ({
+  updateMany: vi.fn(),
+  findUnique: vi.fn(),
+  deleteAccount: vi.fn(),
+  deleteMany: vi.fn(),
+  findResumes: vi.fn(),
+  findSessions: vi.fn(),
+  deleteObject: vi.fn(),
+}));
+
+vi.mock("@/lib/db", () => ({
+  db: {
+    userAccount: {
+      updateMany: mocks.updateMany,
+      findUnique: mocks.findUnique,
+      delete: mocks.deleteAccount,
+      deleteMany: mocks.deleteMany,
+    },
+    candidateResume: { findMany: mocks.findResumes },
+    interviewSession: { findMany: mocks.findSessions },
+  },
+}));
+
+vi.mock("@/lib/storage", () => ({
+  getObjectStore: () => ({ deleteObject: mocks.deleteObject }),
+}));
+
+import {
+  cancelAccountDeletion,
+  exportAccountData,
+  purgeExpiredAccount,
+  requestAccountDeletion,
+} from "./service";
+
+const USER_ID = "11111111-1111-4111-8111-111111111111";
+
+describe("account deletion service", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("schedules deletion with a seven-day deadline", async () => {
+    mocks.updateMany.mockResolvedValue({ count: 1 });
+    mocks.findUnique.mockResolvedValue({
+      accountStatus: "pending_deletion",
+      deletionRequestedAt: new Date("2026-01-01T00:00:00Z"),
+      deletionDeadlineAt: new Date("2026-01-08T00:00:00Z"),
+    });
+
+    const state = await requestAccountDeletion(USER_ID);
+
+    expect(mocks.updateMany).toHaveBeenCalledWith({
+      where: { userId: USER_ID, accountStatus: "active" },
+      data: expect.objectContaining({
+        accountStatus: "pending_deletion",
+        deletionRequestedAt: expect.any(Date),
+        deletionDeadlineAt: expect.any(Date),
+      }),
+    });
+    const data = mocks.updateMany.mock.calls[0]![0].data;
+    expect(
+      data.deletionDeadlineAt.getTime() - data.deletionRequestedAt.getTime(),
+    ).toBe(7 * 24 * 60 * 60 * 1000);
+    expect(state.status).toBe("pending_deletion");
+  });
+
+  it("cancels a pending deletion without touching an active account", async () => {
+    mocks.updateMany.mockResolvedValue({ count: 1 });
+    mocks.findUnique.mockResolvedValue({
+      accountStatus: "active",
+      deletionRequestedAt: null,
+      deletionDeadlineAt: null,
+    });
+
+    const state = await cancelAccountDeletion(USER_ID);
+
+    expect(mocks.updateMany).toHaveBeenCalledWith({
+      where: {
+        userId: USER_ID,
+        accountStatus: "pending_deletion",
+        deletionDeadlineAt: { gt: expect.any(Date) },
+      },
+      data: {
+        accountStatus: "active",
+        deletionRequestedAt: null,
+        deletionDeadlineAt: null,
+        deactivatedAt: null,
+      },
+    });
+    expect(state.status).toBe("active");
+  });
+
+  it("refuses to cancel after the grace period has ended", async () => {
+    mocks.updateMany.mockResolvedValue({ count: 0 });
+    mocks.findUnique.mockResolvedValue({
+      accountStatus: "pending_deletion",
+      deletionRequestedAt: new Date("2026-01-01T00:00:00Z"),
+      deletionDeadlineAt: new Date("2026-01-08T00:00:00Z"),
+    });
+
+    await expect(cancelAccountDeletion(USER_ID)).rejects.toMatchObject({
+      code: "deletion_expired",
+    });
+    // The state read is only for the decision; nothing was restored.
+    expect(mocks.updateMany).toHaveBeenCalledTimes(1);
+    expect(mocks.findUnique).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns a pending request recreated after the cancel write instead of reporting expiration", async () => {
+    // A retried POST can create a new request between the conditional update
+    // and the state read; its future deadline means cancellation is not expired.
+    mocks.updateMany.mockResolvedValue({ count: 0 });
+    mocks.findUnique.mockResolvedValue({
+      accountStatus: "pending_deletion",
+      deletionRequestedAt: new Date(),
+      deletionDeadlineAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+    });
+
+    await expect(cancelAccountDeletion(USER_ID)).resolves.toMatchObject({
+      status: "pending_deletion",
+    });
+  });
+
+  it("purges only expired pending accounts and removes resume objects", async () => {
+    const deadline = new Date(Date.now() - 1_000);
+    mocks.findUnique.mockResolvedValue({
+      accountStatus: "pending_deletion",
+      deletionDeadlineAt: deadline,
+      candidateProfile: { resumes: [{ storageKey: "resumes/a.pdf" }] },
+      sessions: [
+        { recordings: [{ storageKey: "recordings/interview-1.webm" }] },
+      ],
+    });
+    mocks.deleteMany.mockResolvedValue({ count: 1 });
+    mocks.deleteObject.mockResolvedValue(undefined);
+
+    await expect(purgeExpiredAccount(USER_ID)).resolves.toBe(true);
+    expect(mocks.deleteMany).toHaveBeenCalledWith({
+      where: {
+        userId: USER_ID,
+        accountStatus: "pending_deletion",
+        deletionDeadlineAt: deadline,
+      },
+    });
+    expect(mocks.deleteObject).toHaveBeenCalledWith("resumes/a.pdf");
+    expect(mocks.deleteObject).toHaveBeenCalledWith("recordings/interview-1.webm");
+  });
+
+  it("does not remove objects when the conditional delete loses the race", async () => {
+    mocks.findUnique.mockResolvedValue({
+      accountStatus: "pending_deletion",
+      deletionDeadlineAt: new Date(Date.now() - 1_000),
+      candidateProfile: { resumes: [{ storageKey: "resumes/a.pdf" }] },
+      sessions: [],
+    });
+    mocks.deleteMany.mockResolvedValue({ count: 0 });
+
+    await expect(purgeExpiredAccount(USER_ID)).resolves.toBe(false);
+    expect(mocks.deleteObject).not.toHaveBeenCalled();
+  });
+
+  it("keeps an expired request that is not pending", async () => {
+    mocks.findUnique.mockResolvedValue({
+      accountStatus: "active",
+      deletionDeadlineAt: new Date(Date.now() - 1_000),
+      candidateProfile: null,
+      sessions: [],
+    });
+
+    await expect(purgeExpiredAccount(USER_ID)).resolves.toBe(false);
+    expect(mocks.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("exports account, resume metadata and sessions", async () => {
+    mocks.findUnique.mockResolvedValue({
+      userId: USER_ID,
+      email: "candidate@example.com",
+      accountRole: "candidate",
+      accountStatus: "active",
+      createdAt: new Date("2026-01-01T00:00:00Z"),
+      updatedAt: new Date("2026-01-01T00:00:00Z"),
+      audioProcessingConsentAt: new Date("2026-01-01T00:00:00Z"),
+      audioProcessingNoticeVersion: "2026-11",
+      candidateProfile: { displayName: "Jane" },
+    });
+    mocks.findResumes.mockResolvedValue([
+      {
+        resumeId: "22222222-2222-4222-8222-222222222222",
+        originalFileName: "jane.pdf",
+        mimeType: "application/pdf",
+        fileSizeBytes: 1234n,
+        isSharedWithRecruiters: false,
+        sharingConsentedAt: null,
+        sharingConsentVersion: null,
+        sharingRevokedAt: null,
+        createdAt: new Date("2026-01-02T00:00:00Z"),
+      },
+    ]);
+    mocks.findSessions.mockResolvedValue([{ sessionId: "session-1" }]);
+
+    const exported = (await exportAccountData(USER_ID)) as {
+      account: { email: string };
+      resumes: Array<{ fileSizeBytes: number }>;
+      sessions: unknown[];
+    };
+
+    expect(exported.account.email).toBe("candidate@example.com");
+    expect(exported.resumes[0]!.fileSizeBytes).toBe(1234);
+    expect(exported.sessions).toHaveLength(1);
+  });
+});

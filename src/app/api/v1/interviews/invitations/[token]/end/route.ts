@@ -1,5 +1,11 @@
+import { after } from "next/server";
 import { jsonError } from "@/lib/api/respond";
-import { endInvitationInterview, InvitationError } from "@/lib/interview/invitations";
+import { ensureAndRunEvaluation } from "@/lib/evaluation/service";
+import {
+  endInvitationInterview,
+  InvitationError,
+  resolveInvitation,
+} from "@/lib/interview/invitations";
 
 /**
  * POST /api/v1/interviews/invitations/[token]/end — the candidate ends the
@@ -13,7 +19,18 @@ export async function POST(
 ): Promise<Response> {
   const { token } = await ctx.params;
   try {
-    return Response.json(await endInvitationInterview(token));
+    const result = await endInvitationInterview(token);
+    const finished = await resolveInvitation(token).catch(() => null);
+    if (finished) {
+      // Ending is idempotent; scheduling is too. The queued row is the durable
+      // handoff if the background pass cannot start now.
+      try {
+        after(() => ensureAndRunEvaluation(finished.sessionId));
+      } catch {
+        // Route unit tests have no request store; the feedback GET recovers.
+      }
+    }
+    return Response.json(result);
   } catch (error) {
     if (error instanceof InvitationError) {
       if (error.code === "not_found") {

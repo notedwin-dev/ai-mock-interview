@@ -27,7 +27,7 @@ function readyCustomRows(): ProviderConfigSummary[] {
   return [
     row("speech-input", { asr: { modelId: "asr-1" } }),
     row("openrouter", { llm: { modelId: "baidu/ernie-5.5-flash-preview:free" } }),
-    row("fish-audio", { tts: { modelId: "s2.1-pro-free" } }),
+    row("fish-audio", { tts: { modelId: "s3-pro-free" } }),
   ];
 }
 
@@ -61,7 +61,7 @@ describe("selectRuntime (ADR-006 mutually exclusive runtimes)", () => {
 
   it("reports every missing custom capability, not just the LLM", () => {
     const result = selectRuntime([
-      row("fish", { tts: { modelId: "s2.1-pro-free" } }),
+      row("fish", { tts: { modelId: "s3-pro-free" } }),
       row("scorer", { scorer: { modelId: "gpt" } }),
     ]);
     expect(result).toMatchObject({ mode: "custom", ready: false });
@@ -127,6 +127,18 @@ describe("selectRuntime (ADR-006 mutually exclusive runtimes)", () => {
     });
   });
 
+  it("launches every worker-supported realtime provider but not Fish Audio", () => {
+    expect(
+      selectRuntime([row("openai", { realtime: { modelId: "gpt-live-1.1" } })]),
+    ).toMatchObject({ mode: "realtime", ready: true, servingProvider: "openai" });
+    expect(
+      selectRuntime([row("elevenlabs", { realtime: { modelId: "eleven_realtime_v1_mini" } })]),
+    ).toMatchObject({ mode: "realtime", ready: true, servingProvider: "elevenlabs" });
+    expect(
+      selectRuntime([row("fish-audio", { realtime: { modelId: "fish-live-3" } })]),
+    ).toMatchObject({ mode: "none", ready: false, row: null });
+  });
+
   it("does not launch a realtime session on an unvalidated credential", () => {
     const result = selectRuntime([
       row("google", { realtime: { modelId: "gemini-3.8-live-extended-thinking" } }, {
@@ -141,8 +153,34 @@ describe("selectRuntime (ADR-006 mutually exclusive runtimes)", () => {
     expect(selectRuntime(rows, "custom")).toMatchObject({ mode: "none", ready: false });
   });
 
-  it("agrees with outbound routing when an unvalidated dedicated TTS row shadows a validated mixed row", () => {
-    // A newer unvalidated dedicated row used to win outbound TTS while
+  it("keeps an explicit realtime request in realtime mode when no realtime row is admitted", () => {
+    // Falling through to the custom planner showed the ASR/LLM/TTS setup error
+    // even though the account asked for the native realtime agent.
+    const result = selectRuntime(readyCustomRows(), "realtime");
+    expect(result).toMatchObject({
+      mode: "realtime",
+      ready: false,
+      servingProvider: null,
+      row: null,
+    });
+  });
+
+  it("prefers a dedicated realtime row over a mixed row, matching outbound routing", () => {
+    const rows = [
+      row("openai", {
+        realtime: { modelId: "mixed-live" },
+        llm: { modelId: "mixed-llm" },
+      }),
+      row("google", { realtime: { modelId: "gemini-live" } }),
+    ];
+    expect(selectRuntime(rows, "realtime")).toMatchObject({
+      mode: "realtime",
+      ready: true,
+      servingProvider: "google",
+    });
+  });
+
+  it("agrees with outbound routing when an unvalidated dedicated TTS row shadows a validated mixed row", () => {    // A newer unvalidated dedicated row used to win outbound TTS while
     // readiness selected the validated mixed row. Both must pick the same row.
     const rows = [
       row("newer-dedicated-tts", { tts: { modelId: "unvalidated-tts" } }, {

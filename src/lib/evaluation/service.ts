@@ -186,6 +186,34 @@ export async function ensureEvaluation(userId: string, sessionId: string) {
   });
 }
 
+/**
+ * Completion entry point for background scheduling. The room does not know
+ * the owner id (the invitation link deliberately carries no account data), so
+ * resolve it here and keep the same idempotent ensure + claim path.
+ */
+export async function ensureEvaluationForSession(sessionId: string) {
+  const session = await db.interviewSession.findUnique({
+    where: { sessionId },
+    select: { userId: true },
+  });
+  if (!session) return null;
+  return ensureEvaluation(session.userId, sessionId);
+}
+
+/** Best-effort completion hook: a failed schedule leaves the queued row for the viewer. */
+export async function ensureAndRunEvaluation(sessionId: string): Promise<void> {
+  try {
+    await ensureEvaluationForSession(sessionId);
+    await runEvaluation(sessionId);
+  } catch (error) {
+    console.warn(
+      "evaluation schedule deferred",
+      sessionId,
+      error instanceof EvaluationError ? error.code : "unexpected",
+    );
+  }
+}
+
 /** Five-minute worker lease; a terminated worker's claim becomes recoverable after it. */
 export const EVALUATION_LEASE_MS = 5 * 60 * 1000;
 

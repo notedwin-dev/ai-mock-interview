@@ -1,7 +1,9 @@
 import { z } from "zod";
+import { after } from "next/server";
 import { WebhookReceiver } from "livekit-server-sdk";
 import { jsonError } from "@/lib/api/respond";
 import { db } from "@/lib/db";
+import { ensureAndRunEvaluation } from "@/lib/evaluation/service";
 import { getLiveKitConfig } from "@/lib/livekit/env";
 import { applyRoomLifecycle } from "@/lib/interview/livekit-lifecycle";
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
@@ -54,6 +56,14 @@ export async function POST(request: Request): Promise<Response> {
     if (!session) return new Response(null, { status: 204 });
 
     await applyRoomLifecycle(kind, session.status, room.name, createDefaultRoomStore());
+    if (kind === "room_finished") {
+      // The webhook must stay fast; the evaluation worker runs after the 204.
+      try {
+        after(() => ensureAndRunEvaluation(room.name));
+      } catch {
+        // No request store in route unit tests; the feedback GET still schedules.
+      }
+    }
     return new Response(null, { status: 204 });
   } catch {
     return jsonError(500, "internal_error", "The webhook could not be processed.");
