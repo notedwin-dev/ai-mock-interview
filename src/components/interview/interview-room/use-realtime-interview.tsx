@@ -13,6 +13,10 @@ import {
 import { setBrowserMicEnabled } from "@/lib/interview/livekit-mic";
 import { applyLatestMuteIntent } from "@/lib/interview/mute-intent";
 import { CAPTION_TOPIC } from "@/lib/interview/generation-contract.mjs";
+import {
+  captionTranscriptLines,
+  orderedCaptionLines,
+} from "@/lib/interview/caption-conversation";
 import type { TranscriptEntry } from "@/lib/interview/room";
 import {
   applyCaptionFrame,
@@ -335,6 +339,13 @@ export function useRealtimeInterview({
   const agentCaption = latestCaptionFor("agent");
   const candidateCaption = latestCaptionFor("candidate");
 
+  // Full conversation from the item-keyed caption store: one line per item id
+  // (a streaming draft updates in place), newest last. The panels show the two
+  // newest lines; the overlay shows the whole conversation.
+  const captionConversation = orderedCaptionLines(captions);
+  const transcriptLines = captionTranscriptLines(captionConversation, "AI", 2);
+  const overlayLines = captionTranscriptLines(captionConversation, "AI");
+
   const aiState =
     status === "connected" || status === "reconnecting"
       ? participants.length > 0
@@ -388,6 +399,9 @@ export function useRealtimeInterview({
     muted,
     agentCaption,
     candidateCaption,
+    // Only override the per-speaker captions once a real turn exists, so the
+    // pre-caption placeholder lines are unchanged.
+    transcriptLines: transcriptLines.length > 0 ? transcriptLines : undefined,
     onToggleMute: () => void toggleMute(),
     agentState: aiState,
     micActive: !muted,
@@ -407,7 +421,21 @@ export function useRealtimeInterview({
       ariaLabel: "Live transcription",
       emptyMessage: "The conversation will appear here as it happens.",
       children:
-        messages.length === 0 ? undefined : (
+        overlayLines.length > 0 ? (
+          <div className="flex flex-col gap-2">
+            {overlayLines.map((line, index) => (
+              <div
+                key={`${line.speaker}-${index}`}
+                className={`max-w-[90%] rounded-2xl px-4 py-2 text-sm ${line.speaker === "You" ? "self-end bg-emerald-400/15 text-ink" : "self-start bg-raised text-ink-soft"}`}
+              >
+                <span className="mb-0.5 block text-[10px] uppercase tracking-wide text-ink-muted">
+                  {line.speaker}
+                </span>
+                {line.text}
+              </div>
+            ))}
+          </div>
+        ) : messages.length === 0 ? undefined : (
           <div className="flex flex-col gap-2">
             {messages.map((message) => (
               <div key={message.sequenceNumber} className={`max-w-[90%] rounded-2xl px-4 py-2 text-sm ${message.speakerType === "candidate" ? "self-end bg-emerald-400/15 text-ink" : "self-start bg-raised text-ink-soft"}`}>
