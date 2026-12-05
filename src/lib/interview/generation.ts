@@ -4,6 +4,7 @@ import { db } from "@/lib/db";
 import type { InterviewGeneration } from "@/generated/prisma/client";
 import { getLiveKitConfig } from "@/lib/livekit/env";
 import { mintParticipantToken } from "./livekit-token";
+import { getAppBaseUrl } from "./app-base-url";
 import { dispatchGeneratorAgent } from "./livekit-dispatch";
 import {
   agentConfigSchema,
@@ -276,7 +277,7 @@ export async function startGeneration(userId: string) {
   );
   try {
     await dispatchGeneratorAgent(
-      { room: roomName, generationId: id, workerToken, userName },
+      { room: roomName, generationId: id, workerToken, userName, appBaseUrl: getAppBaseUrl() },
       config,
     );
   } catch {

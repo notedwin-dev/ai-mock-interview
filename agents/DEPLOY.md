@@ -125,6 +125,38 @@ apply to both deployment paths; only the build check differs.
   `lk agent update --secrets "APP_URL=<new-url>" --yes`, then confirm with
   `lk agent secrets`.
 
+## One agent, several app origins
+
+One deployed agent serves production, staging and a developer machine. Every
+dispatch carries the origin of the app that created the interview
+(`APP_PUBLIC_URL` on that deployment, published as `appBaseUrl` in the dispatch
+metadata), and the worker posts transcripts, completion and caption callbacks
+there instead of a single `APP_URL`.
+
+Guard: that origin receives worker credentials, so the worker only honours a
+dispatched origin listed in the `ALLOWED_APP_URLS` agent secret. Anything else,
+including a missing value, falls back to `APP_URL`.
+
+```
+lk agent update --secrets \
+  "APP_URL=https://aimis.notedwin.dev" \
+  "ALLOWED_APP_URLS=https://aimis.notedwin.dev,https://aimis.staging.notedwin.dev" --yes
+```
+
+Add `http://localhost:3000` to `ALLOWED_APP_URLS` only when you actually run the
+dev server on the same machine as the worker (a cloud worker cannot reach your
+laptop). Then set `APP_PUBLIC_URL=http://localhost:3000` in the local `.env` so a
+local interview dispatches to the local app rather than production.
+
+Per-deployment configuration:
+
+| environment | `APP_PUBLIC_URL` | in `ALLOWED_APP_URLS` |
+| --- | --- | --- |
+| production | `https://aimis.notedwin.dev` | yes |
+| staging | `https://aimis.staging.notedwin.dev` | yes |
+| local dev | `http://localhost:3000` | only for a same-machine worker |
+
+
 ## Related
 
 - `livekit.toml` — records the `pnpm agent:deploy` rule and agent ID.
