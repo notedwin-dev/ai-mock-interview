@@ -37,6 +37,10 @@ type Helpers = {
     interrupt_response: boolean;
   };
   ELEVENLABS_REALTIME_BASE_URL: string;
+  resolveAppBase: (
+    meta: { appBaseUrl?: unknown } | null | undefined,
+    env?: Record<string, string | undefined>,
+  ) => string;
 };
 let helpers: Helpers;
 beforeAll(async () => {
@@ -52,6 +56,56 @@ describe("single LiveKit agent routing", () => {
     expect(helpers.roleForMetadata({ role: "interviewer" })).toBe("interviewer");
     expect(helpers.roleForMetadata({})).toBe("interviewer");
     expect(helpers.roleForMetadata(null)).toBe("interviewer");
+  });
+});
+
+describe("one agent, several app origins", () => {
+  const env = {
+    APP_URL: "https://aimis.notedwin.dev",
+    ALLOWED_APP_URLS: "https://aimis.notedwin.dev, https://aimis.staging.notedwin.dev",
+  };
+
+  it("posts callbacks to the app that dispatched the job", () => {
+    expect(helpers.resolveAppBase({ appBaseUrl: "https://aimis.staging.notedwin.dev" }, env)).toBe(
+      "https://aimis.staging.notedwin.dev",
+    );
+    expect(helpers.resolveAppBase({ appBaseUrl: "https://aimis.notedwin.dev" }, env)).toBe(
+      "https://aimis.notedwin.dev",
+    );
+  });
+
+  it("accepts a local development origin when it is allowlisted", () => {
+    expect(
+      helpers.resolveAppBase(
+        { appBaseUrl: "http://localhost:3000" },
+        { APP_URL: "https://aimis.notedwin.dev", ALLOWED_APP_URLS: "http://localhost:3000" },
+      ),
+    ).toBe("http://localhost:3000");
+  });
+
+  it("refuses an origin that is not allowlisted and never trusts a forged host", () => {
+    expect(helpers.resolveAppBase({ appBaseUrl: "https://evil.example" }, env)).toBe(
+      "https://aimis.notedwin.dev",
+    );
+    expect(helpers.resolveAppBase({ appBaseUrl: "https://aimis.notedwin.dev.evil.example" }, env)).toBe(
+      "https://aimis.notedwin.dev",
+    );
+  });
+
+  it("falls back to APP_URL when the dispatch carries no origin", () => {
+    expect(helpers.resolveAppBase({}, env)).toBe("https://aimis.notedwin.dev");
+    expect(helpers.resolveAppBase(null, env)).toBe("https://aimis.notedwin.dev");
+    expect(helpers.resolveAppBase({ appBaseUrl: 42 }, env)).toBe("https://aimis.notedwin.dev");
+  });
+
+  it("falls back to localhost for a local worker with no configuration", () => {
+    expect(helpers.resolveAppBase({}, {})).toBe("http://localhost:3000");
+  });
+
+  it("ignores a trailing slash so the same origin compares equal", () => {
+    expect(helpers.resolveAppBase({ appBaseUrl: "https://aimis.staging.notedwin.dev/" }, env)).toBe(
+      "https://aimis.staging.notedwin.dev",
+    );
   });
 });
 

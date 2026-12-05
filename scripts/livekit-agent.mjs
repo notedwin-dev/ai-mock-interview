@@ -68,7 +68,28 @@ export const TURN_HANDLING = {
   endpointing: { mode: "fixed", minDelay: 800, maxDelay: 1200 },
 };
 
-const API_BASE = process.env.APP_URL || "http://localhost:3000";
+/**
+ * App origin this job's callbacks go to. One deployed agent serves production,
+ * staging and developer machines, so the app that dispatched the job publishes
+ * its own origin in the metadata. That URL receives worker credentials, so only
+ * origins listed in ALLOWED_APP_URLS are honoured; anything else (including a
+ * missing value) falls back to APP_URL.
+ */
+export function resolveAppBase(meta, env = process.env) {
+  const normalize = (value) =>
+    typeof value === "string" ? value.trim().replace(/\/+$/, "") : "";
+  const fallback = normalize(env.APP_URL) || "http://localhost:3000";
+  const allowed = new Set(
+    String(env.ALLOWED_APP_URLS ?? "")
+      .split(",")
+      .map((entry) => normalize(entry))
+      .filter(Boolean),
+  );
+  allowed.add(fallback);
+  const dispatched = normalize(meta?.appBaseUrl);
+  if (!dispatched) return fallback;
+  return allowed.has(dispatched) ? dispatched : fallback;
+}
 
 /* ------------------------------ shared helpers ------------------------------ */
 
@@ -347,6 +368,7 @@ export function parseTypedTurn(payload, participant, room = null) {
 
 export async function runGeneratorJob(ctx, meta) {
   const { generationId, workerToken, userName } = meta;
+  const apiBase = resolveAppBase(meta);
   if (!generationId || !workerToken) {
     console.error("generator role missing generation capability");
     return;
@@ -419,7 +441,7 @@ export async function runGeneratorJob(ctx, meta) {
       inFlight = (async () => {
         try {
           const response = await fetch(
-            `${API_BASE}/api/v1/interviews/generation/${encodeURIComponent(generationId)}/worker/complete`,
+            `${apiBase}/api/v1/interviews/generation/${encodeURIComponent(generationId)}/worker/complete`,
             { method: "POST", headers, body: JSON.stringify(answers) },
           );
           const body = await response.json().catch(() => null);
@@ -465,7 +487,7 @@ export async function runGeneratorJob(ctx, meta) {
     publish("candidate", text, Boolean(event.isFinal), resolveCandidateId(event));
     if (event.isFinal) {
       void fetch(
-        `${API_BASE}/api/v1/interviews/generation/${encodeURIComponent(generationId)}/worker/caption`,
+        `${apiBase}/api/v1/interviews/generation/${encodeURIComponent(generationId)}/worker/caption`,
         { method: "POST", headers, body: JSON.stringify({ speaker: "candidate", text: text.slice(0, 1000) }) },
       ).catch(() => undefined);
     }
@@ -506,7 +528,7 @@ export async function runGeneratorJob(ctx, meta) {
     // and the persisted generation transcript see the same final line.
     publish("candidate", text, true, id);
     void fetch(
-      `${API_BASE}/api/v1/interviews/generation/${encodeURIComponent(generationId)}/worker/caption`,
+      `${apiBase}/api/v1/interviews/generation/${encodeURIComponent(generationId)}/worker/caption`,
       { method: "POST", headers, body: JSON.stringify({ speaker: "candidate", text: text.slice(0, 1000) }) },
     ).catch(() => undefined);
     // Public SDK API: treat the typed text as this turn's user input.
@@ -521,6 +543,7 @@ export async function runGeneratorJob(ctx, meta) {
 export async function runInterviewerJob(ctx, meta) {
   const publish = captionPublisher(ctx);
   const resolveCandidateId = candidateIdResolver();
+  const apiBase = resolveAppBase(meta);
   if (!meta.realtime?.modelId || !meta.realtime?.apiKey) {
     throw new Error("The interview dispatch is missing its realtime agent configuration.");
   }
@@ -532,7 +555,7 @@ export async function runInterviewerJob(ctx, meta) {
     if (!meta.inviteToken || !text) return queue;
     const clientId = `lk-${createdAt || Date.now()}-${speaker}-${++lineCounter}`;
     const body = { messages: [{ speaker, content: text, clientId }] };
-    const url = `${API_BASE}/api/v1/interviews/invitations/${encodeURIComponent(meta.inviteToken)}/realtime/transcript`;
+    const url = `${apiBase}/api/v1/interviews/invitations/${encodeURIComponent(meta.inviteToken)}/realtime/transcript`;
     queue = queue.then(async () => {
       let status = "network_error";
       for (let attempt = 0; attempt < 2; attempt++) {

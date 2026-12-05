@@ -1,5 +1,6 @@
 import { jsonError } from "@/lib/api/respond";
 import { getLiveKitConfig, participantIdentity } from "@/lib/livekit/env";
+import { getAppBaseUrl } from "@/lib/interview/app-base-url";
 import { dispatchInterviewerAgent, type DispatchContext } from "@/lib/interview/livekit-dispatch";
 import { mintParticipantToken } from "@/lib/interview/livekit-token";
 import { createRealtimeToken } from "@/lib/interview/realtime-token";
@@ -132,6 +133,7 @@ export async function POST(
           techStack: interview.techStack,
           questionCount: interview.questionCount,
           candidateContext: interview.candidateContext,
+          appBaseUrl: getAppBaseUrl(),
           realtime,
         },
         config,
