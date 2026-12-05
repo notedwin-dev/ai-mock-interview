@@ -9,6 +9,11 @@ import {
 } from "@/components/interview/GenerationConfirmation";
 import type { VoiceRoomShellProps } from "@/components/interview/VoiceRoomShell";
 import { useStreamingAudio } from "@/components/interview/use-streaming-audio";
+import {
+  assertPcmUploadOk,
+  createBoundedPcmUploader,
+  mergePcmBase64,
+} from "@/lib/interview/interview-room/pcm-upload";
 import { ASR_SETUP_REQUIRED } from "@/lib/interview/labels";
 import {
   createOrderedWindowDeliverer,
@@ -234,6 +239,166 @@ export function mergeOpenTurnPartial(currentDraft: string, incomingPartial: stri
 }
 
 /**
+ * Drop the caption mirror once its words are consumed as an answer. Only the
+ * consumed answer may go: speech that arrived while the turn was in flight
+ * belongs to the next utterance and must stay recoverable when the candidate
+ * mutes. A stale mirror would otherwise re-insert the answer that was just
+ * submitted into the now-empty typed field.
+ */
+export function clearConsumedCaption(caption: string, consumed: string): string {
+  const live = caption.trim();
+  const answer = consumed.trim();
+  if (!live) return "";
+  if (!answer) return live;
+  if (live === answer) return "";
+  // A decisive commit uses the boundary snapshot, so the caption can carry
+  // trailing punctuation that the committed answer does not.
+  if (live.startsWith(answer) && /^[\s\p{P}]+$/u.test(live.slice(answer.length))) return "";
+  return live;
+}
+
+/** Root-mean-square level at or above this counts as microphone speech. */
+export const MIC_SPEAKING_RMS = 0.02;
+/** The speaking pulse outlives the last loud window by this long (400–600 ms). */
+export const MIC_SPEAKING_HOLD_MS = 500;
+/** How often the analyser is sampled while the microphone is live. */
+export const MIC_LEVEL_SAMPLE_MS = 100;
+/** Samples per analyser read: ~32 ms at 16 kHz, enough for a speech envelope. */
+const MIC_ANALYSER_FFT_SIZE = 512;
+
+/** RMS amplitude of one captured time-domain window. */
+export function computeMicRms(samples: Float32Array): number {
+  if (samples.length === 0) return 0;
+  let sum = 0;
+  for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
+  return Math.sqrt(sum / samples.length);
+}
+
+export interface MicSpeakingGate {
+  /** Feed one sampled level and read the speaking flag for that instant. */
+  push(level: number, now: number): boolean;
+  /** Forget the last loud window (microphone released). */
+  reset(): void;
+}
+
+/**
+ * The speaking pulse is microphone activity, not transcription. ASR text only
+ * arrives at a provider boundary, so driving the pulse from a caption made it
+ * appear after the candidate had already stopped talking. This gate reads the
+ * real level, holds the flag briefly through natural pauses, and never waits
+ * for the transcript. Time is a parameter so the decay is deterministic.
+ */
+export function createMicSpeakingGate(
+  options: { threshold?: number; holdMs?: number } = {},
+): MicSpeakingGate {
+  const threshold = options.threshold ?? MIC_SPEAKING_RMS;
+  const holdMs = options.holdMs ?? MIC_SPEAKING_HOLD_MS;
+  let lastLoudAt: number | null = null;
+  return {
+    push(level: number, now: number): boolean {
+      if (level >= threshold) lastLoudAt = now;
+      return lastLoudAt !== null && now - lastLoudAt <= holdMs;
+    },
+    reset(): void {
+      lastLoudAt = null;
+    },
+  };
+}
+
+type MicAudioContextCtor = typeof AudioContext;
+
+/** Resolve the browser's AudioContext constructor (Safari exposes only webkitAudioContext). */
+function resolveMicAudioContextCtor(): MicAudioContextCtor | undefined {
+  if (typeof window === "undefined") return undefined;
+  return (
+    window.AudioContext ??
+    (window as unknown as { webkitAudioContext?: MicAudioContextCtor }).webkitAudioContext
+  );
+}
+
+/**
+ * Create and start the level monitor's AudioContext on the tap itself. Mobile
+ * Safari only lets an AudioContext start from a user gesture: created after
+ * `await getUserMedia` it stays suspended, every analyser read is silence and
+ * the speaking pulse never lights even though capture works. Returns null when
+ * the browser cannot start one.
+ */
+function createMicAudioContext(): AudioContext | null {
+  const AudioContextCtor = resolveMicAudioContextCtor();
+  if (!AudioContextCtor) return null;
+  try {
+    const ctx = new AudioContextCtor();
+    void ctx.resume().catch(() => undefined);
+    return ctx;
+  } catch {
+    return null;
+  }
+}
+
+/** Idempotent release so every path that drops the stream also drops its context. */
+function closeMicAudioContext(ctx: AudioContext | null): void {
+  if (!ctx) return;
+  try {
+    void ctx.close().catch(() => undefined);
+  } catch {
+    /* already closed by the browser */
+  }
+}
+
+/**
+ * Poll the live microphone level through an AnalyserNode. No audio is routed to
+ * the speakers and no recorder is created: this is measurement only, and the
+ * returned stop closes the AudioContext so a muted microphone is not kept hot.
+ *
+ * The context is created by the caller on the user gesture; the monitor only
+ * wires it to the stream once permission has resolved.
+ */
+function startMicLevelMonitor(
+  ctx: AudioContext,
+  stream: MediaStream,
+  onSpeaking: (speaking: boolean) => void,
+): () => void {
+  // The context was started on the click; resuming again covers a browser that
+  // suspended it while the permission prompt was open.
+  void ctx.resume().catch(() => undefined);
+  let source: MediaStreamAudioSourceNode;
+  let analyser: AnalyserNode;
+  try {
+    source = ctx.createMediaStreamSource(stream);
+    analyser = ctx.createAnalyser();
+  } catch {
+    closeMicAudioContext(ctx);
+    return () => undefined;
+  }
+  analyser.fftSize = MIC_ANALYSER_FFT_SIZE;
+  source.connect(analyser);
+  const samples = new Float32Array(analyser.fftSize);
+  const gate = createMicSpeakingGate();
+  let last: boolean | null = null;
+  const timer = setInterval(() => {
+    analyser.getFloatTimeDomainData(samples);
+    const speaking = gate.push(computeMicRms(samples), Date.now());
+    if (speaking === last) return;
+    last = speaking;
+    onSpeaking(speaking);
+  }, MIC_LEVEL_SAMPLE_MS);
+  let stopped = false;
+  return () => {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(timer);
+    try {
+      source.disconnect();
+      analyser.disconnect();
+    } catch {
+      /* already disconnected by the browser */
+    }
+    closeMicAudioContext(ctx);
+    onSpeaking(false);
+  };
+}
+
+/**
  * Composed-mode planner adapter. It uses only the caller's custom providers:
  * speech recognition for candidate speech, the interviewer model for turns and
  * speech output for the interviewer's voice. No LiveKit room, token or
@@ -252,6 +417,9 @@ export function useComposedPlanner(): VoiceRoomShellProps {
   const [micStarting, setMicStarting] = useState(false);
   const [busy, setBusy] = useState(false);
   const [isAgentSpeaking, setIsAgentSpeaking] = useState(false);
+  // Real microphone activity, not caption presence: the shell's green pulse is
+  // lit while the candidate actually speaks.
+  const [isUserSpeaking, setIsUserSpeaking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [finalConfig, setFinalConfig] = useState<ConfirmableConfig | null>(null);
   // A failed completion keeps its ready result here so the candidate can retry
@@ -277,6 +445,9 @@ export function useComposedPlanner(): VoiceRoomShellProps {
   const startedRef = useRef<Promise<string> | null>(null);
   const openingRef = useRef(false);
   const partialRef = useRef("");
+  // Mirrors the on-screen caption so a mid-answer bridge failure can hand the
+  // candidate's words back to the typed field instead of clearing them.
+  const captionRef = useRef("");
   // Monotonic identity for captured speech. A final transcript starts a new
   // capture, so a later capture can be told apart from an earlier one even when
   // both say the same words. A queued answer remembers the capture it saw.
@@ -336,6 +507,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
       partialRef.current = "";
       boundaryPrefixRef.current = null;
       draftFinalRef.current = false;
+      captionRef.current = clearConsumedCaption(captionRef.current, text);
       setCandidateCaption("");
       void runTurnRef.current(text);
     });
@@ -356,11 +528,19 @@ export function useComposedPlanner(): VoiceRoomShellProps {
   // startMic awaiting a promise that can never settle; this also lets stopMic
   // and unmount abandon the handshake immediately.
   const micHandshakeCancelRef = useRef<(() => void) | null>(null);
+  // Stops the mic-level analyser. Called on mute, handshake failure and unmount
+  // so the AudioContext never outlives the capture it measures.
+  const micLevelStopRef = useRef<(() => void) | null>(null);
 
   /** Single typed-draft setter that keeps the synchronous retry check fresh. */
   const setTypedDraft = useCallback((value: string) => {
     typedDraftRef.current = value;
     setTypedDraftState(value);
+  }, []);
+
+  const stopMicLevel = useCallback(() => {
+    micLevelStopRef.current?.();
+    micLevelStopRef.current = null;
   }, []);
 
   /** Stop and release unary audio before another reply owns the speaker. */
@@ -377,7 +557,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
     // completed yet, keep the pending words in an empty typed field instead of
     // deleting them; the candidate can edit and send explicitly.
     if (preservePending) {
-      const pending = (quietRef.current?.armedText() || partialRef.current).trim();
+      const pending = (quietRef.current?.armedText() || partialRef.current || captionRef.current).trim();
       if (pending && typedDraftRef.current === "") setTypedDraft(pending);
     }
     // Invalidate any startup between the first click and getUserMedia: when the
@@ -395,10 +575,13 @@ export function useComposedPlanner(): VoiceRoomShellProps {
     draftFinalRef.current = false;
     teardownRef.current?.();
     teardownRef.current = null;
+    stopMicLevel();
+    setIsUserSpeaking(false);
     setMicOn(false);
     setCandidateCaption("");
+    captionRef.current = "";
     partialRef.current = "";
-  }, [setTypedDraft]);
+  }, [setTypedDraft, stopMicLevel]);
 
   /** TTS is a per-turn enhancement: a failure never blocks the planning flow. */
   const speak = useCallback(async (id: string, text: string) => {
@@ -537,6 +720,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
       messagesRef.current = next;
       setMessages(next);
       if (!preserveNewerDraft) {
+        captionRef.current = clearConsumedCaption(captionRef.current, text);
         setCandidateCaption("");
         partialRef.current = "";
         boundaryPrefixRef.current = null;
@@ -683,9 +867,11 @@ export function useComposedPlanner(): VoiceRoomShellProps {
       quietRef.current?.cancel();
       teardownRef.current?.();
       teardownRef.current = null;
+      stopMicLevel();
+      setIsUserSpeaking(false);
       stopUnaryPlayback();
     };
-  }, [stopUnaryPlayback]);
+  }, [stopMicLevel, stopUnaryPlayback]);
 
   async function startMic() {
     const id = idRef.current;
@@ -698,6 +884,12 @@ export function useComposedPlanner(): VoiceRoomShellProps {
     const epoch = micStartupEpochRef.current;
     const isStale = () => epoch !== micStartupEpochRef.current || !mountedRef.current;
     setError(null);
+    // Create and start the level monitor's AudioContext on the tap itself,
+    // before the first await. Mobile Safari only starts a context from a user
+    // gesture: created after `getUserMedia` resolves it stays suspended, so the
+    // analyser reads silence and the speaking pulse never lights even though
+    // capture works. The monitor is wired to the stream once permission lands.
+    const levelCtx = createMicAudioContext();
     try {
       // Ask for the microphone on the tap itself. Mobile Safari treats the
       // user gesture as transient: awaiting the SSE handshake first can make
@@ -705,11 +897,21 @@ export function useComposedPlanner(): VoiceRoomShellProps {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (isStale()) {
         stream.getTracks().forEach((track) => track.stop());
+        closeMicAudioContext(levelCtx);
         return;
       }
+      // Measure the real microphone level from the moment capture starts. The
+      // pulse follows speech immediately instead of waiting for a transcript.
+      const stopLevel = levelCtx
+        ? startMicLevelMonitor(levelCtx, stream, setIsUserSpeaking)
+        : () => undefined;
+      micLevelStopRef.current = stopLevel;
       // Preliminary teardown releases the microphone even if the bridge
       // handshake fails before the full teardown is installed.
-      teardownRef.current = () => stream.getTracks().forEach((track) => track.stop());
+      teardownRef.current = () => {
+        stopLevel();
+        stream.getTracks().forEach((track) => track.stop());
+      };
 
       if (currentMode === "stream") {
         const es = new EventSource(
@@ -722,11 +924,11 @@ export function useComposedPlanner(): VoiceRoomShellProps {
           es.onmessage = null;
           es.onerror = null;
           es.close();
+          stopLevel();
           stream.getTracks().forEach((track) => track.stop());
         };
         let streamId: string | null = null;
         let relayStop: (() => void) | null = null;
-        let pcmChain: Promise<unknown> = Promise.resolve();
         let settled = false;
         let timer: ReturnType<typeof setTimeout> | null = null;
         const ready = await new Promise<boolean>((resolve) => {
@@ -794,6 +996,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
               ? mergeOpenTurnPartial(partialRef.current, nextText)
               : nextText;
             partialRef.current = draftText;
+            captionRef.current = draftText;
             setCandidateCaption(draftText);
 
             if (finalized) {
@@ -879,6 +1082,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
                   partialRef.current = leftover;
                   draftCaptureRef.current += 1;
                   draftFinalRef.current = true;
+                  captionRef.current = leftover;
                   setCandidateCaption(leftover);
                   quietRef.current?.arm(leftover, idRef.current ?? "");
                 }
@@ -914,27 +1118,61 @@ export function useComposedPlanner(): VoiceRoomShellProps {
           teardownRef.current = null;
           return;
         }
-        relayStop = startPcmRelay(stream, (base64) => {
-          const activeId = streamId;
-          if (!activeId) return;
-          pcmChain = pcmChain.then(() =>
-            fetch(
+        // Serial and bounded: a window is posted only after the previous one
+        // settles, and a stalled provider fails the relay instead of leaving an
+        // ever-growing queue between speech and its transcript. The planner
+        // previously chained POSTs without a deadline or overflow limit, so one
+        // slow upload pushed every later caption further behind real time.
+        const uploader = createBoundedPcmUploader({
+          upload: (base64, signal) => {
+            const activeId = streamId;
+            if (!activeId) return Promise.resolve();
+            return fetch(
               `/api/v1/interviews/composed-generation/${encodeURIComponent(id)}/asr/stream?streamId=${encodeURIComponent(activeId)}`,
               {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ streamId: activeId, audioBase64: base64 }),
+                signal,
               },
-            ).catch(() => undefined),
-          ).catch(() => undefined);
+            ).then(assertPcmUploadOk);
+          },
+          onFailure: (reason) => {
+            if (isStale()) return;
+            // Never keep the microphone hot while its audio is not being
+            // transcribed, and never silently switch to another provider.
+            setError(
+              reason === "overflow"
+                ? "Live transcription fell behind, so the microphone was turned off. Turn it on again to continue."
+                : reason === "timeout"
+                  ? "Live audio upload took too long, so the microphone was turned off. Turn it on again to continue."
+                  : "Live audio could not be sent, so the microphone was turned off. Turn it on again to continue.",
+            );
+            stopMic(true);
+          },
+          // Upload round-trip can be longer than a 256 ms capture window on a
+          // slow link (measured ~345 ms); merge windows that queue behind the
+          // in-flight request so the relay keeps up instead of drifting into
+          // the overflow bound and muting the candidate mid-sentence.
+          merge: mergePcmBase64,
         });
+        let relayStopped = false;
+        relayStop = startPcmRelay(
+          stream,
+          (base64) => {
+            if (relayStopped) return;
+            uploader.push(base64);
+          },
+          { isActive: () => !relayStopped && !isStale() },
+        );
         teardownRef.current = () => {
+          relayStopped = true;
           es.onmessage = null;
           es.onerror = null;
           es.close();
           relayStop?.();
           const activeId = streamId;
-          void pcmChain.then(() => {
+          void uploader.stop().then(() => {
             if (activeId) {
               void fetch(
                 `/api/v1/interviews/composed-generation/${encodeURIComponent(id)}/asr/stream?streamId=${encodeURIComponent(activeId)}`,
@@ -942,6 +1180,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
               ).catch(() => undefined);
             }
           });
+          stopLevel();
           stream.getTracks().forEach((track) => track.stop());
         };
         setMicOn(true);
@@ -1030,6 +1269,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
       };
       teardownRef.current = () => {
         stopped = true;
+        stopLevel();
         if (timer) clearTimeout(timer);
         if (recorder.state !== "inactive") {
           try {
@@ -1045,9 +1285,14 @@ export function useComposedPlanner(): VoiceRoomShellProps {
       schedule();
       setMicOn(true);
     } catch {
-      if (isStale()) return;
+      if (isStale()) {
+        closeMicAudioContext(levelCtx);
+        return;
+      }
       teardownRef.current?.();
       teardownRef.current = null;
+      // No teardown may have been installed yet, so close the context here too.
+      closeMicAudioContext(levelCtx);
       setError("Microphone access was denied. Type your answer below instead.");
     } finally {
       if (epoch === micStartupEpochRef.current) {
@@ -1080,6 +1325,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
     }
     partialRef.current = "";
     boundaryPrefixRef.current = null;
+    captionRef.current = clearConsumedCaption(captionRef.current, text);
     setCandidateCaption("");
     // Commit while draftFinalRef is still true: the committer's onCommit guard
     // rejects a commit after the final flag is cleared.
@@ -1176,7 +1422,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
       </button>
     ),
     isAgentSpeaking,
-    isUserSpeaking: Boolean(candidateCaption),
+    isUserSpeaking,
     muted: !micOn,
     transcriptLines,
     onToggleMute: toggleMic,

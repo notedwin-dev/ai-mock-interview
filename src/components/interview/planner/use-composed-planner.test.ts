@@ -8,6 +8,9 @@ import {
 import {
   addFailedSpokenAnswer,
   beginTurnDraft,
+  clearConsumedCaption,
+  computeMicRms,
+  createMicSpeakingGate,
   deferBehindQueuedTurns,
   type FailedSpokenAnswer,
   latestFailedSpokenAnswer,
@@ -292,5 +295,92 @@ describe("failed spoken answer retention", () => {
   it("stays clear when there was no failed answer", () => {
     expect(latestFailedSpokenAnswer([])).toBeNull();
     expect(removeFailedSpokenAnswer([], 1)).toEqual([]);
+  });
+});
+
+describe("microphone speaking detection", () => {
+  const window = (amplitude: number, length = 512) => new Float32Array(length).fill(amplitude);
+
+  it("measures the captured window's real level", () => {
+    expect(computeMicRms(window(0))).toBe(0);
+    expect(computeMicRms(window(0.25))).toBeCloseTo(0.25);
+    // An empty window can happen while the analyser is being wired up.
+    expect(computeMicRms(new Float32Array(0))).toBe(0);
+  });
+
+  it("lights the pulse on the first loud window instead of waiting for a caption", () => {
+    const gate = createMicSpeakingGate({ threshold: 0.02, holdMs: 500 });
+
+    // Silence before the candidate starts talking.
+    expect(gate.push(computeMicRms(window(0)), 0)).toBe(false);
+    // Speech is detected on the same sample that crosses the threshold; no
+    // transcript or caption has arrived at this point.
+    expect(gate.push(computeMicRms(window(0.2)), 100)).toBe(true);
+  });
+
+  it("holds through a natural pause and releases once the decay elapses", () => {
+    const gate = createMicSpeakingGate({ threshold: 0.02, holdMs: 500 });
+
+    expect(gate.push(computeMicRms(window(0.2)), 1000)).toBe(true);
+    // A 400 ms pause is still speech for the pulse.
+    expect(gate.push(computeMicRms(window(0)), 1400)).toBe(true);
+    // 500 ms after the last loud window the pulse turns off.
+    expect(gate.push(computeMicRms(window(0)), 1500)).toBe(true);
+    expect(gate.push(computeMicRms(window(0)), 1501)).toBe(false);
+  });
+
+  it("extends the hold when the candidate keeps speaking", () => {
+    const gate = createMicSpeakingGate({ threshold: 0.02, holdMs: 500 });
+
+    expect(gate.push(0.3, 0)).toBe(true);
+    expect(gate.push(0.3, 450)).toBe(true);
+    expect(gate.push(0, 900)).toBe(true);
+    expect(gate.push(0, 951)).toBe(false);
+  });
+
+  it("never lights for a level below the speech threshold", () => {
+    const gate = createMicSpeakingGate({ threshold: 0.02, holdMs: 500 });
+
+    expect(gate.push(0.019, 0)).toBe(false);
+  });
+
+  it("clears the pulse when the microphone is released", () => {
+    const gate = createMicSpeakingGate({ threshold: 0.02, holdMs: 500 });
+
+    expect(gate.push(0.3, 0)).toBe(true);
+    gate.reset();
+    expect(gate.push(0, 100)).toBe(false);
+    expect(gate.push(0.3, 200)).toBe(true);
+  });
+});
+
+describe("consumed caption mirror", () => {
+  it("clears the submitted answer so muting cannot re-insert it", () => {
+    // A quiet commit / decisive submit consumed "I led the migration" and the
+    // caption was cleared; the mirror must be cleared too, or muting before the
+    // next ASR update parks the stale answer in the now-empty typed field.
+    expect(clearConsumedCaption("I led the migration", "I led the migration")).toBe("");
+    expect(clearConsumedCaption("  I led the migration  ", "I led the migration")).toBe("");
+  });
+
+  it("clears a caption whose only remainder is punctuation", () => {
+    // A decisive commit submits the boundary snapshot, so the caption can carry
+    // trailing punctuation the committed answer does not.
+    expect(clearConsumedCaption("I led the migration.", "I led the migration")).toBe("");
+  });
+
+  it("keeps speech that arrived after the consumed answer", () => {
+    // Words spoken while the turn was in flight belong to the next utterance
+    // and must stay recoverable when the candidate mutes.
+    expect(
+      clearConsumedCaption("I led the migration we cut p95 by 40%", "I led the migration"),
+    ).toBe("I led the migration we cut p95 by 40%");
+    expect(clearConsumedCaption("we cut p95 by 40%", "I led the migration")).toBe(
+      "we cut p95 by 40%",
+    );
+  });
+
+  it("clears nothing when there was no caption", () => {
+    expect(clearConsumedCaption("", "I led the migration")).toBe("");
   });
 });

@@ -2,7 +2,7 @@ import { jsonError, llmErrorProviderResponse } from "@/lib/api/respond";
 import { LlmError } from "@/lib/ai/llm";
 import { synthesizeSpeech, TtsError } from "@/lib/ai/tts";
 import type { ProviderRoute } from "@/lib/providers/provider-route";
-import { resolveForOutboundCall } from "@/lib/providers/config";
+import { resolveForOutboundCall, runtimeModeForSession } from "@/lib/providers/config";
 import { RoomError, runOpeningTurn } from "@/lib/interview/room";
 
 /**
@@ -22,9 +22,14 @@ export async function POST(
       await runOpeningTurn(token, {
         deferTts: true,
         tts: {
-          resolveRoute: async (userId: string): Promise<ProviderRoute | null> => {
+          resolveRoute: async (
+            userId: string,
+            sessionMode?: string,
+          ): Promise<ProviderRoute | null> => {
             try {
-              const resolved = await resolveForOutboundCall(userId, "tts");
+              const resolved = await resolveForOutboundCall(userId, "tts", {
+                mode: runtimeModeForSession(sessionMode),
+              });
               return {
                 providerName: resolved.providerName,
                 providerType: resolved.providerType,

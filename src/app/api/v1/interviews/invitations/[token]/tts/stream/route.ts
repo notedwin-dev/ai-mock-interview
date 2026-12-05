@@ -4,7 +4,11 @@ import { isFishAudio } from "@/lib/ai/tts";
 import { streamFishTts } from "@/lib/ai/fish-tts-stream";
 import { resolveInvitation } from "@/lib/interview/invitations";
 import { db } from "@/lib/db";
-import { resolveForOutboundCall } from "@/lib/providers/config";
+import { resolveForOutboundCall, runtimeModeForSession } from "@/lib/providers/config";
+
+// Fish free tier can take ~60 s to synthesize a long reply; the default 30 s
+// deadline truncated the audio mid-sentence.
+export const maxDuration = 300;
 
 const bodySchema = z.object({ sequenceNumber: z.number().int().positive() }).strict();
 
@@ -49,7 +53,7 @@ export async function POST(
 
   const session = await db.interviewSession.findUnique({
     where: { sessionId: interview.sessionId },
-    select: { userId: true },
+    select: { userId: true, runtimeMode: true },
   });
   if (!session) {
     return jsonError(404, "invitation_not_found", "This interview link is not available.");
@@ -57,7 +61,9 @@ export async function POST(
 
   let resolved;
   try {
-    resolved = await resolveForOutboundCall(session.userId, "tts");
+    resolved = await resolveForOutboundCall(session.userId, "tts", {
+      mode: runtimeModeForSession(session.runtimeMode),
+    });
   } catch {
     return jsonError(409, "voice_not_configured", "No text-to-speech provider is enabled.");
   }

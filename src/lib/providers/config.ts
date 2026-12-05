@@ -846,6 +846,18 @@ export async function listProviderConfigurations(
  * (ADR-0005). The returned plaintext must be handed straight to the provider
  * adapter; never cached, logged or returned to a client.
  */
+/**
+ * The account's active runtime mode is the default for NEW interviews, not a
+ * rule for existing ones. A custom session must keep resolving its asr/llm/tts
+ * routes even after the owner flips the account default to realtime, otherwise
+ * switching modes retroactively breaks every interview already in progress
+ * ("Speech recognition/output is not configured"). Callers inside a session
+ * therefore resolve against the session's own mode.
+ */
+export function runtimeModeForSession(value: string | null | undefined): RuntimeMode {
+  return value === "preset_realtime" ? "realtime" : "custom";
+}
+
 export async function resolveForOutboundCall(
   userId: string,
   capability: Capability,

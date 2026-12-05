@@ -6,6 +6,10 @@ import { requireApiAccount } from "@/lib/auth/guard";
 import { assertComposedOwner, GenerationError } from "@/lib/interview/generation";
 import { resolveForOutboundCall } from "@/lib/providers/config";
 
+// Fish free tier can take ~60 s to synthesize a long reply; the default 30 s
+// deadline truncated the audio mid-sentence.
+export const maxDuration = 300;
+
 const bodySchema = z
   .object({ text: z.string().trim().min(1).max(2000) })
   .strict();

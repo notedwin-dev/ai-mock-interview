@@ -15,7 +15,7 @@ import {
   decideBargeIn,
   decideTurnCompletion,
 } from "@/lib/interview/turn-decision";
-import { resolveForOutboundCall } from "@/lib/providers/config";
+import { resolveForOutboundCall, runtimeModeForSession } from "@/lib/providers/config";
 import { ASR_STREAM_MAX_AGE_MS } from "@/lib/utils/constants";
 import { z } from "zod";
 
@@ -67,6 +67,13 @@ interface StreamSession {
    */
   segmentCumulative: string;
   providerBaseline: string;
+  /**
+   * Furthest provider cumulative snapshot accepted for this bridge. It is kept
+   * across provider boundaries (unlike `providerBaseline`, which only moves at
+   * a boundary) so a stale or rolled-back snapshot cannot rewind the cursor and
+   * replay answers that were already committed.
+   */
+  providerWatermark: string;
   /** PCM captured since the last provider boundary (the active segment). */
   segmentAudio: Buffer[];
   /**
@@ -467,6 +474,189 @@ function combineTranscript(previous: string, next: string): string {
   return `${before} ${incoming}`;
 }
 
+/** Lower-case letters and digits only: stale-snapshot comparison ignores formatting. */
+function comparableTranscript(text: string): string {
+  let comparable = "";
+  for (const char of text) {
+    if (/[\p{L}\p{N}]/u.test(char)) comparable += char.toLowerCase();
+  }
+  return comparable;
+}
+
+interface CumulativeWord {
+  /** UTF-16 index where this word starts in the provider text. */
+  start: number;
+  /** Lower-case word used for alignment. */
+  normalized: string;
+}
+
+function cumulativeWords(text: string): CumulativeWord[] {
+  const words: CumulativeWord[] = [];
+  for (const match of text.matchAll(/[\p{L}\p{N}]+/gu)) {
+    words.push({ start: match.index ?? 0, normalized: match[0].toLowerCase() });
+  }
+  return words;
+}
+
+/**
+ * Index in `incoming` where a trailing repeat of the committed text begins, or
+ * -1. A provider that appends the previous answer to the new one (instead of
+ * the other way round) would otherwise mingle two answers into one.
+ */
+function cumulativeTrailingRepeatCut(
+  committed: readonly CumulativeWord[],
+  incoming: readonly CumulativeWord[],
+): number {
+  if (committed.length < CUMULATIVE_SUFFIX_MIN_WORDS) return -1;
+  if (incoming.length <= committed.length) return -1;
+  const start = incoming.length - committed.length;
+  for (let offset = 0; offset < committed.length; offset += 1) {
+    if (incoming[start + offset]!.normalized !== committed[offset]!.normalized) return -1;
+  }
+  return start;
+}
+
+/** Shortest committed run that is treated as a repeated answer at the end. */
+const CUMULATIVE_SUFFIX_MIN_WORDS = 2;
+const CUMULATIVE_ANCHOR_MAX_WORDS = 12;
+/** Shortest anchor trusted to locate where the committed text ends. */
+const CUMULATIVE_ANCHOR_MIN_WORDS = 6;
+/** Words compared when checking that a snapshot still carries the committed opening. */
+const CUMULATIVE_OPENING_WORDS = 4;
+/**
+ * Shortest snapshot that can be dismissed as a replay of committed text. A
+ * shorter one is treated as a restarted answer: "I used React." after a long
+ * committed sentence is new speech that merely prefixes it.
+ */
+const CUMULATIVE_STALE_MIN_WORDS = 6;
+
+/**
+ * True while a snapshot still carries the beginning of the committed text, so
+ * an anchor inside it describes the same answer. A revision inside the opening
+ * is tolerated; a different opening means the provider restarted.
+ */
+function sharesCommittedOpening(
+  committed: readonly CumulativeWord[],
+  incoming: readonly CumulativeWord[],
+): boolean {
+  if (committed.length === 0 || incoming.length === 0) return false;
+  if (committed[0]!.normalized !== incoming[0]!.normalized) return false;
+  const compared = Math.min(CUMULATIVE_OPENING_WORDS, committed.length, incoming.length);
+  let matches = 0;
+  for (let index = 0; index < compared; index += 1) {
+    if (committed[index]!.normalized === incoming[index]!.normalized) matches += 1;
+  }
+  // Allow one revised word inside the opening (SMART re-decodes as it grows).
+  return matches >= Math.max(2, compared - 1);
+}
+
+/**
+ * Index in `incoming` just past the earliest occurrence of the longest trailing
+ * run of `committed` words, or -1 when no run of the minimum length occurs.
+ */
+function cumulativeAnchorCut(
+  committed: readonly CumulativeWord[],
+  incoming: readonly CumulativeWord[],
+): number {
+  const longest = Math.min(
+    CUMULATIVE_ANCHOR_MAX_WORDS,
+    committed.length,
+    incoming.length,
+  );
+  for (let size = longest; size >= CUMULATIVE_ANCHOR_MIN_WORDS; size -= 1) {
+    const anchor = committed.slice(committed.length - size);
+    for (let start = 0; start + size <= incoming.length; start += 1) {
+      let matches = true;
+      for (let offset = 0; offset < size; offset += 1) {
+        if (incoming[start + offset]!.normalized !== anchor[offset]!.normalized) {
+          matches = false;
+          break;
+        }
+      }
+      if (matches) return start + size;
+    }
+  }
+  return -1;
+}
+
+/** How a provider cumulative snapshot relates to what this bridge already has. */
+type CumulativeReduction =
+  /** Words after the committed prefix: the new tail of the open answer. */
+  | { kind: "tail"; delta: string }
+  /** The snapshot repeats already-delivered text only; it contributes nothing. */
+  | { kind: "stale" }
+  /** The provider restarted its cumulative; the snapshot is a whole new answer. */
+  | { kind: "restart"; delta: string };
+
+/**
+ * Reduce a provider cumulative snapshot to the words that are new speech.
+ *
+ * `subtractCommittedText` aligns the committed prefix exactly and returns the
+ * whole incoming text once SMART has revised a word inside it. On a long-lived
+ * bridge that fallback replays every earlier answer into the next one, which is
+ * how committed answers leak into later transcripts. The guards below keep one
+ * contribution per spoken word without losing a restarted answer:
+ *  - a snapshot that only repeats text the provider already delivered (a stale
+ *    or rolled-back hypothesis) is not new speech;
+ *  - a snapshot whose trailing committed words are still intact (a SMART
+ *    revision left them untouched) yields only what follows them;
+ *  - otherwise the provider restarted its cumulative, so the whole snapshot is
+ *    the new answer.
+ */
+function reduceCumulativeSnapshot(
+  baseline: string,
+  watermark: string,
+  raw: string,
+): CumulativeReduction {
+  const delta = subtractCommittedText(baseline, raw);
+  if (delta !== raw) return { kind: "tail", delta };
+
+  const incomingWords = cumulativeWords(raw);
+  if (watermark) {
+    const delivered = comparableTranscript(watermark);
+    const incoming = comparableTranscript(raw);
+    if (incoming.length > 0 && incoming.length < delivered.length && delivered.startsWith(incoming)) {
+      // A shorter snapshot is either a retraction of words this segment has not
+      // settled yet (SMART replaces its buffer) or a replay of committed text.
+      const unsettled = delivered.slice(comparableTranscript(baseline).length);
+      if (unsettled.length > incoming.length && unsettled.startsWith(incoming)) {
+        return { kind: "restart", delta: raw };
+      }
+      // Whole earlier answers are the replay shape; a short snapshot that only
+      // prefixes a longer answer is a restarted answer and must be kept.
+      if (incomingWords.length >= CUMULATIVE_STALE_MIN_WORDS) return { kind: "stale" };
+      return { kind: "restart", delta: raw };
+    }
+  }
+
+  if (baseline) {
+    const committed = cumulativeWords(baseline);
+    // A provider that appends the new answer in front of the previous one puts
+    // the committed answer at the end of the snapshot. Strip it instead of
+    // committing two answers as one.
+    const repeat = cumulativeTrailingRepeatCut(committed, incomingWords);
+    if (repeat !== -1) {
+      const lead = raw.slice(0, incomingWords[repeat]!.start).trim();
+      if (cumulativeWords(lead).length >= CUMULATIVE_SUFFIX_MIN_WORDS) {
+        return { kind: "tail", delta: lead };
+      }
+    }
+    // Only anchor inside a snapshot that still carries the committed opening.
+    // Otherwise the provider restarted and the snapshot is a new answer that
+    // merely shares its tail with the committed text.
+    if (sharesCommittedOpening(committed, incomingWords)) {
+      const cut = cumulativeAnchorCut(committed, incomingWords);
+      if (cut !== -1) {
+        const next = incomingWords[cut];
+        const tail = next ? raw.slice(next.start).trim() : "";
+        return tail ? { kind: "tail", delta: tail } : { kind: "stale" };
+      }
+    }
+  }
+
+  return { kind: "restart", delta: raw };
+}
+
 function emitTranscript(entry: StreamSession, text: string): void {
   const trimmed = text.trim();
   if (!trimmed) return;
@@ -717,7 +907,9 @@ export async function GET(
     if (!interview) return jsonError(404, "invitation_not_found", "This interview link is not available.");
     let resolved;
     try {
-      resolved = await resolveForOutboundCall(interview.userId, "asr");
+      resolved = await resolveForOutboundCall(interview.userId, "asr", {
+      mode: runtimeModeForSession(interview.runtimeMode),
+    });
     } catch {
       return jsonError(409, "voice_not_configured", "No speech-recognition provider is enabled.");
     }
@@ -806,12 +998,23 @@ export async function GET(
               // tail belongs to this answer; the rest was already committed
               // (or is already part of the open answer).
               const raw = text.trim();
+              if (!raw) return;
+              const reduction = reduceCumulativeSnapshot(
+                entry.providerBaseline,
+                entry.providerWatermark,
+                raw,
+              );
+              if (reduction.kind === "stale") {
+                // A rolled-back snapshot must not rewind the cursor, clear the
+                // open segment or re-emit words that were already delivered.
+                return;
+              }
               entry.segmentCumulative = raw;
-              const delta = subtractCommittedText(entry.providerBaseline, raw);
-              entry.segmentTranscript = delta;
-              if (!delta) return;
+              entry.providerWatermark = raw;
+              entry.segmentTranscript = reduction.delta;
+              if (!reduction.delta) return;
               entry.push(
-                `data: ${JSON.stringify({ type: "partial", text: appendTranscript(captionText(entry), delta) })}\n\n`,
+                `data: ${JSON.stringify({ type: "partial", text: appendTranscript(captionText(entry), reduction.delta) })}\n\n`,
               );
             },
             onFinal: () => {
@@ -894,6 +1097,7 @@ export async function GET(
           segmentTranscript: "",
           segmentCumulative: "",
           providerBaseline: "",
+          providerWatermark: "",
           segmentAudio: [],
           finalizingAudio: null,
           turnSegments: [],

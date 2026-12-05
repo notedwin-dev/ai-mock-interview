@@ -17,7 +17,19 @@ import { assertTtsWireSupported, TtsError, withFishStyle, type TtsRoute } from "
 
 const FISH_TTS_LIVE_PATH = "/v1/tts/live";
 const SAMPLE_RATE = 24_000;
-const DEFAULT_TIMEOUT_MS = 30_000;
+/**
+ * Fish keeps generating audio long after the last text frame, so the deadline
+ * has to cover a throttled free-tier synthesis (measured: ~58 s for a ten
+ * second greeting) instead of the old 30 s, which cut every long reply.
+ */
+const DEFAULT_TIMEOUT_MS = 120_000;
+/**
+ * Fish drops the rest of the turn if `stop` arrives in the same tick as the
+ * text frames: the socket then never emits `finish` and the audio stops
+ * mid-sentence. Deferring `stop` until the provider has consumed the text
+ * restores the complete reply (measured 378 KB truncated vs 470 KB complete).
+ */
+const STOP_GRACE_MS = 8_000;
 
 /** Minimal socket surface needed here; the `ws` client satisfies it. */
 export interface FishTtsSocket {
@@ -33,6 +45,8 @@ export interface FishTtsStreamOptions {
   onAudio: (chunk: Uint8Array) => void;
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** Delay between the last text frame and `stop`; 0 restores the immediate send. */
+  stopGraceMs?: number;
   socketFactory?: (url: string, headers: Record<string, string>) => FishTtsSocket;
 }
 
@@ -130,8 +144,11 @@ export async function streamFishTts(
     : (new WebSocket(url, { headers }) as unknown as FishTtsSocket);
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const stopGraceMs = options.stopGraceMs ?? STOP_GRACE_MS;
   let settled = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let stopTimer: ReturnType<typeof setTimeout> | null = null;
+  let stopSent = false;
   let abortListener: (() => void) | null = null;
 
   return await new Promise<void>((resolve, reject) => {
@@ -139,6 +156,8 @@ export async function streamFishTts(
     const clearPending = () => {
       if (timer) clearTimeout(timer);
       timer = null;
+      if (stopTimer) clearTimeout(stopTimer);
+      stopTimer = null;
       if (abortListener && options.signal) {
         options.signal.removeEventListener("abort", abortListener);
       }
@@ -183,6 +202,17 @@ export async function streamFishTts(
       () => fail("The configured voice provider did not finish streaming this turn."),
       timeoutMs,
     );
+    /** Ask Fish to finish; only valid once the text frames have been accepted. */
+    const sendStop = () => {
+      stopTimer = null;
+      if (settled || stopSent) return;
+      stopSent = true;
+      try {
+        socket.send(encodeMsgpack({ event: "stop" }));
+      } catch {
+        fail("The configured voice provider could not start the voice stream.");
+      }
+    };
     abortListener = () => {
       fail("The voice stream was cancelled.");
       try {
@@ -217,7 +247,11 @@ export async function streamFishTts(
           // chunk_length and the candidate hears silence.
           socket.send(encodeMsgpack({ event: "flush" }));
         }
-        socket.send(encodeMsgpack({ event: "stop" }));
+        if (stopGraceMs <= 0) {
+          sendStop();
+        } else {
+          stopTimer = setTimeout(sendStop, stopGraceMs);
+        }
       } catch {
         fail("The configured voice provider could not start the voice stream.");
       }
