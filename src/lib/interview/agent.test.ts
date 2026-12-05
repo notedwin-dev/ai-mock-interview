@@ -424,6 +424,27 @@ describe("createInterviewFromAgentConfig", () => {
     );
   });
 
+  it("keeps a custom account's choice when its rows are incomplete", async () => {
+    // selectRuntime returns "none" when a custom account has no usable rows.
+    // That unconfigured state must stay custom instead of becoming realtime.
+    providerMocks.activeMode.mockResolvedValue("custom");
+    providerMocks.listRows.mockResolvedValue([]);
+    const createSession = vi.fn(async () => ({ sessionId: "new-session" }) as never);
+    const findCategory = vi.fn(async () => ({ categoryId: "category-uuid" }));
+
+    await createInterviewFromAgentConfig(
+      USER_ID,
+      { config, missingFields: [] },
+      { findCategory, createSession },
+    );
+
+    expect(createSession).toHaveBeenCalledWith(
+      USER_ID,
+      expect.objectContaining({ runtimeMode: "custom" }),
+      undefined,
+    );
+  });
+
   it("replays an existing session before checking category availability", async () => {
     const existing = {
       sessionId: "existing-session",

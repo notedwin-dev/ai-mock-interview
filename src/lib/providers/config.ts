@@ -848,11 +848,19 @@ export async function listProviderConfigurations(
  */
 /**
  * The account's active runtime mode is the default for NEW interviews, not a
- * rule for existing ones. A custom session must keep resolving its asr/llm/tts
- * routes even after the owner flips the account default to realtime, otherwise
+ * rule for existing ones. A custom session must keep resolving its asr routes
+ * even after the owner flips the account default to realtime, otherwise
  * switching modes retroactively breaks every interview already in progress
- * ("Speech recognition/output is not configured"). Callers inside a session
+ * ("Speech recognition is not configured"). ASR callers inside a session
  * therefore resolve against the session's own mode.
+ *
+ * Composed capabilities used by typed turns (their LLM and the TTS that speaks
+ * the reply) deliberately do NOT use this helper: a typed turn is a composed
+ * pipeline regardless of the session's selected runtime, and realtime provider
+ * rows need not carry llm/tts. They resolve mode-agnostically with
+ * `ignoreActiveMode: true` so the row that actually serves the capability is
+ * selected instead of failing. Realtime-session ASR is never used, so it stays
+ * session-mode-scoped.
  */
 export function runtimeModeForSession(value: string | null | undefined): RuntimeMode {
   return value === "preset_realtime" ? "realtime" : "custom";

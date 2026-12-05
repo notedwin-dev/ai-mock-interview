@@ -334,6 +334,9 @@ export async function createInterviewFromAgentConfig(
     questionCount: parsed.config.questionCount,
     categoryId: category.categoryId,
     evaluationMode: parsed.config.strictness,
-    runtimeMode: runtime.mode === "custom" ? "custom" : "preset_realtime",
+    // Only an actual realtime selection maps to the native agent. A custom
+    // account whose rows are incomplete resolves to "none", and must keep its
+    // custom choice instead of being silently converted into preset_realtime.
+    runtimeMode: runtime.mode === "realtime" ? "preset_realtime" : "custom",
   }, idempotencyKey);
 }

@@ -4,7 +4,7 @@ import { isFishAudio } from "@/lib/ai/tts";
 import { streamFishTts } from "@/lib/ai/fish-tts-stream";
 import { resolveInvitation } from "@/lib/interview/invitations";
 import { db } from "@/lib/db";
-import { resolveForOutboundCall, runtimeModeForSession } from "@/lib/providers/config";
+import { resolveForOutboundCall } from "@/lib/providers/config";
 
 // Fish free tier can take ~60 s to synthesize a long reply; the default 30 s
 // deadline truncated the audio mid-sentence.
@@ -53,7 +53,7 @@ export async function POST(
 
   const session = await db.interviewSession.findUnique({
     where: { sessionId: interview.sessionId },
-    select: { userId: true, runtimeMode: true },
+    select: { userId: true },
   });
   if (!session) {
     return jsonError(404, "invitation_not_found", "This interview link is not available.");
@@ -61,8 +61,11 @@ export async function POST(
 
   let resolved;
   try {
+    // A persisted interviewer reply is composed-pipeline speech: resolve it
+    // mode-agnostically (see the rule in room.ts) so a realtime session whose
+    // realtime row does not carry tts can still stream its typed reply.
     resolved = await resolveForOutboundCall(session.userId, "tts", {
-      mode: runtimeModeForSession(session.runtimeMode),
+      ignoreActiveMode: true,
     });
   } catch {
     return jsonError(409, "voice_not_configured", "No text-to-speech provider is enabled.");

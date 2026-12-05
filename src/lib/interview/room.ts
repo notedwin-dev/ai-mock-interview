@@ -4,7 +4,7 @@ import { assertTtsWireSupported, isFishAudio, TtsError, type SynthesizedSpeech }
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
 import { CandidateRolledBackError, TurnLeaseLostError, UnitConflictError } from "@/lib/interview/unit-conflict";
 import { replyIdempotencyKey } from "@/lib/interview/reply-key";
-import { resolveForOutboundCall, runtimeModeForSession } from "@/lib/providers/config";
+import { resolveForOutboundCall } from "@/lib/providers/config";
 import type { ProviderRoute } from "@/lib/providers/provider-route";
 import { InterviewError } from "./service";
 import { DEFAULT_PRIMARY_QUESTIONS } from "./question-plan";
@@ -307,16 +307,19 @@ export type RoomLlmOutput = z.infer<typeof roomLlmOutputSchema>;
  * route keeps this optional only for non-custom (legacy/realtime) sessions.
  */
 export interface RoomTtsDeps {
-  // `sessionMode` is the interview's own runtime mode (see
-  // runtimeModeForSession); providers resolve against it rather than the
-  // account default so flipping the default cannot break live interviews.
-  resolveRoute: (userId: string, sessionMode?: string) => Promise<ProviderRoute | null>;
+  /**
+   * Composed TTS for typed-turn speech resolves mode-agnostically (see the
+   * rule at the LLM resolution site): the runtime mode governs which
+   * interviewer pipeline runs, not which row may supply a composed
+   * capability, and a realtime row need not carry `tts`.
+   */
+  resolveRoute: (userId: string) => Promise<ProviderRoute | null>;
   synthesize: (route: ProviderRoute, text: string) => Promise<SynthesizedSpeech>;
 }
 
 export interface RoomDeps {
   store?: RoomStore;
-  resolveRoute?: (userId: string, sessionMode?: string) => Promise<ProviderRoute>;
+  resolveRoute?: (userId: string) => Promise<ProviderRoute>;
   generate?: (
     route: ProviderRoute,
     options: StructuredOptions<RoomLlmOutput>,
@@ -874,7 +877,7 @@ async function resolveRoomTtsRoute(
     "Speech output is not configured for this interview. Set up a validated voice-output provider in AI configuration before answering.";
   if (voiceRequired && !deps.tts) throw new RoomError("tts_unavailable", TTS_REQUIRED_MESSAGE);
   if (!deps.tts) return null;
-  const route = await deps.tts.resolveRoute(context.userId, context.runtimeMode);
+  const route = await deps.tts.resolveRoute(context.userId);
   if (!route && voiceRequired) throw new RoomError("tts_unavailable", TTS_REQUIRED_MESSAGE);
   if (route) {
     try {
@@ -1312,9 +1315,19 @@ async function completeTurn(
       endCall: false,
     };
   } else {
-    const route = await (deps.resolveRoute ?? (async (userId: string, sessionMode?: string) => {
+    // RULE: the selected runtime governs which interviewer pipeline runs, but a
+    // typed turn is a COMPOSED capability: its LLM (and the TTS that speaks the
+    // reply, resolved by resolveRoomTtsRoute) is separate from the session mode.
+    // Realtime provider rows need not carry llm/tts, so scoping these lookups to
+    // "realtime" makes an ordinary typed answer unsendable in a realtime
+    // session. Resolve them mode-agnostically instead: ignoreActiveMode selects
+    // whichever enabled row actually serves the capability (a valid serving row
+    // is preferred), which is not a provider substitution or a silent fallback.
+    // ASR deliberately stays session-mode-scoped: a realtime session never
+    // uses it.
+    const route = await (deps.resolveRoute ?? (async (userId: string) => {
       const resolved = await resolveForOutboundCall(userId, "llm", {
-        mode: runtimeModeForSession(sessionMode),
+        ignoreActiveMode: true,
       });
       return {
         providerName: resolved.providerName,
@@ -1323,7 +1336,7 @@ async function completeTurn(
         modelId: resolved.modelId,
         apiKey: resolved.apiKey,
       } satisfies ProviderRoute;
-    }))(context.userId, context.runtimeMode);
+    }))(context.userId);
     const generate = deps.generate ?? generateStructured;
     output = roomLlmOutputSchema.parse(
       await generate(route, {
