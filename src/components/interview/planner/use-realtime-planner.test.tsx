@@ -134,7 +134,7 @@ describe("realtime interview caption conversation", () => {
     };
 
     expect(orderedCaptionLines(revised)).toEqual([
-      { speaker: "agent", text: "Tell me about yourself." },
+      { speaker: "agent", text: "Tell me about yourself.", itemId: "question" },
     ]);
   });
 

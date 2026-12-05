@@ -158,17 +158,23 @@ export function reconcileCaptionHistory(
 /**
  * Newest-last conversation from an item-keyed caption store. Each item id
  * contributes exactly one line, so a streaming draft updates in place instead
- * of stacking duplicates.
+ * of stacking duplicates. The item id is kept on the line so reconciliation can
+ * match it against the persisted turn by identity (the agent truncates the live
+ * caption, so a long answer never matches by text).
  */
 export function orderedCaptionLines(
   frames: Readonly<
     Record<string, { speaker: CaptionSpeaker; text: string; sequence: number }>
   >,
 ): CaptionConversationLine[] {
-  return Object.values(frames)
-    .filter((frame) => frame.text.trim().length > 0)
-    .sort((a, b) => a.sequence - b.sequence)
-    .map((frame) => ({ speaker: frame.speaker, text: frame.text }));
+  return Object.entries(frames)
+    .filter(([, frame]) => frame.text.trim().length > 0)
+    .sort(([, a], [, b]) => a.sequence - b.sequence)
+    .map(([itemId, frame]) => ({
+      speaker: frame.speaker,
+      text: frame.text,
+      itemId,
+    }));
 }
 
 /**

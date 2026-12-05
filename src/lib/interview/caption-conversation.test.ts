@@ -1,6 +1,7 @@
 ﻿import { describe, expect, it } from "vitest";
 import {
   appendCaptionLine,
+  orderedCaptionLines,
   reconcileCaptionHistory,
   type CaptionConversationLine,
 } from "@/lib/interview/caption-conversation";
@@ -69,5 +70,28 @@ describe("reconcileCaptionHistory identity", () => {
       { speaker: "candidate", text: "Mixed interview.", itemId: "cand-1" },
     ];
     expect(reconcileCaptionHistory(legacy, live)).toHaveLength(1);
+  });
+});
+
+describe("orderedCaptionLines projection", () => {
+  it("keeps the item id so a long answer reconciles with its persisted turn", () => {
+    const answer = "a".repeat(1001);
+    const frames = {
+      "cand-42": {
+        speaker: "candidate" as const,
+        text: answer.slice(0, 1000),
+        sequence: 1,
+      },
+    };
+    const live = orderedCaptionLines(frames);
+    expect(live).toEqual([
+      { speaker: "candidate", text: answer.slice(0, 1000), itemId: "cand-42" },
+    ]);
+
+    const persisted: CaptionConversationLine[] = [
+      { speaker: "candidate", text: answer, itemId: "cand-42" },
+    ];
+    // Text cannot match (the live caption is truncated), the projection id does.
+    expect(reconcileCaptionHistory(persisted, live)).toHaveLength(1);
   });
 });
