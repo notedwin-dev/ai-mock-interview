@@ -76,6 +76,52 @@ class ConnectingSocket implements FishTtsSocket {
   }
 }
 
+/**
+ * Emits three audio frames shortly after the flush and then stays quiet, the
+ * way Fish behaves while it is still synthesizing the tail of a reply.
+ */
+class QuietAfterAudioSocket implements FishTtsSocket {
+  readyState = 1;
+  sent: Uint8Array[] = [];
+  stopSentAfterAudio = false;
+  private audioSent = 0;
+  private handlers = new Map<string, (payload?: unknown) => void>();
+  private opened = false;
+
+  on(event: "open" | "message" | "error" | "close", listener: (payload?: unknown) => void): void {
+    this.handlers.set(event, listener);
+    if (event === "open" && !this.opened) {
+      this.opened = true;
+      queueMicrotask(() => listener());
+    }
+  }
+
+  send(data: Uint8Array): void {
+    this.sent.push(data);
+    const frame = decodeMsgpack(data);
+    if (frame?.event === "flush") {
+      for (const index of [1, 2, 3]) {
+        setTimeout(() => {
+          this.audioSent += 1;
+          this.handlers.get("message")?.(
+            encodeMsgpack({ event: "audio", audio: new Uint8Array([index, index, index]) }),
+          );
+        }, index * 20);
+      }
+      return;
+    }
+    if (frame?.event === "stop") {
+      if (this.audioSent === 3) this.stopSentAfterAudio = true;
+      queueMicrotask(() => {
+        this.handlers.get("message")?.(encodeMsgpack({ event: "finish", reason: "stop" }));
+      });
+    }
+  }
+
+  close(): void {}
+  terminate(): void {}
+}
+
 describe("Fish live TTS", () => {
   it("adds a warm delivery cue only on S2-family models", () => {
     expect(withFishStyle("Hello.", "s2.1-pro")).toBe(
@@ -149,7 +195,7 @@ describe("Fish live TTS", () => {
     expect(socket.errorHandled).toBe(true);
   });
 
-  it("opens a start frame, streams text/flush pairs and forwards audio", async () => {
+  it("opens a start frame, streams the text then one flush and forwards audio", async () => {
     const socket = new FakeSocket();
     const audio: Uint8Array[] = [];
     await streamFishTts(
@@ -175,9 +221,49 @@ describe("Fish live TTS", () => {
       request: { format: "pcm", sample_rate: 24000, reference_id: "voice-1" },
     });
     expect(frames.filter((frame) => frame?.event === "text")).toHaveLength(2);
-    expect(frames.filter((frame) => frame?.event === "flush")).toHaveLength(2);
+    // One flush for the whole reply; a flush per sentence made Fish synthesize
+    // each sentence separately and stalled the greeting mid-answer.
+    expect(frames.filter((frame) => frame?.event === "flush")).toHaveLength(1);
+    expect(frames.findIndex((frame) => frame?.event === "flush")).toBeGreaterThan(
+      frames.map((frame) => frame?.event).lastIndexOf("text"),
+    );
     expect(frames.at(-1)?.event).toBe("stop");
     expect(audio).toEqual([new Uint8Array([1, 2, 3])]);
+  });
+
+  /**
+   * The greeting stalled between sentences because each flush started its own
+   * synthesis job. The reply is buffered and flushed once, and `stop` now waits
+   * for the audio to go quiet so the tail is never cut.
+   */
+  it("waits for the audio to go quiet before sending stop", async () => {
+    const socket = new QuietAfterAudioSocket();
+    const audio: Uint8Array[] = [];
+    const started = Date.now();
+    await streamFishTts(
+      {
+        providerName: "fish-audio",
+        providerType: "preset",
+        baseUrl: "https://api.fish.audio",
+        modelId: "s2-pro",
+        apiKey: "test-key",
+        voiceId: "voice-1",
+      },
+      "First sentence. Second sentence.",
+      {
+        onAudio: (chunk) => audio.push(chunk),
+        socketFactory: () => socket,
+        stopGraceMs: 5_000,
+        stopIdleMs: 80,
+      },
+    );
+
+    // All three provider frames were forwarded before stop was requested.
+    expect(audio).toHaveLength(3);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(80);
+    const frames = socket.sent.map((bytes) => decodeMsgpack(bytes));
+    expect(frames.at(-1)?.event).toBe("stop");
+    expect(socket.stopSentAfterAudio).toBe(true);
   });
 
   /**

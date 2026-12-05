@@ -30,6 +30,16 @@ const DEFAULT_TIMEOUT_MS = 120_000;
  * restores the complete reply (measured 378 KB truncated vs 470 KB complete).
  */
 const STOP_GRACE_MS = 8_000;
+/**
+ * Send one `flush` for the whole reply, not one per sentence. Flushing each
+ * sentence made Fish synthesize them as separate jobs: the greeting stalled
+ * 6.7 s between sentences and took 24.9 s end to end, against a 1.2 s worst
+ * gap and 7.6 s with a single flush (measured 6 Dec 2026 on `s3-pro-free`).
+ * After the flush, `stop` waits for the audio to go quiet so a tail phrase is
+ * never cut, and the grace window above stays as the backstop.
+ */
+const STOP_IDLE_MS = 1_600;
+const STOP_IDLE_MS_CAP = 24_000;
 
 /** Minimal socket surface needed here; the `ws` client satisfies it. */
 export interface FishTtsSocket {
@@ -47,6 +57,8 @@ export interface FishTtsStreamOptions {
   timeoutMs?: number;
   /** Delay between the last text frame and `stop`; 0 restores the immediate send. */
   stopGraceMs?: number;
+  /** Wait for the audio to go quiet before sending `stop`; 0 disables it. */
+  stopIdleMs?: number;
   socketFactory?: (url: string, headers: Record<string, string>) => FishTtsSocket;
 }
 
@@ -145,9 +157,11 @@ export async function streamFishTts(
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const stopGraceMs = options.stopGraceMs ?? STOP_GRACE_MS;
+  const stopIdleMs = options.stopIdleMs ?? STOP_IDLE_MS;
   let settled = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let stopTimer: ReturnType<typeof setTimeout> | null = null;
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
   let stopSent = false;
   let abortListener: (() => void) | null = null;
 
@@ -158,6 +172,8 @@ export async function streamFishTts(
       timer = null;
       if (stopTimer) clearTimeout(stopTimer);
       stopTimer = null;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = null;
       if (abortListener && options.signal) {
         options.signal.removeEventListener("abort", abortListener);
       }
@@ -213,6 +229,16 @@ export async function streamFishTts(
         fail("The configured voice provider could not start the voice stream.");
       }
     };
+    /**
+     * Each audio frame pushes the quiet window out, so `stop` lands after the
+     * last phrase instead of cutting it. The grace timer above still caps the
+     * wait if the provider never goes quiet.
+     */
+    const noteAudio = () => {
+      if (settled || stopSent || stopIdleMs <= 0) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(sendStop, Math.min(stopIdleMs, STOP_IDLE_MS_CAP));
+    };
     abortListener = () => {
       fail("The voice stream was cancelled.");
       try {
@@ -242,11 +268,10 @@ export async function streamFishTts(
         );
         for (const chunk of chunks) {
           socket.send(encodeMsgpack({ event: "text", text: chunk }));
-          // Flush each sentence so the first audio arrives before the whole
-          // reply has been generated; without it the server buffers by
-          // chunk_length and the candidate hears silence.
-          socket.send(encodeMsgpack({ event: "flush" }));
         }
+        // One flush for the whole reply: Fish starts a separate synthesis job
+        // per flush, and a per-sentence flush stalled the greeting mid-answer.
+        socket.send(encodeMsgpack({ event: "flush" }));
         if (stopGraceMs <= 0) {
           sendStop();
         } else {
@@ -270,7 +295,10 @@ export async function streamFishTts(
       const event = typeof frame.event === "string" ? frame.event.toLowerCase() : "";
       if (event === "audio") {
         const audio = asAudioBytes(frame.audio);
-        if (audio && audio.byteLength > 0) options.onAudio(audio);
+        if (audio && audio.byteLength > 0) {
+          noteAudio();
+          options.onAudio(audio);
+        }
         return;
       }
       if (event === "finish") {
