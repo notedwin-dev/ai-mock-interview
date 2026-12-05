@@ -12,6 +12,7 @@ import { useStreamingAudio } from "@/components/interview/use-streaming-audio";
 import {
   assertPcmUploadOk,
   createBoundedPcmUploader,
+  mergePcmBase64,
 } from "@/lib/interview/interview-room/pcm-upload";
 import { ASR_SETUP_REQUIRED } from "@/lib/interview/labels";
 import {
@@ -384,6 +385,9 @@ export function useComposedPlanner(): VoiceRoomShellProps {
   const startedRef = useRef<Promise<string> | null>(null);
   const openingRef = useRef(false);
   const partialRef = useRef("");
+  // Mirrors the on-screen caption so a mid-answer bridge failure can hand the
+  // candidate's words back to the typed field instead of clearing them.
+  const captionRef = useRef("");
   // Monotonic identity for captured speech. A final transcript starts a new
   // capture, so a later capture can be told apart from an earlier one even when
   // both say the same words. A queued answer remembers the capture it saw.
@@ -492,7 +496,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
     // completed yet, keep the pending words in an empty typed field instead of
     // deleting them; the candidate can edit and send explicitly.
     if (preservePending) {
-      const pending = (quietRef.current?.armedText() || partialRef.current).trim();
+      const pending = (quietRef.current?.armedText() || partialRef.current || captionRef.current).trim();
       if (pending && typedDraftRef.current === "") setTypedDraft(pending);
     }
     // Invalidate any startup between the first click and getUserMedia: when the
@@ -514,6 +518,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
     setIsUserSpeaking(false);
     setMicOn(false);
     setCandidateCaption("");
+    captionRef.current = "";
     partialRef.current = "";
   }, [setTypedDraft, stopMicLevel]);
 
@@ -920,6 +925,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
               ? mergeOpenTurnPartial(partialRef.current, nextText)
               : nextText;
             partialRef.current = draftText;
+            captionRef.current = draftText;
             setCandidateCaption(draftText);
 
             if (finalized) {
@@ -1005,6 +1011,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
                   partialRef.current = leftover;
                   draftCaptureRef.current += 1;
                   draftFinalRef.current = true;
+                  captionRef.current = leftover;
                   setCandidateCaption(leftover);
                   quietRef.current?.arm(leftover, idRef.current ?? "");
                 }
@@ -1072,6 +1079,11 @@ export function useComposedPlanner(): VoiceRoomShellProps {
             );
             stopMic(true);
           },
+          // Upload round-trip can be longer than a 256 ms capture window on a
+          // slow link (measured ~345 ms); merge windows that queue behind the
+          // in-flight request so the relay keeps up instead of drifting into
+          // the overflow bound and muting the candidate mid-sentence.
+          merge: mergePcmBase64,
         });
         let relayStopped = false;
         relayStop = startPcmRelay(

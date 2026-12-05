@@ -36,6 +36,7 @@ import {
   assertPcmUploadOk,
   createBoundedPcmUploader,
   type PcmUploadFailure,
+  mergePcmBase64,
 } from "@/lib/interview/interview-room/pcm-upload";
 import {
   LIVE_BRIDGE_CANCELLED_MESSAGE,
@@ -2183,6 +2184,9 @@ export function useComposedInterview({
             });
           },
           onFailure: handlePcmFailure,
+          // Round-trip time can exceed the 256 ms window on a slow link; merge
+          // windows that queue behind an in-flight request instead of drifting.
+          merge: mergePcmBase64,
         });
         const stopRelay = startPcmRelay(stream, (base64) => {
           if (relayStopped) return;
