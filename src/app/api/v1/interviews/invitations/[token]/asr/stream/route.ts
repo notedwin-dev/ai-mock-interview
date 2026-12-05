@@ -6,6 +6,7 @@ import {
 } from "@/lib/ai/live-transcribe";
 import { db } from "@/lib/db";
 import { getDecisionsApiKey } from "@/lib/interview/decisions-env";
+import { hashInvitationToken } from "@/lib/interview/invitation-token";
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
 import { createStreamOrder } from "@/lib/interview/stream-order";
 import { subtractCommittedText } from "@/lib/interview/cumulative-transcript";
@@ -40,6 +41,12 @@ interface StreamSession {
   session: LiveTranscriptionSession;
   /** Interview that owns the invitation used to open this bridge. */
   sessionId: string;
+  /**
+   * Hash of the invitation token that opened this bridge. Every audio window
+   * re-checks it against the URL instead of re-reading the interview row: a
+   * database round trip per 256 ms window pushed the relay behind real time.
+   */
+  tokenHash: string;
   createdAt: number;
   push: (value: string) => void;
   closeSse: () => void;
@@ -876,6 +883,7 @@ export async function GET(
           id,
           session,
           sessionId: interview.sessionId,
+          tokenHash: hashInvitationToken(token),
           createdAt: Date.now(),
           push,
           closeSse,
@@ -975,10 +983,13 @@ export async function POST(
     if (streamSlot) await streamSlot.previous;
 
     const { token } = await ctx.params;
-    const interview = await resolveToken(token);
-    if (!interview) return jsonError(404, "invitation_not_found", "This interview link is not available.");
+    // The bridge is opened by an authenticated GET that already resolved this
+    // token and recorded the owning session. Re-reading that row on every audio
+    // window cost a database round trip per 256 ms of speech, which by itself
+    // put the relay behind real time, so the in-memory stream is the authority
+    // while it lives: the URL still has to hash to this stream's own token.
     const entry = streams.get(streamId);
-    if (!entry || entry.sessionId !== interview.sessionId) {
+    if (!entry || entry.tokenHash !== hashInvitationToken(token)) {
       return jsonError(404, "invitation_not_found", "This interview link is not available.");
     }
     if (!entry.session.ready || entry.session.closed) {
@@ -1018,10 +1029,13 @@ export async function PUT(
       return jsonError(400, "invalid_input", "Invalid speaking control payload.");
     }
     const { token } = await ctx.params;
-    const interview = await resolveToken(token);
-    if (!interview) return jsonError(404, "invitation_not_found", "This interview link is not available.");
+    // Speaking control arrives several times per interviewer turn, so it uses
+    // the same in-memory authority as the audio relay instead of re-reading the
+    // interview row. The URL token must still hash to the token that opened
+    // this bridge. DELETE keeps the database path: it needs the row to
+    // finalise.
     const entry = streams.get(parsed.data.streamId);
-    if (!entry || entry.sessionId !== interview.sessionId) {
+    if (!entry || entry.tokenHash !== hashInvitationToken(token)) {
       return jsonError(404, "invitation_not_found", "This interview link is not available.");
     }
     const { speaking, sequence } = parsed.data;

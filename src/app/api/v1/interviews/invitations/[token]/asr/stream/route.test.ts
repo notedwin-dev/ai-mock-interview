@@ -92,6 +92,9 @@ import { DELETE, GET, POST, PUT } from "./route";
 const TOKEN = "t".repeat(43);
 const STREAM_URL = "http://localhost/api/v1/interviews/invitations/tok/asr/stream";
 const ctx = { params: Promise.resolve({ token: TOKEN }) } as never;
+// A well-formed but different invitation token: its hash must not open or
+// control a bridge that another token opened.
+const ctxOtherToken = { params: Promise.resolve({ token: "u".repeat(43) }) } as never;
 const interview = { sessionId: "s1", userId: "owner-1", status: "active" };
 // Distinct 4-char, even-byte-count PCM windows.
 const A = "AQI=";
@@ -180,7 +183,7 @@ describe("ASR live-stream route", () => {
     for (const bridge of mocks.opened) bridge.callbacks.onClose?.();
   });
 
-  it("keeps arrival order when an earlier POST has a slow lookup and body read", async () => {
+  it("keeps arrival order when an earlier POST has a slow body read", async () => {
     const { streamId, session } = await startBridge();
     const order: string[] = [];
     session.sendAudio.mockImplementation((audio: string) => {
@@ -188,8 +191,7 @@ describe("ASR live-stream route", () => {
       order.push(audio);
     });
 
-    // The first window arrives first but its lookup and body read are slow.
-    mocks.context.mockImplementationOnce(() => delay(interview, 40));
+    // The first window arrives first but its body read is slow.
     const first = postRequest(streamId, A);
     vi.spyOn(first, "json").mockImplementation(() => delay({ streamId, audioBase64: A }, 30) as never);
 
@@ -237,18 +239,48 @@ describe("ASR live-stream route", () => {
     expect(order).toEqual(["B:AwQ=", "A:AQI="]);
   });
 
-  it("guards a failed lookup and still admits the next window", async () => {
-    const { streamId, session } = await startBridge();
+  it("still guards a failed lookup when the bridge is opened", async () => {
     mocks.context.mockRejectedValueOnce(new Error("lookup failed"));
 
-    const failed = await POST(postRequest(streamId, A), ctx);
+    const failed = await GET(getRequest(), ctx);
     expect(failed.status).toBe(500);
     expect(await failed.json()).toMatchObject({ error: { code: "internal_error" } });
-    expect(session.sendAudio).not.toHaveBeenCalled();
+  });
 
-    const ok = await POST(postRequest(streamId, B), ctx);
-    expect(ok.status).toBe(200);
-    expect(session.sendAudio).toHaveBeenCalledWith(B);
+  it("relays an audio window without re-reading the interview row", async () => {
+    const { streamId, session } = await startBridge();
+    // The open (GET) is the only database read on this path.
+    mocks.context.mockClear();
+
+    const relayed = await POST(postRequest(streamId, A), ctx);
+    expect(relayed.status).toBe(200);
+    expect(await relayed.json()).toEqual({ ok: true });
+    expect(mocks.context).not.toHaveBeenCalled();
+    expect(session.events).toEqual(["audio:AQI="]);
+  });
+
+  it("refuses an audio window sent under another invitation token", async () => {
+    const { streamId, session } = await startBridge();
+    mocks.context.mockClear();
+
+    const foreign = await POST(postRequest(streamId, A), ctxOtherToken);
+    expect(foreign.status).toBe(404);
+    expect(await foreign.json()).toMatchObject({ error: { code: "invitation_not_found" } });
+    expect(session.sendAudio).not.toHaveBeenCalled();
+    expect(mocks.context).not.toHaveBeenCalled();
+  });
+
+  it("refuses an audio window after the bridge was cleaned up", async () => {
+    const { streamId, session } = await startBridge();
+    // A provider close runs the shared teardown, dropping the in-memory entry.
+    mocks.opened[0]?.callbacks.onClose?.();
+    mocks.context.mockClear();
+
+    const late = await POST(postRequest(streamId, B), ctx);
+    expect(late.status).toBe(404);
+    expect(await late.json()).toMatchObject({ error: { code: "invitation_not_found" } });
+    expect(session.sendAudio).not.toHaveBeenCalled();
+    expect(mocks.context).not.toHaveBeenCalled();
   });
 
   it("drains admitted PCM before the end frame and rejects later windows", async () => {
@@ -1280,6 +1312,8 @@ describe("ASR live-stream route", () => {
 
   it("updates speaking state through PUT and rejects unknown or mismatched streams", async () => {
     const { streamId } = await startBridge();
+    // Control messages never re-read the interview row either.
+    mocks.context.mockClear();
 
     const unknown = await PUT(putRequest(crypto.randomUUID(), true), ctx);
     expect(unknown.status).toBe(404);
@@ -1287,10 +1321,10 @@ describe("ASR live-stream route", () => {
       error: { code: "invitation_not_found" },
     });
 
-    // Another interview's token must not control this bridge.
-    mocks.context.mockResolvedValueOnce({ ...interview, sessionId: "other" });
-    const mismatched = await PUT(putRequest(streamId, true), ctx);
+    // Another invitation token must not control this bridge.
+    const mismatched = await PUT(putRequest(streamId, true), ctxOtherToken);
     expect(mismatched.status).toBe(404);
+    expect(mocks.context).not.toHaveBeenCalled();
 
     const invalid = await PUT(
       new Request(STREAM_URL, {

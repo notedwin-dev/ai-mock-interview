@@ -202,6 +202,8 @@ describe("composed ASR live-stream route", () => {
     const postedB = await POST(postRequest(streamId, B), ctx);
     expect(postedB.status).toBe(200);
     expect(session.events).toEqual([`audio:${A}`, `audio:${B}`]);
+    // Only the GET read the generation row; the audio windows did not.
+    expect(mocks.assertComposedOwner).toHaveBeenCalledTimes(1);
 
     mocks.opened.at(-1)!.callbacks.onPartial?.("Hello");
     expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: "Hello" });
@@ -216,6 +218,31 @@ describe("composed ASR live-stream route", () => {
     const foreign = await POST(postRequest(streamId, A), ctxOther);
     expect(foreign.status).toBe(404);
     expect(session.sendAudio).not.toHaveBeenCalled();
+  });
+
+  it("rejects a relay from a different signed-in candidate", async () => {
+    const { streamId, session } = await startBridge();
+    mocks.requireApiAccount.mockResolvedValueOnce({
+      account: { userId: "44444444-4444-4444-8444-444444444444" },
+    });
+
+    const foreign = await POST(postRequest(streamId, A), ctx);
+    expect(foreign.status).toBe(404);
+    expect(await foreign.json()).toMatchObject({ error: { code: "generation_not_found" } });
+    expect(session.sendAudio).not.toHaveBeenCalled();
+  });
+
+  it("rejects a relay after the bridge was cleaned up", async () => {
+    const { streamId, session } = await startBridge();
+    // GET verified the generation once; the audio path must not re-read it.
+    expect(mocks.assertComposedOwner).toHaveBeenCalledTimes(1);
+    mocks.opened.at(-1)!.callbacks.onClose?.();
+
+    const late = await POST(postRequest(streamId, A), ctx);
+    expect(late.status).toBe(404);
+    expect(await late.json()).toMatchObject({ error: { code: "generation_not_found" } });
+    expect(session.sendAudio).not.toHaveBeenCalled();
+    expect(mocks.assertComposedOwner).toHaveBeenCalledTimes(1);
   });
 
   it("finalizes the last utterance on DELETE", async () => {
