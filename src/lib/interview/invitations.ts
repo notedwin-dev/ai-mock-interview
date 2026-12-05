@@ -226,9 +226,18 @@ export async function resolveInvitation(token: string): Promise<InvitationView |
 /** Invalidates the link. Safe to call twice. */
 export async function revokeInvitation(userId: string, sessionId: string): Promise<void> {
   const session = await loadOwned(userId, sessionId);
-  await db.interviewSession.update({
-    where: { sessionId: session.sessionId },
-    data: { invitationTokenHash: null, invitationRevokedAt: new Date() },
+  await db.$transaction(async (tx) => {
+    await tx.interviewSession.update({
+      where: { sessionId: session.sessionId },
+      data: { invitationTokenHash: null, invitationRevokedAt: new Date() },
+    });
+    // The dashboard links straight to the stored path, so a revoked link must
+    // not keep appearing in history. Clearing it sends the card back to the
+    // "Resume" action, which mints a fresh link on demand.
+    await tx.interviewGeneration.updateMany({
+      where: { sessionId: session.sessionId },
+      data: { invitationPath: null },
+    });
   });
 }
 
