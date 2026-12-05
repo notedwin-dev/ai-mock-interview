@@ -238,6 +238,25 @@ export function mergeOpenTurnPartial(currentDraft: string, incomingPartial: stri
   return incoming;
 }
 
+/**
+ * Drop the caption mirror once its words are consumed as an answer. Only the
+ * consumed answer may go: speech that arrived while the turn was in flight
+ * belongs to the next utterance and must stay recoverable when the candidate
+ * mutes. A stale mirror would otherwise re-insert the answer that was just
+ * submitted into the now-empty typed field.
+ */
+export function clearConsumedCaption(caption: string, consumed: string): string {
+  const live = caption.trim();
+  const answer = consumed.trim();
+  if (!live) return "";
+  if (!answer) return live;
+  if (live === answer) return "";
+  // A decisive commit uses the boundary snapshot, so the caption can carry
+  // trailing punctuation that the committed answer does not.
+  if (live.startsWith(answer) && /^[\s\p{P}]+$/u.test(live.slice(answer.length))) return "";
+  return live;
+}
+
 /** Root-mean-square level at or above this counts as microphone speech. */
 export const MIC_SPEAKING_RMS = 0.02;
 /** The speaking pulse outlives the last loud window by this long (400–600 ms). */
@@ -286,30 +305,71 @@ export function createMicSpeakingGate(
   };
 }
 
+type MicAudioContextCtor = typeof AudioContext;
+
+/** Resolve the browser's AudioContext constructor (Safari exposes only webkitAudioContext). */
+function resolveMicAudioContextCtor(): MicAudioContextCtor | undefined {
+  if (typeof window === "undefined") return undefined;
+  return (
+    window.AudioContext ??
+    (window as unknown as { webkitAudioContext?: MicAudioContextCtor }).webkitAudioContext
+  );
+}
+
+/**
+ * Create and start the level monitor's AudioContext on the tap itself. Mobile
+ * Safari only lets an AudioContext start from a user gesture: created after
+ * `await getUserMedia` it stays suspended, every analyser read is silence and
+ * the speaking pulse never lights even though capture works. Returns null when
+ * the browser cannot start one.
+ */
+function createMicAudioContext(): AudioContext | null {
+  const AudioContextCtor = resolveMicAudioContextCtor();
+  if (!AudioContextCtor) return null;
+  try {
+    const ctx = new AudioContextCtor();
+    void ctx.resume().catch(() => undefined);
+    return ctx;
+  } catch {
+    return null;
+  }
+}
+
+/** Idempotent release so every path that drops the stream also drops its context. */
+function closeMicAudioContext(ctx: AudioContext | null): void {
+  if (!ctx) return;
+  try {
+    void ctx.close().catch(() => undefined);
+  } catch {
+    /* already closed by the browser */
+  }
+}
+
 /**
  * Poll the live microphone level through an AnalyserNode. No audio is routed to
  * the speakers and no recorder is created: this is measurement only, and the
  * returned stop closes the AudioContext so a muted microphone is not kept hot.
+ *
+ * The context is created by the caller on the user gesture; the monitor only
+ * wires it to the stream once permission has resolved.
  */
 function startMicLevelMonitor(
+  ctx: AudioContext,
   stream: MediaStream,
   onSpeaking: (speaking: boolean) => void,
 ): () => void {
-  const AudioContextCtor =
-    typeof window === "undefined"
-      ? undefined
-      : (window.AudioContext ??
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext);
-  if (!AudioContextCtor) return () => undefined;
-  let ctx: AudioContext;
+  // The context was started on the click; resuming again covers a browser that
+  // suspended it while the permission prompt was open.
+  void ctx.resume().catch(() => undefined);
+  let source: MediaStreamAudioSourceNode;
+  let analyser: AnalyserNode;
   try {
-    ctx = new AudioContextCtor();
+    source = ctx.createMediaStreamSource(stream);
+    analyser = ctx.createAnalyser();
   } catch {
+    closeMicAudioContext(ctx);
     return () => undefined;
   }
-  void ctx.resume().catch(() => undefined);
-  const source = ctx.createMediaStreamSource(stream);
-  const analyser = ctx.createAnalyser();
   analyser.fftSize = MIC_ANALYSER_FFT_SIZE;
   source.connect(analyser);
   const samples = new Float32Array(analyser.fftSize);
@@ -333,7 +393,7 @@ function startMicLevelMonitor(
     } catch {
       /* already disconnected by the browser */
     }
-    void ctx.close().catch(() => undefined);
+    closeMicAudioContext(ctx);
     onSpeaking(false);
   };
 }
@@ -447,6 +507,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
       partialRef.current = "";
       boundaryPrefixRef.current = null;
       draftFinalRef.current = false;
+      captionRef.current = clearConsumedCaption(captionRef.current, text);
       setCandidateCaption("");
       void runTurnRef.current(text);
     });
@@ -659,6 +720,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
       messagesRef.current = next;
       setMessages(next);
       if (!preserveNewerDraft) {
+        captionRef.current = clearConsumedCaption(captionRef.current, text);
         setCandidateCaption("");
         partialRef.current = "";
         boundaryPrefixRef.current = null;
@@ -822,6 +884,12 @@ export function useComposedPlanner(): VoiceRoomShellProps {
     const epoch = micStartupEpochRef.current;
     const isStale = () => epoch !== micStartupEpochRef.current || !mountedRef.current;
     setError(null);
+    // Create and start the level monitor's AudioContext on the tap itself,
+    // before the first await. Mobile Safari only starts a context from a user
+    // gesture: created after `getUserMedia` resolves it stays suspended, so the
+    // analyser reads silence and the speaking pulse never lights even though
+    // capture works. The monitor is wired to the stream once permission lands.
+    const levelCtx = createMicAudioContext();
     try {
       // Ask for the microphone on the tap itself. Mobile Safari treats the
       // user gesture as transient: awaiting the SSE handshake first can make
@@ -829,11 +897,14 @@ export function useComposedPlanner(): VoiceRoomShellProps {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (isStale()) {
         stream.getTracks().forEach((track) => track.stop());
+        closeMicAudioContext(levelCtx);
         return;
       }
       // Measure the real microphone level from the moment capture starts. The
       // pulse follows speech immediately instead of waiting for a transcript.
-      const stopLevel = startMicLevelMonitor(stream, setIsUserSpeaking);
+      const stopLevel = levelCtx
+        ? startMicLevelMonitor(levelCtx, stream, setIsUserSpeaking)
+        : () => undefined;
       micLevelStopRef.current = stopLevel;
       // Preliminary teardown releases the microphone even if the bridge
       // handshake fails before the full teardown is installed.
@@ -1214,9 +1285,14 @@ export function useComposedPlanner(): VoiceRoomShellProps {
       schedule();
       setMicOn(true);
     } catch {
-      if (isStale()) return;
+      if (isStale()) {
+        closeMicAudioContext(levelCtx);
+        return;
+      }
       teardownRef.current?.();
       teardownRef.current = null;
+      // No teardown may have been installed yet, so close the context here too.
+      closeMicAudioContext(levelCtx);
       setError("Microphone access was denied. Type your answer below instead.");
     } finally {
       if (epoch === micStartupEpochRef.current) {
@@ -1249,6 +1325,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
     }
     partialRef.current = "";
     boundaryPrefixRef.current = null;
+    captionRef.current = clearConsumedCaption(captionRef.current, text);
     setCandidateCaption("");
     // Commit while draftFinalRef is still true: the committer's onCommit guard
     // rejects a commit after the final flag is cleared.

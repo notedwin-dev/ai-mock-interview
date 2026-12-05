@@ -8,6 +8,7 @@ import {
 import {
   addFailedSpokenAnswer,
   beginTurnDraft,
+  clearConsumedCaption,
   computeMicRms,
   createMicSpeakingGate,
   deferBehindQueuedTurns,
@@ -353,3 +354,33 @@ describe("microphone speaking detection", () => {
   });
 });
 
+describe("consumed caption mirror", () => {
+  it("clears the submitted answer so muting cannot re-insert it", () => {
+    // A quiet commit / decisive submit consumed "I led the migration" and the
+    // caption was cleared; the mirror must be cleared too, or muting before the
+    // next ASR update parks the stale answer in the now-empty typed field.
+    expect(clearConsumedCaption("I led the migration", "I led the migration")).toBe("");
+    expect(clearConsumedCaption("  I led the migration  ", "I led the migration")).toBe("");
+  });
+
+  it("clears a caption whose only remainder is punctuation", () => {
+    // A decisive commit submits the boundary snapshot, so the caption can carry
+    // trailing punctuation the committed answer does not.
+    expect(clearConsumedCaption("I led the migration.", "I led the migration")).toBe("");
+  });
+
+  it("keeps speech that arrived after the consumed answer", () => {
+    // Words spoken while the turn was in flight belong to the next utterance
+    // and must stay recoverable when the candidate mutes.
+    expect(
+      clearConsumedCaption("I led the migration we cut p95 by 40%", "I led the migration"),
+    ).toBe("I led the migration we cut p95 by 40%");
+    expect(clearConsumedCaption("we cut p95 by 40%", "I led the migration")).toBe(
+      "we cut p95 by 40%",
+    );
+  });
+
+  it("clears nothing when there was no caption", () => {
+    expect(clearConsumedCaption("", "I led the migration")).toBe("");
+  });
+});
