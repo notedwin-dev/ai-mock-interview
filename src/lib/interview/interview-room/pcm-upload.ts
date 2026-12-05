@@ -19,8 +19,13 @@
 
 /** Windows are lost after this deadline because the provider cannot keep up. */
 export const PCM_UPLOAD_TIMEOUT_MS = 10_000;
-/** At most this many windows (active + queued) may await the provider. */
-export const MAX_PENDING_PCM_UPLOADS = 6;
+/**
+ * At most this many windows (active + queued) may await the provider. Six was
+ * too tight on a mobile link: a one-second provider stall queues three windows,
+ * so a two-second stall muted the candidate. Two and a half seconds of headroom
+ * still bounds the caption lag while surviving a transient stall.
+ */
+export const MAX_PENDING_PCM_UPLOADS = 10;
 /** Windows coalesced into one request at most (~1 s of 16 kHz audio). */
 export const MAX_COALESCED_PCM_WINDOWS = 4;
 
