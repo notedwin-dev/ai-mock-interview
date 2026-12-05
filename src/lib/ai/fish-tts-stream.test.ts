@@ -282,6 +282,32 @@ describe("Fish live TTS", () => {
   });
 
   /**
+   * A forced cut can land next to whitespace that is not an ASCII space, such
+   * as the tab before `b`. That whitespace separates words, so it has to be
+   * restored even though the cut was forced rather than taken at a word
+   * boundary.
+   */
+  it("keeps whitespace removed at a forced cut", async () => {
+    for (const whitespace of ["\t", "\n"]) {
+      const socket = new FakeSocket();
+      const input = `${"a".repeat(179)}${whitespace}b`;
+      expect(input.length).toBeGreaterThan(180);
+      await streamFishTts(
+        { ...route, modelId: "s1" },
+        input,
+        { onAudio: () => undefined, socketFactory: () => socket, stopGraceMs: 0 },
+      );
+
+      const texts = socket.sent
+        .map((bytes) => decodeMsgpack(bytes))
+        .filter((frame) => frame?.event === "text")
+        .map((frame) => String(frame?.text));
+      expect(texts.length).toBeGreaterThan(1);
+      expect(texts.join("").replace(/\s+/g, " ")).toBe(`${"a".repeat(179)} b`);
+    }
+  });
+
+  /**
    * The greeting stalled between sentences because each flush started its own
    * synthesis job. The reply is buffered and flushed once, and `stop` now waits
    * for the audio to go quiet so the tail is never cut.

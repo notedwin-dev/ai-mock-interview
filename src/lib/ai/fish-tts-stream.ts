@@ -124,8 +124,16 @@ function splitSpeechChunkParts(text: string, maxChars = 180): SpeechChunk[] {
       const wordCut = remaining.lastIndexOf(" ", maxChars);
       const forced = wordCut < Math.floor(maxChars / 2);
       const cut = forced ? maxChars : wordCut;
-      chunks.push({ text: remaining.slice(0, cut).trim(), separator: !forced });
-      remaining = remaining.slice(cut).trim();
+      const left = remaining.slice(0, cut);
+      const right = remaining.slice(cut);
+      // Both `trim()` calls below can drop whitespace at this cut, and it is
+      // not always the ASCII space the word branch cuts at: a forced cut can
+      // land next to a tab, newline or other whitespace, which still separates
+      // words and must be restored. Only a cut inside an unbroken token (no
+      // whitespace either side) stays separator-free.
+      const removedWhitespace = /\s$/.test(left) || /^\s/.test(right);
+      chunks.push({ text: left.trim(), separator: removedWhitespace });
+      remaining = right.trim();
     }
     if (remaining) chunks.push({ text: remaining, separator: sentence.separator });
   }
