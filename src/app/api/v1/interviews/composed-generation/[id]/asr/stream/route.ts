@@ -323,16 +323,27 @@ type OwnerResult =
   | { ok: true; userId: string; id: string }
   | { ok: false; error: Response };
 
-async function owner(
-  _request: Request,
-  ctx: { params: Promise<{ id: string }> },
-): Promise<OwnerResult> {
+/**
+ * Signed-in candidate identity only: one account revalidation, no generation
+ * row read. Used by the audio relay, whose stream already recorded the owner
+ * when GET verified the generation.
+ */
+async function caller(ctx: { params: Promise<{ id: string }> }): Promise<OwnerResult> {
   const account = await requireApiAccount({ role: "candidate" });
   if (!account) {
     return { ok: false, error: jsonError(401, "unauthenticated", "Sign in as a candidate first.") };
   }
-  const userId = account.account.userId;
   const { id } = await ctx.params;
+  return { ok: true, userId: account.account.userId, id };
+}
+
+async function owner(
+  _request: Request,
+  ctx: { params: Promise<{ id: string }> },
+): Promise<OwnerResult> {
+  const identity = await caller(ctx);
+  if (!identity.ok) return identity;
+  const { userId, id } = identity;
   try {
     await assertComposedOwner(userId, id);
   } catch (error) {
@@ -536,8 +547,9 @@ export async function POST(
   try {
     // Auth is awaited inside the protected region: a rejected DB lookup must
     // still abandon this rank in `finally` rather than stranding every later
-    // slot on this generation (and any DELETE waiting on it).
-    const auth = await owner(request, ctx);
+    // slot on this generation (and any DELETE waiting on it). Identity only:
+    // the generation row is not re-read on the audio path (see below).
+    const auth = await caller(ctx);
     if (!auth.ok) return auth.error;
     // A body-only POST that entered earlier on this generation is still
     // unkeyed while its body parses. Include those ranks so a later URL-keyed
@@ -560,6 +572,11 @@ export async function POST(
     }
     if (streamSlot) await streamSlot.previous;
 
+    // The bridge was opened by GET, which already read the generation row and
+    // verified its owner. Re-reading that row on every 256 ms audio window cost
+    // a database round trip per window and put the relay behind real time, so
+    // the live stream is the authority while it lives: the caller must still be
+    // the signed-in candidate the stream was opened for.
     const entry = streams.get(streamId);
     if (!entry || entry.generationId !== auth.id || entry.userId !== auth.userId) {
       return jsonError(404, "generation_not_found", "This voice session no longer exists.");
