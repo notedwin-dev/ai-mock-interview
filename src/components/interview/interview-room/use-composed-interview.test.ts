@@ -3,6 +3,7 @@ import {
   PENDING_ANSWER_FALLBACK_MS,
   belongsToSupersededVoiceAnswer,
   createCapturePostGateQueue,
+  createLiveBridgeStreamIdentity,
   createTerminalAnswerSlots,
   decidePendingAnswerDeadline,
   supersededVoiceAnswerMarker,
@@ -171,6 +172,42 @@ describe("drain POST ordering", () => {
     expect(order).toEqual(["T"]);
   });
 
+  it("does not let a typed answer overtake an earlier POST still in flight", async () => {
+    const queue = createCapturePostGateQueue();
+    // An earlier live answer owns a POST that has not settled yet.
+    const earlier = queue.reserve();
+    let finishEarlier!: () => void;
+    const earlierResponse = new Promise<void>((resolve) => {
+      finishEarlier = resolve;
+    });
+    const order: string[] = [];
+    const earlierPost = (async () => {
+      await earlier.wait();
+      await earlierResponse;
+      order.push("earlier");
+      earlier.release();
+    })();
+    // Mic-off starts a drain that places one answer but delivers none: its
+    // unused slot is released and the group closes while the earlier POST is
+    // still in flight.
+    const group = queue.reserveGroup();
+    const unused = group.place();
+    const typed = queue.reserve();
+    const typedPost = (async () => {
+      await typed.wait();
+      order.push("typed");
+      typed.release();
+    })();
+    unused.release();
+    group.close();
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    // Closing the group must still wait for the predecessor POST.
+    expect(order).toEqual([]);
+    finishEarlier();
+    await Promise.all([earlierPost, typedPost]);
+    expect(order).toEqual(["earlier", "typed"]);
+  });
+
   it("does not hold later work when a drain places no answers", async () => {
     const queue = createCapturePostGateQueue();
     const group = queue.reserveGroup();
@@ -238,5 +275,30 @@ describe("typed submit supersedes an open voice answer", () => {
     // A reconnect installs a new stream and never replays the old final: the
     // first answer on the replacement stream must not be silently dropped.
     expect(belongsToSupersededVoiceAnswer(marker, 4, "stream-2")).toBe(false);
+  });
+
+  it("rejects a trailing transcript after mic-off clears the shared stream ref", () => {
+    const marker = supersededVoiceAnswerMarker({
+      bufferedGeneration: 4,
+      bufferedText: "superseded answer",
+      currentGeneration: 4,
+      streamId: "stream-1",
+    });
+    // The bridge captured its own identity when it became ready.
+    const bridgeStream = createLiveBridgeStreamIdentity();
+    bridgeStream.set("stream-1");
+    // Mic-off finalize clears the room's shared stream ref before DELETE
+    // returns, then the provider's trailing transcript arrives.
+    let sharedStreamId: string | null = "stream-1";
+    sharedStreamId = null;
+    // Comparing against the shared ref misses the stream the marker was armed
+    // on, which is what posted the discarded speech again.
+    expect(belongsToSupersededVoiceAnswer(marker, 4, sharedStreamId)).toBe(false);
+    // The emitting bridge still knows its stream, so the trailing transcript is
+    // rejected instead of becoming another answer after the typed turn.
+    expect(belongsToSupersededVoiceAnswer(marker, 4, bridgeStream.get())).toBe(true);
+    // A genuine replacement stream on the same bridge is accepted.
+    bridgeStream.set("stream-2");
+    expect(belongsToSupersededVoiceAnswer(marker, 4, bridgeStream.get())).toBe(false);
   });
 });

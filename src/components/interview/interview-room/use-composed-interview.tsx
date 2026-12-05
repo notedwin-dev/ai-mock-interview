@@ -183,6 +183,25 @@ export function belongsToSupersededVoiceAnswer(
   return marker !== null && marker.generation === generation && marker.streamId === streamId;
 }
 
+/**
+ * One live bridge's own stream identity, held in the scope of the callbacks
+ * that read its SSE events. The room's shared stream ref is cleared when a
+ * mic-off finalize starts, but the provider's trailing transcript still
+ * arrives from the stream that emitted it. Supersession checks must therefore
+ * compare against the emitting bridge's id rather than the shared ref, which a
+ * finalize may already have nulled. A reconnect of the same bridge updates
+ * this identity; a replacement bridge starts its own.
+ */
+export function createLiveBridgeStreamIdentity(initial: string | null = null) {
+  let streamId = initial;
+  return {
+    get: (): string | null => streamId,
+    set: (next: string): void => {
+      streamId = next;
+    },
+  };
+}
+
 export interface BargeInActions {
   duck: () => void;
   restore: () => void;
@@ -541,8 +560,13 @@ export function createCapturePostGateQueue() {
       let closed = false;
       let released = false;
       let releaseGroup!: () => void;
-      const done = new Promise<void>((resolve) => { releaseGroup = resolve; });
-      // Anything reserved after this point is behind every answer of the group.
+      const groupDone = new Promise<void>((resolve) => { releaseGroup = resolve; });
+      // Anything reserved after this point is behind every answer of the group
+      // AND behind the predecessor chain. A drain that places no answer (or
+      // releases an unused slot) can close immediately; that must not let later
+      // work, such as a typed answer, overtake a POST that was already in
+      // flight when the group started.
+      const done = Promise.all([predecessor, groupDone]).then(() => {});
       previous = done;
       const releaseWhenDone = () => {
         if (!closed || open > 0 || released) return;
@@ -2168,6 +2192,10 @@ export function useComposedInterview({
     );
     eventSourceRef.current = es;
     bridgeErrorRef.current = null;
+    // This bridge's own stream identity, captured in the callbacks below. A
+    // mic-off finalize clears the shared streamIdRef before DELETE returns, so
+    // supersession checks must use the stream that actually emitted the event.
+    const bridgeStream = createLiveBridgeStreamIdentity();
     return await new Promise<BridgeOpenResult>((resolve) => {
       let ready = false;
       let settled = false;
@@ -2232,6 +2260,7 @@ export function useComposedInterview({
             // The bridge reconnected: retarget queued PCM posts and release the
             // superseded server stream instead of posting into a closed one.
             streamIdRef.current = transition.streamId;
+            bridgeStream.set(transition.streamId);
             bridgeRetargetRef.current?.(transition.streamId);
             // The new stream has no playback state yet: if the interviewer is
             // already speaking, tell it now rather than waiting for the next
@@ -2247,6 +2276,7 @@ export function useComposedInterview({
           settled = true;
           if (pendingBridgeRef.current?.es === es) pendingBridgeRef.current = null;
           streamIdRef.current = transition.streamId;
+          bridgeStream.set(transition.streamId);
           streamModeRef.current = true;
           // Playback may have started while the microphone (and therefore the
           // bridge) was off; sync tells the new stream it is still speaking.
@@ -2261,7 +2291,7 @@ export function useComposedInterview({
           if (belongsToSupersededVoiceAnswer(
             supersededVoiceAnswerRef.current,
             generation,
-            streamIdRef.current,
+            bridgeStream.get(),
           )) {
             return;
           }
@@ -2303,7 +2333,7 @@ export function useComposedInterview({
           if (belongsToSupersededVoiceAnswer(
             supersededVoiceAnswerRef.current,
             generation,
-            streamIdRef.current,
+            bridgeStream.get(),
           )) {
             return;
           }
@@ -2365,7 +2395,7 @@ export function useComposedInterview({
           if (!draining && !belongsToSupersededVoiceAnswer(
             supersededVoiceAnswerRef.current,
             generation,
-            streamIdRef.current,
+            bridgeStream.get(),
           )) {
             armPendingAnswerFallback(generation);
           }
