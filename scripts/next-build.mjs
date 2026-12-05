@@ -137,15 +137,15 @@ function run() {
     const warnings = findWarnings(collected);
     if (code !== 0) {
       console.error(`\nnext build failed with exit code ${code ?? "unknown"}.`);
-      process.exit(code ?? 1);
-    }
-    if (warnings.length > 0) {
+      process.exitCode = code ?? 1;
+    } else if (warnings.length > 0) {
       console.error(`\nBuild emitted ${warnings.length} warning line(s); treating as failure:`);
       for (const line of warnings) console.error(`  ${stripAnsi(line).trim()}`);
-      process.exit(1);
+      process.exitCode = 1;
+    } else {
+      console.log("\nBuild completed with no warnings.");
+      process.exitCode = 0;
     }
-    console.log("\nBuild completed with no warnings.");
-    process.exit(0);
   });
 }
 
@@ -154,9 +154,10 @@ if (scanFlag !== -1) {
   const file = process.argv[scanFlag + 1];
   if (!file) {
     console.error("--scan requires a log file path");
-    process.exit(2);
+    process.exitCode = 2;
+  } else {
+    process.exitCode = scanFile(file);
   }
-  process.exit(scanFile(file));
 } else {
   run();
 }

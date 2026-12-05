@@ -108,6 +108,21 @@ describe("account deletion service", () => {
     expect(mocks.findUnique).toHaveBeenCalledTimes(1);
   });
 
+  it("returns a pending request recreated after the cancel write instead of reporting expiration", async () => {
+    // A retried POST can create a new request between the conditional update
+    // and the state read; its future deadline means cancellation is not expired.
+    mocks.updateMany.mockResolvedValue({ count: 0 });
+    mocks.findUnique.mockResolvedValue({
+      accountStatus: "pending_deletion",
+      deletionRequestedAt: new Date(),
+      deletionDeadlineAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+    });
+
+    await expect(cancelAccountDeletion(USER_ID)).resolves.toMatchObject({
+      status: "pending_deletion",
+    });
+  });
+
   it("purges only expired pending accounts and removes resume objects", async () => {
     const deadline = new Date(Date.now() - 1_000);
     mocks.findUnique.mockResolvedValue({

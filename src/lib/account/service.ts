@@ -105,12 +105,18 @@ export async function cancelAccountDeletion(
     throw new AccountDeletionError("not_found", "Account not found.");
   }
   if (result.count === 0 && state.status === "pending_deletion") {
-    // Pending with an elapsed (or missing) deadline: cancellation is refused
-    // so a racing purge cannot reactivate an account mid-deletion.
-    throw new AccountDeletionError(
-      "deletion_expired",
-      "The deletion grace period has ended; this account can no longer be restored.",
-    );
+    // The zero-row update can also mean a retried POST recreated the request
+    // after the conditional write ran, so the pending row we read may not be
+    // the one whose grace period elapsed. Only refuse when its deadline has
+    // genuinely passed (or is missing); a pending request with a future
+    // deadline is still cancellable and its state is returned as-is.
+    const deadline = state.deadlineAt ? Date.parse(state.deadlineAt) : Number.NaN;
+    if (!Number.isFinite(deadline) || deadline <= now.getTime()) {
+      throw new AccountDeletionError(
+        "deletion_expired",
+        "The deletion grace period has ended; this account can no longer be restored.",
+      );
+    }
   }
   return state;
 }

@@ -990,7 +990,14 @@ export async function probeProviderConfiguration(
                 // session.updated (type discriminator), not Scribe's message_type.
                 classifyFrame: elevenLabsRealtimeFrameVerdict,
               }
-            : {}),
+            : isGoogleSession
+              ? {
+                  // Gemini Live answers with setupComplete/serverContent and reports
+                  // setup failures as `error` frames; without this check an error
+                  // frame would be accepted as a valid session.
+                  classifyFrame: googleLiveFrameVerdict,
+                }
+              : {}),
           ...(openFrame ? { openFrame } : {}),
           awaitServerFrame: true,
           factory: socketFactory,
@@ -1296,6 +1303,9 @@ export async function probeProviderConfiguration(
                 inputAudioTranscription: {},
               },
             }),
+            // Same Gemini Live wire as realtime: setup errors must fail the probe
+            // instead of being accepted as "the provider sent something".
+            classifyFrame: googleLiveFrameVerdict,
             awaitServerFrame: true,
             factory: socketFactory,
           });
