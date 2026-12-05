@@ -509,6 +509,77 @@ describe("ASR live-stream route", () => {
     expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: restarted });
   });
 
+  it("keeps a short restarted answer that prefixes the committed one", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+    const committed = "I used React for the frontend and wrote component tests.";
+
+    callbacks.onTranscript?.(committed);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: committed });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: committed });
+
+    // A restarted answer can be shorter than, and a prefix of, what was already
+    // committed. It is new speech, not a replay: dropping it would lose the
+    // answer entirely.
+    expect((await POST(postRequest(streamId, B), ctx)).status).toBe(200);
+    const restarted = "I used React.";
+    callbacks.onTranscript?.(restarted);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: restarted });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: restarted });
+  });
+
+  it("replaces unsettled text with a shorter SMART snapshot", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+    const draft = "I built the service with React.";
+    const corrected = "I built the service.";
+
+    callbacks.onTranscript?.(draft);
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: draft });
+
+    // SMART self-corrects by retracting words it has not settled yet. The
+    // shorter snapshot is authoritative, so the finalized answer must not keep
+    // the retracted words.
+    callbacks.onTranscript?.(corrected);
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: corrected });
+
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: corrected });
+  });
+
+  it("keeps a restarted answer whose opening overlaps the committed suffix", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+    const committed = "For the frontend I wrote component tests for the whole design system.";
+
+    callbacks.onTranscript?.(committed);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: committed });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: committed });
+
+    // The restarted answer begins with the committed suffix. Anchoring on that
+    // run before checking the opening would trim the start of the new answer.
+    expect((await POST(postRequest(streamId, B), ctx)).status).toBe(200);
+    const restarted =
+      "I wrote component tests for the whole design system. I also reviewed pull requests.";
+    callbacks.onTranscript?.(restarted);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: restarted });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: restarted });
+  });
+
   it("keeps repeated opening words when a finalized delta follows an incomplete segment", async () => {
     const { streamId, reader, decoder } = await startBridge();
     expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);

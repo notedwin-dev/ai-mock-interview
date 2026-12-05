@@ -502,6 +502,34 @@ function cumulativeWords(text: string): CumulativeWord[] {
 const CUMULATIVE_ANCHOR_MAX_WORDS = 12;
 /** Shortest anchor trusted to locate where the committed text ends. */
 const CUMULATIVE_ANCHOR_MIN_WORDS = 6;
+/** Words compared when checking that a snapshot still carries the committed opening. */
+const CUMULATIVE_OPENING_WORDS = 4;
+/**
+ * Shortest snapshot that can be dismissed as a replay of committed text. A
+ * shorter one is treated as a restarted answer: "I used React." after a long
+ * committed sentence is new speech that merely prefixes it.
+ */
+const CUMULATIVE_STALE_MIN_WORDS = 6;
+
+/**
+ * True while a snapshot still carries the beginning of the committed text, so
+ * an anchor inside it describes the same answer. A revision inside the opening
+ * is tolerated; a different opening means the provider restarted.
+ */
+function sharesCommittedOpening(
+  committed: readonly CumulativeWord[],
+  incoming: readonly CumulativeWord[],
+): boolean {
+  if (committed.length === 0 || incoming.length === 0) return false;
+  if (committed[0]!.normalized !== incoming[0]!.normalized) return false;
+  const compared = Math.min(CUMULATIVE_OPENING_WORDS, committed.length, incoming.length);
+  let matches = 0;
+  for (let index = 0; index < compared; index += 1) {
+    if (committed[index]!.normalized === incoming[index]!.normalized) matches += 1;
+  }
+  // Allow one revised word inside the opening (SMART re-decodes as it grows).
+  return matches >= Math.max(2, compared - 1);
+}
 
 /**
  * Index in `incoming` just past the earliest occurrence of the longest trailing
@@ -564,25 +592,36 @@ function reduceCumulativeSnapshot(
   const delta = subtractCommittedText(baseline, raw);
   if (delta !== raw) return { kind: "tail", delta };
 
+  const incomingWords = cumulativeWords(raw);
   if (watermark) {
     const delivered = comparableTranscript(watermark);
     const incoming = comparableTranscript(raw);
-    if (
-      incoming.length > 0 &&
-      incoming.length < delivered.length &&
-      delivered.startsWith(incoming)
-    ) {
-      return { kind: "stale" };
+    if (incoming.length > 0 && incoming.length < delivered.length && delivered.startsWith(incoming)) {
+      // A shorter snapshot is either a retraction of words this segment has not
+      // settled yet (SMART replaces its buffer) or a replay of committed text.
+      const unsettled = delivered.slice(comparableTranscript(baseline).length);
+      if (unsettled.length > incoming.length && unsettled.startsWith(incoming)) {
+        return { kind: "restart", delta: raw };
+      }
+      // Whole earlier answers are the replay shape; a short snapshot that only
+      // prefixes a longer answer is a restarted answer and must be kept.
+      if (incomingWords.length >= CUMULATIVE_STALE_MIN_WORDS) return { kind: "stale" };
+      return { kind: "restart", delta: raw };
     }
   }
 
   if (baseline) {
-    const incoming = cumulativeWords(raw);
-    const cut = cumulativeAnchorCut(cumulativeWords(baseline), incoming);
-    if (cut !== -1) {
-      const next = incoming[cut];
-      const tail = next ? raw.slice(next.start).trim() : "";
-      return tail ? { kind: "tail", delta: tail } : { kind: "stale" };
+    const committed = cumulativeWords(baseline);
+    // Only anchor inside a snapshot that still carries the committed opening.
+    // Otherwise the provider restarted and the snapshot is a new answer that
+    // merely shares its tail with the committed text.
+    if (sharesCommittedOpening(committed, incomingWords)) {
+      const cut = cumulativeAnchorCut(committed, incomingWords);
+      if (cut !== -1) {
+        const next = incomingWords[cut];
+        const tail = next ? raw.slice(next.start).trim() : "";
+        return tail ? { kind: "tail", delta: tail } : { kind: "stale" };
+      }
     }
   }
 
