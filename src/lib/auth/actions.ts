@@ -87,7 +87,7 @@ export async function registerAction(
     await signIn("credentials", {
       email: parsed.data.email,
       password: parsed.data.password,
-      redirectTo: "/dashboard",
+      redirectTo: "/start",
     });
   } catch (error) {
     if (error instanceof AuthError) {
@@ -112,7 +112,7 @@ export async function authenticateAction(
     await signIn("credentials", {
       email: formData.get("email"),
       password: formData.get("password"),
-      redirectTo: "/dashboard",
+      redirectTo: "/start",
     });
   } catch (error) {
     if (error instanceof AuthError) {

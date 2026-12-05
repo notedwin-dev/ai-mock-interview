@@ -131,6 +131,7 @@ export async function POST(
           experienceLevel: interview.experienceLevel,
           techStack: interview.techStack,
           questionCount: interview.questionCount,
+          candidateContext: interview.candidateContext,
           realtime,
         },
         config,

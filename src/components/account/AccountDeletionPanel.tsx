@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { useRouter } from "next/navigation";
 import type { AccountDeletionState } from "@/lib/account/service";
 
 interface AccountDeletionPanelProps {
@@ -30,13 +31,14 @@ export function AccountDeletionPanel({
   const [deletion, setDeletion] = useState(initialDeletion);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const router = useRouter();
 
   const pending = deletion.status === "pending_deletion";
 
   async function requestDeletion() {
     if (
       !window.confirm(
-        "Request account deletion? Your account and interviews become inaccessible immediately. You have 7 days to cancel.",
+        "Request account deletion? Your dashboard access is suspended immediately. You have 7 days to cancel, and interview links you already shared stay active until the deadline.",
       )
     ) {
       return;
@@ -51,6 +53,7 @@ export function AccountDeletionPanel({
       }
       const result = (await response.json()) as { deletion: AccountDeletionState };
       setDeletion(result.deletion);
+      router.refresh();
     } catch {
       setError("The deletion request could not be saved. Try again.");
     } finally {
@@ -69,6 +72,7 @@ export function AccountDeletionPanel({
       }
       const result = (await response.json()) as { deletion: AccountDeletionState };
       setDeletion(result.deletion);
+      router.refresh();
     } catch {
       setError("The deletion request could not be cancelled. Try again.");
     } finally {
@@ -125,10 +129,11 @@ export function AccountDeletionPanel({
         ) : (
           <>
             <p className="mt-2 max-w-2xl text-sm text-ink-muted">
-              Requesting deletion removes access immediately and permanently
-              deletes the account, profile, resumes, interviews, transcripts and
-              evaluations after a 7-day grace period. You can cancel during the
-              grace period.
+              Requesting deletion suspends dashboard access immediately and
+              permanently deletes the account, profile, resumes, interviews,
+              transcripts and evaluations after a 7-day grace period. Interview
+              links you already shared stay active until the deadline. You can
+              cancel during the grace period.
             </p>
             <button
               type="button"

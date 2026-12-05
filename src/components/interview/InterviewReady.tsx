@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { ArrowLeft, CalendarClock, Loader2, Play } from "lucide-react";
+import { ResumeInterviewButton } from "@/components/dashboard/ResumeInterviewButton";
 
 /**
  * Standalone "interview is ready" page shown AFTER the generation call has
@@ -19,6 +20,7 @@ export function InterviewReady({
   topics,
   level,
   invitationPath,
+  active,
 }: {
   sessionId: string;
   role: string;
@@ -27,7 +29,12 @@ export function InterviewReady({
   questions: number | null;
   topics: string[];
   level: string | null;
-  invitationPath: string;
+  /**
+   * Null once the owner revokes the shared link: the page keeps its details
+   * and offers Resume (which mints a fresh link) instead of a dead Start link.
+   */
+  invitationPath: string | null;
+  active: boolean;
 }) {
   const router = useRouter();
   const [scheduling, setScheduling] = useState(false);
@@ -87,11 +94,20 @@ export function InterviewReady({
           <p className="mt-1 text-xs text-ink-muted">
             You can edit these details or reschedule from your dashboard any time before you start.
           </p>
+          {!invitationPath ? (
+            <p className="mt-4 rounded-2xl border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-200" role="status">
+              The shared link for this interview was revoked. Resume it to get a fresh link, or schedule it for later.
+            </p>
+          ) : null}
           {!scheduling ? (
             <div className="mt-4 grid gap-3 sm:grid-cols-3">
-              <button type="button" onClick={() => router.push(`${invitationPath}/waiting`)} className="btn-primary justify-center">
-                <Play className="h-4 w-4" aria-hidden /> Start now
-              </button>
+              {invitationPath ? (
+                <button type="button" onClick={() => router.push(`${invitationPath}/waiting`)} className="btn-primary justify-center">
+                  <Play className="h-4 w-4" aria-hidden /> Start now
+                </button>
+              ) : (
+                <ResumeInterviewButton sessionId={sessionId} active={active} className="btn-primary justify-center" />
+              )}
               <button type="button" onClick={() => setScheduling(true)} className="btn-ghost justify-center">
                 <CalendarClock className="h-4 w-4" aria-hidden /> Schedule for later
               </button>

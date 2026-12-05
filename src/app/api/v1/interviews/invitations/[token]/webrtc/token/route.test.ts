@@ -99,6 +99,24 @@ describe("POST .../webrtc/token", () => {
     expect(mocks.dispatch).not.toHaveBeenCalled();
   });
 
+  it("refuses a different realtime provider even when the model id matches", async () => {
+    // Only the provider moved: a provider swap must still fail closed, because
+    // the same model id under another provider is a different runtime.
+    mocks.resolveRealtime.mockResolvedValueOnce({
+      providerName: "openai",
+      providerType: "preset",
+      baseUrl: "https://api.openai.com/v1",
+      modelId: "gemini-3.8-live-extended-thinking",
+      apiKey: "openai-key",
+    });
+    const response = await POST(new Request("http://localhost/x", { method: "POST" }), ctx);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      error: { code: "realtime_provider_changed" },
+    });
+    expect(mocks.dispatch).not.toHaveBeenCalled();
+  });
+
   it("launches an OpenAI realtime room with the stored key", async () => {
     mocks.context.mockResolvedValueOnce({
       sessionId: "session-1",

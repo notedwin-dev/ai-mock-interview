@@ -101,6 +101,15 @@ d("invitation links (TT-21)", () => {
   it("revocation invalidates future access and is idempotent", async () => {
     const session = await makeSession();
     const issued = await issueInvitation(ownerId, session.sessionId);
+    await db.interviewGeneration.create({
+      data: {
+        userId: ownerId,
+        roomName: `room-${randomBytes(4).toString("hex")}`,
+        workerTokenHash: randomBytes(32).toString("hex"),
+        sessionId: session.sessionId,
+        invitationPath: issued.path,
+      },
+    });
     await revokeInvitation(ownerId, session.sessionId);
     await revokeInvitation(ownerId, session.sessionId);
 
@@ -108,6 +117,11 @@ d("invitation links (TT-21)", () => {
     const stored = await db.interviewSession.findUniqueOrThrow({ where: { sessionId: session.sessionId } });
     expect(stored.invitationTokenHash).toBeNull();
     expect(stored.invitationRevokedAt).not.toBeNull();
+    // The history card must stop linking a dead invitation path.
+    const generation = await db.interviewGeneration.findFirstOrThrow({
+      where: { sessionId: session.sessionId },
+    });
+    expect(generation.invitationPath).toBeNull();
   });
 
   it("reissuing replaces the old link", async () => {
@@ -135,6 +149,44 @@ d("invitation links (TT-21)", () => {
       where: { sessionId: session.sessionId },
     });
     expect(stored.status).toBe("active");
+  });
+
+  it("reuses the running link and keeps the transcript when reopening an interview", async () => {
+    const session = await makeSession();
+    const issued = await issueInvitation(ownerId, session.sessionId);
+    await db.interviewGeneration.create({
+      data: {
+        userId: ownerId,
+        roomName: `room-${randomBytes(4).toString("hex")}`,
+        workerTokenHash: randomBytes(32).toString("hex"),
+        sessionId: session.sessionId,
+        invitationPath: issued.path,
+      },
+    });
+    // The candidate has already started talking through this token.
+    await db.interviewSession.update({
+      where: { sessionId: session.sessionId },
+      data: { status: "active", startedAt: new Date() },
+    });
+    await db.conversationMessage.create({
+      data: {
+        sessionId: session.sessionId,
+        sequenceNumber: 1,
+        speakerType: "candidate",
+        messageKind: "candidate_response",
+        contentText: "An answer already on the record.",
+      },
+    });
+
+    const reopened = await issueInvitation(ownerId, session.sessionId, { allowActive: true });
+
+    // Rotating here would 404 the agent's transcript writes: same token, same path.
+    expect(reopened.token).toBe(issued.token);
+    expect(reopened.path).toBe(issued.path);
+    expect(await resolveInvitation(reopened.token)).not.toBeNull();
+    expect(
+      await db.conversationMessage.count({ where: { sessionId: session.sessionId } }),
+    ).toBe(1);
   });
 
   it("scopes issue and revoke to the owning candidate", async () => {

@@ -35,7 +35,7 @@ import {
   postCaption,
   startGeneration,
 } from "./generation";
-import { resolveInvitation } from "./invitations";
+import { resolveInvitation, revokeInvitation } from "./invitations";
 
 const TEST_DATABASE_URL = process.env["TEST_DATABASE_URL"];
 const d = describe.skipIf(!TEST_DATABASE_URL);
@@ -256,6 +256,42 @@ d("voice interview generation (integration)", () => {
     } finally {
       findFirst.mockRestore();
     }
+
+    await db.userAccount.delete({ where: { userId } });
+  });
+
+  it("refuses to replay a confirmation whose invitation link was revoked", async () => {
+    const userId = await makeUser();
+    await configureCustomRuntime(userId);
+    await setActiveRuntimeMode(userId, "custom");
+    await db.interviewCategory.upsert({
+      where: { categoryCode: "technical" },
+      create: { categoryCode: "technical", categoryName: "Technical" },
+      update: { isActive: true },
+    });
+
+    dispatchMock.mockClear();
+    const started = await startGeneration(userId);
+    const meta = dispatchMock.mock.calls[0]?.[0] as { workerToken: string };
+    await completeGeneration(started.id, meta.workerToken, {
+      role: "Backend Engineer",
+      type: "technical",
+      level: "Senior",
+      techstack: "Node.js",
+      amount: "5",
+      strictness: "Balanced",
+    });
+    const done = await getGeneration(userId, started.id);
+    const input = { ...done.config!, techStack: ["Node.js"] };
+    const first = await confirmGeneration(userId, started.id, input);
+    await revokeInvitation(userId, first.sessionId);
+
+    // Revocation nulls the stored path; the replay must not hand that null back
+    // to callers typed as string. The dashboard's Resume control mints a new one.
+    await expect(confirmGeneration(userId, started.id, input)).rejects.toMatchObject({
+      code: "invalid_state",
+      message: expect.stringContaining("revoked"),
+    });
 
     await db.userAccount.delete({ where: { userId } });
   });

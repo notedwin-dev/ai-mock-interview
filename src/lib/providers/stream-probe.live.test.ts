@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { encodeMsgpack } from "./msgpack";
+import { fishTtsFrameVerdict, googleLiveFrameVerdict } from "./probe";
 import { probeWebSocketSession } from "./stream-probe";
 
 /**
@@ -26,6 +27,7 @@ describe.skipIf(!live)("live streaming provider probes", () => {
           },
         }),
         awaitServerFrame: true,
+        classifyFrame: googleLiveFrameVerdict,
         timeoutMs: 20_000,
       });
       expect(result.ok).toBe(true);
@@ -47,6 +49,7 @@ describe.skipIf(!live)("live streaming provider probes", () => {
           request: { text: "ping", format: "mp3", latency: "balanced" },
         }),
         awaitServerFrame: true,
+        classifyFrame: fishTtsFrameVerdict,
         timeoutMs: 20_000,
       });
       expect(result.ok).toBe(true);

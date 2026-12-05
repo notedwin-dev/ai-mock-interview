@@ -15,27 +15,31 @@ async function HistoryContent({
 }) {
   const { account } = await requireAccount({ role: "candidate" });
   const rawPage = Number((await searchParams).page ?? "1");
-  const page = Number.isFinite(rawPage) && rawPage > 0 ? Math.floor(rawPage) : 1;
+  const requestedPage =
+    Number.isFinite(rawPage) && rawPage > 0 ? Math.max(1, Math.floor(rawPage)) : 1;
 
-  const [total, sessions] = await Promise.all([
-    db.interviewSession.count({ where: { userId: account.userId } }),
-    db.interviewSession.findMany({
-      where: { userId: account.userId },
-      orderBy: { createdAt: "desc" },
-      skip: (page - 1) * PAGE_SIZE,
-      take: PAGE_SIZE,
-      select: {
-        sessionId: true,
-        jobRole: true,
-        categoryNameSnapshot: true,
-        evaluationMode: true,
-        status: true,
-        scheduledAt: true,
-        createdAt: true,
-        completedAt: true,
-      },
-    }),
-  ]);
+  // Count first so an out-of-range URL (e.g. the last item on page 2 was
+  // deleted) lands on the last real page instead of showing "No interviews".
+  const total = await db.interviewSession.count({ where: { userId: account.userId } });
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const page = Math.min(requestedPage, totalPages);
+
+  const sessions = await db.interviewSession.findMany({
+    where: { userId: account.userId },
+    orderBy: { createdAt: "desc" },
+    skip: (page - 1) * PAGE_SIZE,
+    take: PAGE_SIZE,
+    select: {
+      sessionId: true,
+      jobRole: true,
+      categoryNameSnapshot: true,
+      evaluationMode: true,
+      status: true,
+      scheduledAt: true,
+      createdAt: true,
+      completedAt: true,
+    },
+  });
 
   const generationRows =
     sessions.length === 0
@@ -48,8 +52,6 @@ async function HistoryContent({
   for (const row of generationRows) {
     if (row.sessionId) invitationPaths.set(row.sessionId, row.invitationPath ?? null);
   }
-
-  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
   return (
     <>

@@ -19,6 +19,8 @@ export interface DispatchContext {
   experienceLevel?: string | null;
   techStack?: string[];
   questionCount?: number | null;
+  /** Owner-provided profile background, used only to tailor questions. */
+  candidateContext?: string | null;
   /** Candidate's resolved realtime agent; the worker owns its own wire. */
   realtime?: {
     providerName: string;
@@ -116,6 +118,7 @@ export async function dispatchInterviewerAgent(
       experienceLevel: context.experienceLevel,
       techStack: context.techStack,
       questionCount: context.questionCount,
+      candidateContext: context.candidateContext ?? null,
       realtime: context.realtime,
     },
     config,

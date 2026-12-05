@@ -92,12 +92,23 @@ interface PerformanceSummary {
 }
 
 async function loadPerformance(userId: string): Promise<PerformanceSummary> {
-  const [completed, evaluations] = await Promise.all([
+  const evaluationWhere = {
+    session: { userId },
+    evaluationStatus: "completed" as const,
+  };
+  const [completed, evaluated, average, recentEvaluations] = await Promise.all([
     db.interviewSession.count({ where: { userId, status: "completed" } }),
+    db.interviewEvaluation.count({
+      where: { ...evaluationWhere, overallScore: { not: null } },
+    }),
+    db.interviewEvaluation.aggregate({
+      where: { ...evaluationWhere, overallScore: { not: null } },
+      _avg: { overallScore: true },
+    }),
     db.interviewEvaluation.findMany({
-      where: { session: { userId }, evaluationStatus: "completed" },
+      where: { ...evaluationWhere, overallScore: { not: null } },
       orderBy: { completedAt: "desc" },
-      take: 30,
+      take: 5,
       select: {
         overallScore: true,
         completedAt: true,
@@ -105,7 +116,7 @@ async function loadPerformance(userId: string): Promise<PerformanceSummary> {
       },
     }),
   ]);
-  const scored = evaluations.flatMap((evaluation) =>
+  const recent = recentEvaluations.flatMap((evaluation) =>
     evaluation.overallScore === null || !evaluation.completedAt
       ? []
       : [{
@@ -115,15 +126,14 @@ async function loadPerformance(userId: string): Promise<PerformanceSummary> {
           completedAt: evaluation.completedAt,
         }],
   );
-  const averageScore =
-    scored.length === 0
-      ? null
-      : scored.reduce((total, entry) => total + entry.score, 0) / scored.length;
   return {
     completed,
-    evaluated: scored.length,
-    averageScore,
-    recent: scored.slice(0, 5),
+    // Lifetime totals, not a capped sample: the recent list below is limited
+    // independently so the headline numbers stay account-wide.
+    evaluated,
+    averageScore:
+      average._avg.overallScore === null ? null : Number(average._avg.overallScore),
+    recent,
   };
 }
 
@@ -180,16 +190,24 @@ async function DashboardContent() {
 
   let recentSessions: RecentSessionRow[] = [];
   let upcomingSessions: UpcomingSessionRow[] = [];
-  let performance: PerformanceSummary | null = null;
   let sessionsFailed = false;
   try {
-    [recentSessions, upcomingSessions, performance] = await Promise.all([
+    [recentSessions, upcomingSessions] = await Promise.all([
       loadRecentSessions(account.userId),
       loadUpcomingSessions(account.userId),
-      loadPerformance(account.userId),
     ]);
   } catch {
     sessionsFailed = true;
+  }
+
+  // Performance has its own failure boundary: a slow/failed aggregate must not
+  // hide the session lists (and vice versa).
+  let performance: PerformanceSummary | null = null;
+  let performanceFailed = false;
+  try {
+    performance = await loadPerformance(account.userId);
+  } catch {
+    performanceFailed = true;
   }
 
   // A candidate needs one runtime: a native realtime agent or the custom
@@ -215,7 +233,11 @@ async function DashboardContent() {
         >
           Performance
         </h2>
-        {performance === null || performance.evaluated === 0 ? (
+        {performanceFailed ? (
+          <p className="mt-4 rounded-2xl border border-line bg-raised/40 p-5 text-sm text-ink-muted">
+            Your performance summary could not be loaded. Try again in a moment.
+          </p>
+        ) : performance === null || performance.evaluated === 0 ? (
           <p className="mt-4 rounded-2xl border border-line bg-raised/40 p-5 text-sm text-ink-muted">
             Complete an interview and open its feedback report to start building
             your score history.

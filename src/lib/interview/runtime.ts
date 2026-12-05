@@ -53,15 +53,24 @@ function bestServingRow(
   rows: ProviderConfigSummary[],
   capability: RuntimeCapability,
 ): ProviderConfigSummary | null {
+  const serving = rows.filter(
+    (row) => row.isEnabled && row.capabilities[capability],
+  );
+  // Mirrors the server router (`pickServingRow`): a row dedicated to this
+  // capability wins over a mixed row, and a validated row is never shadowed by
+  // an unvalidated one. When only unvalidated realtime rows exist, readiness
+  // stays false but the row is still reported so the UI can name it.
+  const validated = serving.filter((row) => row.credentialStatus === "valid");
+  const usable = validated.length > 0 ? validated : serving;
+  const dedicated = usable.filter((row) => {
+    const runtimeCaps = Object.keys(row.capabilities).filter(
+      (key) => key !== "scorer",
+    );
+    return runtimeCaps.length === 1 && runtimeCaps[0] === capability;
+  });
+  const pool = dedicated.length > 0 ? dedicated : usable;
   return (
-    rows
-      .filter((row) => row.isEnabled && row.capabilities[capability])
-      .sort((a, b) => {
-        // A validated connection must not be shadowed by an older dummy row.
-        if (a.credentialStatus === "valid" && b.credentialStatus !== "valid") return -1;
-        if (b.credentialStatus === "valid" && a.credentialStatus !== "valid") return 1;
-        return 0;
-      })[0] ?? null
+    pool.find((row) => row.credentialStatus === "valid") ?? pool[0] ?? null
   );
 }
 
@@ -123,6 +132,18 @@ export function selectRuntime(
       servingProvider: realtime.providerName,
       requiredCapabilities: [],
       row: realtime,
+    };
+  }
+  if (activeMode === "realtime") {
+    // An explicit realtime choice must never fall through to the custom
+    // pipeline (whose setup error would mislead the candidate): with no
+    // admitted realtime row the realtime route is simply not ready yet.
+    return {
+      mode: "realtime",
+      ready: false,
+      servingProvider: null,
+      requiredCapabilities: [],
+      row: null,
     };
   }
 

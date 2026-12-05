@@ -386,7 +386,7 @@ export async function createInterviewSession(
         evaluationMode: parsed.evaluationMode,
         category: category.categoryCode,
         categoryName: category.categoryName,
-      });
+      }, runtimeMode === "preset_realtime" ? "realtime" : "custom");
     } catch {
       if (runtimeMode === "custom") {
         throw new InterviewError(
@@ -441,7 +441,11 @@ export async function createInterviewSession(
   }
   return {
     ...toSessionSummary(session, providerRouteSnapshot),
-    invitation: { token: invitationToken, path: invitationPath(invitationToken) },
+    invitation: {
+      token: invitationToken,
+      path: invitationPath(invitationToken),
+      status: session.status,
+    },
   };
 }
 
@@ -1526,14 +1530,13 @@ export async function deleteOwnInterview(userId: string, sessionId: string): Pro
     where: { sessionId: session.sessionId },
     select: { storageKey: true },
   });
-  await db.interviewSession.delete({ where: { sessionId: session.sessionId } });
-
+  // Delete the media before the metadata row: if storage fails, the session
+  // still references the recording and the owner can retry the deletion.
+  // (The local store treats an already-missing key as success, so a retry is
+  // safe after a partial failure.)
   const objectStore = getObjectStore();
   for (const recording of recordings) {
-    try {
-      await objectStore.deleteObject(recording.storageKey);
-    } catch {
-      // The session metadata is gone; an orphaned object is not user-visible.
-    }
+    await objectStore.deleteObject(recording.storageKey);
   }
+  await db.interviewSession.delete({ where: { sessionId: session.sessionId } });
 }

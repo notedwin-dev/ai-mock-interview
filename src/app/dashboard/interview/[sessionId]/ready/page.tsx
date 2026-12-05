@@ -23,7 +23,10 @@ export default async function Page(
     where: { sessionId },
     select: { invitationPath: true },
   });
-  if (!generation?.invitationPath) notFound();
+  // A manual setup has no generation row: there is no "ready" step to return to.
+  // A generated interview whose link was revoked keeps its row with a cleared
+  // path, so it still renders and offers owner-controlled recovery.
+  if (!generation) notFound();
   const s = data.session;
   return (
     <InterviewReady
@@ -35,6 +38,7 @@ export default async function Page(
       topics={s.techStack}
       level={s.experienceLevel}
       invitationPath={generation.invitationPath}
+      active={s.status === "active"}
     />
   );
 }

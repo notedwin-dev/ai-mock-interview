@@ -1,5 +1,6 @@
 import { ProfileError } from "@/lib/profile/service";
 import { ResumeFileError } from "@/lib/profile/resume-file";
+import { AccountDeletionError } from "@/lib/account/service";
 import { InterviewError } from "@/lib/interview/service";
 import { ProviderConfigError } from "@/lib/providers/config";
 import { LlmError } from "@/lib/ai/llm";
@@ -61,6 +62,9 @@ export function errorResponse(error: unknown): Response {
     const status =
       error.code === "invalid_input" ? 400 : error.code === "profile_required" ? 409 : 404;
     return jsonError(status, error.code, error.message);
+  }
+  if (error instanceof AccountDeletionError) {
+    return jsonError(error.code === "not_found" ? 404 : 409, error.code, error.message);
   }
   if (error instanceof InterviewError) {
     const status =

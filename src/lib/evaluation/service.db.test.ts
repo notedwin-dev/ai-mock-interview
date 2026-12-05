@@ -10,6 +10,7 @@ vi.mock("@/lib/ai/llm", async (importOriginal) => {
 });
 
 import { createProviderConfiguration } from "@/lib/providers/config";
+import { EVALUATION_CRITERIA } from "./rubric";
 import {
   claimEvaluation,
   ensureEvaluationForSession,
@@ -169,6 +170,51 @@ d("evaluation worker service (integration)", () => {
 
     expect(row?.evaluationStatus).toBe("queued");
     expect(row?.scorerProviderNameSnapshot).toBe("openai");
+  });
+
+  it("completes an evaluation and writes unit scores from a valid report", async () => {
+    const userId = await createUser();
+    const sessionId = await createSession(userId);
+    await createScorerConfig(userId);
+    await createUnit(sessionId);
+    await ensureEvaluationForSession(sessionId);
+    generateJsonMock.mockResolvedValue({
+      interviewSummary: "Solid answers overall.",
+      strengths: ["Clear structure"],
+      improvementAreas: ["Add metrics"],
+      units: [
+        {
+          unitNumber: 1,
+          feedback: "Good project story.",
+          recommendedAnswer: "Describe the outcome with numbers.",
+          strengths: ["Clear ownership"],
+          improvementAreas: ["Quantify impact"],
+          criteria: EVALUATION_CRITERIA.map((criterion) => ({
+            criterionCode: criterion.code,
+            score: 4,
+            evidence: "Described a shipped app.",
+            rationale: "Concrete example.",
+          })),
+        },
+      ],
+    });
+
+    await runEvaluation(sessionId);
+
+    const row = await db.interviewEvaluation.findUnique({
+      where: { sessionId },
+      include: {
+        answerEvaluations: { include: { criterionScores: true } },
+      },
+    });
+    expect(row?.evaluationStatus).toBe("completed");
+    expect(Number(row?.overallScore)).toBe(4);
+    expect(row?.lastErrorCode).toBeNull();
+    expect(row?.lockedAt).toBeNull();
+    expect(row?.completedAt).not.toBeNull();
+    expect(row?.answerEvaluations).toHaveLength(1);
+    expect(row?.answerEvaluations[0]?.feedbackText).toBe("Good project story.");
+    expect(row?.answerEvaluations[0]?.criterionScores).toHaveLength(EVALUATION_CRITERIA.length);
   });
 
   it("lets exactly one concurrent caller claim a queued evaluation", async () => {
