@@ -5,7 +5,7 @@ import {
   createCapturePostGateQueue,
   createTerminalAnswerSlots,
   decidePendingAnswerDeadline,
-  supersededVoiceAnswerGeneration,
+  supersededVoiceAnswerMarker,
 } from "./use-composed-interview";
 
 describe("decidePendingAnswerDeadline", () => {
@@ -126,40 +126,117 @@ describe("drain terminal answer", () => {
   });
 });
 
+describe("drain POST ordering", () => {
+  it("keeps every drain answer ahead of a typed answer that arrives mid-drain", async () => {
+    const queue = createCapturePostGateQueue();
+    const group = queue.reserveGroup();
+    // A's terminal answer owns the drain's position.
+    const answerA = group.place();
+    // The candidate types while the drain is still delivering B. This reserves
+    // a normal gate, but it must sit behind the whole drain, not just A.
+    const typed = queue.reserve();
+    // B's transcript arrives later in the same drain.
+    const answerB = group.place();
+    group.close();
+    const order: string[] = [];
+    const post = async (gate: typeof answerA, label: string) => {
+      await gate.wait();
+      order.push(label);
+      gate.release();
+    };
+    await Promise.all([
+      post(answerA, "A"),
+      post(answerB, "B"),
+      post(typed, "T"),
+    ]);
+    // A and B keep their answer order even though T reserved between them.
+    expect(order).toEqual(["A", "B", "T"]);
+  });
+
+  it("releases later work when an unused drain answer is abandoned", async () => {
+    const queue = createCapturePostGateQueue();
+    const group = queue.reserveGroup();
+    const unused = group.place();
+    const typed = queue.reserve();
+    const order: string[] = [];
+    const typedPost = (async () => {
+      await typed.wait();
+      order.push("T");
+      typed.release();
+    })();
+    // A silent capture is settled without a POST: its place is released.
+    unused.release();
+    group.close();
+    await typedPost;
+    expect(order).toEqual(["T"]);
+  });
+
+  it("does not hold later work when a drain places no answers", async () => {
+    const queue = createCapturePostGateQueue();
+    const group = queue.reserveGroup();
+    const typed = queue.reserve();
+    group.close();
+    await typed.wait();
+    typed.release();
+  });
+});
+
 describe("typed submit supersedes an open voice answer", () => {
-  it("marks the current generation when typed submit drops buffered speech", () => {
-    expect(supersededVoiceAnswerGeneration({
+  it("marks the current generation and stream when typed submit drops speech", () => {
+    expect(supersededVoiceAnswerMarker({
       bufferedGeneration: 4,
       bufferedText: "half-spoken answer",
       currentGeneration: 4,
-    })).toBe(4);
+      streamId: "stream-1",
+    })).toEqual({ generation: 4, streamId: "stream-1" });
   });
 
   it("does not mark when no speech is buffered", () => {
-    expect(supersededVoiceAnswerGeneration({
+    expect(supersededVoiceAnswerMarker({
       bufferedGeneration: 4,
       bufferedText: "   ",
       currentGeneration: 4,
+      streamId: "stream-1",
     })).toBeNull();
   });
 
   it("does not mark text left over from an older microphone generation", () => {
     // An older generation's answer belongs to its drain, not this mic session.
-    expect(supersededVoiceAnswerGeneration({
+    expect(supersededVoiceAnswerMarker({
       bufferedGeneration: 3,
       bufferedText: "old answer",
       currentGeneration: 4,
+      streamId: "stream-1",
     })).toBeNull();
   });
 
   it("rejects late segments until the decisive final disarms the marker", () => {
-    let marker: number | null = 4;
+    let marker = supersededVoiceAnswerMarker({
+      bufferedGeneration: 4,
+      bufferedText: "superseded answer",
+      currentGeneration: 4,
+      streamId: "stream-1",
+    });
     // transcript/holding for the superseded answer are rejected.
-    expect(belongsToSupersededVoiceAnswer(marker, 4)).toBe(true);
+    expect(belongsToSupersededVoiceAnswer(marker, 4, "stream-1")).toBe(true);
     // A newer microphone generation is never affected.
-    expect(belongsToSupersededVoiceAnswer(marker, 5)).toBe(false);
+    expect(belongsToSupersededVoiceAnswer(marker, 5, "stream-1")).toBe(false);
     // The decisive final for that answer disarms it.
     marker = null;
-    expect(belongsToSupersededVoiceAnswer(marker, 4)).toBe(false);
+    expect(belongsToSupersededVoiceAnswer(marker, 4, "stream-1")).toBe(false);
+  });
+
+  it("accepts speech on a replacement stream after a reconnect", () => {
+    const marker = supersededVoiceAnswerMarker({
+      bufferedGeneration: 4,
+      bufferedText: "superseded answer",
+      currentGeneration: 4,
+      streamId: "stream-1",
+    });
+    // The old stream's late segments stay rejected.
+    expect(belongsToSupersededVoiceAnswer(marker, 4, "stream-1")).toBe(true);
+    // A reconnect installs a new stream and never replays the old final: the
+    // first answer on the replacement stream must not be silently dropped.
+    expect(belongsToSupersededVoiceAnswer(marker, 4, "stream-2")).toBe(false);
   });
 });

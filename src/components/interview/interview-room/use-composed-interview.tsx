@@ -147,31 +147,40 @@ export function decidePendingAnswerDeadline(input: {
   return "flush";
 }
 
+/** The stream-scoped identity of a voice answer a typed submit superseded. */
+export type SupersededVoiceAnswer = {
+  generation: number;
+  /** The server stream that carried the answer. A reconnect replaces it. */
+  streamId: string | null;
+};
+
 /**
  * The voice answer a typed submit supersedes, or null when no buffered speech
- * is being dropped. The returned generation scopes an explicit "answer is
- * superseded" marker: provider segments that still arrive for it belong to the
- * dropped answer and must not refill the buffer or submit until its decisive
- * boundary closes it. Without buffered text there is no late segment to reject,
- * and text from an older generation was already handed to its drain.
+ * is being dropped. The returned marker is generation- AND stream-scoped:
+ * provider segments that still arrive for that answer must not refill the
+ * buffer or submit until its decisive boundary closes it. A reconnect replaces
+ * the speech stream and never replays the old final, so the marker must not
+ * outlive the stream it was armed on. Without buffered text there is no late
+ * segment to reject, and text from an older generation was already drained.
  */
-export function supersededVoiceAnswerGeneration(input: {
+export function supersededVoiceAnswerMarker(input: {
   bufferedGeneration: number;
   bufferedText: string;
   currentGeneration: number;
-}): number | null {
+  streamId: string | null;
+}): SupersededVoiceAnswer | null {
   if (!input.bufferedText.trim()) return null;
-  return input.bufferedGeneration === input.currentGeneration
-    ? input.currentGeneration
-    : null;
+  if (input.bufferedGeneration !== input.currentGeneration) return null;
+  return { generation: input.currentGeneration, streamId: input.streamId };
 }
 
 /** True when a provider speech event belongs to a typed-superseded answer. */
 export function belongsToSupersededVoiceAnswer(
-  supersededGeneration: number | null,
+  marker: SupersededVoiceAnswer | null,
   generation: number,
+  streamId: string | null,
 ): boolean {
-  return supersededGeneration !== null && supersededGeneration === generation;
+  return marker !== null && marker.generation === generation && marker.streamId === streamId;
 }
 
 export interface BargeInActions {
@@ -493,6 +502,21 @@ export type CapturePostGate = {
   release: () => void;
 };
 
+/**
+ * One drain's expandable position in the POST chain. Every terminal answer the
+ * drain delivers is placed inside it, in answer order, while work reserved after
+ * the group waits for the whole group. That keeps a typed answer (or a newer
+ * microphone session) that arrives mid-drain from overtaking a later answer the
+ * same drain is still delivering.
+ */
+export type CapturePostGateGroup = {
+  /** Reserve the next answer's gate inside this drain, in answer order. */
+  place: () => CapturePostGate;
+  /** No more answers will be placed. Work reserved after the group starts waits
+   *  for every placed answer (or proceeds immediately when none were placed). */
+  close: () => void;
+};
+
 /** Serializes POSTs in reservation order. A reservation waits for the previous
  *  one's whole chain, including its response/apply step. */
 export function createCapturePostGateQueue() {
@@ -504,6 +528,51 @@ export function createCapturePostGateQueue() {
       const current = new Promise<void>((resolve) => { release = resolve; });
       previous = Promise.all([wait, current]).then(() => {});
       return { wait: () => wait, release };
+    },
+    /**
+     * Reserve one expandable position for a drain. The group takes its place in
+     * the FIFO now, but each answer is placed later when its transcript arrives.
+     * Later reservations wait for the group's last answer, not just its first.
+     */
+    reserveGroup(): CapturePostGateGroup {
+      const predecessor = previous;
+      let tail = predecessor;
+      let open = 0;
+      let closed = false;
+      let released = false;
+      let releaseGroup!: () => void;
+      const done = new Promise<void>((resolve) => { releaseGroup = resolve; });
+      // Anything reserved after this point is behind every answer of the group.
+      previous = done;
+      const releaseWhenDone = () => {
+        if (!closed || open > 0 || released) return;
+        released = true;
+        releaseGroup();
+      };
+      return {
+        place(): CapturePostGate {
+          const wait = tail;
+          let release!: () => void;
+          const current = new Promise<void>((resolve) => { release = resolve; });
+          tail = Promise.all([wait, current]).then(() => {});
+          open += 1;
+          let placedReleased = false;
+          return {
+            wait: () => wait,
+            release: () => {
+              if (placedReleased) return;
+              placedReleased = true;
+              open -= 1;
+              release();
+              releaseWhenDone();
+            },
+          };
+        },
+        close(): void {
+          closed = true;
+          releaseWhenDone();
+        },
+      };
     },
   };
 }
@@ -517,6 +586,8 @@ export type TerminalAnswerState =
 
 export type TerminalAnswerSlot = {
   generation: number;
+  /** Legacy capture-order slot for the pure slot tests. Production issues turn
+   *  sequences at POST time so apply order matches dispatch order. */
   sequence: number;
   gate: CapturePostGate;
   state: TerminalAnswerState;
@@ -535,8 +606,8 @@ export type TerminalAnswerDisposition = "owner" | "merged" | "ignored";
  * Capture-order slots for a bridge's terminal answer. A mic-off drain reserves
  * its slot when the drain starts, before the provider's final transcript can
  * arrive. Two bridges can then finalize out of order (A's transcript after
- * B's) while A still owns the earlier sequence and B's POST waits behind it.
- * An unclaimed slot is abandoned when the bridge closes so a silent capture
+ * B's) while A still owns the earlier gate position and B's POST waits behind
+ * it. An unclaimed slot is abandoned when the bridge closes so a silent capture
  * cannot block later answers.
  *
  * A slot authorizes at most one POST. A later nonempty transcript for the same
@@ -550,8 +621,10 @@ export type TerminalAnswerDisposition = "owner" | "merged" | "ignored";
  * new one and sending a second answer.
  */
 export function createTerminalAnswerSlots(options: {
-  issueSequence: () => number;
-  reserveGate: () => CapturePostGate;
+  /** Pure slot tests reserve a capture-order token; production orders by gate
+   *  position and issues turn sequences at POST time. */
+  issueSequence?: () => number;
+  reserveGate: (generation: number) => CapturePostGate;
 }) {
   // One ordered list per microphone generation: a drain can deliver more than
   // one completed answer, and each decisive boundary starts a new slot.
@@ -578,8 +651,8 @@ export function createTerminalAnswerSlots(options: {
   function createSlot(generation: number, state: TerminalAnswerState): TerminalAnswerSlot {
     const slot: TerminalAnswerSlot = {
       generation,
-      sequence: options.issueSequence(),
-      gate: options.reserveGate(),
+      sequence: options.issueSequence?.() ?? 0,
+      gate: options.reserveGate(generation),
       state,
       texts: [],
       closed: false,
@@ -600,12 +673,16 @@ export function createTerminalAnswerSlots(options: {
     if (slot.state === "settled") return false;
     slot.state = "settled";
     // Apply before releasing the gate: the next terminal answer may only post
-    // after this one's result has reached the turn-order queue.
-    apply();
-    slot.gate.release();
-    // Retain the settled record while the bridge may still deliver finals; the
-    // finalizer deletes it. If the finalizer already ran, drop it now.
-    if (slot.closed) removeSlot(slot);
+    // after this one's result has reached the turn-order queue. Release in a
+    // finally so a throwing consumer cannot strand every later answer.
+    try {
+      apply();
+    } finally {
+      slot.gate.release();
+      // Retain the settled record while the bridge may still deliver finals;
+      // the finalizer deletes it. If the finalizer already ran, drop it now.
+      if (slot.closed) removeSlot(slot);
+    }
     return true;
   }
   return {
@@ -642,9 +719,10 @@ export function createTerminalAnswerSlots(options: {
       return slot.texts.join(" ");
     },
     complete,
-    abandon(generation: number, apply: (slot: TerminalAnswerSlot) => void): boolean {
+    abandon(generation: number, apply?: (slot: TerminalAnswerSlot) => void): boolean {
       const list = slots.get(generation);
       if (!list) return false;
+      const settle = apply ?? (() => undefined);
       let completedOpen = false;
       // The finalizer has stopped admitting transcripts for every answer this
       // generation drained. Settle each unclaimed slot so a silent capture
@@ -661,7 +739,7 @@ export function createTerminalAnswerSlots(options: {
           // of reserving a second slot for the same answer.
           continue;
         }
-        if (complete(slot, () => apply(slot))) completedOpen = true;
+        if (complete(slot, () => settle(slot))) completedOpen = true;
       }
       return completedOpen;
     },
@@ -1010,12 +1088,20 @@ export function useComposedInterview({
   // first, but its answer belongs to a later question and must not reach the
   // server before the earlier answer.
   const turnPostQueueRef = useRef(createCapturePostGateQueue());
+  // One expandable POST position per draining generation. Every terminal answer
+  // the drain delivers takes its place here before work reserved after the drain
+  // started, so a later typed or newer-session answer cannot overtake an answer
+  // the same drain is still delivering.
+  const drainGateGroupsRef = useRef<Map<number, CapturePostGateGroup>>(new Map());
   // Terminal answers reserve their slot when a bridge starts draining, so two
   // bridges finalizing out of order still post in capture/mic-generation order.
+  // turn-order sequences are issued at POST time in submitLiveTranscript, so
+  // the slot's sequence field is not used for ordering in production.
   const terminalAnswerSlots = useMemo(
     () => createTerminalAnswerSlots({
-      issueSequence: () => turnOrderRef.current.issue(),
-      reserveGate: () => turnPostQueueRef.current.reserve(),
+      reserveGate: (generation) =>
+        drainGateGroupsRef.current.get(generation)?.place() ??
+        turnPostQueueRef.current.reserve(),
     }),
     [],
   );
@@ -1567,15 +1653,16 @@ export function useComposedInterview({
     const buffered = pendingAnswerRef.current;
     if (buffered.text) {
       // Late provider segments for this dropped answer must not refill the
-      // buffer: arm a generation-scoped marker until its decisive final closes
-      // the answer. Already-committed voice answers are untouched.
-      const supersededGeneration = supersededVoiceAnswerGeneration({
+      // buffer: arm a stream-scoped marker until its decisive final closes the
+      // answer. Already-committed voice answers are untouched.
+      const supersededMarker = supersededVoiceAnswerMarker({
         bufferedGeneration: buffered.generation,
         bufferedText: buffered.text,
         currentGeneration: recordingGenerationRef.current,
+        streamId: streamIdRef.current,
       });
-      if (supersededGeneration !== null) {
-        supersededVoiceAnswerRef.current = { generation: supersededGeneration };
+      if (supersededMarker !== null) {
+        supersededVoiceAnswerRef.current = supersededMarker;
       }
       pendingAnswerRef.current = EMPTY_PENDING_ANSWER;
       clearPendingAnswerTimer(buffered.generation);
@@ -1584,14 +1671,16 @@ export function useComposedInterview({
     typedRequestPendingRef.current = true;
     setTypedPending(true);
     setState("thinking");
-    // Reserve this answer's turn-order position and POST gate BEFORE waiting on
-    // a draining bridge. A mic-off that starts after this captured answer would
-    // otherwise reserve its terminal slot first and POST ahead of it.
-    const sequence = turnOrderRef.current.issue();
+    // Reserve this answer's POST position BEFORE waiting on a draining bridge.
+    // A mic-off that starts after this captured answer would otherwise reserve
+    // its terminal slot first and POST ahead of it. The turn-order sequence is
+    // issued only once this answer owns the POST slot (below), so application
+    // order always matches dispatch order instead of reservation order.
     const gate = capturePostGate();
     // A settled slot is guaranteed in finally: a stalled POST must not leave the
     // ordered pipeline (or the "thinking" indicator) waiting forever.
     let result: TurnResult<TurnBody> = submittedTurnResult<TurnBody>(null);
+    let sequence: number | null = null;
     try {
       // A typed answer captured after mic-off must wait behind the draining
       // bridge's terminal answer. The terminal answer reserved its slot when the
@@ -1612,6 +1701,7 @@ export function useComposedInterview({
         // have unmounted) while this answer waited for its POST slot.
         return;
       }
+      sequence = turnOrderRef.current.issue();
       // Bind the key/unit only once this answer is at the front of the POST
       // queue: a spoken answer ahead of it may have opened a new unit. Retries
       // then replay the unit this first attempt actually dispatched against.
@@ -1649,7 +1739,7 @@ export function useComposedInterview({
       setError("The request could not reach the server.");
     } finally {
       // Every early return also releases the reservation taken above.
-      applyOrderedTurn(sequence, result);
+      if (sequence !== null) applyOrderedTurn(sequence, result);
       gate.release();
       // Only THIS request releases the typed-form lock; a concurrent voice
       // turn cannot unlock the form while the typed answer is still pending.
@@ -1670,16 +1760,16 @@ export function useComposedInterview({
    */
   async function submitWindow(blob: Blob, recorderMime: string) {
     const generation = recordingGenerationRef.current;
-    // Sequence at capture time: responses are applied in this order, not in
-    // the order the provider answers them.
-    const sequence = turnOrderRef.current.issue();
     // Reserve a POST slot now (capture order) even though ASR runs concurrently.
+    // The turn-order sequence is issued only when this window owns the gate, so
+    // application order matches dispatch order, not response order.
     const gate = capturePostGate();
     const isCurrent = () => generation === recordingGenerationRef.current && !endedRef.current;
     // A cancelled window still settles its ordered slot as a no-op. Before its
     // POST the slot is generation-scoped; after the POST only room close may
     // discard it, so it settles as room-lifetime state in finally.
     let result: TurnResult<TurnBody> = capturedTurnResult<TurnBody>(generation, null);
+    let sequence: number | null = null;
     let posted = false;
     // Kept outside try so a transport failure can retain the recognized answer
     // and the exact key it was submitted with.
@@ -1723,6 +1813,7 @@ export function useComposedInterview({
       // and evaluated under the question it actually answers.
       await gate.wait();
       if (!isCurrent()) return;
+      sequence = turnOrderRef.current.issue();
       idempotencyKey = newVoiceKey();
       posted = true;
       const { response, body } = await withRequestDeadline(
@@ -1776,7 +1867,7 @@ export function useComposedInterview({
         // mis-scope a failed one to the cancelled mic generation).
         result = submittedTurnResult<TurnBody>(result.body);
       }
-      applyOrderedTurn(sequence, result);
+      if (sequence !== null) applyOrderedTurn(sequence, result);
       gate.release();
     }
   }
@@ -1809,11 +1900,13 @@ export function useComposedInterview({
   /**
    * A typed submit drops an open voice answer without changing the microphone
    * generation. Provider segments for that dropped answer can still arrive; the
-   * armed generation rejects them until its decisive boundary closes the answer,
-   * so leftover speech cannot refill the buffer or submit as a new answer. A
+   * armed marker rejects them until its decisive boundary closes the answer, so
+   * leftover speech cannot refill the buffer or submit as a new answer. The
+   * marker also holds the stream id: a reconnect replaces the speech stream and
+   * never replays the old final, so the replacement stream must be accepted. A
    * newer microphone generation never matches and starts clean.
    */
-  const supersededVoiceAnswerRef = useRef<{ generation: number } | null>(null);
+  const supersededVoiceAnswerRef = useRef<SupersededVoiceAnswer | null>(null);
 
   /**
    * Cancel the fallback deadline. With a generation, only that generation's
@@ -1901,16 +1994,19 @@ export function useComposedInterview({
     });
     if (!contentText || !canPost()) return;
     // A normal transcript is captured before the microphone can start draining,
-    // so it reserves its sequence/gate NOW, before waiting on an older bridge's
+    // so it reserves its POST gate NOW, before waiting on an older bridge's
     // drain barrier. Otherwise the mic-off terminal slot (reserved when the
-    // drain starts) could take a later sequence first and apply before an answer
-    // that was actually captured earlier in the same microphone generation.
-    // Typed answers and explicit retries remain later work and still wait for
-    // the barrier before reserving.
+    // drain starts) could post before an answer that was actually captured
+    // earlier in the same microphone generation. The turn sequence is issued
+    // once this answer owns the gate, so it matches dispatch order. Typed
+    // answers and explicit retries remain later work and still wait for the
+    // barrier before reserving.
     let sequence: number | null = null;
     let gate: ReturnType<typeof capturePostGate> | null = null;
+    // The key is independent of the slot/gate, so create it before reserving
+    // either: a failure here must not strand a placed drain gate.
+    const idempotencyKey = retry?.key ?? newVoiceKey();
     if (!isRetry && !isDraining) {
-      sequence = turnOrderRef.current.issue();
       gate = capturePostGate();
     }
     // A draining terminal transcript is older than any typed/retried/later
@@ -1925,13 +2021,11 @@ export function useComposedInterview({
       // is ignored instead of creating a hidden second answer.
       if (disposition !== "owner") return;
     }
-    const idempotencyKey = retry?.key ?? newVoiceKey();
     let result: TurnResult<TurnBody> = capturedTurnResult<TurnBody>(generation, null);
     let posted = false;
     const admission = liveTranscriptAdmission({ draining: isDraining });
     try {
       if (admission === "reserve-before-drain" && terminalSlot) {
-        sequence = terminalSlot.sequence;
         gate = terminalSlot.gate;
       }
       const drain = bridgeDrainRef.current;
@@ -1942,10 +2036,7 @@ export function useComposedInterview({
         // if the microphone restarted before the barrier settled.
         if (!canPost()) return;
       }
-      if (!gate) {
-        sequence = turnOrderRef.current.issue();
-        gate = capturePostGate();
-      }
+      if (!gate) gate = capturePostGate();
       await gate.wait();
       // The wait may have outlived the room or applied a later turn. Recheck
       // both the room and the microphone generation immediately before POST.
@@ -1962,6 +2053,10 @@ export function useComposedInterview({
         );
         return;
       }
+      // This turn now owns the POST position: issue its application sequence
+      // here so apply order matches dispatch order even when a typed answer or a
+      // newer-session answer reserved its gate while this drain was delivering.
+      sequence = turnOrderRef.current.issue();
       // Merge any split final that arrived while this answer waited behind the
       // gate. This is synchronous with claiming the POST, so a transcript that
       // arrives from here on is ignored rather than starting a second answer.
@@ -2056,10 +2151,10 @@ export function useComposedInterview({
         // Settle the pre-reserved terminal slot exactly once and release the
         // next bridge's gate only after this answer reached the turn queue.
         terminalAnswerSlots.complete(terminalSlot, () => {
-          applyOrderedTurn(terminalSlot.sequence, result);
+          if (sequence !== null) applyOrderedTurn(sequence, result);
         });
-      } else if (gate && sequence !== null) {
-        applyOrderedTurn(sequence, result);
+      } else if (gate) {
+        if (sequence !== null) applyOrderedTurn(sequence, result);
         gate.release();
       }
     }
@@ -2130,6 +2225,10 @@ export function useComposedInterview({
           if (!isCurrent) return;
           const transition = nextLiveBridgeStream(streamIdRef.current, ready, data.streamId);
           if (transition.reconnected) {
+            // A reconnect replaces the speech stream and never replays the old
+            // answer's decisive final. Drop a typed-superseded marker armed on
+            // the replaced stream so the new stream's first answer is accepted.
+            supersededVoiceAnswerRef.current = null;
             // The bridge reconnected: retarget queued PCM posts and release the
             // superseded server stream instead of posting into a closed one.
             streamIdRef.current = transition.streamId;
@@ -2160,8 +2259,9 @@ export function useComposedInterview({
           // dropped answer: it must not publish a stale draft or duck the
           // interviewer replying to the typed turn.
           if (belongsToSupersededVoiceAnswer(
-            supersededVoiceAnswerRef.current?.generation ?? null,
+            supersededVoiceAnswerRef.current,
             generation,
+            streamIdRef.current,
           )) {
             return;
           }
@@ -2201,8 +2301,9 @@ export function useComposedInterview({
           // not enter the pending buffer, interrupt the typed reply, or submit
           // once the decisive boundary arrives; the marker is disarmed there.
           if (belongsToSupersededVoiceAnswer(
-            supersededVoiceAnswerRef.current?.generation ?? null,
+            supersededVoiceAnswerRef.current,
             generation,
+            streamIdRef.current,
           )) {
             return;
           }
@@ -2262,8 +2363,9 @@ export function useComposedInterview({
           // next quiet window gets a fresh deadline; this must not submit a
           // half-spoken answer while the candidate is still talking.
           if (!draining && !belongsToSupersededVoiceAnswer(
-            supersededVoiceAnswerRef.current?.generation ?? null,
+            supersededVoiceAnswerRef.current,
             generation,
+            streamIdRef.current,
           )) {
             armPendingAnswerFallback(generation);
           }
@@ -2693,6 +2795,16 @@ export function useComposedInterview({
    */
   function startLiveBridgeDrain(scope?: LiveBridgeFinalizeScope): Promise<void> {
     const drainedGeneration = scope?.generation ?? recordingGenerationRef.current;
+    // Reserve one expandable POST position for every answer this drain may still
+    // deliver. A typed answer or newer microphone session that arrives after
+    // the drain started reserves behind the whole group, not just its first
+    // answer, so a later drained answer cannot be overtaken mid-drain.
+    if (!drainGateGroupsRef.current.has(drainedGeneration)) {
+      drainGateGroupsRef.current.set(
+        drainedGeneration,
+        turnPostQueueRef.current.reserveGroup(),
+      );
+    }
     // Reserve the terminal answer's POST slot synchronously, before any await
     // and before the provider's final transcript can arrive. A mic restart may
     // finalize a second bridge (and receive its transcript) first; the earlier
@@ -2812,9 +2924,15 @@ export function useComposedInterview({
         // The bridge can no longer emit a terminal transcript. If none arrived,
         // settle its pre-reserved slot as a no-op so later answers are not
         // blocked by a silent capture; a claimed slot settles in its own POST.
-        terminalAnswerSlots.abandon(generation, (slot) => {
-          applyOrderedTurn(slot.sequence, capturedTurnResult<TurnBody>(generation, null));
-        });
+        terminalAnswerSlots.abandon(generation);
+        // Close the drain's expandable POST position: later reserved work (a
+        // typed answer or newer microphone session) proceeds once every answer
+        // this drain placed has settled, even on failure.
+        const gateGroup = drainGateGroupsRef.current.get(generation);
+        if (gateGroup) {
+          drainGateGroupsRef.current.delete(generation);
+          gateGroup.close();
+        }
       } else {
         drainingGenerationsRef.current.set(generation, remaining);
       }
