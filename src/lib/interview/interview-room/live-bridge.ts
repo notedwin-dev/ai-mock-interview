@@ -11,6 +11,8 @@ export type LiveBridgeEvent =
   /** Provider turn boundary; `decisive` means the semantic gate closed the
    *  answer and the client may commit it. */
   | { type: "final"; decisive: boolean; revision?: number }
+  /** The semantic gate examined a boundary and kept the answer open. */
+  | { type: "holding"; revision?: number }
   | { type: "error"; message?: string }
   | { type: "unknown" };
 
@@ -38,6 +40,12 @@ export function parseLiveBridgeEvent(raw: string): LiveBridgeEvent {
       return {
         type: "final",
         decisive: data.decisive === true,
+        revision: typeof data.revision === "number" ? data.revision : undefined,
+      };
+    }
+    if (data.type === "holding") {
+      return {
+        type: "holding",
         revision: typeof data.revision === "number" ? data.revision : undefined,
       };
     }

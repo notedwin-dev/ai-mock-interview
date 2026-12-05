@@ -444,7 +444,12 @@ function flushFinalAnswer(entry: StreamSession) {
     segmentsText(entry.turnSegments),
     segmentsText(entry.pendingSegments),
   );
-  if (text.trim()) emitTranscript(entry, text);
+  if (!text.trim()) return;
+  // Teardown has no later boundary that could close this answer, so publish
+  // the transcript and its decisive boundary together: a closing answer must
+  // not be left waiting for an event the route can no longer send.
+  emitTranscript(entry, text);
+  emitDecisiveFinal(entry, entry.revision);
 }
 
 /**
@@ -478,6 +483,26 @@ function emitTranscript(entry: StreamSession, text: string): void {
   const trimmed = text.trim();
   if (!trimmed) return;
   entry.push(`data: ${JSON.stringify({ type: "transcript", text: trimmed })}\n\n`);
+}
+
+/**
+ * The semantic gate closed this answer: the client may submit its buffered
+ * segments exactly once. `revision` identifies the answer the boundary belongs
+ * to, captured before any later segment can join the next one.
+ */
+function emitDecisiveFinal(entry: StreamSession, revision: number): void {
+  entry.push(
+    `data: ${JSON.stringify({ type: "final", decisive: true, revision })}\n\n`,
+  );
+}
+
+/**
+ * The semantic gate examined this boundary and kept the answer open (the
+ * candidate is still speaking). The client must not submit its buffered
+ * segments on a deadline; it keeps collecting until a decisive `final`.
+ */
+function emitGateHolding(entry: StreamSession, revision: number): void {
+  entry.push(`data: ${JSON.stringify({ type: "holding", revision })}\n\n`);
 }
 
 /**
@@ -546,8 +571,12 @@ async function maybeFinishTurn(entry: StreamSession): Promise<void> {
 
   // No semantic gate: keep the provider boundary as the documented fallback.
   if (!entry.turnDecisionEnabled || audioBytes === 0) {
+    // Capture the finalized revision before the next queued answer can start:
+    // its own boundary must not be reported as this answer's revision.
+    const revision = entry.revision;
     emitTranscript(entry, text);
     commitSegments(entry, entry.turnSegments.slice());
+    emitDecisiveFinal(entry, revision);
     if (startPendingAnswer(entry)) void maybeFinishTurn(entry);
     return;
   }
@@ -570,6 +599,7 @@ async function maybeFinishTurn(entry: StreamSession): Promise<void> {
     if (!decision || decision.complete) {
       emitTranscript(entry, text);
       commitSegments(entry, decided);
+      emitDecisiveFinal(entry, revision);
       // A later final that settled during this decision is a separate answer.
       if (startPendingAnswer(entry)) entry.decisionPending = true;
       return;
@@ -578,7 +608,9 @@ async function maybeFinishTurn(entry: StreamSession): Promise<void> {
     // this answer plus any queued segment, so re-emitting a partial from
     // `turnSegments` would make the caption regress when a newer segment has
     // already been shown. Incomplete decisions never change the candidate's
-    // text.
+    // text. Tell the client the answer stays open so its deadline safety net
+    // cannot split the answer while the candidate keeps speaking.
+    emitGateHolding(entry, revision);
     // A later final already settled: combine it into this still-open answer,
     // then let the semantic gate judge the combined text and audio.
     if (startPendingAnswer(entry)) entry.decisionPending = true;

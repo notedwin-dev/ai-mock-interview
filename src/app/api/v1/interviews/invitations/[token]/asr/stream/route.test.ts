@@ -145,12 +145,29 @@ async function startBridge() {
   return { streamId, session: mocks.sessions.at(-1)!, reader, decoder };
 }
 
-async function readEvent(
+async function readRawEvent(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   decoder: TextDecoder,
 ): Promise<unknown> {
   const { value } = await reader.read();
   return JSON.parse(decoder.decode(value).replace(/^data: /, "").trim());
+}
+
+/**
+ * Read the next answer-bearing event (`partial` or `transcript`). Provider
+ * boundary markers (`final`, `holding`) are consumed transparently so tests
+ * about answer text do not have to repeat them; the boundary protocol itself
+ * is asserted with `readRawEvent` in the dedicated tests below.
+ */
+async function readEvent(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  decoder: TextDecoder,
+): Promise<unknown> {
+  for (;;) {
+    const event = (await readRawEvent(reader, decoder)) as { type?: unknown };
+    if (event.type === "final" || event.type === "holding") continue;
+    return event;
+  }
 }
 
 describe("ASR live-stream route", () => {
@@ -355,6 +372,95 @@ describe("ASR live-stream route", () => {
       text: "final words",
     });
     expect(session.close).not.toHaveBeenCalled();
+  });
+
+  it("emits a decisive final exactly when the semantic gate completes an answer", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+
+    callbacks.onTranscript?.("I used React.");
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+
+    expect(await readRawEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "I used React.",
+    });
+    expect(await readRawEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "I used React.",
+    });
+    // The client waits for this boundary before submitting the answer.
+    expect(await readRawEvent(reader, decoder)).toEqual({
+      type: "final",
+      decisive: true,
+      revision: 1,
+    });
+  });
+
+  it("emits a decisive final for a boundary committed without the semantic gate", async () => {
+    mocks.getDecisionsApiKey.mockReturnValue(null);
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+
+    callbacks.onTranscript?.("fallback answer");
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+
+    // The documented no-gate fallback still publishes a decisive boundary, so
+    // the client does not have to guess when the answer is complete.
+    expect(mocks.decideTurnCompletion).not.toHaveBeenCalled();
+    expect(await readRawEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "fallback answer",
+    });
+    expect(await readRawEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "fallback answer",
+    });
+    expect(await readRawEvent(reader, decoder)).toEqual({
+      type: "final",
+      decisive: true,
+      revision: 1,
+    });
+  });
+
+  it("emits a decisive final when teardown flushes an answer the gate left open", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+    mocks.decideTurnCompletion.mockResolvedValueOnce({
+      complete: false,
+      scores: { is_turn_complete: 0.4, is_thinking_pause: 0.8, is_filler_only: 0.1 },
+      decidedAt: 1,
+    });
+
+    callbacks.onTranscript?.("half an answer");
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+    expect(await readRawEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "half an answer",
+    });
+    expect(await readRawEvent(reader, decoder)).toEqual({
+      type: "holding",
+      revision: 1,
+    });
+
+    // No provider boundary can arrive after teardown: the close-time flush
+    // must publish the transcript together with its decisive final.
+    callbacks.onClose?.();
+    expect(await readRawEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "half an answer",
+    });
+    expect(await readRawEvent(reader, decoder)).toEqual({
+      type: "final",
+      decisive: true,
+      revision: 1,
+    });
   });
 
   it("emits one transcript for cumulative input chunks", async () => {
@@ -691,9 +797,15 @@ describe("ASR live-stream route", () => {
     // The semantic gate says the answer is still in progress. The only
     // caption is the one the provider partial already showed; an incomplete
     // decision must not re-emit it.
-    expect(await readEvent(reader, decoder)).toEqual({
+    expect(await readRawEvent(reader, decoder)).toEqual({
       type: "partial",
       text: "I was saying",
+    });
+    // The gate kept the answer open, and the server says so: the client must
+    // not commit a half-spoken answer on its own deadline.
+    expect(await readRawEvent(reader, decoder)).toEqual({
+      type: "holding",
+      revision: 1,
     });
 
     callbacks.onTranscript?.("and then I finished");
@@ -701,13 +813,19 @@ describe("ASR live-stream route", () => {
     await delay(undefined, 200);
 
     // The second segment is combined with the first, then committed once.
-    expect(await readEvent(reader, decoder)).toEqual({
+    expect(await readRawEvent(reader, decoder)).toEqual({
       type: "partial",
       text: "I was saying and then I finished",
     });
-    expect(await readEvent(reader, decoder)).toEqual({
+    expect(await readRawEvent(reader, decoder)).toEqual({
       type: "transcript",
       text: "I was saying and then I finished",
+    });
+    // The gate completed the combined answer: one decisive boundary.
+    expect(await readRawEvent(reader, decoder)).toEqual({
+      type: "final",
+      decisive: true,
+      revision: 2,
     });
     expect(mocks.decideTurnCompletion).toHaveBeenNthCalledWith(
       2,

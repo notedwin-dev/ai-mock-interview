@@ -106,11 +106,46 @@ type LiveBridgeFinalizeScope = {
 export const PARTIAL_RESTORE_DELAY_MS = 1_200;
 
 /**
- * Safety net for a buffered answer whose decisive boundary never arrives
- * (provider outage while the semantic gate runs, or a server without the gate).
- * The decisive event normally lands within a second of the provider boundary.
+ * Quiet-window safety net for a buffered answer whose decisive boundary never
+ * arrives (provider outage while the semantic gate runs, or a server without
+ * the gate). It must outlast the server's own decision deadline (10 s) so a
+ * slow gate resolves into a `final`/`holding` event before this expires, and it
+ * is re-armed whenever more speech is recognised: a fixed deadline is not proof
+ * that the candidate finished speaking.
  */
-export const PENDING_ANSWER_FALLBACK_MS = 6_000;
+export const PENDING_ANSWER_FALLBACK_MS = 12_000;
+
+/** Owner of the buffered answer's fallback deadline. */
+interface PendingAnswerFallback {
+  generation: number;
+  /** Speech-activity counter captured when the deadline was armed. */
+  activity: number;
+  handle: ReturnType<typeof setTimeout>;
+}
+
+/** The quiet-window deadline can flush, wait for more speech, or stand down. */
+export type PendingAnswerDeadlineOutcome = "flush" | "rearm" | "drop";
+
+/**
+ * Decide what a buffered answer's deadline means when it expires. A fixed
+ * deadline is not proof that the candidate finished speaking: if more speech
+ * was recognised since it was armed, the answer is still open and the deadline
+ * must restart. Ownership is generation-scoped, so a superseded session's
+ * deadline can never flush a newer generation's buffer, and a draining bridge
+ * owns its own terminal answer.
+ */
+export function decidePendingAnswerDeadline(input: {
+  generation: number;
+  armedActivity: number;
+  currentActivity: number;
+  bufferedGeneration: number;
+  draining: boolean;
+}): PendingAnswerDeadlineOutcome {
+  if (input.draining) return "drop";
+  if (input.currentActivity !== input.armedActivity) return "rearm";
+  if (input.bufferedGeneration !== input.generation) return "drop";
+  return "flush";
+}
 
 export interface BargeInActions {
   duck: () => void;
@@ -1447,6 +1482,18 @@ export function useComposedInterview({
     }
     unlockAudio();
     setError(null);
+    // A typed answer and an uncommitted buffered speech answer for the same
+    // question must never both reach the server. The typed submit supersedes
+    // the voice answer: drop its text and cancel its quiet-window deadline so
+    // it cannot be posted after this turn (or leak into the next question).
+    // Already-committed voice answers are untouched: their buffer was consumed
+    // when they were submitted, so they cannot be posted a second time.
+    const buffered = pendingAnswerRef.current;
+    if (buffered.text) {
+      pendingAnswerRef.current = EMPTY_PENDING_ANSWER;
+      clearPendingAnswerTimer(buffered.generation);
+      setLiveCaption("");
+    }
     typedRequestPendingRef.current = true;
     setTypedPending(true);
     setState("thinking");
@@ -1665,35 +1712,71 @@ export function useComposedInterview({
    * answer, so one spoken answer stays one assessment unit.
    */
   const pendingAnswerRef = useRef<{ generation: number; text: string }>(EMPTY_PENDING_ANSWER);
-  const pendingAnswerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingAnswerTimerRef = useRef<PendingAnswerFallback | null>(null);
+  /**
+   * Monotonic count of recognised speech (provider partials and finalized
+   * segments). The deadline only flushes a answer whose activity did not change
+   * since it was armed, so it cannot cut a candidate off mid-sentence.
+   */
+  const pendingAnswerActivityRef = useRef(0);
 
-  function clearPendingAnswerTimer() {
-    if (pendingAnswerTimerRef.current) {
-      clearTimeout(pendingAnswerTimerRef.current);
-      pendingAnswerTimerRef.current = null;
-    }
+  /**
+   * Cancel the fallback deadline. With a generation, only that generation's
+   * deadline is cancelled: a late boundary for a superseded mic session must not
+   * disarm the newer session's buffered answer.
+   */
+  function clearPendingAnswerTimer(generation?: number) {
+    const timer = pendingAnswerTimerRef.current;
+    if (!timer) return;
+    if (generation !== undefined && timer.generation !== generation) return;
+    clearTimeout(timer.handle);
+    pendingAnswerTimerRef.current = null;
   }
 
   /**
    * Safety net for a decision that never returns (provider outage mid-gate):
-   * submit the buffered answer instead of losing it. The decisive boundary
-   * normally arrives long before this.
+   * submit the buffered answer instead of losing it. It is a quiet-window
+   * deadline, not a fixed one: every new partial/final restarts it, and it
+   * stands down while the bridge is draining (the drain owns that answer).
    */
   function armPendingAnswerFallback(generation: number) {
-    clearPendingAnswerTimer();
     if (!PENDING_ANSWER_FALLBACK_MS) return;
-    pendingAnswerTimerRef.current = setTimeout(() => {
-      pendingAnswerTimerRef.current = null;
-      flushPendingAnswer(generation);
-    }, PENDING_ANSWER_FALLBACK_MS);
+    clearPendingAnswerTimer(generation);
+    const activity = pendingAnswerActivityRef.current;
+    const timer: PendingAnswerFallback = {
+      generation,
+      activity,
+      handle: setTimeout(() => {
+        if (pendingAnswerTimerRef.current?.handle !== timer.handle) return;
+        pendingAnswerTimerRef.current = null;
+        const outcome = decidePendingAnswerDeadline({
+          generation,
+          armedActivity: activity,
+          currentActivity: pendingAnswerActivityRef.current,
+          bufferedGeneration: pendingAnswerRef.current.generation,
+          draining: drainingGenerationsRef.current.has(generation),
+        });
+        if (outcome === "drop") return;
+        // Speech arrived while this deadline ran: the server gate is still
+        // holding the answer open, so wait for the next genuinely quiet window.
+        if (outcome === "rearm") {
+          armPendingAnswerFallback(generation);
+          return;
+        }
+        flushPendingAnswer(generation);
+      }, PENDING_ANSWER_FALLBACK_MS),
+    };
+    pendingAnswerTimerRef.current = timer;
   }
 
   /** Commit the buffered segments as this answer's single turn. */
   function flushPendingAnswer(generation: number) {
-    clearPendingAnswerTimer();
+    // Take first: an answer buffered for another generation must neither be
+    // flushed by this boundary nor lose its own pending deadline.
     const taken = takePendingAnswer(pendingAnswerRef.current, generation);
-    pendingAnswerRef.current = taken.pending;
     if (!taken.text) return;
+    pendingAnswerRef.current = taken.pending;
+    clearPendingAnswerTimer(generation);
     setLiveCaption("");
     void submitLiveTranscript(taken.text, generation, {});
   }
@@ -1993,6 +2076,8 @@ export function useComposedInterview({
             duck: duckInterviewer,
             restore: restoreInterviewer,
           });
+          // Recognised speech: restart the buffered answer's quiet window.
+          pendingAnswerActivityRef.current += 1;
           setLiveCaption(data.text);
         } else if (isLiveBridgeYield(event.data)) {
           // Server semantic barge-in: the candidate is taking the turn.
@@ -2022,6 +2107,7 @@ export function useComposedInterview({
             });
             setLiveCaption(data.text);
           }
+          pendingAnswerActivityRef.current += 1;
           // The final answer may arrive after the candidate restarted the mic;
           // the old bridge is draining, so submit it as room-lifetime work
           // without accepting its later drafts.
@@ -2040,7 +2126,15 @@ export function useComposedInterview({
           );
           armPendingAnswerFallback(generation);
         } else if (data.type === "final") {
-          if (data.decisive) flushPendingAnswer(generation);
+          // A boundary arrived: its decisive owner (or the active drain)
+          // publishes the answer, so the quiet-window deadline must stand down.
+          clearPendingAnswerTimer(generation);
+          if (data.decisive && !draining) flushPendingAnswer(generation);
+        } else if (data.type === "holding") {
+          // The gate examined a provider boundary and kept the answer open. The
+          // next quiet window gets a fresh deadline; this must not submit a
+          // half-spoken answer while the candidate is still talking.
+          if (!draining) armPendingAnswerFallback(generation);
         } else if (data.type === "error") {
           if (!liveBridgeEventOwnsUi({
             current: isCurrent,
@@ -2466,25 +2560,30 @@ export function useComposedInterview({
    * before the old provider's terminal transcript arrives.
    */
   function startLiveBridgeDrain(scope?: LiveBridgeFinalizeScope): Promise<void> {
+    const drainedGeneration = scope?.generation ?? recordingGenerationRef.current;
     // Reserve the terminal answer's POST slot synchronously, before any await
     // and before the provider's final transcript can arrive. A mic restart may
     // finalize a second bridge (and receive its transcript) first; the earlier
     // generation's slot still owns the earlier sequence.
-    terminalAnswerSlots.reserve(scope?.generation ?? recordingGenerationRef.current);
-    // A buffered answer that was still being dictated is final now: submit it
-    // through the terminal slot so the provider's last transcript merges into
-    // the same POST instead of becoming a second answer.
-    const drainedGeneration = scope?.generation ?? recordingGenerationRef.current;
+    terminalAnswerSlots.reserve(drainedGeneration);
+    // A buffered answer that was still being dictated is final now: move it out
+    // of the shared buffer (a newer mic session may have its own) so it is
+    // submitted through the terminal slot once the provider has drained.
     const pendingBeforeDrain = takePendingAnswer(pendingAnswerRef.current, drainedGeneration);
     pendingAnswerRef.current = pendingBeforeDrain.pending;
-    clearPendingAnswerTimer();
-    if (pendingBeforeDrain.text) {
-      void submitLiveTranscript(pendingBeforeDrain.text, drainedGeneration, { draining: true });
-    }
+    clearPendingAnswerTimer(drainedGeneration);
     const drain = finalizeLiveBridge(scope);
     const prior = bridgeDrainRef.current;
     const barrier = prior ? prior.then(() => drain, () => drain) : drain;
     bridgeDrainRef.current = barrier;
+    // Dispatch the buffered answer only AFTER the barrier is installed:
+    // submitLiveTranscript claims the slot synchronously and then waits behind
+    // the drain, so its POST happens only once the provider's trailing
+    // transcript has arrived. That transcript merges into the same still
+    // unposted slot instead of being dropped by an early POST.
+    if (pendingBeforeDrain.text) {
+      void submitLiveTranscript(pendingBeforeDrain.text, drainedGeneration, { draining: true });
+    }
     void barrier.then(
       () => {
         if (bridgeDrainRef.current === barrier) bridgeDrainRef.current = null;
