@@ -15,6 +15,8 @@ export type CaptionSpeaker = "agent" | "candidate";
 export interface CaptionConversationLine {
   speaker: CaptionSpeaker;
   text: string;
+  /** Transport item that produced the line; a retraction matches on it. */
+  itemId?: string;
 }
 
 /**
@@ -40,7 +42,9 @@ export function appendCaptionLine(
   if (!text) return current;
   const last = current[current.length - 1];
   if (last && last.speaker === next.speaker && last.text === text) return current;
-  return [...current, { speaker: next.speaker, text }];
+  const line: CaptionConversationLine = { speaker: next.speaker, text };
+  if (next.itemId !== undefined) line.itemId = next.itemId;
+  return [...current, line];
 }
 
 /**
@@ -57,7 +61,25 @@ export function applyCaptionLine(
     state.active && state.active.speaker !== next.speaker
       ? appendCaptionLine(state.committed, state.active)
       : state.committed;
-  return { committed, active: { speaker: next.speaker, text: next.text } };
+  const active: CaptionConversationLine = { speaker: next.speaker, text: next.text };
+  if (next.itemId !== undefined) active.itemId = next.itemId;
+  return { committed, active };
+}
+
+/**
+ * Drop a retracted transport item without committing anything. Only that
+ * item's committed line is removed; an active line owned by another item (or
+ * by the native/legacy stream) is left on screen. A retracted active line is
+ * cleared rather than appended, so an abandoned draft never becomes a turn.
+ */
+export function retractCaptionLine(
+  state: CaptionConversationState,
+  itemId: string,
+): CaptionConversationState {
+  const committed = state.committed.filter((line) => line.itemId !== itemId);
+  const active = state.active?.itemId === itemId ? null : state.active;
+  if (committed.length === state.committed.length && active === state.active) return state;
+  return { committed, active };
 }
 
 /** Commit the line still on screen (final packet, generation completion). */
@@ -77,6 +99,40 @@ export function conversationLines(
 ): CaptionConversationLine[] {
   if (!state.active || state.active.text.trim().length === 0) return state.committed;
   return appendCaptionLine(state.committed, state.active);
+}
+
+/**
+ * Merge the persisted transcript with the live caption conversation for the
+ * overlay. Persisted turns are always kept; a live caption is appended only
+ * when no persisted turn already carries the same speaker and text. Matching
+ * starts from the newest persisted turn so a repeated phrase ("Yes") resolves
+ * to its nearest occurrence instead of being dropped as an old duplicate.
+ */
+export function reconcileCaptionHistory(
+  persisted: readonly CaptionConversationLine[],
+  live: readonly CaptionConversationLine[],
+): CaptionConversationLine[] {
+  const matched = persisted.map(() => false);
+  const appended: CaptionConversationLine[] = [];
+  for (const line of live) {
+    const text = line.text.trim();
+    if (!text) continue;
+    let match = -1;
+    for (let index = persisted.length - 1; index >= 0; index -= 1) {
+      if (matched[index]) continue;
+      const candidate = persisted[index];
+      if (candidate.speaker === line.speaker && candidate.text.trim() === text) {
+        match = index;
+        break;
+      }
+    }
+    if (match >= 0) {
+      matched[match] = true;
+    } else {
+      appended.push({ speaker: line.speaker, text });
+    }
+  }
+  return [...persisted, ...appended];
 }
 
 /**

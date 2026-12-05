@@ -16,6 +16,7 @@ import { CAPTION_TOPIC } from "@/lib/interview/generation-contract.mjs";
 import {
   captionTranscriptLines,
   orderedCaptionLines,
+  reconcileCaptionHistory,
 } from "@/lib/interview/caption-conversation";
 import type { TranscriptEntry } from "@/lib/interview/room";
 import {
@@ -341,10 +342,18 @@ export function useRealtimeInterview({
 
   // Full conversation from the item-keyed caption store: one line per item id
   // (a streaming draft updates in place), newest last. The panels show the two
-  // newest lines; the overlay shows the whole conversation.
+  // newest lines; the overlay keeps the persisted history and appends only the
+  // live turns a poll has not stored yet.
   const captionConversation = orderedCaptionLines(captions);
   const transcriptLines = captionTranscriptLines(captionConversation, "AI", 2);
-  const overlayLines = captionTranscriptLines(captionConversation, "AI");
+  const overlayConversation = reconcileCaptionHistory(
+    messages.map((message) => ({
+      speaker: message.speakerType === "candidate" ? ("candidate" as const) : ("agent" as const),
+      text: message.contentText,
+    })),
+    captionConversation,
+  );
+  const overlayLines = captionTranscriptLines(overlayConversation, "AI");
 
   const aiState =
     status === "connected" || status === "reconnecting"
@@ -435,18 +444,7 @@ export function useRealtimeInterview({
               </div>
             ))}
           </div>
-        ) : messages.length === 0 ? undefined : (
-          <div className="flex flex-col gap-2">
-            {messages.map((message) => (
-              <div key={message.sequenceNumber} className={`max-w-[90%] rounded-2xl px-4 py-2 text-sm ${message.speakerType === "candidate" ? "self-end bg-emerald-400/15 text-ink" : "self-start bg-raised text-ink-soft"}`}>
-                <span className="mb-0.5 block text-[10px] uppercase tracking-wide text-ink-muted">
-                  {message.speakerType === "candidate" ? "You" : "AI"}
-                </span>
-                {message.contentText}
-              </div>
-            ))}
-          </div>
-        ),
+        ) : undefined,
     },
   };
 }

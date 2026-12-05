@@ -5,8 +5,11 @@ import {
   commitActiveCaption,
   emptyCaptionConversation,
   orderedCaptionLines,
+  reconcileCaptionHistory,
+  retractCaptionLine,
+  type CaptionConversationState,
 } from "@/lib/interview/caption-conversation";
-import { realtimePlannerTranscriptView } from "./use-realtime-planner";
+import { completedPollPlan, realtimePlannerTranscriptView } from "./use-realtime-planner";
 
 /**
  * The realtime planner receives per-speaker caption packets but used to show
@@ -142,5 +145,141 @@ describe("realtime interview caption conversation", () => {
 
     expect(orderedCaptionLines(captions)).toEqual([]);
     expect(captionTranscriptLines(orderedCaptionLines(captions), "AI")).toEqual([]);
+  });
+});
+
+/**
+ * The interview room polls persisted turns while live captions arrive in the
+ * item-keyed store. The overlay must keep the polled history and append only
+ * the live turns the poll has not stored yet — never replace it.
+ */
+describe("interview overlay history reconciliation", () => {
+  it("keeps persisted turns and appends only unstored live captions", () => {
+    const persisted = [
+      { speaker: "agent" as const, text: "Tell me about yourself." },
+      { speaker: "candidate" as const, text: "I am a backend engineer." },
+    ];
+    const live = [
+      ...persisted,
+      { speaker: "agent" as const, text: "Why this role?" },
+    ];
+
+    expect(reconcileCaptionHistory(persisted, live)).toEqual([
+      ...persisted,
+      { speaker: "agent", text: "Why this role?" },
+    ]);
+  });
+
+  it("keeps every persisted turn when a reload only has the newest caption", () => {
+    const persisted = [
+      { speaker: "agent" as const, text: "Tell me about yourself." },
+      { speaker: "candidate" as const, text: "I am a backend engineer." },
+      { speaker: "agent" as const, text: "Why this role?" },
+    ];
+
+    expect(
+      reconcileCaptionHistory(persisted, [
+        { speaker: "agent" as const, text: "Why this role?" },
+      ]),
+    ).toEqual(persisted);
+  });
+
+  it("appends a repeated phrase as a new turn instead of dropping it", () => {
+    const persisted = [
+      { speaker: "agent" as const, text: "Yes" },
+      { speaker: "candidate" as const, text: "Yes" },
+    ];
+
+    expect(
+      reconcileCaptionHistory(persisted, [
+        ...persisted,
+        { speaker: "agent" as const, text: "Yes" },
+      ]),
+    ).toEqual([...persisted, { speaker: "agent", text: "Yes" }]);
+  });
+});
+
+/**
+ * A retracted worker item must leave the conversation without committing its
+ * draft, and an already-committed line for that item must disappear without
+ * touching any other turn.
+ */
+describe("caption retraction", () => {
+  it("clears the retracted active line instead of committing it", () => {
+    const state: CaptionConversationState = {
+      committed: [{ speaker: "candidate", text: "I led the migration.", itemId: "answer" }],
+      active: { speaker: "agent", text: "Abandoned draft", itemId: "draft" },
+    };
+
+    const after = retractCaptionLine(state, "draft");
+
+    expect(after.active).toBeNull();
+    expect(after.committed).toEqual([
+      { speaker: "candidate", text: "I led the migration.", itemId: "answer" },
+    ]);
+  });
+
+  it("drops a committed line once and leaves the other turns intact", () => {
+    let conversation = applyCaptionLine(emptyCaptionConversation(), {
+      speaker: "agent",
+      text: "Tell me about a project.",
+      itemId: "question",
+    });
+    conversation = applyCaptionLine(conversation, {
+      speaker: "candidate",
+      text: "I led the checkout migration.",
+      itemId: "answer",
+    });
+
+    expect(conversation.committed).toEqual([
+      { speaker: "agent", text: "Tell me about a project.", itemId: "question" },
+    ]);
+
+    const after = retractCaptionLine(conversation, "question");
+
+    expect(after.committed).toEqual([]);
+    expect(after.active).toEqual({
+      speaker: "candidate",
+      text: "I led the checkout migration.",
+      itemId: "answer",
+    });
+  });
+});
+
+/**
+ * The worker's `completed` status arrives before it streams the closing line.
+ * Committing on that poll would freeze a prefix ("Your interview") as its own
+ * turn before the next delta completes it ("Your interview is ready").
+ */
+describe("closing caption completion", () => {
+  it("does not commit on a completed poll, only on the final done signal", () => {
+    expect(completedPollPlan("completed", "/dashboard/interview/session/ready")).toEqual({
+      stopPolling: true,
+      commitActiveLine: false,
+      startFinishTimer: true,
+    });
+    expect(completedPollPlan("collecting", null)).toBeNull();
+
+    let conversation = applyCaptionLine(emptyCaptionConversation(), {
+      speaker: "agent",
+      text: "Your interview",
+    });
+    // Simulate the completed poll: it must leave the prefix active.
+    if (completedPollPlan("completed", "/ready")?.commitActiveLine) {
+      conversation = commitActiveCaption(conversation);
+    }
+    expect(conversation.committed).toEqual([]);
+    expect(conversation.active).toEqual({ speaker: "agent", text: "Your interview" });
+
+    // The next delta completes the same turn, and the done packet commits once.
+    conversation = applyCaptionLine(conversation, {
+      speaker: "agent",
+      text: "Your interview is ready",
+    });
+    conversation = commitActiveCaption(conversation);
+
+    expect(conversation.committed).toEqual([
+      { speaker: "agent", text: "Your interview is ready" },
+    ]);
   });
 });

@@ -19,6 +19,7 @@ import {
   commitActiveCaption,
   conversationLines as realtimeConversationLines,
   emptyCaptionConversation,
+  retractCaptionLine,
   type CaptionConversationState,
 } from "@/lib/interview/caption-conversation";
 import { setBrowserMicEnabled } from "@/lib/interview/livekit-mic";
@@ -121,6 +122,29 @@ export function realtimePlannerTranscriptView(input: {
   };
 }
 
+export interface CompletedPollPlan {
+  /** The poll chain stops after a terminal generation status. */
+  stopPolling: boolean;
+  /** Never commit the still-streaming closing caption on a status poll. */
+  commitActiveLine: boolean;
+  /** Safety wait for the worker's closing caption before disconnecting. */
+  startFinishTimer: boolean;
+}
+
+/**
+ * Completion is signalled before the worker streams its closing line, so a
+ * poll must not commit the active caption: doing so freezes a prefix such as
+ * "Your interview" as its own turn before the next delta completes it. The
+ * done packet (or the safety timeout) commits the finished line instead.
+ */
+export function completedPollPlan(
+  status: string,
+  invitationPath: string | null,
+): CompletedPollPlan | null {
+  if (status !== "completed" || !invitationPath) return null;
+  return { stopPolling: true, commitActiveLine: false, startFinishTimer: true };
+}
+
 export function useRealtimePlanner(): VoiceRoomShellProps {
   const router = useRouter();
   const roomRef = useRef<Room | null>(null);
@@ -158,6 +182,11 @@ export function useRealtimePlanner(): VoiceRoomShellProps {
   const [typedDraft, setTypedDraft] = useState("");
   const [error, setError] = useState<string | null>(null);
 
+  /** Commit the line on screen when the worker marks it final or the run ends. */
+  const commitActiveLine = useCallback(() => {
+    setConversation((current) => commitActiveCaption(current));
+  }, []);
+
   /** Close the voice call once the agent's closing TTS has finished.
    *  Declared before the data-channel handler that calls it: the rule forbids
    *  reading a later function declaration from an effect closure. */
@@ -170,23 +199,23 @@ export function useRealtimePlanner(): VoiceRoomShellProps {
     // the terminal transition.
     if (callFinishedRef.current) return;
     callFinishedRef.current = true;
+    // The safety timeout is the last chance to keep the closing line: commit
+    // it here, immediately before disconnecting, never on a status poll.
+    commitActiveLine();
     void roomRef.current?.disconnect();
     setCallFinished(true);
-  }, []);
+  }, [commitActiveLine]);
 
   /**
    * Every caption source (native stream, legacy packet, tracked item) writes
    * through here so the conversation commits the previous line when the
    * speaker changes. The live caption string stays available for `repeatLast`.
    */
-  const showCaption = useCallback((caption: LiveCaption) => {
-    setConversation((current) => applyCaptionLine(current, caption));
+  const showCaption = useCallback((caption: LiveCaption, itemId?: string) => {
+    setConversation((current) =>
+      applyCaptionLine(current, itemId === undefined ? caption : { ...caption, itemId }),
+    );
     setLiveCaption(caption);
-  }, []);
-
-  /** Commit the line on screen when the worker marks it final or the run ends. */
-  const commitActiveLine = useCallback(() => {
-    setConversation((current) => commitActiveCaption(current));
   }, []);
 
   useEffect(() => {
@@ -264,8 +293,18 @@ export function useRealtimePlanner(): VoiceRoomShellProps {
         let nativeCaption: NativeCaption | null = null;
         let legacyCaption: LegacyCaption | null = null;
         let liveOwner: string | null = null;
-        const refreshCaptions = () => {
+        const refreshCaptions = (retractedItemId?: string) => {
           setLastPlannerCaption(latestPlannerCaption(captionsByItem));
+          if (retractedItemId !== undefined) {
+            // A retraction is not a speaker change: clear only the abandoned
+            // item, never commit its draft or re-append a fallback caption.
+            if (liveOwner === `item:${retractedItemId}`) {
+              liveOwner = null;
+              setLiveCaption(null);
+            }
+            setConversation((current) => retractCaptionLine(current, retractedItemId));
+            return null;
+          }
           const selection = selectLiveCaption({
             items: captionsByItem,
             liveOwner,
@@ -274,10 +313,15 @@ export function useRealtimePlanner(): VoiceRoomShellProps {
           });
           liveOwner = selection.owner;
           if (selection.caption) {
-            showCaption(selection.caption);
+            showCaption(
+              selection.caption,
+              selection.owner?.startsWith("item:")
+                ? selection.owner.slice("item:".length)
+                : undefined,
+            );
           } else {
-            // Nothing is left to display after a retraction: drop the active
-            // line too, but never touch the committed conversation.
+            // Nothing is left to display and no item owns the line: drop the
+            // active line too, but never touch the committed conversation.
             setLiveCaption(null);
             setConversation((current) => ({ ...current, active: null }));
           }
@@ -354,10 +398,13 @@ export function useRealtimePlanner(): VoiceRoomShellProps {
             // recompute from the remaining items so only that draft and its
             // cached planner text disappear. A caption currently owned by
             // another item or by the native stream is preserved.
-            const selection = refreshCaptions();
+            const retracted = packet.isFinal && packet.text.length === 0;
+            const selection = refreshCaptions(retracted ? packet.itemId : undefined);
             // Commit only the line actually on screen: if another source owns
             // the live line, its own final (or the speaker change) commits it.
             if (
+              !retracted &&
+              selection &&
               packet.isFinal &&
               selection.caption &&
               selection.caption.speaker === packet.speaker &&
@@ -487,19 +534,22 @@ export function useRealtimePlanner(): VoiceRoomShellProps {
           noAgentWarningRef.current = true;
           setError(NO_AGENT_WARNING);
         }
-        if (data.status === "completed" && data.invitationPath && !finishedRef.current) {
+        const plan = finishedRef.current
+          ? null
+          : completedPollPlan(data.status, data.invitationPath);
+        if (plan) {
           // Stop this poll chain (PR #13) and guard the one-shot closing-line
           // wait against repeated polls (PR #14).
-          finished = true;
+          finished = plan.stopPolling;
           finishedRef.current = true;
           setStatus("completed");
-          // Keep the last spoken line: a completed generation has no more
-          // captions to commit it.
-          commitActiveLine();
-          // Do NOT disconnect yet: the worker posts this status BEFORE it
-          // speaks the closing line. Wait for the agent's done caption (or a
+          // The worker posts this status BEFORE it speaks the closing line, so
+          // a poll must not commit the active prefix. The done packet or the
+          // safety timeout commits the finished line.
+          if (plan.commitActiveLine) commitActiveLine();
+          // Do NOT disconnect yet: wait for the agent's done caption (or a
           // safety timeout for older workers) so the candidate hears it.
-          if (finishTimerRef.current === null) {
+          if (plan.startFinishTimer && finishTimerRef.current === null) {
             finishTimerRef.current = setTimeout(() => finishGeneration(), 12000);
           }
         }
