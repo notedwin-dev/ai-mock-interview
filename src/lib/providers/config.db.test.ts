@@ -5,8 +5,11 @@ import { PrismaClient } from "@/generated/prisma/client";
 import {
   createProviderConfiguration,
   deleteProviderConfiguration,
+  getActiveRuntimeMode,
   listProviderConfigurations,
+  resolveEnabledModel,
   resolveForOutboundCall,
+  setActiveRuntimeMode,
   updateProviderConfiguration,
 } from "./config";
 
@@ -63,6 +66,14 @@ d("provider configuration service (integration)", () => {
     return account.userId;
   }
 
+  /** Simulate a passed capability probe: custom-mode outbound routes are valid-only. */
+  async function markValid(userId: string, providerName: string): Promise<void> {
+    await db.userProviderConfiguration.updateMany({
+      where: { userId, providerName },
+      data: { credentialStatus: "valid" },
+    });
+  }
+
   const customInput = {
     providerType: "custom",
     providerName: "my-endpoint",
@@ -105,7 +116,7 @@ d("provider configuration service (integration)", () => {
     expect(Object.keys(summary.capabilities).sort()).toEqual(["asr", "llm"]);
   });
 
-  it("rejects a duplicate (user, providerName) pair", async () => {
+  it("rejects the same provider configured twice for the same capability", async () => {
     const userId = await createUser();
     await createProviderConfiguration(userId, customInput);
     await expect(
@@ -113,16 +124,142 @@ d("provider configuration service (integration)", () => {
     ).rejects.toMatchObject({ code: "config_exists" });
   });
 
-  it("rejects a preset used for a capability it does not declare", async () => {
+  it("allows the same provider for different capabilities (no per-capability exclusivity)", async () => {
     const userId = await createUser();
+    const asr = await createProviderConfiguration(userId, {
+      providerType: "preset",
+      providerName: "google",
+      apiKey: "sk-google-asr",
+      capabilities: { asr: { modelId: "asr-model" } },
+    });
+    const llm = await createProviderConfiguration(userId, {
+      providerType: "preset",
+      providerName: "google",
+      apiKey: "sk-google-llm",
+      capabilities: { llm: { modelId: "llm-model" } },
+    });
+    expect(asr.userProviderConfigurationId).not.toBe(llm.userProviderConfigurationId);
+    const rows = await listProviderConfigurations(userId);
+    expect(rows.filter((row) => row.providerName === "google")).toHaveLength(2);
+  });
+
+  it("targets the exact row when several configurations share a provider name", async () => {
+    const userId = await createUser();
+    const asr = await createProviderConfiguration(userId, {
+      providerType: "preset",
+      providerName: "google",
+      apiKey: "sk-google-asr",
+      capabilities: { asr: { modelId: "asr-model" } },
+    });
+    const llm = await createProviderConfiguration(userId, {
+      providerType: "preset",
+      providerName: "google",
+      apiKey: "sk-google-llm",
+      capabilities: { llm: { modelId: "llm-model" } },
+    });
+
+    const patched = await updateProviderConfiguration(
+      userId,
+      "google",
+      { isEnabled: false },
+      llm.userProviderConfigurationId,
+    );
+    expect(patched.userProviderConfigurationId).toBe(llm.userProviderConfigurationId);
+    expect(patched.isEnabled).toBe(false);
+    const rowsAfterPatch = await listProviderConfigurations(userId);
+    expect(rowsAfterPatch.find((row) => row.userProviderConfigurationId === asr.userProviderConfigurationId)?.isEnabled).toBe(true);
+
+    await deleteProviderConfiguration(userId, "google", llm.userProviderConfigurationId);
+    const rowsAfterDelete = await listProviderConfigurations(userId);
+    expect(rowsAfterDelete.map((row) => row.userProviderConfigurationId)).toEqual([
+      asr.userProviderConfigurationId,
+    ]);
+  });
+
+  it("accepts the openai TTS preset and still rejects undeclared capabilities", async () => {
+    const userId = await createUser();
+    // Adding tts to OpenAI is now an approved preset capability: it must be
+    // accepted without inventing a new provider row.
+    const tts = await createProviderConfiguration(userId, {
+      providerType: "preset",
+      providerName: "openai",
+      apiKey: "sk-x",
+      capabilities: { tts: { modelId: "gpt-4o-mini-tts" } },
+    });
+    expect(Object.keys(tts.capabilities)).toEqual(["tts"]);
+
+    // A capability a preset does NOT declare is still rejected.
     await expect(
       createProviderConfiguration(userId, {
         providerType: "preset",
-        providerName: "openai",
-        apiKey: "sk-x",
+        providerName: "anthropic",
+        apiKey: "sk-y",
         capabilities: { tts: { modelId: "tts-1" } },
       }),
     ).rejects.toMatchObject({ code: "capability_not_supported" });
+  });
+
+  it("reuses the stored credential when a TTS capability is added to an existing preset row", async () => {
+    const userId = await createUser();
+    await createProviderConfiguration(userId, {
+      providerType: "preset",
+      providerName: "openai",
+      apiKey: "sk-openai-stored-key",
+      capabilities: { llm: { modelId: "gpt-4o" } },
+    });
+
+    const before = await db.userProviderConfiguration.findFirst({
+      where: { userId, providerName: "openai" },
+    });
+    const bytesBefore = Buffer.from(before!.encryptedApiKey!).toString("base64");
+
+    // A capabilities PATCH with NO apiKey must not force re-entry of the key:
+    // the stored encrypted envelope is kept byte-identical.
+    const updated = await updateProviderConfiguration(userId, "openai", {
+      capabilities: {
+        llm: { modelId: "gpt-4o" },
+        tts: { modelId: "gpt-4o-mini-tts" },
+      },
+    });
+
+    expect(Object.keys(updated.capabilities).sort()).toEqual(["llm", "tts"]);
+    expect(updated.credentialStatus).toBe("unvalidated"); // material change → retest
+    const after = await db.userProviderConfiguration.findFirst({
+      where: { userId, providerName: "openai" },
+    });
+    expect(Buffer.from(after!.encryptedApiKey!).toString("base64")).toBe(bytesBefore);
+    expect(after!.encryptionKeyVersion).toBe("vtest");
+
+    // The reused credential still resolves for outbound TTS calls (after the
+    // probe has validated the material change in custom mode).
+    await markValid(userId, "openai");
+    const resolved = await resolveForOutboundCall(userId, "tts");
+    expect(resolved.modelId).toBe("gpt-4o-mini-tts");
+    expect(resolved.apiKey).toBe("sk-openai-stored-key");
+  });
+
+  it("stores the TTS voice with its capability and resolves it for outbound calls", async () => {
+    const userId = await createUser();
+    await createProviderConfiguration(userId, {
+      providerType: "preset",
+      providerName: "openai",
+      apiKey: "sk-openai-voice",
+      capabilities: { tts: { modelId: "gpt-4o-mini-tts", voiceId: "nova" } },
+    });
+
+    const listed = await listProviderConfigurations(userId);
+    expect(listed[0]!.capabilities.tts?.voiceId).toBe("nova");
+    await markValid(userId, "openai");
+    const resolved = await resolveForOutboundCall(userId, "tts");
+    expect(resolved.voiceId).toBe("nova");
+
+    // Choosing "Provider default" omits voiceId, clearing the stored choice.
+    await updateProviderConfiguration(userId, "openai", {
+      capabilities: { tts: { modelId: "gpt-4o-mini-tts" } },
+    });
+    await markValid(userId, "openai");
+    const cleared = await resolveForOutboundCall(userId, "tts");
+    expect(cleared.voiceId).toBeUndefined();
   });
 
   it("rejects unknown presets, reserved custom names and missing credentials/URL", async () => {
@@ -255,6 +392,7 @@ d("provider configuration service (integration)", () => {
   it("resolves an enabled configuration for an outbound call and decrypts it", async () => {
     const userId = await createUser();
     await createProviderConfiguration(userId, customInput);
+    await markValid(userId, "my-endpoint");
 
     const resolved = await resolveForOutboundCall(userId, "llm");
     expect(resolved.providerName).toBe("my-endpoint");
@@ -262,6 +400,120 @@ d("provider configuration service (integration)", () => {
     expect(resolved.baseUrl).toBe("https://api.example.com/v1");
     expect(resolved.modelId).toBe("gpt-4o");
     expect(resolved.apiKey).toBe("sk-plaintext-secret");
+  });
+
+  // Both test sets kept: the runtime-batch cases below and our credential-free
+  // resolveEnabledModel case further down.
+  it("locks realtime model IDs to the admin-fixed value", async () => {
+    const userId = await createUser();
+    const realtime = await createProviderConfiguration(userId, {
+      providerType: "preset",
+      providerName: "google",
+      apiKey: "sk-plaintext-secret",
+      capabilities: { realtime: { modelId: "user-invented-model" } },
+    });
+    expect(realtime.capabilities.realtime?.modelId).toBe("gemini-3.8-live-extended-thinking");
+  });
+
+  it("accepts the elevenlabs preset for realtime and locks its admin-fixed model", async () => {
+    // ElevenLabs realtime is a declared preset
+    // capability (OpenAI-compatible Realtime API), so configuration must go
+    // through the same admin-fixed-model rule as google.
+    const userId = await createUser();
+    const realtime = await createProviderConfiguration(userId, {
+      providerType: "preset",
+      providerName: "elevenlabs",
+      apiKey: "sk_elevenlabs_test_key",
+      capabilities: { realtime: { modelId: "user-invented-model" } },
+    });
+    expect(realtime.capabilities.realtime?.modelId).toBe("eleven_realtime_v1_mini");
+    expect(realtime.credentialStatus).toBe("unvalidated");
+  });
+
+  it("does not let a PATCH smuggle in a different realtime model", async () => {
+    const userId = await createUser();
+    await createProviderConfiguration(userId, {
+      providerType: "preset",
+      providerName: "google",
+      apiKey: "sk-google-realtime",
+      capabilities: { realtime: { modelId: "gemini-3.8-live-extended-thinking" } },
+    });
+    const updated = await updateProviderConfiguration(userId, "google", {
+      capabilities: { realtime: { modelId: "gpt-4o-mini-transcribe" } },
+    });
+    expect(updated.capabilities.realtime?.modelId).toBe("gemini-3.8-live-extended-thinking");
+  });
+
+  it("keeps both runtimes saved and uses only the active mode for outbound calls", async () => {
+    const userId = await createUser();
+    const realtime = await createProviderConfiguration(userId, {
+      providerType: "preset",
+      providerName: "google",
+      apiKey: "sk-google-realtime",
+      capabilities: { realtime: { modelId: "gemini-3.8-live-extended-thinking" } },
+    });
+    const custom = await createProviderConfiguration(userId, customInput);
+
+    expect((await listProviderConfigurations(userId))).toHaveLength(2);
+
+    // Explicitly choosing one mode does not delete or disable the other's row.
+    await setActiveRuntimeMode(userId, "custom");
+    expect(await getActiveRuntimeMode(userId)).toBe("custom");
+    await markValid(userId, custom.providerName);
+    const llm = await resolveForOutboundCall(userId, "llm");
+    expect(llm.providerName).toBe(custom.providerName);
+    expect(llm.modelId).toBe("gpt-4o");
+    await expect(resolveForOutboundCall(userId, "realtime")).rejects.toMatchObject({
+      code: "not_found",
+    });
+
+    // Realtime never launches on an unvalidated credential — simulate the
+    // successful probe before expecting the route to resolve.
+    await db.userProviderConfiguration.update({
+      where: { userProviderConfigurationId: realtime.userProviderConfigurationId },
+      data: { credentialStatus: "valid" },
+    });
+    await setActiveRuntimeMode(userId, "realtime");
+    const live = await resolveForOutboundCall(userId, "realtime");
+    expect(live.providerName).toBe(realtime.providerName);
+    await expect(resolveForOutboundCall(userId, "llm")).rejects.toMatchObject({
+      code: "not_found",
+    });
+  });
+
+  it("never resolves an unvalidated realtime credential for launch", async () => {
+    const userId = await createUser();
+    await createProviderConfiguration(userId, {
+      providerType: "preset",
+      providerName: "google",
+      apiKey: "sk-google-realtime",
+      capabilities: { realtime: { modelId: "gemini-3.8-live-extended-thinking" } },
+    });
+    await expect(resolveForOutboundCall(userId, "realtime")).rejects.toMatchObject({
+      code: "not_found",
+    });
+  });
+
+  it("prefers a validated route over an older unvalidated row for outbound calls", async () => {
+    const userId = await createUser();
+    await createProviderConfiguration(userId, {
+      ...customInput,
+      providerName: "old-dummy",
+      capabilities: { llm: { modelId: "dummy-model" } },
+    });
+    const validated = await createProviderConfiguration(userId, {
+      ...customInput,
+      providerName: "valid-provider",
+      capabilities: { llm: { modelId: "free-model" } },
+    });
+    await db.userProviderConfiguration.update({
+      where: { userProviderConfigurationId: validated.userProviderConfigurationId },
+      data: { credentialStatus: "valid" },
+    });
+
+    const resolved = await resolveForOutboundCall(userId, "llm");
+    expect(resolved.providerName).toBe("valid-provider");
+    expect(resolved.modelId).toBe("free-model");
   });
 
   it("refuses to re-enable a configuration whose probe marked it invalid", async () => {
@@ -308,6 +560,7 @@ d("provider configuration service (integration)", () => {
   it("resolves preset Base URLs from the registry at call time", async () => {
     const userId = await createUser();
     await createProviderConfiguration(userId, presetInput);
+    await markValid(userId, "openai");
 
     const resolved = await resolveForOutboundCall(userId, "asr");
     expect(resolved.baseUrl).toBe("https://api.openai.com/v1");
@@ -328,6 +581,30 @@ d("provider configuration service (integration)", () => {
     const resolved = await resolveForOutboundCall(userId, "scorer");
     expect(resolved.modelId).toBe("gpt-4o-mini");
     expect(resolved.apiKey).toBe("sk-openai-key");
+  });
+
+  it("resolveEnabledModel returns provider + model WITHOUT decrypting the credential (ADR-0005)", async () => {
+    const userId = await createUser();
+    await createProviderConfiguration(userId, {
+      ...customInput,
+      capabilities: { llm: { modelId: "gpt-4o" }, realtime: { modelId: "gemini-3.1-flash-live-preview" } },
+    });
+
+    const resolved = await resolveEnabledModel(userId, "realtime");
+    expect(resolved).toEqual({ providerName: "my-endpoint", modelId: "gemini-3.1-flash-live-preview" });
+
+    // Same oldest-enabled-row rule as the outbound resolver.
+    await createProviderConfiguration(userId, {
+      ...customInput,
+      providerName: "newer-endpoint",
+      capabilities: { realtime: { modelId: "other-realtime" } },
+    });
+    const again = await resolveEnabledModel(userId, "realtime");
+    expect(again.providerName).toBe("my-endpoint");
+
+    // A user with nothing enabled for the capability fails closed.
+    const other = await createUser();
+    await expect(resolveEnabledModel(other, "realtime")).rejects.toMatchObject({ code: "not_found" });
   });
 
   it("fails closed when no enabled configuration serves the capability", async () => {
@@ -351,16 +628,18 @@ d("provider configuration service (integration)", () => {
     });
   });
 
-  it("resolves the oldest enabled configuration when several serve one capability", async () => {
+  it("resolves the latest enabled configuration when several serve one capability", async () => {
     const userId = await createUser();
     await createProviderConfiguration(userId, customInput);
     await createProviderConfiguration(userId, {
       ...customInput,
       providerName: "newer-endpoint",
     });
+    await markValid(userId, "my-endpoint");
+    await markValid(userId, "newer-endpoint");
 
     const resolved = await resolveForOutboundCall(userId, "llm");
-    expect(resolved.providerName).toBe("my-endpoint");
+    expect(resolved.providerName).toBe("newer-endpoint");
   });
 
   it("ownership is scoped to the calling user", async () => {

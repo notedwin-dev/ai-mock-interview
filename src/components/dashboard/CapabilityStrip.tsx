@@ -2,24 +2,25 @@ import Link from "next/link";
 import Image from "next/image";
 import { AudioLines, Brain, ClipboardCheck, Mic } from "lucide-react";
 import type { ProviderConfigSummary } from "@/lib/providers/config";
+import {
+  CUSTOM_REQUIRED_CAPABILITIES,
+  type CustomCapability,
+} from "@/lib/interview/runtime";
 import illustration from "../../../public/illustration.png";
 
 /**
- * Dashboard hero banner + AI capability strip (reference-design-adapted,
- * round 5). The banner pairs the round-ready headline with the practice
- * illustration and one clear action; the strip below is a STATUS LIST, not a
- * pipeline: it mirrors the candidate's four independently configured AI
- * capabilities (FR-PROVIDER-001..003) with real credential states — never key
- * material (ADR-0005). Honesty rules encoded here:
+ * Dashboard hero banner and AI capability strip. The strip is a status list,
+ * not a pipeline: it mirrors the candidate's independently configured AI
+ * capabilities with real credential states and never key material.
  *
- * - Only the interviewer (LLM) gates starting a session (FR-INTERVIEW-001
- *   resolves the llm capability; ASR/TTS are not required to start).
- * - Speech recognition and speech output are the voice-loop providers, not
- *   the user's microphone or speaker — the wording never suggests a device
- *   check.
- * - The evaluation scorer is configured separately from the interviewer
- *   (ADR-028/029) and produces the post-interview report; a missing scorer
- *   does not block interviews, it blocks reports, and the strip says so.
+ * - Custom mode requires speech recognition, interviewer and speech output to
+ *   have a serving row with a validated credential before a session can launch.
+ *   Realtime mode uses its own agent instead.
+ * - Speech recognition and speech output are provider capabilities, not the
+ *   user's microphone or speaker — the wording never suggests a device check.
+ * - The evaluation scorer is configured separately from the interviewer and
+ *   produces the post-interview report. A missing scorer does not block
+ *   interviews; it blocks reports.
  *
  * Green means validated, amber needs attention, red is failure only.
  * Server components — links only, no client JS.
@@ -28,25 +29,25 @@ import illustration from "../../../public/illustration.png";
 const CAPABILITY_NODES = [
   {
     capability: "asr",
-    label: "Speech recognition (ASR)",
+    label: "Speech recognition",
     hint: "Transcribes your spoken answers",
     Icon: Mic,
   },
   {
     capability: "llm",
-    label: "Interviewer (LLM)",
+    label: "AI interviewer",
     hint: "Conducts the interview",
     Icon: Brain,
   },
   {
     capability: "tts",
-    label: "Speech output (TTS)",
+    label: "Voice output",
     hint: "Speaks the interviewer's questions",
     Icon: AudioLines,
   },
   {
     capability: "scorer",
-    label: "Evaluation scorer",
+    label: "Feedback scorer",
     hint: "Scores the completed interview",
     Icon: ClipboardCheck,
   },
@@ -59,7 +60,7 @@ const PRIMARY_PILL =
 
 function servingRow(
   configurations: ProviderConfigSummary[],
-  capability: CapabilityKey,
+  capability: CapabilityKey | "realtime",
 ): ProviderConfigSummary | null {
   return (
     configurations.find((row) => row.isEnabled && row.capabilities[capability]) ??
@@ -111,34 +112,69 @@ const UNKNOWN_STATE = {
 interface CapabilityStripProps {
   configurations: ProviderConfigSummary[];
   readinessFailed: boolean;
+  /** Selected runtime: realtime or custom, not both. */
+  runtimeReady?: boolean;
+  runtimeMode?: "realtime" | "custom" | "none";
+  runtimeProvider?: string | null;
+  /** Custom capabilities still missing or unvalidated, from selectRuntime. */
+  runtimeRequiredCapabilities?: CustomCapability[];
+}
+
+/** All three custom capabilities configured AND proven by their probe. */
+function customInterviewReady(configurations: ProviderConfigSummary[]): boolean {
+  return CUSTOM_REQUIRED_CAPABILITIES.every((capability) => {
+    const row = servingRow(configurations, capability);
+    return row !== null && row.credentialStatus === "valid";
+  });
 }
 
 export function ConsoleBanner({
   configurations,
   readinessFailed,
+  runtimeReady,
+  runtimeMode,
+  runtimeProvider,
+  runtimeRequiredCapabilities = [],
 }: CapabilityStripProps) {
   const interviewerReady =
-    !readinessFailed && servingRow(configurations, "llm") !== null;
+    runtimeReady ??
+    (!readinessFailed &&
+      (runtimeMode === "realtime"
+        ? servingRow(configurations, "realtime") !== null
+        : customInterviewReady(configurations)));
+  const customBlocked = !interviewerReady && !readinessFailed && runtimeMode !== "realtime";
+  const CAPABILITY_NAMES: Record<CustomCapability, string> = {
+    asr: "Speech recognition",
+    llm: "AI interviewer",
+    tts: "Voice output",
+  };
+  const missing = runtimeRequiredCapabilities.map((capability) => CAPABILITY_NAMES[capability]);
 
   return (
     <section className="rounded-3xl border border-line bg-raised p-8 sm:p-10 lg:p-12">
       <div className="flex flex-col gap-8 lg:grid lg:grid-cols-[minmax(0,1fr)_18rem] lg:items-center">
         <div>
           <h2 className="font-display text-3xl font-semibold tracking-tight text-ink sm:text-4xl">
-            Ready for a round?
+            Ready for your next interview?
           </h2>
           <p className="mt-3 max-w-md text-sm leading-relaxed text-ink-muted sm:text-base">
             {readinessFailed
               ? "Capability status could not be loaded. Check back shortly."
               : interviewerReady
-                ? "Your interviewer connection is set up. Create an interview and step into the room."
-                : "The interviewer needs a configured connection before a session can start."}
+                ? runtimeMode === "realtime"
+                  ? `Your realtime agent${runtimeProvider ? ` (${runtimeProvider})` : ""} is set up. Launch an interview and step into the room.`
+                  : `All three interview capabilities${runtimeProvider ? ` (interviewer: ${runtimeProvider})` : ""} are set up. Launch an interview and step into the room.`
+                : customBlocked
+                  ? `Configure and validate all three capabilities — speech recognition, AI interviewer and voice output — before starting a session.${missing.length ? ` Still needed: ${missing.join(", ")}.` : ""}`
+                  : "Configure a pre-configured realtime agent before starting a session."}
           </p>
           <div className="mt-8 flex flex-col items-start gap-3 sm:flex-row sm:items-center">
             {interviewerReady ? (
-              <Link href="/dashboard/interview/new" className={PRIMARY_PILL}>
-                Start a new interview
-              </Link>
+              <>
+                <Link href="/dashboard/interview/generate" className={PRIMARY_PILL}>
+                  Interview generation
+                </Link>
+              </>
             ) : (
               <>
                 <button
@@ -147,14 +183,16 @@ export function ConsoleBanner({
                   aria-disabled
                   className="inline-flex h-11 cursor-not-allowed items-center rounded-full bg-surface px-6 text-sm font-semibold text-ink-muted"
                 >
-                  Start a new interview
+                  Interview generation
                 </button>
                 {!readinessFailed ? (
                   <Link
                     href="/dashboard/configuration"
                     className="text-sm font-medium text-emerald-400 underline decoration-emerald-400/40 underline-offset-4 outline-none transition-colors hover:text-emerald-300 focus-visible:ring-2 focus-visible:ring-emerald-400"
                   >
-                    Set up the interviewer connection
+                    {customBlocked
+                      ? "Set up all three AI capabilities"
+                      : "Set up the realtime agent"}
                   </Link>
                 ) : null}
               </>
@@ -176,12 +214,7 @@ export function CapabilityStrip({
   configurations,
   readinessFailed,
 }: CapabilityStripProps) {
-  const interviewerConfigured =
-    !readinessFailed && servingRow(configurations, "llm") !== null;
-  const voiceConfigured =
-    !readinessFailed &&
-    servingRow(configurations, "asr") !== null &&
-    servingRow(configurations, "tts") !== null;
+  const interviewReady = !readinessFailed && customInterviewReady(configurations);
   const scorerConfigured =
     !readinessFailed && servingRow(configurations, "scorer") !== null;
 
@@ -232,16 +265,10 @@ export function CapabilityStrip({
           );
         })}
       </ul>
-      {!readinessFailed && !interviewerConfigured ? (
+      {!readinessFailed && !interviewReady ? (
         <p className="mt-2 px-1.5 text-xs text-ink-muted">
-          Interviews need a configured interviewer — set one up in AI
-          configuration.
-        </p>
-      ) : null}
-      {!readinessFailed && interviewerConfigured && !voiceConfigured ? (
-        <p className="mt-2 px-1.5 text-xs text-ink-muted">
-          Spoken interviews also need speech recognition and speech output
-          configured — both live in AI configuration.
+          Custom interviews need speech recognition, an AI interviewer and
+          voice output configured and validated in AI configuration.
         </p>
       ) : null}
       {!readinessFailed && !scorerConfigured ? (

@@ -91,6 +91,17 @@ Do not rebuild existing functionality without first inspecting it.
 - Interview history and reports remain available until the owner deletes them.
 - Account deletion follows the approved seven-day grace period.
 - Do not use camera or recording media as AI input unless the approved scope changes.
+- **Never run plain `lk agent deploy` from the repository root.** It builds the Next.js
+  app image instead of the agent image and puts the production agent in `CrashLoop`
+  (`/etc/run/run.sh: no such file or directory`). Use `pnpm agent:deploy` (needs local
+  Docker) or the no-Docker worktree procedure in `agents/DEPLOY.md`, and
+  verify the build log, worker registration and `APP_URL` secret after every deploy.
+- **Prisma migrations are append-only.** Change `prisma/schema.prisma` first, then let
+  `prisma migrate dev` generate the SQL. Never hand-edit a migration file that is
+  committed or has been applied — Prisma records a checksum per applied migration, so
+  editing it makes `migrate dev`/`migrate status` report it as modified and forces a
+  reset. If a database already diverged, add a new forward migration instead of
+  rewriting history.
 
 Refer to Notion for complete implementation requirements.
 
@@ -104,6 +115,7 @@ Local engineering docs (Notion stays authoritative for requirements/decisions):
 - `docs/DEVELOPMENT.md` — scripts, task lifecycle, definition of done, review gates.
 - `docs/TESTING.md` — what must be tested and how verification evidence is reported.
 - `docs/ENVIRONMENT.md` — environment variables and secret-handling rules.
+- `agents/DEPLOY.md` — agent image vs app image; safe deploy, verification and recovery procedure.
 - `docs/REQUIREMENTS-TRACEABILITY.md` — FR/NFR → module → task dependency map + open decisions.
 - `docs/BACKLOG.md` — milestone plan mapped to the Notion Task Tracker.
 - `docs/RISKS.md` — risk and unresolved-decision register (incl. proposed policy values).
@@ -125,7 +137,40 @@ Refer to Notion for complete implementation requirements.
 - Report tests that were not run.
 - Keep implementation progress and outstanding issues documented.
 
-## 9. Completion Report
+## 9. Git Branching and Pull Requests
+
+- **Never commit directly to `main`.** Create a branch before committing; if work
+  has already started on `main`, branch from it before the first commit.
+- Branch prefixes (all changes, including small ones):
+  - `feature/*` — new features. One branch for a single feature, or one branch for
+    a small set of closely related features when they belong in the same PR.
+  - `bugfix/*` — bug fixes.
+  - `refactor/*` — minor patches and major refactors, including package updates,
+    codebase refactoring and updates to existing features.
+- **PR flow: feature branch → `staging` → `main`.** Open feature/bugfix/refactor PRs
+  against `staging`; promotion from `staging` to `main` is a separate reviewed PR.
+- Run `pnpm verify` before opening any PR (see §7). Merge gates: a passing
+  CI `verify` run, CodeRabbit review resolved, and owner approval. No direct
+  pushes to `main` or `staging`.
+- **Worktree branches:** create worktrees from `staging`, not `main`. Worktrees
+  are short-lived verification/refactor environments; `staging` is the integration
+  line where all feature work lands before promotion to `main`.
+- **Worktrees and git-ignored local files:** before starting work in a newly
+  created worktree, copy the locally required git-ignored paths from the main
+  repository working tree into the worktree — at minimum `docs/` and
+  `.opencode/` (including `.opencode/commands/` and agent definitions). They are
+  intentionally untracked, but they are required context for documentation,
+  local commands and agent definitions. Keep the worktree copies local; never
+  stage or commit them, and never replace the main-repo copies with a worktree
+  copy.
+- **MCP tool allowlists:** when an MCP server exposes tools you never use
+  (calendar, memory, skills, YouTube, etc.), restrict it with `permissions`
+  deny/allow rules in `opencode.jsonc` so agents cannot call tools your plan
+  doesn't support. Tool allowlists are per-machine config (git-ignored), not
+  repo changes — apply them to your global `~/.config/opencode/opencode.jsonc`
+  and to any project `opencode.json` that loads the server.
+
+## 10. Completion Report
 
 At the end of each task, report:
 

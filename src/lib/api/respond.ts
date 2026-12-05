@@ -1,7 +1,9 @@
 import { ProfileError } from "@/lib/profile/service";
 import { ResumeFileError } from "@/lib/profile/resume-file";
+import { AccountDeletionError } from "@/lib/account/service";
 import { InterviewError } from "@/lib/interview/service";
 import { ProviderConfigError } from "@/lib/providers/config";
+import { LlmError } from "@/lib/ai/llm";
 import { z } from "zod";
 
 /**
@@ -14,7 +16,41 @@ export function jsonError(status: number, code: string, message: string): Respon
   return Response.json({ error: { code, message } }, { status });
 }
 
+/**
+ * Maps an LlmError to a 502 with a safe, fixed message (shared by the
+ * agent-led and token-scoped interview routes). Provider error text is never
+ * forwarded: it can contain request URLs, headers or credential fragments
+ * (NFR-SEC-008).
+ */
+export function llmErrorProviderResponse(error: LlmError): Response {
+  return jsonError(
+    502,
+    error.code === "invalid_output" ? "provider_invalid_output" : "provider_failed",
+    "The configured provider could not complete this request. Check the configuration and try again.",
+  );
+}
+
+/** Thrown by parseJsonBody for a malformed JSON request body (400, not 500). */
+export class InvalidJsonBodyError extends Error {
+  constructor() {
+    super("The request body is not valid JSON.");
+    this.name = "InvalidJsonBodyError";
+  }
+}
+
+/** Parses a JSON body at the route boundary so bad input never reaches 500. */
+export async function parseJsonBody(request: Request): Promise<unknown> {
+  try {
+    return await request.json();
+  } catch {
+    throw new InvalidJsonBodyError();
+  }
+}
+
 export function errorResponse(error: unknown): Response {
+  if (error instanceof InvalidJsonBodyError) {
+    return jsonError(400, "invalid_input", error.message);
+  }
   if (error instanceof ResumeFileError) {
     return jsonError(
       error.code === "file_too_large" ? 413 : 415,
@@ -26,6 +62,9 @@ export function errorResponse(error: unknown): Response {
     const status =
       error.code === "invalid_input" ? 400 : error.code === "profile_required" ? 409 : 404;
     return jsonError(status, error.code, error.message);
+  }
+  if (error instanceof AccountDeletionError) {
+    return jsonError(error.code === "not_found" ? 404 : 409, error.code, error.message);
   }
   if (error instanceof InterviewError) {
     const status =
@@ -40,7 +79,8 @@ export function errorResponse(error: unknown): Response {
     const status =
       error.code === "not_found"
         ? 404
-        : error.code === "config_exists" || error.code === "probe_failed"
+        : error.code === "config_exists" || error.code === "config_ambiguous" ||
+          error.code === "config_conflict" || error.code === "probe_failed"
           ? 409
           : 400; // missing_credential / invalid_base_url / capability_not_supported / unknown_preset / reserved_preset_name / invalid_input
     return jsonError(status, error.code, error.message);

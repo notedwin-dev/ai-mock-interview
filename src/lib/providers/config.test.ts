@@ -2,11 +2,14 @@ import { describe, expect, it } from "vitest";
 import {
   assertEnablementAllowed,
   capabilitiesJsonSchema,
+  pickServingRow,
   providerConfigInputSchema,
   ProviderConfigError,
   validateProviderRules,
   validateProviderTarget,
+  withResolvedFor,
 } from "./config";
+import type { ProviderConfigSummary, SelectionCandidate } from "./config";
 import { ProviderCryptoError } from "./encryption";
 
 describe("capabilitiesJsonSchema", () => {
@@ -55,6 +58,22 @@ describe("capabilitiesJsonSchema", () => {
   it("rejects model_id beyond the 200-character limit", () => {
     expect(() =>
       capabilitiesJsonSchema.parse({ llm: { modelId: "m".repeat(201) } }),
+    ).toThrow();
+  });
+
+  it("stores an optional, trimmed voiceId with the capability (FR-PROVIDER-004)", () => {
+    const parsed = capabilitiesJsonSchema.parse({
+      tts: { modelId: "gpt-4o-mini-tts", voiceId: "  nova  " },
+    });
+    expect(parsed.tts?.voiceId).toBe("nova");
+    // Existing rows have no voice setting and stay valid.
+    expect(capabilitiesJsonSchema.parse({ tts: { modelId: "tts-1" } }).tts?.voiceId).toBeUndefined();
+  });
+
+  it("rejects a blank or over-long voiceId", () => {
+    expect(() => capabilitiesJsonSchema.parse({ tts: { modelId: "m", voiceId: "  " } })).toThrow();
+    expect(() =>
+      capabilitiesJsonSchema.parse({ tts: { modelId: "m", voiceId: "v".repeat(201) } }),
     ).toThrow();
   });
 });
@@ -112,6 +131,26 @@ describe("validateProviderTarget (target rules independent of capabilities)", ()
       expect((error as ProviderConfigError).code).toBe("reserved_preset_name");
     }
   });
+
+  it("reserves preset names case-insensitively for custom rows", () => {
+    for (const name of ["ElevenLabs", "OPENAI", "Fish-Audio", "  google  "]) {
+      expect(() =>
+        validateProviderTarget({
+          providerType: "custom",
+          providerName: name,
+          baseUrl: "https://api.example.com/v1",
+        }),
+      ).toThrowError(expect.objectContaining({ code: "reserved_preset_name" }));
+    }
+    // An unrelated custom label is still allowed.
+    expect(
+      validateProviderTarget({
+        providerType: "custom",
+        providerName: "My ElevenLabs Relay",
+        baseUrl: "https://api.example.com/v1",
+      }).normalizedBaseUrl,
+    ).toBe("https://api.example.com/v1");
+  });
 });
 
 describe("validateProviderRules", () => {
@@ -160,14 +199,53 @@ describe("validateProviderRules", () => {
     }
   });
 
-  it("rejects a preset used for a capability it does not declare (openai+tts)", () => {
-    try {
+  it("accepts a preset used for a capability it declares (openai+tts)", () => {
+    // ADR-030 was amended so OpenAI is an official TTS preset: tts is a
+    // declared capability and must be accepted.
+    expect(() =>
       validateProviderRules({
         providerType: "preset",
         providerName: "openai",
-        capabilities: { tts: { modelId: "tts-1" } },
+        capabilities: { tts: { modelId: "gpt-4o-mini-tts" } },
+      }),
+    ).not.toThrow();
+  });
+
+  it("accepts Google TTS only for the two approved native Gemini models", () => {
+    expect(() =>
+      validateProviderRules({
+        providerType: "preset",
+        providerName: "google",
+        capabilities: { tts: { modelId: "gemini-3.8-flash-tts", voiceId: "Kore" } },
+      }),
+    ).not.toThrow();
+    expect(() =>
+      validateProviderRules({
+        providerType: "preset",
+        providerName: "google",
+        capabilities: { tts: { modelId: "gemini-3.8-flash-lite-tts" } },
+      }),
+    ).not.toThrow();
+    try {
+      validateProviderRules({
+        providerType: "preset",
+        providerName: "google",
+        capabilities: { tts: { modelId: "gemini-tts-2.5-flash-preview" } },
       });
-      expect.unreachable("openai cannot serve tts in the registry");
+      expect.unreachable("an unsupported Google TTS model must fail closed");
+    } catch (error) {
+      expect((error as ProviderConfigError).code).toBe("capability_not_supported");
+    }
+  });
+
+  it("rejects a preset used for a capability it does not declare (deepseek+asr)", () => {
+    try {
+      validateProviderRules({
+        providerType: "preset",
+        providerName: "deepseek",
+        capabilities: { asr: { modelId: "x" } },
+      });
+      expect.unreachable("deepseek only serves llm+scorer in the registry");
     } catch (error) {
       expect(error).toBeInstanceOf(ProviderConfigError);
       expect((error as ProviderConfigError).code).toBe("capability_not_supported");
@@ -259,5 +337,105 @@ describe("enablement gate (FR-PROVIDER-006: a failed test prevents enabling)", (
     expect(() => assertEnablementAllowed("valid", true)).not.toThrow();
     expect(() => assertEnablementAllowed("unvalidated", true)).not.toThrow();
     expect(() => assertEnablementAllowed("invalid", false)).not.toThrow();
+  });
+});
+
+describe("shared capability selection (resolver + UI indicator)", () => {
+  const candidate = (
+    id: string,
+    capabilities: Record<string, { modelId: string }>,
+    credentialStatus: string,
+  ): SelectionCandidate => ({
+    userProviderConfigurationId: id,
+    capabilitiesJson: capabilities,
+    credentialStatus,
+  });
+  const summary = (c: SelectionCandidate): ProviderConfigSummary => ({
+    userProviderConfigurationId: c.userProviderConfigurationId,
+    providerType: "custom",
+    providerName: c.userProviderConfigurationId,
+    baseUrl: null,
+    capabilities: c.capabilitiesJson as ProviderConfigSummary["capabilities"],
+    credentialStatus: "unvalidated",
+    isEnabled: true,
+    resolvedFor: [],
+    configurationVersion: 1,
+    updatedAt: "2026-11-20T00:00:00.000Z",
+  });
+
+  it("filters an invalid dedicated realtime row before building the dedicated pool", () => {
+    const rows = [
+      candidate("broken-realtime", { realtime: { modelId: "gemini-live" } }, "invalid"),
+      candidate(
+        "working-mixed",
+        { realtime: { modelId: "gemini-live" }, llm: { modelId: "gpt-4o" } },
+        "valid",
+      ),
+    ];
+    expect(pickServingRow(rows, "realtime", "realtime")?.userProviderConfigurationId).toBe(
+      "working-mixed",
+    );
+  });
+
+  it("keeps dedicated-row precedence for a validated realtime row", () => {
+    const rows = [
+      candidate("valid-realtime", { realtime: { modelId: "gemini-live" } }, "valid"),
+      candidate(
+        "working-mixed",
+        { realtime: { modelId: "gemini-live" }, llm: { modelId: "gpt-4o" } },
+        "valid",
+      ),
+    ];
+    expect(pickServingRow(rows, "realtime", "realtime")?.userProviderConfigurationId).toBe(
+      "valid-realtime",
+    );
+  });
+
+  it("custom TTS routing ignores a newer unvalidated dedicated row in favour of a validated mixed row", () => {
+    // Exact review pattern: the mixed row is validated for realtime/asr/llm/
+    // tts; the newer dedicated tts row was never probed. Readiness accepts the
+    // mixed row, so outbound routing and the indicator must not shadow it.
+    const rows = [
+      candidate("newer-dedicated-tts", { tts: { modelId: "unvalidated-tts" } }, "unvalidated"),
+      candidate(
+        "validated-mixed",
+        {
+          realtime: { modelId: "gemini-live" },
+          asr: { modelId: "asr-1" },
+          llm: { modelId: "llm-1" },
+          tts: { modelId: "validated-tts" },
+        },
+        "valid",
+      ),
+    ];
+    expect(pickServingRow(rows, "tts", "custom")?.userProviderConfigurationId).toBe(
+      "validated-mixed",
+    );
+    const annotated = withResolvedFor(rows.map(summary), rows, "custom");
+    expect(annotated.find((row) => row.resolvedFor.includes("tts"))?.userProviderConfigurationId).toBe(
+      "validated-mixed",
+    );
+  });
+
+  it("keeps scorer resolvable in custom mode without a validated credential", () => {
+    const rows = [
+      candidate("scorer-only", { scorer: { modelId: "judge" } }, "unvalidated"),
+      candidate("valid-llm", { llm: { modelId: "llm-1" } }, "valid"),
+    ];
+    expect(pickServingRow(rows, "scorer", "custom")?.userProviderConfigurationId).toBe(
+      "scorer-only",
+    );
+  });
+
+  it("attaches the server's pick to the matching summary for the active selector", () => {
+    // Resolver input is always newest first (see pickServingRow's contract).
+    const rows = [
+      candidate("newer-llm", { llm: { modelId: "gpt-4o-mini" } }, "valid"),
+      candidate("older-llm", { llm: { modelId: "gpt-4o" } }, "valid"),
+    ];
+    const annotated = withResolvedFor(rows.map(summary), rows, "custom");
+    expect(annotated.find((row) => row.resolvedFor.includes("llm"))?.userProviderConfigurationId).toBe(
+      "newer-llm",
+    );
   });
 });

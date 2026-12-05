@@ -3,7 +3,7 @@
  *
  * Conventions (Notion "Data Model & Security", ADR-020):
  * - Tables and columns are lowercase snake_case via @@map/@map; Prisma-side names
- *   are camelCase per docs/CONVENTIONS.md.
+ *   are camelCase (the AIMIS naming convention).
  * - Column types, sizes, nullability, PK/FK targets and ON DELETE rules follow the
  *   v0.4 dictionary exactly (TIMESTAMPTZ, JSONB, BYTEA, NUMERIC(3,2), NUMERIC(5,4),
  *   SMALLINT, BIGINT, VARCHAR sizes).
@@ -18,7 +18,10 @@
  *     visibility          private | public (profiles are private by default)
  *     evaluation_mode     supportive | balanced | rigorous (FR-SETUP-004)
  *     runtime_mode        preset_realtime | custom (FR-SETUP-005)
- *     session status      created | active | completed | failed
+ *     session status      scheduled | active | completed | failed
+  *                         (`created` is a legacy value retained by the
+  *                         scheduled_invitations migration for pre-schedule
+  *                         sessions; new sessions are born `scheduled`)
  *     speaker_type        interviewer | candidate (FR-TRANSCRIPT-001/002)
  *     message_kind        primary_question | follow_up_question | candidate_response
  *                         | acknowledgement (FR-INTERVIEW-007/008)
@@ -48,6 +51,13 @@ model UserAccount {
   email               String    @unique @db.VarChar(255)
   passwordHash        String    @map("password_hash") @db.VarChar(255)
   accountRole         String    @map("account_role") @db.VarChar(20)
+  /// Explicitly selected interview runtime ("preset_realtime" | "custom").
+  /// Null means legacy accounts, where the runtime is inferred from the saved rows.
+  activeRuntimeMode   String?   @map("active_runtime_mode") @db.VarChar(20)
+  /// Candidate acknowledgement of audio processing, with the notice version
+  /// they accepted (owner decision 2026-11-30).
+  audioProcessingConsentAt     DateTime? @map("audio_processing_consent_at") @db.Timestamptz(6)
+  audioProcessingNoticeVersion String?   @map("audio_processing_notice_version") @db.VarChar(20)
   accountStatus       String    @default("active") @map("account_status") @db.VarChar(20)
   emailVerifiedAt     DateTime? @map("email_verified_at") @db.Timestamptz(6)
   deletionRequestedAt DateTime? @map("deletion_requested_at") @db.Timestamptz(6)
@@ -59,6 +69,7 @@ model UserAccount {
   candidateProfile      CandidateProfile?
   providerConfigurations UserProviderConfiguration[]
   sessions              InterviewSession[]
+  generations           InterviewGeneration[]
   createdCategories     InterviewCategory[]          @relation("CategoryCreatedBy")
   updatedCategories     InterviewCategory[]          @relation("CategoryUpdatedBy")
   createdTemplates      InterviewQuestionTemplate[]  @relation("TemplateCreatedBy")
@@ -178,6 +189,11 @@ model InterviewSession {
   userId                  String    @map("user_id") @db.Uuid
   jobRole                 String    @map("job_role") @db.VarChar(150)
   jobDescription          String?   @map("job_description")
+  /// Voice-planner details kept separate so the candidate never sees them
+  /// mislabelled as a job description.
+  experienceLevel         String?   @map("experience_level") @db.VarChar(120)
+  techStack               Json?     @map("tech_stack") @db.JsonB
+  questionCount           Int?      @map("question_count")
   categoryId              String    @map("category_id") @db.Uuid
   categoryCodeSnapshot    String    @map("category_code_snapshot") @db.VarChar(30)
   categoryNameSnapshot    String    @map("category_name_snapshot") @db.VarChar(80)
@@ -186,8 +202,25 @@ model InterviewSession {
   runtimeMode             String    @map("runtime_mode") @db.VarChar(30)
   providerRouteSnapshot   Json      @map("provider_route_snapshot") @db.JsonB
   interviewerPromptVersion String   @map("interviewer_prompt_version") @db.VarChar(50)
-  status                  String    @default("created") @map("status") @db.VarChar(20)
+  status                  String    @default("scheduled") @map("status") @db.VarChar(20)
+  /// Candidate-owned planned start time. Informational only: the interview
+  /// still starts when the candidate explicitly joins the waiting room.
+  scheduledAt             DateTime? @map("scheduled_at") @db.Timestamptz(6)
   failureCode             String?   @map("failure_code") @db.VarChar(60)
+  /// SHA-256 of the invitation capability; the raw token exists only in the shared link.
+  invitationTokenHash     String?   @unique @map("invitation_token_hash") @db.VarChar(64)
+  invitationRevokedAt     DateTime? @map("invitation_revoked_at") @db.Timestamptz(6)
+  /// Candidate-supplied key that makes interview creation idempotent across
+  /// retries. A partial unique index on (user_id, creation_idempotency_key)
+  /// lives in the idempotent_turns migration (Prisma cannot express it here).
+  creationIdempotencyKey  String?   @map("creation_idempotency_key") @db.VarChar(100)
+  /// DB-backed per-session turn lease. `turn_started_at` older than the
+  /// 120-second TTL only makes the lease ELIGIBLE for takeover: the current
+  /// `turn_token` remains authoritative and may renew or authorize writes until
+  /// another turn replaces it. Replacing the token fences the former holder out
+  /// of every append and completion.
+  turnToken               String?   @map("turn_token") @db.VarChar(64)
+  turnStartedAt           DateTime? @map("turn_started_at") @db.Timestamptz(6)
   createdAt               DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   startedAt               DateTime? @map("started_at") @db.Timestamptz(6)
   completedAt             DateTime? @map("completed_at") @db.Timestamptz(6)
@@ -197,15 +230,39 @@ model InterviewSession {
   category         InterviewCategory          @relation(fields: [categoryId], references: [categoryId], onDelete: Restrict)
   questionTemplate InterviewQuestionTemplate? @relation(fields: [questionTemplateId], references: [templateId], onDelete: Restrict)
 
-  messages  ConversationMessage[]
-  units     InterviewAssessmentUnit[]
-  evaluation InterviewEvaluation?
-  recordings MediaRecording[]
+  messages         ConversationMessage[]
+  units            InterviewAssessmentUnit[]
+  plannedQuestions InterviewPlannedQuestion[]
+  evaluation       InterviewEvaluation?
+  recordings       MediaRecording[]
 
   @@index([userId, createdAt(sort: Desc)])
+  @@index([userId, scheduledAt])
   @@index([categoryId])
   @@index([questionTemplateId])
   @@map("interview_session")
+}
+
+/// A voice-driven interview generation session. Holds only the conversational
+/// state needed to turn a spoken briefing into a structured interview; the raw
+/// worker token is never stored (only its hash).
+model InterviewGeneration {
+  id               String   @id @default(dbgenerated("gen_random_uuid()")) @map("id") @db.Uuid
+  userId           String   @map("user_id") @db.Uuid
+  roomName         String   @unique @map("room_name") @db.VarChar(120)
+  workerTokenHash  String   @map("worker_token_hash") @db.VarChar(64)
+  sessionId        String?  @map("session_id") @db.Uuid
+  status           String   @default("collecting") @map("status") @db.VarChar(20)
+  captionJson      Json?    @map("caption_json") @db.JsonB
+  configJson       Json?    @map("config_json") @db.JsonB
+  invitationPath   String?  @map("invitation_path") @db.VarChar(255)
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user UserAccount @relation(fields: [userId], references: [userId], onDelete: Cascade)
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@map("interview_generation")
 }
 
 model ConversationMessage {
@@ -218,6 +275,10 @@ model ConversationMessage {
   contentText       String  @map("content_text")
   candidateInputMode String? @map("candidate_input_mode") @db.VarChar(20)
   idempotencyKey    String? @map("idempotency_key") @db.VarChar(100)
+  /// Terminal decision made when an interviewer reply was generated. Durable
+  /// so a retry after a restart still knows whether the stored farewell ended
+  /// the interview; legacy rows keep null and fall back to inference.
+  terminalDecision  Boolean? @map("terminal_decision")
 
   session        InterviewSession          @relation(fields: [sessionId], references: [sessionId], onDelete: Cascade)
   assessmentUnit InterviewAssessmentUnit?  @relation(fields: [assessmentUnitId], references: [assessmentUnitId], onDelete: SetNull)
@@ -242,6 +303,22 @@ model InterviewAssessmentUnit {
 
   @@unique([sessionId, unitNumber])
   @@map("interview_assessment_unit")
+}
+
+/// Primary questions generated when the candidate confirms the interview
+/// details. The room asks these in order and never invents a replacement
+/// primary question on demand (FR-INTERVIEW-002/007).
+model InterviewPlannedQuestion {
+  plannedQuestionId String   @id @default(dbgenerated("gen_random_uuid()")) @map("planned_question_id") @db.Uuid
+  sessionId         String   @map("session_id") @db.Uuid
+  questionNumber    Int      @map("question_number")
+  questionText      String   @map("question_text")
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  session InterviewSession @relation(fields: [sessionId], references: [sessionId], onDelete: Cascade)
+
+  @@unique([sessionId, questionNumber])
+  @@map("interview_planned_question")
 }
 
 model InterviewEvaluation {

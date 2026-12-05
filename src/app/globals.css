@@ -1,12 +1,10 @@
 @import "tailwindcss";
 
 /*
- * AIMIS dark identity (round 4), adapted from the supplied reference design kit
- * (docs/design/references): charcoal surfaces on a faint room grid,
- * spacious layouts, pill controls, restrained borders. The accent stays jade
- * (owner kept the green accent over the kit's lavender): jade = ready/live/
- * primary action, amber = needs attention, red = failure or leave.
- * One scheme only — the reference is a dark product.
+ * AIMIS visual identity: charcoal surfaces on a faint room grid, spacious
+ * layouts, pill controls, restrained borders. Jade marks ready/live/primary
+ * actions, amber marks attention, red marks failure or leaving. The product
+ * uses one dark scheme throughout.
  */
 @custom-variant dark (&:where(.dark, .dark *));
 
@@ -32,6 +30,22 @@
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
   --font-display: var(--font-display);
+}
+
+/*
+ * Component classes for the dashboard page templates (AGENTS.md §10: repeated
+ * class sets live here via @apply, not as duplicated strings).
+ */
+@layer components {
+  .back-link {
+    @apply text-sm text-ink-soft transition-colors hover:text-ink;
+  }
+  .page-title {
+    @apply mt-4 font-display text-2xl font-semibold tracking-tight text-ink;
+  }
+  .page-lede {
+    @apply mt-2 max-w-2xl text-sm leading-relaxed text-ink-muted;
+  }
 }
 
 html {
@@ -73,4 +87,38 @@ body::before {
     100% 100%,
     88px 88px,
     88px 88px;
+}
+
+/*
+ * Repeated pill controls and form fields, standardised with @apply (AGENTS.md
+ * §10): the interview/room components previously each declared their own
+ * PRIMARY/GHOST/PILL/FIELD class strings that were near-identical. The
+ * component classes below are the single source; add a layout utility
+ * (e.g. w-full, justify-center, px-6) inline where a one-off size differs.
+ */
+@layer components {
+  /* Neutral ghost pill — icon actions and secondary controls. */
+  .btn-ghost {
+    @apply inline-flex h-10 items-center gap-2 rounded-full border border-line px-4 text-sm text-ink-soft outline-none transition-colors hover:border-ink-muted focus-visible:ring-2 focus-visible:ring-emerald-400;
+  }
+
+  /* Primary emerald pill — interview/room primary actions. */
+  .btn-primary {
+    @apply inline-flex h-11 cursor-pointer items-center justify-center gap-2 rounded-full bg-emerald-400 px-6 text-sm font-semibold text-emerald-950 outline-none transition-all hover:bg-emerald-300 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:cursor-not-allowed disabled:opacity-60;
+  }
+
+  /* Form field — full-width raised input in setup/config forms. */
+  .field {
+    @apply h-11 rounded-full border border-transparent bg-raised px-5 text-sm text-ink outline-none transition-colors placeholder:text-ink-muted focus:border-emerald-400/70 focus:ring-2 focus:ring-emerald-400/20;
+  }
+
+  /* Multi-line form field — rounded rectangle instead of a pill. */
+  .field-area {
+    @apply min-h-24 w-full resize-y rounded-2xl border border-transparent bg-raised px-5 py-3 text-sm text-ink outline-none transition-colors placeholder:text-ink-muted focus:border-emerald-400/70 focus:ring-2 focus:ring-emerald-400/20;
+  }
+
+  /* Device selection pill — waiting-room input/output/camera selectors. */
+  .device-pill {
+    @apply h-10 max-w-full rounded-full border border-line bg-surface pl-8 pr-3 text-xs text-ink outline-none transition-colors focus:border-emerald-400/70;
+  }
 }

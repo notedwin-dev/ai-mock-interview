@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   AudioLines,
   Brain,
@@ -14,70 +14,78 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import type { Capability, ModelSuggestion } from "@/lib/providers/registry";
+import {
+  isRealtimeRoomProvider,
+  REALTIME_PROVIDERS,
+  realtimeModelFor,
+} from "@/lib/providers/realtime-models";
 import { PRESET_ADAPTERS, PRESET_MODEL_SUGGESTIONS } from "@/lib/providers/registry";
-import type { ProviderConfigSummary } from "@/lib/providers/config";
+import type { ProviderConfigSummary, RuntimeMode } from "@/lib/providers/config";
+import { scopeModelsToCapability } from "@/lib/providers/model-capability";
+import { VOICE_LANGUAGES, type VoiceLanguage } from "@/lib/providers/voice-catalog";
 import type {
   CapabilityProbeResult,
   ConfigurationProbeResult,
   DiscoveryResult,
 } from "@/lib/providers/probe";
+import type { VoiceListResult } from "@/lib/providers/voice-catalog";
+
+const REALTIME_ROOM_PROVIDERS = REALTIME_PROVIDERS.filter((spec) =>
+  isRealtimeRoomProvider(spec.providerName),
+);
 
 /**
- * AI configuration experience (FR-PROVIDER-001..009; ADR-028/029/030; owner
- * mockup + directive, 2026-11-16). The page mirrors the approved runtime
- * architecture (ADR-006) with two mutually exclusive interview runtime
- * options:
+ * AI configuration experience. The page supports two mutually exclusive
+ * interview runtime options:
  *
- *  - Option 1 — Pre-configured Realtime Agents ("Native integrations"):
- *    Gemini Live / OpenAI Realtime run the whole interview as one native
- *    realtime session; users don't configure separate ASR, LLM and TTS
- *    models in this mode. One row per provider: when a row for the provider
- *    already exists, adding realtime PATCHes the capability onto it.
- *  - Option 2 — Custom Configuration ("Composable pipeline"): ASR/STT, LLM,
- *    TTS and the evaluation scorer, each with pre-configured provider chips
- *    and its own Custom OpenAI-compatible option (own Base URL, API key and
- *    exact model_id). Nothing is inherited or substituted across
- *    capabilities; the scorer is configured independently of the
- *    interviewer LLM (FR-PROVIDER-003).
+ *  - Pre-configured Realtime Agents: Gemini Live / OpenAI Realtime run the
+ *    whole interview as one native realtime session; users don't configure
+ *    separate speech-recognition, interviewer and speech-output models in
+ *    this mode. One row per provider: when a row for the provider already
+ *    exists, adding realtime PATCHes the capability onto it.
+ *  - Custom Configuration: speech recognition, interviewer, speech output
+ *    and the evaluation scorer, each with pre-configured provider chips and
+ *    its own Custom OpenAI-compatible option (own Base URL, API key and exact
+ *    model_id). Nothing is inherited or substituted across capabilities; the
+ *    scorer is configured independently of the interviewer model.
  *
  * Which option runs an interview is chosen at interview creation, not here.
  *
- * Model setup is list-driven (owner directive 2026-11-16): every form waits
- * for the API key, then loads the provider's model list and the user picks
- * an exact ID — no manual typing by default. Pre-create forms use transient
- * discovery (POST /api/v1/providers/discover-models, key used once, never
- * stored); stored rows use the per-row endpoint with the stored key. When a
- * provider exposes no list endpoint, the approved catalogue offers the
- * choices; only a custom endpoint with neither falls back to manual entry.
+ * Model setup is list-driven: every form waits for the API key, then loads
+ * the provider's model list and the user picks an exact ID — no manual typing
+ * by default. Pre-create forms use transient discovery
+ * (POST /api/v1/providers/discover-models, key used once, never stored);
+ * stored rows use the per-row endpoint with the stored key. When a provider
+ * exposes no list endpoint, the approved catalogue offers the choices; only a
+ * custom endpoint with neither falls back to manual entry.
  *
- * Wire-only invariants preserved here: credentials are write-only (sent to
- * the API, never displayed or stored in client state beyond a password
- * field), model IDs are always the exact provider strings, and a failed test
- * is reported honestly — never smoothed over.
+ * Credentials are write-only (sent to the API, never displayed or stored in
+ * client state beyond a password field), model IDs are always the exact
+ * provider strings, and a failed test is reported honestly.
  */
 
 const CAPABILITY_SECTIONS = [
   {
     capability: "asr",
-    title: "ASR / STT",
+    title: "Speech recognition",
     role: "Speech recognition provider and model.",
     Icon: Mic,
   },
   {
     capability: "llm",
-    title: "LLM",
+    title: "AI interviewer",
     role: "Interview conversation, question generation and follow-ups.",
     Icon: Brain,
   },
   {
     capability: "tts",
-    title: "TTS",
+    title: "Voice output",
     role: "Interviewer speech synthesis provider and model.",
     Icon: AudioLines,
   },
   {
     capability: "scorer",
-    title: "Scorer",
+    title: "Feedback scorer",
     role: "Scores completed interviews separately from the interviewer model.",
     Icon: ClipboardCheck,
   },
@@ -89,10 +97,10 @@ const CAPABILITY_SECTIONS = [
 }>;
 
 const CAPABILITY_LABELS: Record<Capability, string> = {
-  asr: "ASR",
-  llm: "LLM",
-  tts: "TTS",
-  scorer: "Scorer",
+  asr: "Speech recognition",
+  llm: "AI interviewer",
+  tts: "Voice output",
+  scorer: "Feedback scorer",
   realtime: "Realtime",
 };
 
@@ -166,11 +174,10 @@ interface RowModelList {
 }
 
 /**
- * Picker state resolved from a discovery outcome (owner directive
- * 2026-11-16: model setup waits for the API key, then lists the provider's
- * models and the user picks — typing an ID is the honest last resort, never
- * the default). Priority: live discovery → approved catalogue fallback →
- * manual entry when neither exists.
+ * Picker state resolved from a discovery outcome: model setup waits for the
+ * API key, then lists the provider's models and the user picks. Typing an ID
+ * is the last resort, never the default. Priority: live discovery, approved
+ * catalogue fallback, then manual entry when neither exists.
  */
 interface ModelListState {
   state: "idle" | "loading" | "ready" | "failed";
@@ -182,9 +189,25 @@ interface ModelListState {
 
 const IDLE_MODEL_LIST: ModelListState = { state: "idle", models: [], source: null };
 
+/**
+ * Voice picker state. Loaded only for the speech-output capability, after a
+ * model is chosen; the empty value always means "Provider default" and is
+ * omitted from the saved capability settings.
+ */
+interface VoiceListState {
+  state: "idle" | "loading" | "ready" | "failed";
+  voices: Array<{ id: string; label: string }>;
+  source: "provider" | "catalogue" | null;
+  note?: string;
+}
+
+const IDLE_VOICE_LIST: VoiceListState = { state: "idle", voices: [], source: null };
+
 function resolveModelList(
   raw: RowModelList,
   catalogue: readonly ModelSuggestion[],
+  capability: Capability,
+  providerType: "preset" | "custom",
 ): ModelListState {
   if (raw.state === "loading") return { state: "loading", models: [], source: null };
   const result = raw.result;
@@ -192,7 +215,24 @@ function resolveModelList(
   const catalogueIds = catalogue.map((s) => s.modelId);
   if (result.ok) {
     if (result.models && result.models.length > 0) {
-      return { state: "ready", models: result.models, source: "discovery" };
+      // A model-list endpoint returns every model the key can see, so scope
+      // it to this capability's curated catalogue before offering it in the
+      // picker.
+      const scoped = scopeModelsToCapability(
+        result.models,
+        catalogue,
+        capability,
+        providerType,
+      );
+      if (scoped.models.length === 0) {
+        return { state: "failed", models: [], source: null, note: scoped.note };
+      }
+      return {
+        state: "ready",
+        models: scoped.models,
+        source: scoped.source,
+        note: scoped.note,
+      };
     }
     if (catalogueIds.length > 0) {
       return {
@@ -237,13 +277,56 @@ function friendlyProviderName(row: ProviderConfigSummary): string {
   return row.providerName;
 }
 
-interface ProviderConfiguratorProps {
-  initialConfigurations: ProviderConfigSummary[];
+/** Pin row-scoped calls to the exact config when a provider serves several capabilities. */
+function rowQuery(row: ProviderConfigSummary): string {
+  return `?configId=${encodeURIComponent(row.userProviderConfigurationId)}`;
 }
 
-export function ProviderConfigurator({ initialConfigurations }: ProviderConfiguratorProps) {
+const VOICE_LANGUAGE_LABELS: Record<VoiceLanguage, string> = {
+  en: "English",
+  zh: "Chinese",
+  ms: "Malay",
+};
+
+/** Matches the server's Fish wire selector so the language picker only shows there. */
+function isFishVoiceTarget(providerName: string, baseUrl?: string | null): boolean {
+  let host = "";
+  try {
+    host = new URL(baseUrl ?? "").hostname.toLowerCase();
+  } catch {
+    /* no usable base URL */
+  }
+  return providerName === "fish-audio" || host === "fish.audio" || host.endsWith(".fish.audio");
+}
+
+interface ProviderConfiguratorProps {
+  initialConfigurations: ProviderConfigSummary[];
+  initialActiveMode: RuntimeMode | null;
+}
+
+export function ProviderConfigurator({
+  initialConfigurations,
+  initialActiveMode,
+}: ProviderConfiguratorProps) {
   const [rows, setRows] = useState<ProviderConfigSummary[]>(initialConfigurations);
+  // One identity counter per row so a slow voice list from an earlier model
+  // cannot overwrite the options of the model currently selected (PR #14).
+  const voiceRequestRef = useRef<Record<string, number>>({});
+  // The saved choice wins; legacy accounts with no explicit choice infer it
+  // from the rows on first visit. Modes stay switchable — no deletion needed.
+  const [mode, setMode] = useState<"realtime" | "custom" | null>(() => {
+    if (initialActiveMode) return initialActiveMode;
+    if (initialConfigurations.some((row) => row.capabilities.realtime)) return "realtime";
+    if (
+      initialConfigurations.some(
+        (row) => row.capabilities.llm || row.capabilities.asr || row.capabilities.tts,
+      )
+    ) return "custom";
+    return null;
+  });
+  const [switching, setSwitching] = useState(false);
   const [modelsByRow, setModelsByRow] = useState<Record<string, RowModelList>>({});
+  const [voicesByRow, setVoicesByRow] = useState<Record<string, VoiceListState>>({});
   const [probeByRow, setProbeByRow] = useState<Record<string, ConfigurationProbeResult>>({});
   const [pending, setPending] = useState<string | null>(null);
   const [actionError, setActionError] = useState<Record<string, ApiError>>({});
@@ -255,16 +338,42 @@ export function ProviderConfigurator({ initialConfigurations }: ProviderConfigur
     realtime: true,
   });
 
-  async function refresh(): Promise<ProviderConfigSummary[]> {
+  async function refresh(): Promise<boolean> {
     const result = await callApi<{ configurations: ProviderConfigSummary[] }>(
       "/api/v1/providers/configurations",
       { cache: "no-store" },
     );
+    // Only replace the rows on success: a failed re-sync must not erase a
+    // configuration that was just saved and is already shown to the user.
+    if (result.ok) setRows(result.data.configurations);
+    return result.ok;
+  }
+
+  /** Switch the active runtime; saved rows of both modes are kept untouched. */
+  async function switchMode(next: RuntimeMode) {
+    setSwitching(true);
+    // Clear the previous attempt's error at the start so a stale failure is
+    // never shown while a new switch is in flight or after one succeeds.
+    setActionError((current) => {
+      const cleared = { ...current };
+      delete cleared["mode:switch"];
+      return cleared;
+    });
+    const result = await callApi<{ mode: RuntimeMode }>("/api/v1/providers/runtime-mode", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: next }),
+    });
+    setSwitching(false);
     if (result.ok) {
-      setRows(result.data.configurations);
-      return result.data.configurations;
+      setMode(next);
+      // The resolved-for indicator is mode-dependent; re-read it from the
+      // server so the active selector reflects the new runtime immediately.
+      await refresh();
+    } else {
+      // Only a failed current attempt keeps its error.
+      setActionError((current) => ({ ...current, "mode:switch": result.error }));
     }
-    return [];
   }
 
   async function runAction(
@@ -277,19 +386,36 @@ export function ProviderConfigurator({ initialConfigurations }: ProviderConfigur
       delete next[key];
       return next;
     });
-    const error = await action();
-    setPending(null);
+    let error: ApiError | null;
+    try {
+      error = await action();
+    } catch (cause) {
+      // Never leave the button stuck on "pending" after an unexpected throw.
+      error = {
+        code: "internal_error",
+        message: cause instanceof Error ? cause.message : "The action failed. Try again.",
+      };
+    } finally {
+      setPending(null);
+    }
     if (error) setActionError((current) => ({ ...current, [key]: error }));
     return error;
   }
 
   function clearRowState(rowId: string) {
+    // Invalidate in-flight voice requests for a deleted/replaced row.
+    voiceRequestRef.current[rowId] = (voiceRequestRef.current[rowId] ?? 0) + 1;
     setProbeByRow((current) => {
       const next = { ...current };
       delete next[rowId];
       return next;
     });
     setModelsByRow((current) => {
+      const next = { ...current };
+      delete next[rowId];
+      return next;
+    });
+    setVoicesByRow((current) => {
       const next = { ...current };
       delete next[rowId];
       return next;
@@ -310,7 +436,7 @@ export function ProviderConfigurator({ initialConfigurations }: ProviderConfigur
     }));
     await runAction(`${rowId}:models`, async () => {
       const response = await callApi<DiscoveryResult>(
-        `/api/v1/providers/configurations/${encodeURIComponent(row.providerName)}/models`,
+        `/api/v1/providers/configurations/${encodeURIComponent(row.providerName)}/models${rowQuery(row)}`,
         { cache: "no-store" },
       );
       const result: DiscoveryResult = response.ok
@@ -324,11 +450,41 @@ export function ProviderConfigurator({ initialConfigurations }: ProviderConfigur
     });
   }
 
+  /** TTS-only voice listing with the stored key; the key never reaches the UI. */
+  async function loadVoices(
+    row: ProviderConfigSummary,
+    modelId?: string,
+    language: VoiceLanguage = "en",
+  ): Promise<VoiceListState> {
+    const rowId = row.userProviderConfigurationId;
+    // Every new request for this row supersedes the previous one; only the
+    // latest may write picker state (PR #14).
+    const requestId = (voiceRequestRef.current[rowId] ?? 0) + 1;
+    voiceRequestRef.current[rowId] = requestId;
+    const suffix = `${modelId ? `&modelId=${encodeURIComponent(modelId)}` : ""}&language=${encodeURIComponent(language)}`;
+    setVoicesByRow((current) => ({ ...current, [rowId]: { state: "loading", voices: [], source: null } }));
+    const response = await callApi<VoiceListResult>(
+      `/api/v1/providers/configurations/${encodeURIComponent(row.providerName)}/voices${rowQuery(row)}${suffix}`,
+      { cache: "no-store" },
+    );
+    const resolved: VoiceListState = response.ok
+      ? {
+          state: "ready",
+          voices: response.data.voices,
+          source: response.data.source,
+          ...(response.data.note ? { note: response.data.note } : {}),
+        }
+      : { state: "failed", voices: [], source: null, note: response.error.message };
+    if (voiceRequestRef.current[rowId] !== requestId) return resolved;
+    setVoicesByRow((current) => ({ ...current, [rowId]: resolved }));
+    return resolved;
+  }
+
   async function runProbe(row: ProviderConfigSummary) {
     const key = `${row.userProviderConfigurationId}:probe`;
     await runAction(key, async () => {
       const result = await callApi<ConfigurationProbeResult>(
-        `/api/v1/providers/configurations/${encodeURIComponent(row.providerName)}/probe`,
+        `/api/v1/providers/configurations/${encodeURIComponent(row.providerName)}/probe${rowQuery(row)}`,
         { method: "POST" },
       );
       if (!result.ok) return result.error;
@@ -348,21 +504,59 @@ export function ProviderConfigurator({ initialConfigurations }: ProviderConfigur
     patch: Record<string, unknown>,
     key: string,
   ): Promise<boolean> {
+    const savedResult: { configuration: ProviderConfigSummary | null } = { configuration: null };
     const error = await runAction(key, async () => {
       const result = await callApi<{ configuration: ProviderConfigSummary }>(
-        `/api/v1/providers/configurations/${encodeURIComponent(row.providerName)}`,
-        { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch) },
+        `/api/v1/providers/configurations/${encodeURIComponent(row.providerName)}${rowQuery(row)}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          // The server conditions the write on this version and returns a
+          // conflict if another tab changed the row first.
+          body: JSON.stringify({ ...patch, configurationVersion: row.configurationVersion }),
+        },
       );
       if (!result.ok) return result.error;
-      setRows((current) =>
-        current.map((candidate) =>
-          candidate.userProviderConfigurationId === result.data.configuration.userProviderConfigurationId
-            ? result.data.configuration
-            : candidate,
-        ),
-      );
+      savedResult.configuration = result.data.configuration;
       return null;
     });
+    if (error === null) {
+      // Reflect the confirmed PATCH immediately; a later re-read only refines
+      // resolvedFor annotations and must not erase this successful write.
+      const saved = savedResult.configuration;
+      if (saved) {
+        setRows((current) =>
+          current.map((candidate) =>
+            candidate.userProviderConfigurationId === saved.userProviderConfigurationId
+              ? saved
+              : candidate,
+          ),
+        );
+      }
+      // A PATCH can change which row the server resolves for a capability.
+      // Keep the control pending through the re-read so the candidate cannot
+      // submit another edit against a stale resolvedFor annotation.
+      setPending(key);
+      try {
+        await refresh();
+      } finally {
+        setPending(null);
+      }
+    }
+    if (error?.code === "config_conflict") {
+      // Another tab won the write: re-read so the candidate can retry against
+      // the current version instead of resubmitting stale data.
+      await refresh();
+    }
+    if (!error && typeof patch.apiKey === "string") {
+      // The cached probe was produced with the old credential. Discard it
+      // only after the key save succeeds; a failed PATCH keeps the old result.
+      setProbeByRow((current) => {
+        const next = { ...current };
+        delete next[row.userProviderConfigurationId];
+        return next;
+      });
+    }
     return error === null;
   }
 
@@ -371,7 +565,7 @@ export function ProviderConfigurator({ initialConfigurations }: ProviderConfigur
     const key = `${row.userProviderConfigurationId}:delete`;
     const error = await runAction(key, async () => {
       const response = await fetch(
-        `/api/v1/providers/configurations/${encodeURIComponent(row.providerName)}`,
+        `/api/v1/providers/configurations/${encodeURIComponent(row.providerName)}${rowQuery(row)}`,
         { method: "DELETE" },
       );
       if (!response.ok && response.status !== 204) {
@@ -390,47 +584,71 @@ export function ProviderConfigurator({ initialConfigurations }: ProviderConfigur
     if (error === null) await refresh();
   }
 
+  /** Pick which saved configuration is active for each capability. */
+  async function setActive(row: ProviderConfigSummary, capability: Capability) {
+    // A new attempt supersedes every failed activation for this capability,
+    // including ones keyed to a previously selected provider; errors for
+    // other capabilities stay visible.
+    setActionError((current) => {
+      const next: Record<string, ApiError> = {};
+      const suffix = `:active:${capability}`;
+      for (const [key, error] of Object.entries(current)) {
+        if (!key.endsWith(suffix)) next[key] = error;
+      }
+      return next;
+    });
+    const key = `${row.userProviderConfigurationId}:active:${capability}`;
+    const error = await runAction(key, async () => {
+      const response = await fetch(
+        `/api/v1/providers/configurations/${encodeURIComponent(row.providerName)}/active`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ capability }),
+        },
+      );
+      if (!response.ok) {
+        const body = (await response.json().catch(() => null)) as { error?: ApiError } | null;
+        return body?.error ?? { code: "internal_error", message: "Could not change active configuration." };
+      }
+      return null;
+    });
+    if (error === null && !(await refresh())) {
+      // The activation succeeded but the follow-up read failed. Surface that
+      // explicitly instead of leaving the candidate with a silently stale view.
+      setActionError((current) => ({
+        ...current,
+        [key]: {
+          code: "internal_error",
+          message: "Active configuration saved, but the list could not be refreshed. Reload to see it.",
+        },
+      }));
+    }
+  }
+
   /**
-   * Option 1 add flow (one row per provider): without an existing row the
-   * provider configuration is created with only the realtime capability;
-   * with one, the realtime capability is PATCHed onto the stored row and the
-   * existing credential stays untouched (an apiKey-less patch never
-   * re-encrypts). Model IDs are never invented: the form takes the exact ID
-   * and discovery loads the account's list after saving.
+   * Realtime rows are created on their own, one per provider, carrying only
+   * the realtime capability. The same provider's LLM/ASR/TTS rows are never
+   * patched here — each capability keeps its own credential and test result.
+   * Realtime models are admin-fixed: only a credential is requested.
    */
   async function addRealtime(
     providerName: string,
     apiKey: string | null,
-    modelId: string,
   ): Promise<boolean> {
+    const modelId = realtimeModelFor(providerName);
+    if (!modelId) {
+      setActionError((current) => ({
+        ...current,
+        [`realtime:${providerName}`]: {
+          code: "invalid_input",
+          message: "This realtime provider is not available.",
+        },
+      }));
+      return false;
+    }
     const key = `realtime:${providerName}`;
-    const existing = rows.find(
-      (row) => row.providerType === "preset" && row.providerName === providerName,
-    );
     const error = await runAction(key, async () => {
-      if (existing) {
-        if (existing.capabilities.realtime) return null;
-        const result = await callApi<{ configuration: ProviderConfigSummary }>(
-          `/api/v1/providers/configurations/${encodeURIComponent(providerName)}`,
-          {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              capabilities: { ...existing.capabilities, realtime: { modelId } },
-            }),
-          },
-        );
-        if (!result.ok) return result.error;
-        setRows((current) =>
-          current.map((candidate) =>
-            candidate.userProviderConfigurationId ===
-            result.data.configuration.userProviderConfigurationId
-              ? result.data.configuration
-              : candidate,
-          ),
-        );
-        return null;
-      }
       const result = await callApi<{ configuration: ProviderConfigSummary }>(
         "/api/v1/providers/configurations",
         {
@@ -445,67 +663,121 @@ export function ProviderConfigurator({ initialConfigurations }: ProviderConfigur
         },
       );
       if (!result.ok) return result.error;
+      // Show the configuration returned by the POST immediately; refresh()
+      // only overwrites rows when it succeeds, so a failed re-sync cannot
+      // make a completed setup look like it was never saved.
+      const saved = result.data.configuration;
+      setRows((current) => [
+        saved,
+        ...current.filter((row) => row.userProviderConfigurationId !== saved.userProviderConfigurationId),
+      ]);
       await refresh();
       return null;
     });
     return error === null;
   }
 
+  // Count only rows that cannot serve the selected view. A mixed row still
+  // supplies its custom cards (LLM/ASR/TTS); a scorer-only row is usable for
+  // reports in either mode, so it is never "inactive".
+  const inactiveCount = rows.filter((row) =>
+    mode === "realtime"
+      ? !row.capabilities.realtime && !row.capabilities.scorer
+      : !(row.capabilities.llm || row.capabilities.asr || row.capabilities.tts || row.capabilities.scorer),
+  ).length;
+
+  if (mode === null) {
+    return (
+      <ModeSelector
+        onSelect={(selected) => void switchMode(selected)}
+        configured={rows.length > 0}
+        switching={switching}
+        error={actionError["mode:switch"]}
+      />
+    );
+  }
+
   return (
     <div className="flex flex-col gap-6">
-      <ReadinessStrip rows={rows} onJump={(capability) => setCollapsed((c) => ({ ...c, [capability]: false }))} />
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-surface px-5 py-3">
+        <span className="text-sm text-ink-muted">
+          Runtime:{" "}
+          <strong className="text-ink">
+            {mode === "realtime" ? "Pre-configured Mode (Fixed Providers)" : "Advanced Mode (Custom Providers)"}
+          </strong>
+        </span>
+        <button
+          type="button"
+          onClick={() => setMode(null)}
+          className={GHOST_PILL}
+        >
+          Change mode
+        </button>
+      </div>
+      {inactiveCount > 0 ? (
+        <p className="text-xs text-ink-muted" role="status">
+          {inactiveCount} saved configuration{inactiveCount === 1 ? "" : "s"} from the other
+          mode {inactiveCount === 1 ? "is" : "are"} kept and inactive — switch modes to use{" "}
+          {inactiveCount === 1 ? "it" : "them"} again.
+        </p>
+      ) : null}
+      {actionError["mode:switch"] ? (
+        <p className="text-xs text-red-400" role="alert">
+          {actionError["mode:switch"]!.message}
+        </p>
+      ) : null}
 
-      <RealtimeOptionCard
-        rows={rows}
-        modelsByRow={modelsByRow}
-        probeByRow={probeByRow}
-        pending={pending}
-        actionError={actionError}
-        onFindModels={findModels}
-        onProbe={runProbe}
-        onPatch={patchRow}
-        onDelete={deleteRow}
-        onAddRealtime={addRealtime}
-      />
-
-      <section
-        aria-labelledby="custom-config-heading"
-        className="overflow-hidden rounded-3xl border border-line bg-surface"
-      >
-        <OptionCardHeader
-          id="custom-config-heading"
-          title="Custom Configuration"
-          badge="Composable pipeline"
-          subtitle="Compose the interview pipeline from independently configured capabilities."
+      {mode === "realtime" ? (
+        <PreconfiguredModePanel
+          rows={rows}
+          pending={pending}
+          actionError={actionError}
+          probeByRow={probeByRow}
+          onProbe={runProbe}
+          onPatch={patchRow}
+          onDelete={deleteRow}
+          onAddRealtime={addRealtime}
         />
-        <div className="border-t border-line">
-          {CAPABILITY_SECTIONS.map((section) => (
-            <CapabilitySection
-              key={section.capability}
-              section={section}
-              rows={rows}
-              collapsed={collapsed[section.capability]}
-              onToggle={() =>
-                setCollapsed((c) => ({ ...c, [section.capability]: !c[section.capability] }))
-              }
-              modelsByRow={modelsByRow}
-              probeByRow={probeByRow}
-              pending={pending}
-              actionError={actionError}
-              onFindModels={findModels}
-              onProbe={runProbe}
-              onPatch={patchRow}
-              onDelete={deleteRow}
-              onCreated={async () => {
-                await refresh();
-              }}
-            />
-          ))}
-          <p className="px-5 pb-5 text-xs text-ink-muted sm:px-6">
-            Users independently select providers and models for each capability.
-          </p>
-        </div>
-      </section>
+      ) : (
+        <section
+          aria-labelledby="custom-config-heading"
+          className="overflow-hidden rounded-3xl border border-line bg-surface"
+        >
+          <OptionCardHeader
+            id="custom-config-heading"
+            title="Advanced Mode"
+            badge="Custom providers"
+            subtitle="Pick a provider tag per capability, or Custom to supply your own endpoint. Each capability stays independent."
+          />
+          <div className="border-t border-line">
+            {CAPABILITY_SECTIONS.map((section) => (
+              <CapabilitySection
+                key={section.capability}
+                section={section}
+                rows={rows}
+                collapsed={collapsed[section.capability]}
+                onToggle={() =>
+                  setCollapsed((c) => ({ ...c, [section.capability]: !c[section.capability] }))
+                }
+                modelsByRow={modelsByRow}
+                voicesByRow={voicesByRow}
+                onLoadVoices={loadVoices}
+                probeByRow={probeByRow}
+                pending={pending}
+                actionError={actionError}
+                onFindModels={findModels}
+                onProbe={runProbe}
+                onPatch={patchRow}
+                onDelete={deleteRow}
+                onSetActive={setActive}
+                onCreated={async () => {
+                  await refresh();
+                }}
+              />
+            ))}
+          </div>
+        </section>
+      )}
     </div>
   );
 }
@@ -516,14 +788,13 @@ function readinessFor(rows: ProviderConfigSummary[], capability: Capability) {
   const serving = rows.filter((row) => row.capabilities[capability]);
   const enabled = serving.find((row) => row.isEnabled) ?? null;
   if (serving.length === 0) {
-    return { state: "empty" as const, label: "Not set up", dot: "bg-ink-muted/60", text: "text-ink-muted", names: "" };
+    return { label: "Not set up", dot: "bg-ink-muted/60", text: "text-ink-muted", names: "" };
   }
   if (!enabled) {
-    return { state: "disabled" as const, label: "Configured, disabled", dot: "bg-ink-muted/60", text: "text-ink-muted", names: friendlyProviderName(serving[0]!) };
+    return { label: "Configured, disabled", dot: "bg-ink-muted/60", text: "text-ink-muted", names: friendlyProviderName(serving[0]!) };
   }
   const status = CREDENTIAL_STATUS[enabled.credentialStatus] ?? CREDENTIAL_STATUS.unvalidated!;
   return {
-    state: enabled.credentialStatus as "valid" | "unvalidated" | "invalid",
     label: status.word,
     dot: status.dot,
     text: status.text,
@@ -531,75 +802,339 @@ function readinessFor(rows: ProviderConfigSummary[], capability: Capability) {
   };
 }
 
-function ReadinessStrip({
-  rows,
-  onJump,
+/* --------------------------- mode selection --------------------------------- */
+
+function ModeSelector({
+  onSelect,
+  configured,
+  switching,
+  error,
 }: {
-  rows: ProviderConfigSummary[];
-  onJump: (capability: Capability) => void;
+  onSelect: (mode: RuntimeMode) => void;
+  configured: boolean;
+  switching: boolean;
+  error?: ApiError;
 }) {
   return (
-    <section aria-label="Capability readiness" className="rounded-2xl border border-line bg-surface p-4 sm:p-5">
-      <ul className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4 lg:gap-3">
-        {CAPABILITY_SECTIONS.map(({ capability, title, Icon }) => {
-          const readiness = readinessFor(rows, capability);
+    <div className="flex flex-col gap-6">
+      <div className="flex items-center justify-center gap-3 text-xs text-ink-muted" aria-label="Configuration steps">
+        {["Choose mode", "Configure credentials", "Verify & enable"].map((step, index) => (
+          <span key={step} className="flex items-center gap-3">
+            <span className={`flex h-6 w-6 items-center justify-center rounded-full border ${index === 0 ? "border-emerald-400 bg-emerald-400 text-emerald-950" : "border-line text-ink-muted"}`}>
+              {index + 1}
+            </span>
+            {step}
+            {index < 2 ? <span aria-hidden>→</span> : null}
+          </span>
+        ))}
+      </div>
+      <h1 className="text-center font-display text-2xl font-semibold tracking-tight text-ink">
+        Configure your preferred AI model providers
+      </h1>
+      <div className="grid gap-4 lg:grid-cols-2">
+        <section className="rounded-3xl border border-line bg-surface p-6">
+          <h2 className="font-display text-lg font-semibold text-ink">Pre-configured Mode (Fixed Providers)</h2>
+          <p className="mt-2 text-sm text-ink-muted">
+            One native realtime agent handles voice, understanding and speech. The
+            model is fixed by the administrator — you only add a credential.
+          </p>
+          <div className="mt-5 grid grid-cols-2 gap-3">
+            {REALTIME_ROOM_PROVIDERS.map((spec) => (
+              <div key={spec.providerName} className="flex flex-col items-center gap-2 rounded-2xl border border-line bg-raised/40 p-3 text-center">
+                <MonogramTile providerName={spec.providerName} monogram={spec.monogram} />
+                <span className="text-xs text-ink">{spec.title}</span>
+                {spec.modelId && isRealtimeRoomProvider(spec.providerName) ? null : (
+                  <span className="text-[10px] text-ink-muted">Unavailable</span>
+                )}
+              </div>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={() => onSelect("realtime")}
+            disabled={switching}
+            className={`${PRIMARY_PILL} mt-6 w-full justify-center`}
+          >
+            {switching ? "Switching…" : "Choose pre-configured"}
+          </button>
+        </section>
+        <section className="rounded-3xl border border-line bg-surface p-6">
+          <h2 className="font-display text-lg font-semibold text-ink">Advanced Mode (Custom Providers)</h2>
+          <p className="mt-2 text-sm leading-relaxed text-ink-muted">
+            You can customize your preferred ASR, LLM, TTS and scorer providers in
+            this mode. Each capability gets its own provider tag, API key, Base URL
+            and exact model ID.
+          </p>
+          <button
+            type="button"
+            onClick={() => onSelect("custom")}
+            disabled={switching}
+            className={`${PRIMARY_PILL} mt-6 w-full justify-center`}
+          >
+            {switching ? "Switching…" : "Choose advanced"}
+          </button>
+        </section>
+      </div>
+      {configured ? (
+        <p className="text-center text-xs text-ink-muted" role="status">
+          Saved configurations are kept — switching modes never deletes them.
+        </p>
+      ) : null}
+      {error ? (
+        <p className="text-center text-xs text-red-400" role="alert">
+          {error.message}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+interface PreconfiguredModePanelProps {
+  rows: ProviderConfigSummary[];
+  pending: string | null;
+  actionError: Record<string, ApiError>;
+  probeByRow: Record<string, ConfigurationProbeResult>;
+  onProbe: (row: ProviderConfigSummary) => void;
+  onPatch: (row: ProviderConfigSummary, patch: Record<string, unknown>, key: string) => Promise<boolean>;
+  onDelete: (row: ProviderConfigSummary) => void;
+  onAddRealtime: (providerName: string, apiKey: string | null) => Promise<boolean>;
+}
+
+function PreconfiguredModePanel(props: PreconfiguredModePanelProps) {
+  const [formFor, setFormFor] = useState<string | null>(null);
+  return (
+    <section aria-labelledby="preconfigured-heading" className="rounded-3xl border border-line bg-surface p-5 sm:p-6">
+      <h2 id="preconfigured-heading" className="font-display text-lg font-semibold text-ink">
+        Pre-configured Realtime Agents
+      </h2>
+      <p className="mt-1 text-sm text-ink-muted">
+        Pick one native agent. Its model is fixed by the administrator; only a
+        credential is required. The deployed LiveKit room runs Gemini Live,
+        OpenAI realtime, or ElevenLabs&apos; OpenAI-compatible realtime wire.
+      </p>
+      <div className="mt-5 grid gap-4 sm:grid-cols-2">
+        {REALTIME_ROOM_PROVIDERS.map((spec) => {
+          // Only a row that actually serves `realtime` is a configured agent:
+          // the same provider may also have LLM/ASR/TTS rows, which must not
+          // be shown here (their probe result has no realtime capability).
+          const configured = props.rows.find(
+            (row) =>
+              row.providerType === "preset" &&
+              row.providerName === spec.providerName &&
+              Boolean(row.capabilities.realtime),
+          );
+          const available =
+            Boolean(spec.modelId) && isRealtimeRoomProvider(spec.providerName);
           return (
-            <li key={capability}>
-              <button
-                type="button"
-                onClick={() => onJump(capability)}
-                className="flex w-full cursor-pointer items-center gap-3 rounded-xl px-1.5 py-1.5 text-left outline-none transition-colors hover:bg-raised focus-visible:ring-2 focus-visible:ring-emerald-400"
-              >
-                <span className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-line bg-raised text-ink-soft">
-                  <Icon className="h-4 w-4" aria-hidden />
-                  <span
-                    aria-hidden
-                    className={`absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full border-2 border-surface ${readiness.dot}`}
-                  />
-                </span>
-                <span className="flex min-w-0 flex-1 flex-col leading-tight">
-                  <span className="text-sm font-medium text-ink">{title}</span>
-                  <span className={`mt-0.5 truncate text-xs ${readiness.text}`}>
-                    {readiness.names ? `${readiness.names} — ${readiness.label}` : readiness.label}
-                  </span>
-                </span>
-              </button>
-            </li>
+            <div key={spec.providerName} className="rounded-2xl border border-line bg-raised/40 p-4">
+              <div className="flex items-start gap-3">
+                <MonogramTile providerName={spec.providerName} monogram={spec.monogram} />
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-ink">{spec.title}</p>
+                  <p className="mt-0.5 text-xs text-ink-muted">{spec.note}</p>
+                  {spec.modelId ? (
+                    <p className="mt-1 text-xs text-ink-soft">Model: <code className="rounded bg-surface px-1.5 py-0.5">{spec.modelId}</code></p>
+                  ) : null}
+                  {configured ? (
+                    <p className={`mt-1 text-xs ${CREDENTIAL_STATUS[configured.credentialStatus]?.text ?? "text-amber-300"}`}>
+                      {CREDENTIAL_STATUS[configured.credentialStatus]?.word ?? "Not validated yet"} · {configured.isEnabled ? "enabled" : "disabled"}
+                    </p>
+                  ) : null}
+                </div>
+              </div>
+              {configured ? (
+                <ConfiguredRealtimeRow row={configured} {...props} />
+              ) : formFor === spec.providerName && available ? (
+                <FixedKeyForm
+                  providerName={spec.providerName}
+                  modelId={spec.modelId!}
+                  formKey={`realtime:${spec.providerName}`}
+                  pending={props.pending}
+                  actionError={props.actionError}
+                  onSubmit={async (apiKey) => {
+                    const ok = await props.onAddRealtime(spec.providerName, apiKey);
+                    if (ok) setFormFor(null);
+                    return ok;
+                  }}
+                  onCancel={() => setFormFor(null)}
+                />
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setFormFor(spec.providerName)}
+                  disabled={!available || props.pending !== null}
+                  className={`${GHOST_PILL} mt-4 w-full justify-center`}
+                >
+                  {available ? "Set up" : "Unavailable"}
+                </button>
+              )}
+            </div>
           );
         })}
-      </ul>
+      </div>
     </section>
   );
 }
 
-/* ----------------------- option 1: realtime agents -------------------------- */
+function ConfiguredRealtimeRow({
+  row,
+  pending,
+  actionError,
+  probeByRow,
+  onProbe,
+  onPatch,
+  onDelete,
+}: {
+  row: ProviderConfigSummary;
+  pending: string | null;
+  actionError: Record<string, ApiError>;
+  probeByRow: Record<string, ConfigurationProbeResult>;
+  onProbe: (row: ProviderConfigSummary) => void;
+  onPatch: (row: ProviderConfigSummary, patch: Record<string, unknown>, key: string) => Promise<boolean>;
+  onDelete: (row: ProviderConfigSummary) => void;
+}) {
+  const [confirm, setConfirm] = useState(false);
+  const [editingKey, setEditingKey] = useState(false);
+  const [keyDraft, setKeyDraft] = useState("");
+  const rowId = row.userProviderConfigurationId;
+  const fullProbe = probeByRow[rowId];
+  const probe = fullProbe?.capabilities.find((result) => result.capability === "realtime") ?? null;
+  return (
+    <div className="mt-3 flex flex-col gap-2 border-t border-line pt-3">
+      <div className="flex flex-wrap gap-2">
+        <button type="button" onClick={() => onProbe(row)} disabled={pending !== null} className={GHOST_PILL}>Test capability</button>
+        <button
+          type="button"
+          onClick={() => void onPatch(row, { isEnabled: !row.isEnabled }, `${rowId}:enable`)}
+          disabled={pending !== null}
+          className={GHOST_PILL}
+        >
+          {row.isEnabled ? "Disable" : "Enable"}
+        </button>
+        <button
+          type="button"
+          onClick={() => { setKeyDraft(""); setEditingKey((current) => !current); }}
+          disabled={pending !== null}
+          className={GHOST_PILL}
+        >
+          Replace key
+        </button>
+        {!confirm ? (
+          <button type="button" onClick={() => setConfirm(true)} disabled={pending !== null} className={DANGER_PILL}>Delete</button>
+        ) : (
+          <>
+            <button type="button" onClick={() => onDelete(row)} disabled={pending !== null} className={DANGER_PILL}>Confirm delete</button>
+            <button type="button" onClick={() => setConfirm(false)} className={GHOST_PILL}>Keep</button>
+          </>
+        )}
+      </div>
+      {editingKey ? (
+        <form
+          className="flex flex-col gap-2 rounded-xl border border-line bg-surface p-3"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!keyDraft.trim()) return;
+            void onPatch(row, { apiKey: keyDraft.trim() }, `${rowId}:key`).then((ok) => {
+              if (ok) setEditingKey(false);
+            });
+          }}
+        >
+          <span className={LABEL_CLASS}>Realtime API key</span>
+          <input
+            type="password"
+            value={keyDraft}
+            onChange={(event) => setKeyDraft(event.target.value)}
+            className={FIELD_CLASS}
+            placeholder="Paste a new provider API key"
+            autoComplete="off"
+            maxLength={4096}
+            aria-label="Replacement realtime API key"
+          />
+          {actionError[`${rowId}:key`] ? (
+            <p className="text-xs text-red-400">{actionError[`${rowId}:key`]!.message}</p>
+          ) : null}
+          <div className="flex gap-2">
+            <button type="submit" disabled={pending !== null || !keyDraft.trim()} className={PRIMARY_PILL}>
+              Save key
+            </button>
+            <button type="button" onClick={() => setEditingKey(false)} className={GHOST_PILL}>
+              Cancel
+            </button>
+          </div>
+        </form>
+      ) : null}
+      {fullProbe ? (
+        <div className="rounded-xl border border-line bg-surface p-3">
+          <span className={LABEL_CLASS}>Last test result</span>
+          <ProbeResultView result={probe} capability="realtime" />
+        </div>
+      ) : null}
+      {actionError[`${rowId}:probe`] ? (
+        <p className="text-xs text-red-400">
+          {actionError[`${rowId}:probe`]!.message}
+        </p>
+      ) : null}
+      {actionError[`${rowId}:enable`] ? (
+        <p className="text-xs text-red-400">{actionError[`${rowId}:enable`]!.message}</p>
+      ) : null}
+    </div>
+  );
+}
 
-/**
- * Register Option A ("Pre-configured Realtime Agents", ADR-006): native
- * realtime sessions that replace the composed ASR/LLM/TTS pipeline. Only the
- * two provider-native presets are offered; the realtime model ID comes from
- * the user (discovery + manual entry) because the owner-maintained catalogue
- * lists no realtime agent model IDs yet.
- */
-const REALTIME_OPTIONS = [
-  {
-    providerName: "google",
-    optionTitle: "Gemini Live",
-    monogram: "G",
-    blurb: "Native realtime voice session on the Gemini Live API.",
-  },
-  {
-    providerName: "openai",
-    optionTitle: "OpenAI Realtime",
-    monogram: "OA",
-    blurb: "Native realtime voice session on the OpenAI Realtime API.",
-  },
-] as const satisfies ReadonlyArray<{
+function FixedKeyForm({
+  providerName,
+  modelId,
+  formKey,
+  pending,
+  actionError,
+  onSubmit,
+  onCancel,
+}: {
   providerName: string;
-  optionTitle: string;
-  monogram: string;
-  blurb: string;
-}>;
+  modelId: string;
+  formKey: string;
+  pending: string | null;
+  actionError: Record<string, ApiError>;
+  onSubmit: (apiKey: string) => Promise<boolean>;
+  onCancel: () => void;
+}) {
+  const [apiKey, setApiKey] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <form
+      className="mt-4 flex flex-col gap-3 rounded-xl border border-emerald-400/40 bg-surface p-3"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!apiKey.trim()) { setError("An API key is required."); return; }
+        void onSubmit(apiKey.trim());
+      }}
+    >
+      <div className="flex items-center justify-between">
+        <span className="text-xs font-semibold text-ink">Set up {providerName}</span>
+        <button type="button" onClick={onCancel} className={GHOST_PILL}>Cancel</button>
+      </div>
+      <p className="text-xs text-ink-muted">Fixed model: <code className="rounded bg-raised px-1.5 py-0.5">{modelId}</code></p>
+      <label className="flex flex-col gap-1">
+        <span className="text-xs text-ink-muted">API key</span>
+        <input
+          type="password"
+          value={apiKey}
+          onChange={(event) => setApiKey(event.target.value)}
+          className={FIELD_CLASS}
+          placeholder="Paste the provider API key"
+          autoComplete="off"
+          maxLength={4096}
+          aria-label={`API key for ${providerName}`}
+        />
+      </label>
+      {error ? <p className="text-xs text-red-400">{error}</p> : null}
+      {actionError[formKey] ? <p className="text-xs text-red-400">{actionError[formKey]!.message}</p> : null}
+      <button type="submit" disabled={pending !== null} className={PRIMARY_PILL}>Save configuration</button>
+    </form>
+  );
+}
+
+/* --------------------------- shared presentation ----------------------------- */
 
 /** Subtle monogram tiles — clean initials, no trademark artwork. */
 const MONOGRAM_TILE: Record<string, string> = {
@@ -615,6 +1150,52 @@ function MonogramTile({ providerName, monogram }: { providerName: string; monogr
     >
       {monogram}
     </span>
+  );
+}
+
+/** Two-letter monogram used in Advanced mode provider tags. */
+function providerMonogram(name: string): string {
+  const words = name.split(/[^A-Za-z0-9]+/).filter(Boolean);
+  if (words.length === 0) return "?";
+  if (words.length === 1) return words[0]!.slice(0, 2).toUpperCase();
+  return (words[0]![0]! + words[1]![0]!).toUpperCase();
+}
+
+function ProviderTag({
+  label,
+  selected,
+  dimmed,
+  onClick,
+}: {
+  label: string;
+  selected: boolean;
+  dimmed: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-pressed={selected}
+      disabled={dimmed}
+      className={`inline-flex items-center gap-2 rounded-full border px-3 py-2 text-sm outline-none transition-colors focus-visible:ring-2 focus-visible:ring-emerald-400 ${
+        dimmed
+          ? "cursor-not-allowed border-line bg-surface/40 text-ink-muted opacity-40"
+          : selected
+            ? "border-emerald-400 bg-emerald-400/10 text-ink"
+            : "cursor-pointer border-line bg-surface text-ink-soft hover:border-emerald-400/70 hover:text-ink"
+      }`}
+    >
+      <span
+        aria-hidden
+        className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md border text-[10px] font-bold tracking-wide ${
+          selected ? "border-emerald-400/50 bg-emerald-400/15 text-emerald-300" : "border-line bg-raised text-ink-soft"
+        }`}
+      >
+        {providerMonogram(label)}
+      </span>
+      {label}
+    </button>
   );
 }
 
@@ -644,389 +1225,6 @@ function OptionCardHeader({
   );
 }
 
-interface RealtimeOptionCardProps {
-  rows: ProviderConfigSummary[];
-  modelsByRow: Record<string, RowModelList>;
-  probeByRow: Record<string, ConfigurationProbeResult>;
-  pending: string | null;
-  actionError: Record<string, ApiError>;
-  onFindModels: (row: ProviderConfigSummary) => void;
-  onProbe: (row: ProviderConfigSummary) => void;
-  onPatch: (
-    row: ProviderConfigSummary,
-    patch: Record<string, unknown>,
-    key: string,
-  ) => Promise<boolean>;
-  onDelete: (row: ProviderConfigSummary) => void;
-  onAddRealtime: (
-    providerName: string,
-    apiKey: string | null,
-    modelId: string,
-  ) => Promise<boolean>;
-}
-
-function RealtimeOptionCard(props: RealtimeOptionCardProps) {
-  const [formOpenFor, setFormOpenFor] = useState<string | null>(null);
-  return (
-    <section
-      aria-labelledby="realtime-agents-heading"
-      className="overflow-hidden rounded-3xl border border-line bg-surface"
-    >
-      <OptionCardHeader
-        id="realtime-agents-heading"
-        title="Pre-configured Realtime Agents"
-        badge="Native integrations"
-        subtitle="Runs the whole interview as one native realtime session — users don't configure separate ASR, LLM and TTS models in this mode."
-      />
-      <div className="divide-y divide-line border-t border-line">
-        {REALTIME_OPTIONS.map((option) => (
-          <NativeRealtimeBlock
-            key={option.providerName}
-            option={option}
-            formOpen={formOpenFor === option.providerName}
-            onToggleForm={() =>
-              setFormOpenFor((current) =>
-                current === option.providerName ? null : option.providerName,
-              )
-            }
-            {...props}
-          />
-        ))}
-      </div>
-    </section>
-  );
-}
-
-type NativeRealtimeOption = (typeof REALTIME_OPTIONS)[number];
-
-/**
- * One provider block: monogram card header (status + action) and, when
- * configured, the realtime row with the same row-card treatment as Option 2.
- * Without a stored row the block offers create (API key + model); with one
- * missing only the realtime capability it offers the PATCH flow.
- */
-function NativeRealtimeBlock({
-  option,
-  formOpen,
-  onToggleForm,
-  rows,
-  modelsByRow,
-  probeByRow,
-  pending,
-  actionError,
-  onFindModels,
-  onProbe,
-  onPatch,
-  onDelete,
-  onAddRealtime,
-}: RealtimeOptionCardProps & {
-  option: NativeRealtimeOption;
-  formOpen: boolean;
-  onToggleForm: () => void;
-}) {
-  const row =
-    rows.find(
-      (candidate) =>
-        candidate.providerType === "preset" && candidate.providerName === option.providerName,
-    ) ?? null;
-  const realtime = row?.capabilities.realtime ?? null;
-  const formKey = `realtime:${option.providerName}`;
-  // PATCH path: the stored-key model list lives here so it can load when the
-  // form OPENS (a click handler, not a mount effect) without ever seeing the
-  // stored credential.
-  const [storedList, setStoredList] = useState<ModelListState>(IDLE_MODEL_LIST);
-
-  async function loadStoredModels(): Promise<ModelListState> {
-    setStoredList({ state: "loading", models: [], source: null });
-    const response = await callApi<DiscoveryResult>(
-      `/api/v1/providers/configurations/${encodeURIComponent(option.providerName)}/models`,
-      { cache: "no-store" },
-    );
-    const raw: RowModelList = {
-      state: "done",
-      result: response.ok
-        ? response.data
-        : { ok: false, errorCode: "provider_error", detail: response.error.message },
-    };
-    const resolved = resolveModelList(raw, []);
-    setStoredList(resolved);
-    return resolved;
-  }
-
-  const status = !row
-    ? { text: "Not set up", cls: "text-ink-muted", dot: "bg-ink-muted/60" }
-    : realtime
-      ? (() => {
-          const credential = CREDENTIAL_STATUS[row.credentialStatus] ?? CREDENTIAL_STATUS.unvalidated!;
-          return {
-            text: `${credential.word} · ${row.isEnabled ? "enabled" : "disabled"}`,
-            cls: credential.text,
-            dot: credential.dot,
-          };
-        })()
-    : { text: "Configured — realtime capability not added yet", cls: "text-amber-300", dot: "bg-amber-400" };
-
-  return (
-    <article className="p-5 sm:p-6">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="flex min-w-0 items-start gap-3">
-          <MonogramTile providerName={option.providerName} monogram={option.monogram} />
-          <div className="min-w-0">
-            <p className="text-sm font-semibold text-ink">{option.optionTitle}</p>
-            <p className="mt-0.5 text-sm text-ink-muted">{option.blurb}</p>
-            <span className={`mt-1.5 inline-flex items-center gap-1.5 text-xs font-medium ${status.cls}`}>
-              <span aria-hidden className={`h-1.5 w-1.5 rounded-full ${status.dot}`} />
-              {status.text}
-            </span>
-          </div>
-        </div>
-        {!row ? (
-          <button type="button" onClick={onToggleForm} disabled={pending !== null} className={PRIMARY_PILL}>
-            <Plus className="h-4 w-4" aria-hidden />
-            Set up
-          </button>
-        ) : !realtime ? (
-          <button
-            type="button"
-            onClick={() => {
-              onToggleForm();
-              void loadStoredModels();
-            }}
-            disabled={pending !== null}
-            className={GHOST_PILL}
-          >
-            <Plus className="h-4 w-4" aria-hidden />
-            Add realtime
-          </button>
-        ) : null}
-      </div>
-
-      {formOpen ? (
-        <RealtimeAddForm
-          option={option}
-          needsKey={!row}
-          formKey={formKey}
-          pending={pending}
-          actionError={actionError}
-          storedList={storedList}
-          onReloadStored={loadStoredModels}
-          onSubmit={(apiKey, modelId) => onAddRealtime(option.providerName, apiKey, modelId)}
-          onCancel={onToggleForm}
-        />
-      ) : null}
-
-      {row && realtime ? (
-        <div className="mt-4">
-          <ConfigurationRowCard
-            row={row}
-            capability="realtime"
-            modelsByRow={modelsByRow}
-            probeByRow={probeByRow}
-            pending={pending}
-            actionError={actionError}
-            onFindModels={onFindModels}
-            onProbe={onProbe}
-            onPatch={onPatch}
-            onDelete={onDelete}
-          />
-        </div>
-      ) : null}
-    </article>
-  );
-}
-
-function RealtimeAddForm({
-  option,
-  needsKey,
-  formKey,
-  pending,
-  actionError,
-  storedList,
-  onReloadStored,
-  onSubmit,
-  onCancel,
-}: {
-  option: NativeRealtimeOption;
-  needsKey: boolean;
-  formKey: string;
-  pending: string | null;
-  actionError: Record<string, ApiError>;
-  /** PATCH path: the block owns the stored-key list state (loaded on open). */
-  storedList: ModelListState;
-  onReloadStored: () => Promise<ModelListState>;
-  onSubmit: (apiKey: string | null, modelId: string) => Promise<boolean>;
-  onCancel: () => void;
-}) {
-  const [apiKey, setApiKey] = useState("");
-  const [modelId, setModelId] = useState("");
-  const [error, setError] = useState<ApiError | null>(null);
-  const [typedList, setTypedList] = useState<ModelListState>(IDLE_MODEL_LIST);
-  const list = needsKey ? typedList : storedList;
-
-  // Owner directive 2026-11-16: the form never asks for a model ID — it lists
-  // the provider's models and the user picks one. Both native realtime
-  // presets expose a model-list endpoint, so there is no manual fallback:
-  // create loads through the transient discovery endpoint with the typed key;
-  // the PATCH path (credential already stored) loads through the stored-row
-  // endpoint without ever seeing the key.
-  async function loadList(): Promise<ModelListState> {
-    if (!needsKey) return onReloadStored();
-    const trimmed = apiKey.trim();
-    if (!trimmed) return IDLE_MODEL_LIST;
-    setTypedList({ state: "loading", models: [], source: null });
-    const response = await callApi<DiscoveryResult>("/api/v1/providers/discover-models", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        providerType: "preset",
-        providerName: option.providerName,
-        apiKey: trimmed,
-      }),
-    });
-    const raw: RowModelList = {
-      state: "done",
-      result: response.ok
-        ? response.data
-        : { ok: false, errorCode: "provider_error", detail: response.error.message },
-    };
-    const resolved = resolveModelList(raw, []);
-    setTypedList(resolved);
-    return resolved;
-  }
-
-  async function submit() {
-    setError(null);
-    if (needsKey && !apiKey.trim()) {
-      setError({ code: "missing_credential", message: "An API key is required." });
-      return;
-    }
-    let current = list;
-    if (current.state !== "ready") {
-      current = await loadList();
-    }
-    if (current.state !== "ready") {
-      setError({ code: "invalid_input", message: "Load the model list first, then select a model." });
-      return;
-    }
-    if (!modelId) {
-      setError({ code: "invalid_input", message: "Select a model from the list." });
-      return;
-    }
-    const ok = await onSubmit(needsKey ? apiKey.trim() : null, modelId);
-    if (ok) onCancel();
-  }
-
-  return (
-    <form
-      className="mt-4 flex flex-col gap-4 rounded-2xl border border-emerald-400/40 bg-raised/40 p-4"
-      onSubmit={(event) => {
-        event.preventDefault();
-        void submit();
-      }}
-    >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-sm font-medium text-ink">
-          {needsKey ? `Set up ${option.optionTitle}` : `Add realtime to ${option.optionTitle}`}
-        </span>
-        <button type="button" onClick={onCancel} disabled={pending !== null} className={GHOST_PILL}>
-          Cancel
-        </button>
-      </div>
-      {needsKey ? (
-        <label className="flex flex-col gap-1.5">
-          <span className={LABEL_CLASS}>API key</span>
-          <input
-            type="password"
-            value={apiKey}
-            onChange={(event) => {
-              setApiKey(event.target.value);
-              setTypedList(IDLE_MODEL_LIST);
-            }}
-            onBlur={() => {
-              if (list.state === "idle" || list.state === "failed") void loadList();
-            }}
-            className={`${FIELD_CLASS} font-mono`}
-            placeholder="Paste the provider API key"
-            autoComplete="off"
-            maxLength={4096}
-          />
-          <span className="text-xs text-ink-muted">
-            The provider&apos;s model list loads automatically once the key is entered.
-          </span>
-        </label>
-      ) : (
-        <p className="rounded-xl bg-surface px-4 py-2.5 text-xs text-ink-muted">
-          {option.optionTitle} is already configured — this adds the realtime capability to
-          that configuration and keeps the stored API key.
-        </p>
-      )}
-      <div className="flex flex-col gap-1.5">
-        <span className={LABEL_CLASS}>Model</span>
-        {list.state === "ready" ? (
-          <select
-            value={modelId}
-            onChange={(event) => setModelId(event.target.value)}
-            className={FIELD_CLASS}
-            aria-label={`Model for ${option.optionTitle}`}
-          >
-            <option value="" disabled>
-              Select a model…
-            </option>
-            {list.models.map((id) => (
-              <option key={id} value={id}>
-                {id}
-              </option>
-            ))}
-          </select>
-        ) : (
-          <div className="flex h-11 items-center gap-2 rounded-full bg-raised px-5 text-sm text-ink-muted">
-            {list.state === "loading" ? (
-              <>
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-                Loading the model list…
-              </>
-            ) : list.state === "failed" ? (
-              "The model list could not be loaded."
-            ) : (
-              "The provider's model list appears here once the API key is entered."
-            )}
-          </div>
-        )}
-        {list.state === "ready" && list.source === "discovery" ? (
-          <span className="text-xs text-ink-muted">
-            {list.models.length} models loaded from the provider&apos;s list — pick the
-            realtime model your account exposes.
-          </span>
-        ) : null}
-        {list.note ? <span className="text-xs text-amber-300">{list.note}</span> : null}
-        {list.state === "failed" ? (
-          <span>
-            <button
-              type="button"
-              onClick={() => void loadList()}
-              disabled={pending !== null}
-              className={GHOST_PILL}
-            >
-              <RefreshCw className="h-4 w-4" aria-hidden />
-              Load models
-            </button>
-          </span>
-        ) : null}
-      </div>
-      {error ? <p className="text-xs text-red-400">{error.message}</p> : null}
-      {actionError[formKey] ? (
-        <p className="text-xs text-red-400">{actionError[formKey]!.message}</p>
-      ) : null}
-      <div>
-        <button type="submit" disabled={pending !== null} className={PRIMARY_PILL}>
-          {pending === formKey ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <Plus className="h-4 w-4" aria-hidden />}
-          {needsKey ? "Create configuration" : "Add realtime capability"}
-        </button>
-      </div>
-    </form>
-  );
-}
-
 /* --------------------------------- section ---------------------------------- */
 
 type SectionMeta = (typeof CAPABILITY_SECTIONS)[number];
@@ -1037,6 +1235,12 @@ interface CapabilitySectionProps {
   collapsed: boolean;
   onToggle: () => void;
   modelsByRow: Record<string, RowModelList>;
+  voicesByRow: Record<string, VoiceListState>;
+  onLoadVoices: (
+    row: ProviderConfigSummary,
+    modelId?: string,
+    language?: VoiceLanguage,
+  ) => Promise<VoiceListState>;
   probeByRow: Record<string, ConfigurationProbeResult>;
   pending: string | null;
   actionError: Record<string, ApiError>;
@@ -1048,6 +1252,7 @@ interface CapabilitySectionProps {
     key: string,
   ) => Promise<boolean>;
   onDelete: (row: ProviderConfigSummary) => void;
+  onSetActive: (row: ProviderConfigSummary, capability: Capability) => void;
   onCreated: (created: ProviderConfigSummary) => void;
 }
 
@@ -1058,6 +1263,12 @@ function CapabilitySection(props: CapabilitySectionProps) {
     [rows, section.capability],
   );
   const readiness = readinessFor(rows, section.capability);
+  // runAction stores a failed activation under the row the candidate picked.
+  // Surface it here; rows are refreshed only on success, so the selector
+  // still shows the previously active configuration after a failure.
+  const activeError = serving
+    .map((row) => props.actionError[`${row.userProviderConfigurationId}:active:${section.capability}`])
+    .find((error) => error !== undefined);
 
   return (
     <section
@@ -1093,10 +1304,37 @@ function CapabilitySection(props: CapabilitySectionProps) {
 
       {!collapsed ? (
         <div className="flex flex-col gap-4 border-t border-line p-5 sm:p-6">
+          {serving.length > 1 ? (
+            <label className="flex flex-wrap items-center gap-2 rounded-xl border border-line bg-raised/40 px-4 py-3 text-xs text-ink-muted">
+              Active configuration
+              <select
+                aria-label={`Active configuration for ${section.title}`}
+                value={
+                  serving.find((row) => row.resolvedFor.includes(section.capability))
+                    ?.userProviderConfigurationId ?? ""
+                }
+                onChange={(event) => {
+                  const row = serving.find((r) => r.userProviderConfigurationId === event.target.value);
+                  if (row) props.onSetActive(row, section.capability);
+                }}
+                disabled={props.pending !== null}
+                className="h-9 rounded-full border border-line bg-surface px-4 text-xs text-ink outline-none focus:border-emerald-400/70">
+                <option value="">None selected</option>
+                {serving.map((row) => (
+                  <option key={row.userProviderConfigurationId} value={row.userProviderConfigurationId}>
+                    {row.providerName} · {row.capabilities[section.capability]?.modelId}
+                  </option>
+                ))}
+              </select>
+              <span>One active per capability; the newest saved is active by default.</span>
+              {activeError ? (
+                <span className="block w-full text-xs text-red-400" role="alert">{activeError.message}</span>
+              ) : null}
+            </label>
+          ) : null}
           {serving.length === 0 ? (
             <p className="rounded-xl border border-dashed border-line bg-surface/50 px-4 py-3 text-sm text-ink-muted">
-              No configuration serves this capability yet. Add a pre-configured
-              provider or a custom OpenAI-compatible endpoint below.
+              No configuration serves this capability yet. Pick a provider tag below.
             </p>
           ) : (
             serving.map((row) => (
@@ -1105,6 +1343,8 @@ function CapabilitySection(props: CapabilitySectionProps) {
                 row={row}
                 capability={section.capability}
                 modelsByRow={props.modelsByRow}
+                voicesByRow={props.voicesByRow}
+                onLoadVoices={props.onLoadVoices}
                 probeByRow={props.probeByRow}
                 pending={props.pending}
                 actionError={props.actionError}
@@ -1115,7 +1355,11 @@ function CapabilitySection(props: CapabilitySectionProps) {
               />
             ))
           )}
-          <AddProviderArea capability={section.capability} onCreated={props.onCreated} />
+          <AddProviderArea
+            capability={section.capability}
+            rows={props.rows}
+            onCreated={props.onCreated}
+          />
         </div>
       ) : null}
     </section>
@@ -1124,7 +1368,7 @@ function CapabilitySection(props: CapabilitySectionProps) {
 
 /* ------------------------------- row detail --------------------------------- */
 
-interface ConfigurationRowCardProps extends Omit<CapabilitySectionProps, "section" | "rows" | "collapsed" | "onToggle" | "onCreated"> {
+interface ConfigurationRowCardProps extends Omit<CapabilitySectionProps, "section" | "rows" | "collapsed" | "onToggle" | "onCreated" | "onSetActive"> {
   row: ProviderConfigSummary;
   capability: Capability;
 }
@@ -1133,6 +1377,8 @@ function ConfigurationRowCard({
   row,
   capability,
   modelsByRow,
+  voicesByRow,
+  onLoadVoices,
   probeByRow,
   pending,
   actionError,
@@ -1145,6 +1391,8 @@ function ConfigurationRowCard({
   const servingCapability = row.capabilities[capability];
   const [editingModel, setEditingModel] = useState(false);
   const [modelDraft, setModelDraft] = useState(servingCapability?.modelId ?? "");
+  const [voiceDraft, setVoiceDraft] = useState(servingCapability?.voiceId ?? "");
+  const [voiceLanguage, setVoiceLanguage] = useState<VoiceLanguage>("en");
   const [editingKey, setEditingKey] = useState(false);
   const [keyDraft, setKeyDraft] = useState("");
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
@@ -1154,7 +1402,7 @@ function ConfigurationRowCard({
   // The editor always opens with a fresh list load ("Change" triggers
   // discovery), so an absent entry renders as loading until it lands.
   const rawList = modelsByRow[rowId] ?? { state: "loading" as const, result: null };
-  const list = resolveModelList(rawList, suggestions);
+  const list = resolveModelList(rawList, suggestions, capability, row.providerType);
   const probe = probeByRow[rowId];
   const probeForCapability = probe?.capabilities.find((r) => r.capability === capability);
   const noteById = new Map(suggestions.map((s) => [s.modelId, s.note] as const));
@@ -1163,6 +1411,9 @@ function ConfigurationRowCard({
   // the two, so they never ask the user to type an ID.
   const allowManual = row.providerType === "custom" && list.state === "failed";
   const savedModelId = servingCapability?.modelId ?? "";
+  const savedVoiceId = servingCapability?.voiceId ?? "";
+  const isTts = capability === "tts";
+  const voiceState = voicesByRow[rowId] ?? IDLE_VOICE_LIST;
 
   const modelBusy = pending === `${rowId}:model` || rawList.state === "loading";
 
@@ -1174,7 +1425,7 @@ function ConfigurationRowCard({
             {friendlyProviderName(row)}
           </span>
           <span className="rounded-full bg-surface px-2.5 py-1 text-xs text-ink-muted">
-            {row.providerType === "preset" ? "Pre-configured provider" : "Custom OpenAI-compatible"}
+            {row.providerType === "preset" ? "Preset" : "Custom endpoint"}
           </span>
           {row.baseUrl ? (
             <span className="max-w-full truncate rounded-full bg-surface px-2.5 py-1 text-xs text-ink-muted">
@@ -1196,12 +1447,19 @@ function ConfigurationRowCard({
             <code className="rounded-full bg-surface px-3 py-1.5 text-sm text-ink">
               {savedModelId}
             </code>
+            {isTts ? (
+              <span className="rounded-full bg-surface px-2.5 py-1.5 text-xs text-ink-muted">
+                Voice: {savedVoiceId || "Provider default"}
+              </span>
+            ) : null}
             <button
               type="button"
               onClick={() => {
                 setModelDraft(savedModelId);
+                setVoiceDraft(savedVoiceId);
                 setEditingModel(true);
                 onFindModels(row);
+                if (isTts) void onLoadVoices(row, savedModelId, voiceLanguage);
               }}
               disabled={pending !== null}
               className={GHOST_PILL}
@@ -1215,7 +1473,15 @@ function ConfigurationRowCard({
             onSubmit={async (event) => {
               event.preventDefault();
               if (!modelDraft.trim()) return;
-              const nextCapabilities = { ...row.capabilities, [capability]: { modelId: modelDraft.trim() } };
+              // A voice is capability-scoped: omit it when the provider
+              // default is chosen so no stale id survives.
+              const nextCapabilities = {
+                ...row.capabilities,
+                [capability]: {
+                  modelId: modelDraft.trim(),
+                  ...(isTts && voiceDraft ? { voiceId: voiceDraft } : {}),
+                },
+              };
               const ok = await onPatch(row, { capabilities: nextCapabilities }, `${rowId}:model`);
               if (ok) setEditingModel(false);
             }}
@@ -1224,7 +1490,14 @@ function ConfigurationRowCard({
               {list.state === "ready" ? (
                 <select
                   value={modelDraft}
-                  onChange={(event) => setModelDraft(event.target.value)}
+                  onChange={(event) => {
+                    const next = event.target.value;
+                    setModelDraft(next);
+                    // Voices belong to a model: reset to default and reload
+                    // the catalogue for the newly selected model.
+                    setVoiceDraft("");
+                    if (isTts && next) void onLoadVoices(row, next, voiceLanguage);
+                  }}
                   className={FIELD_CLASS}
                   aria-label={`Model for ${CAPABILITY_LABELS[capability]}`}
                 >
@@ -1243,7 +1516,14 @@ function ConfigurationRowCard({
               ) : allowManual ? (
                 <input
                   value={modelDraft}
-                  onChange={(event) => setModelDraft(event.target.value)}
+                  onChange={(event) => {
+                    setModelDraft(event.target.value);
+                    setVoiceDraft("");
+                  }}
+                  onBlur={() => {
+                    if (isTts && modelDraft.trim())
+                      void onLoadVoices(row, modelDraft.trim(), voiceLanguage);
+                  }}
                   className={FIELD_CLASS}
                   placeholder="Exact provider model ID"
                   aria-label={`Model ID for ${CAPABILITY_LABELS[capability]}`}
@@ -1275,6 +1555,59 @@ function ConfigurationRowCard({
                 </button>
               </div>
             </div>
+            {isTts && isFishVoiceTarget(row.providerName, row.baseUrl) ? (
+              <label className="flex flex-col gap-1">
+                <span className={LABEL_CLASS}>Voice language</span>
+                <select
+                  value={voiceLanguage}
+                  onChange={(event) => {
+                    const next = event.target.value as VoiceLanguage;
+                    setVoiceLanguage(next);
+                    setVoiceDraft("");
+                    void onLoadVoices(row, savedModelId || modelDraft, next);
+                  }}
+                  className={FIELD_CLASS}
+                  aria-label="Voice language"
+                >
+                  {VOICE_LANGUAGES.map((code) => (
+                    <option key={code} value={code}>
+                      {VOICE_LANGUAGE_LABELS[code]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+            {isTts ? (
+              <label className="flex flex-col gap-1">
+                <span className={LABEL_CLASS}>Voice</span>
+                {voiceState.state === "ready" ? (
+                  <select
+                    value={voiceDraft}
+                    onChange={(event) => setVoiceDraft(event.target.value)}
+                    className={FIELD_CLASS}
+                    aria-label="Voice"
+                  >
+                    <option value="">Provider default</option>
+                    {voiceDraft && !voiceState.voices.some((voice) => voice.id === voiceDraft) ? (
+                      <option value={voiceDraft}>{voiceDraft} (currently saved)</option>
+                    ) : null}
+                    {voiceState.voices.map((voice) => (
+                      <option key={voice.id} value={voice.id}>{voice.label}</option>
+                    ))}
+                  </select>
+                ) : voiceState.state === "loading" ? (
+                  <div className="flex h-11 items-center gap-2 rounded-full bg-raised px-5 text-sm text-ink-muted">
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                    Loading voices…
+                  </div>
+                ) : (
+                  <div className="flex h-11 items-center rounded-full bg-raised px-5 text-sm text-ink-muted">
+                    Voice list unavailable — the saved voice or provider default will be used.
+                  </div>
+                )}
+                {voiceState.note ? <span className="text-xs text-amber-300">{voiceState.note}</span> : null}
+              </label>
+            ) : null}
             {list.state === "ready" && list.source === "discovery" ? (
               <p className="text-xs text-ink-muted">
                 {list.models.length} models loaded from the provider&apos;s list.
@@ -1307,7 +1640,7 @@ function ConfigurationRowCard({
         <span className={LABEL_CLASS}>API key</span>
         {!editingKey ? (
           <div className="mt-1.5 flex items-center gap-3">
-            <span className="text-sm text-ink-soft">Stored — write-only, never shown again (ADR-0005).</span>
+            <span className="text-sm text-ink-soft">Stored — write-only, never shown again.</span>
             <button type="button" onClick={() => { setKeyDraft(""); setEditingKey(true); }} className={GHOST_PILL}>
               Replace key
             </button>
@@ -1351,7 +1684,7 @@ function ConfigurationRowCard({
       {probe ? (
         <div className="mt-4 rounded-xl border border-line bg-surface p-3">
           <span className={LABEL_CLASS}>Last test result</span>
-          <ProbeResultView result={probeForCapability ?? null} fullResult={probe} capability={capability} />
+          <ProbeResultView result={probeForCapability ?? null} capability={capability} />
         </div>
       ) : null}
 
@@ -1401,7 +1734,8 @@ function ConfigurationRowCard({
         <p className="mt-2 text-xs text-red-400">{actionError[`${rowId}:probe`]!.message}</p>
       ) : null}
       <p className="mt-3 text-xs text-ink-muted">
-        Configuration v{row.configurationVersion} · updated {row.updatedAt.slice(0, 10)} · {row.isEnabled ? "enabled" : "disabled"}
+        Updated {row.updatedAt.slice(0, 10)} ·{" "}
+        {row.isEnabled ? "Enabled" : "Disabled"}
       </p>
     </article>
   );
@@ -1415,21 +1749,15 @@ const PROBE_STATUS_WORDS: Record<CapabilityProbeResult["status"], { word: string
 
 function ProbeResultView({
   result,
-  fullResult,
   capability,
 }: {
   result: CapabilityProbeResult | null;
-  fullResult: ConfigurationProbeResult;
   capability: Capability;
 }) {
   if (!result) {
-    return (
-      <p className="mt-1 text-xs text-ink-muted">
-        The stored test covered other capabilities of this configuration
-        ({fullResult.capabilities.map((r) => CAPABILITY_LABELS[r.capability]).join(", ")}); run the
-        test again to verify this one.
-      </p>
-    );
+    // Only reachable for a row that does not serve this capability — which the
+    // capability filters now prevent. Keep the copy neutral if it ever shows.
+    return <p className="mt-1 text-xs text-ink-muted">Run the test to verify this capability.</p>;
   }
   const status = PROBE_STATUS_WORDS[result.status];
   return (
@@ -1461,9 +1789,11 @@ function ProbeResultView({
 
 function AddProviderArea({
   capability,
+  rows,
   onCreated,
 }: {
   capability: Capability;
+  rows: ProviderConfigSummary[];
   onCreated: (created: ProviderConfigSummary) => void;
 }) {
   const [mode, setMode] = useState<"idle" | "preset" | "custom">("idle");
@@ -1473,21 +1803,41 @@ function AddProviderArea({
   const [apiKey, setApiKey] = useState("");
   const [modelId, setModelId] = useState("");
   const [list, setList] = useState<ModelListState>(IDLE_MODEL_LIST);
+  const [voiceId, setVoiceId] = useState("");
+  const [voices, setVoices] = useState<VoiceListState>(IDLE_VOICE_LIST);
+  const [voiceLanguage, setVoiceLanguage] = useState<VoiceLanguage>("en");
+  // Add-form voice requests are keyed to this form's target; a response from
+  // a previous target/model must never overwrite the current options (PR #14).
+  const voiceRequestRef = useRef(0);
   const [pendingCreate, setPendingCreate] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
 
-  const presetsForCapability = useMemo(
-    () => PRESET_ADAPTERS.filter((preset) => preset.capabilities.includes(capability)),
-    [capability],
-  );
+  // Saved providers collapse: once a preset serves this capability it is
+  // removed from the tag list, so it can never be added twice.
+  const presetsForCapability = useMemo(() => {
+    const configured = new Set(
+      rows
+        .filter((row) => row.providerType === "preset" && row.capabilities[capability])
+        .map((row) => row.providerName),
+    );
+    return PRESET_ADAPTERS.filter(
+      (preset) => preset.capabilities.includes(capability) && !configured.has(preset.providerName),
+    );
+  }, [capability, rows]);
   const chosenPreset = presetName
     ? PRESET_ADAPTERS.find((p) => p.providerName === presetName) ?? null
     : null;
   const catalogue =
     mode === "preset" && chosenPreset ? suggestionsFor(capability, chosenPreset.providerName) : [];
   const noteById = new Map(catalogue.map((s) => [s.modelId, s.note] as const));
+  const fishVoices =
+    capability === "tts" &&
+    (mode === "preset" && chosenPreset
+      ? isFishVoiceTarget(chosenPreset.providerName, null)
+      : isFishVoiceTarget(name.trim(), baseUrl.trim()));
 
   function reset() {
+    voiceRequestRef.current += 1;
     setMode("idle");
     setPresetName(null);
     setName("");
@@ -1495,19 +1845,26 @@ function AddProviderArea({
     setApiKey("");
     setModelId("");
     setList(IDLE_MODEL_LIST);
+    setVoiceId("");
+    setVoices(IDLE_VOICE_LIST);
+    setVoiceLanguage("en");
     setError(null);
   }
 
   /** Any target change invalidates the loaded list — it belongs to the key. */
   function invalidateList() {
+    voiceRequestRef.current += 1;
     setList(IDLE_MODEL_LIST);
+    setVoiceId("");
+    setVoices(IDLE_VOICE_LIST);
+    setVoiceLanguage("en");
   }
 
   /**
-   * Owner directive 2026-11-16: once the API key is keyed in, the provider's
-   * model list loads via the transient discovery endpoint and the user picks
-   * from it. Manual entry is only offered for custom endpoints whose gateway
-   * exposes no list and has no catalogue (the honest last resort).
+   * Once the API key is entered, the provider's model list loads through the
+   * transient discovery endpoint and the user picks from it. Manual entry is
+   * only offered for custom endpoints whose gateway exposes no list and has
+   * no catalogue.
    */
   async function loadList(): Promise<ModelListState> {
     const trimmedKey = apiKey.trim();
@@ -1531,9 +1888,50 @@ function AddProviderArea({
         ? response.data
         : { ok: false, errorCode: "provider_error", detail: response.error.message },
     };
-    const resolved = resolveModelList(raw, catalogue);
+    const resolved = resolveModelList(
+      raw,
+      catalogue,
+      capability,
+      isPreset ? "preset" : "custom",
+    );
     setList(resolved);
     return resolved;
+  }
+
+  /** TTS-only: once a model is chosen, list its voices with the pending key. */
+  async function loadVoices(model: string, language: VoiceLanguage = voiceLanguage) {
+    if (capability !== "tts" || !model.trim()) return;
+    const trimmedKey = apiKey.trim();
+    const isPreset = mode === "preset" && chosenPreset !== null;
+    if (!trimmedKey || (!isPreset && (!name.trim() || !baseUrl.trim()))) return;
+    const requestId = ++voiceRequestRef.current;
+    setVoices({ state: "loading", voices: [], source: null });
+    const response = await callApi<VoiceListResult>("/api/v1/providers/discover-voices", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        providerType: isPreset ? "preset" : "custom",
+        providerName: isPreset ? chosenPreset!.providerName : name.trim(),
+        ...(isPreset ? {} : { baseUrl: baseUrl.trim() }),
+        apiKey: trimmedKey,
+        modelId: model.trim(),
+        language,
+      }),
+    });
+    const resolved: VoiceListState = response.ok
+      ? {
+          state: "ready",
+          voices: response.data.voices,
+          source: response.data.source,
+          ...(response.data.note ? { note: response.data.note } : {}),
+        }
+      : { state: "failed", voices: [], source: null, note: response.error.message };
+    if (requestId !== voiceRequestRef.current) return;
+    setVoices(resolved);
+    // A voice from the previous model cannot be reused for a different model.
+    if (resolved.state === "ready" && voiceId && !resolved.voices.some((voice) => voice.id === voiceId)) {
+      setVoiceId("");
+    }
   }
 
   async function submit() {
@@ -1566,7 +1964,12 @@ function AddProviderArea({
       providerName: mode === "preset" ? chosenPreset!.providerName : name.trim(),
       ...(mode === "custom" ? { baseUrl: baseUrl.trim() } : {}),
       apiKey: apiKey.trim(),
-      capabilities: { [capability]: { modelId: modelId.trim() } },
+      capabilities: {
+        [capability]: {
+          modelId: modelId.trim(),
+          ...(capability === "tts" && voiceId ? { voiceId } : {}),
+        },
+      },
     };
     const result = await callApi<{ configuration: ProviderConfigSummary }>(
       "/api/v1/providers/configurations",
@@ -1584,41 +1987,36 @@ function AddProviderArea({
 
   const allowManual = mode === "custom" && list.state === "failed";
 
+  // One tag row, visible in both states: selecting a tag greys out the rest,
+  // and saved providers are filtered out of the list entirely.
+  const tagRow = (
+    <div className="mt-3 flex flex-wrap gap-2" role="group" aria-label="Provider tags">
+      {presetsForCapability.map((preset) => {
+        const selected = mode === "preset" && presetName === preset.providerName;
+        return (
+          <ProviderTag
+            key={preset.providerName}
+            label={preset.displayName}
+            selected={selected}
+            dimmed={mode !== "idle" && !selected}
+            onClick={() => { setMode("preset"); setPresetName(preset.providerName); }}
+          />
+        );
+      })}
+      <ProviderTag
+        label="Custom"
+        selected={mode === "custom"}
+        dimmed={mode !== "idle" && mode !== "custom"}
+        onClick={() => setMode("custom")}
+      />
+    </div>
+  );
+
   if (mode === "idle") {
     return (
       <div className="rounded-2xl border border-line bg-raised/40 p-4 sm:p-5">
         <span className={LABEL_CLASS}>Add a provider for this capability</span>
-        <div className="mt-3 flex flex-col gap-3">
-          <div>
-            <p className="text-xs font-medium text-ink-soft">Pre-configured providers</p>
-            <div className="mt-2 flex flex-wrap gap-2">
-              {presetsForCapability.map((preset) => (
-                <button
-                  key={preset.providerName}
-                  type="button"
-                  onClick={() => { setMode("preset"); setPresetName(preset.providerName); }}
-                  className="cursor-pointer rounded-full border border-line bg-surface px-4 py-2 text-sm text-ink-soft outline-none transition-colors hover:border-emerald-400/70 hover:text-ink focus-visible:ring-2 focus-visible:ring-emerald-400"
-                >
-                  <Plus className="mr-1.5 inline h-3.5 w-3.5" aria-hidden />
-                  {preset.displayName}
-                </button>
-              ))}
-            </div>
-          </div>
-          <div>
-            <p className="text-xs font-medium text-ink-soft">Custom configuration</p>
-            <div className="mt-2">
-              <button
-                type="button"
-                onClick={() => setMode("custom")}
-                className="cursor-pointer rounded-full border border-line bg-surface px-4 py-2 text-sm text-ink-soft outline-none transition-colors hover:border-emerald-400/70 hover:text-ink focus-visible:ring-2 focus-visible:ring-emerald-400"
-              >
-                <Plus className="mr-1.5 inline h-3.5 w-3.5" aria-hidden />
-                Custom OpenAI-compatible endpoint
-              </button>
-            </div>
-          </div>
-        </div>
+        {tagRow}
       </div>
     );
   }
@@ -1634,8 +2032,9 @@ function AddProviderArea({
           Cancel
         </button>
       </div>
+      {tagRow}
 
-      <div className="mt-4 flex flex-col gap-4">
+      <div className="mt-4 flex flex-col gap-4 border-t border-line pt-4">
         {mode === "preset" && chosenPreset ? (
           <p className="rounded-xl bg-surface px-4 py-2.5 text-xs text-ink-muted">
             Base URL is the provider&apos;s documented endpoint
@@ -1676,7 +2075,11 @@ function AddProviderArea({
           {list.state === "ready" ? (
             <select
               value={modelId}
-              onChange={(e) => setModelId(e.target.value)}
+              onChange={(e) => {
+                setModelId(e.target.value);
+                setVoiceId("");
+                void loadVoices(e.target.value);
+              }}
               className={FIELD_CLASS}
               aria-label={`Model for ${CAPABILITY_LABELS[capability]}`}
             >
@@ -1692,7 +2095,8 @@ function AddProviderArea({
           ) : allowManual ? (
             <input
               value={modelId}
-              onChange={(e) => setModelId(e.target.value)}
+              onChange={(e) => { setModelId(e.target.value); setVoiceId(""); }}
+              onBlur={() => void loadVoices(modelId)}
               className={FIELD_CLASS}
               placeholder="Exact provider model ID"
               maxLength={200}
@@ -1733,6 +2137,60 @@ function AddProviderArea({
             </span>
           ) : null}
         </div>
+        {capability === "tts" ? (
+          <div className="flex flex-col gap-1.5">
+            {fishVoices ? (
+              <label className="flex flex-col gap-1">
+                <span className={LABEL_CLASS}>Voice language</span>
+                <select
+                  value={voiceLanguage}
+                  onChange={(event) => {
+                    const next = event.target.value as VoiceLanguage;
+                    setVoiceLanguage(next);
+                    setVoiceId("");
+                    if (modelId.trim()) void loadVoices(modelId.trim(), next);
+                  }}
+                  className={FIELD_CLASS}
+                  aria-label="Voice language"
+                >
+                  {VOICE_LANGUAGES.map((code) => (
+                    <option key={code} value={code}>
+                      {VOICE_LANGUAGE_LABELS[code]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+            <span className={LABEL_CLASS}>Voice</span>
+            {!modelId ? (
+              <div className="flex h-11 items-center rounded-full bg-raised px-5 text-sm text-ink-muted">
+                Choose a model to see its voices.
+              </div>
+            ) : voices.state === "ready" ? (
+              <select
+                value={voiceId}
+                onChange={(e) => setVoiceId(e.target.value)}
+                className={FIELD_CLASS}
+                aria-label="Voice"
+              >
+                <option value="">Provider default</option>
+                {voices.voices.map((voice) => (
+                  <option key={voice.id} value={voice.id}>{voice.label}</option>
+                ))}
+              </select>
+            ) : voices.state === "loading" ? (
+              <div className="flex h-11 items-center gap-2 rounded-full bg-raised px-5 text-sm text-ink-muted">
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                Loading voices…
+              </div>
+            ) : (
+              <div className="flex h-11 items-center rounded-full bg-raised px-5 text-sm text-ink-muted">
+                Voice list unavailable — Provider default will be used.
+              </div>
+            )}
+            {voices.note ? <span className="text-xs text-amber-300">{voices.note}</span> : null}
+          </div>
+        ) : null}
         {error ? <p className="text-xs text-red-400">{error.message}</p> : null}
         <div className="flex gap-2">
           <button type="button" onClick={submit} disabled={pendingCreate} className={PRIMARY_PILL}>

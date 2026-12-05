@@ -28,7 +28,7 @@ export interface GuardedAccount {
  * requireAccount() inside a <Suspense> boundary.
  */
 export async function requireAccount(
-  options: { role?: string } = {},
+  options: { role?: string; allowPendingDeletion?: boolean } = {},
 ): Promise<GuardedAccount> {
   await connection();
 
@@ -38,7 +38,13 @@ export async function requireAccount(
   const account = await db.userAccount.findUnique({
     where: { userId: session.user.id },
   });
-  if (!account || account.accountStatus !== "active") redirect("/signin");
+  if (!account || account.accountStatus === "deactivated") redirect("/signin");
+  if (account.accountStatus === "pending_deletion" && !options.allowPendingDeletion) {
+    redirect("/account/deletion");
+  }
+  if (account.accountStatus !== "active" && account.accountStatus !== "pending_deletion") {
+    redirect("/signin");
+  }
 
   if (options.role !== undefined && account.accountRole !== options.role) {
     redirect("/");
@@ -53,7 +59,7 @@ export async function requireAccount(
  * answer with JSON 401/403 (FR-AUTH-005 semantics, JSON surface).
  */
 export async function requireApiAccount(
-  options: { role?: string } = {},
+  options: { role?: string; allowPendingDeletion?: boolean } = {},
 ): Promise<GuardedAccount | null> {
   await connection();
 
@@ -63,7 +69,13 @@ export async function requireApiAccount(
   const account = await db.userAccount.findUnique({
     where: { userId: session.user.id },
   });
-  if (!account || account.accountStatus !== "active") return null;
+  if (!account || account.accountStatus === "deactivated") return null;
+  if (account.accountStatus === "pending_deletion" && !options.allowPendingDeletion) {
+    return null;
+  }
+  if (account.accountStatus !== "active" && account.accountStatus !== "pending_deletion") {
+    return null;
+  }
 
   if (options.role !== undefined && account.accountRole !== options.role) {
     return null;

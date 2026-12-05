@@ -6,8 +6,8 @@ import { SignUpForm } from "./SignUpForm";
 export const metadata: Metadata = { title: "Create account · AIMIS" };
 
 /**
- * Auth surface, reference-design-adapted: a centred card on the room grid, wordmark
- * above, labelled pill inputs inside, one clear primary action.
+ * Auth surface: a centred card on the room grid, wordmark above, labelled
+ * pill inputs inside, one clear primary action.
  */
 export default function SignUpPage() {
   return (

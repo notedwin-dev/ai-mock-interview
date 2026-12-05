@@ -1,0 +1,240 @@
+import { beforeAll, describe, expect, it, vi } from "vitest";
+
+/** Hermetic tests for the LiveKit agent's pure helpers (no worker connection). */
+type Helpers = {
+  buildInstructions: (meta: { jobRole?: string; jobDescription?: string | null }) => string;
+  itemText: (content: unknown) => string;
+  parseTypedTurn: (
+    payload: unknown,
+    participant: { identity?: string } | undefined,
+    room?: { localParticipant?: { identity?: string }; remoteParticipants?: Map<string, unknown> } | null,
+  ) => string | null;
+  roleForMetadata: (meta: unknown) => string;
+  TYPED_TURN_MAX_CHARS: number;
+  REALTIME_INPUT_CONFIG: {
+    automaticActivityDetection: { endOfSpeechSensitivity: string; silenceDurationMs: number };
+  };
+  REALTIME_TRANSCRIPTION_CONFIG: {
+    inputAudioTranscription: { mode: string };
+    outputAudioTranscription: object;
+  };
+  TURN_HANDLING: {
+    endpointing: { mode: string; minDelay: number; maxDelay: number };
+  };
+  realtimeProviderConfig: (
+    realtime: { providerName?: string; modelId?: string; apiKey?: string; baseURL?: string } | undefined,
+    env?: Record<string, string | undefined>,
+  ) => { providerName: string; modelId: string; apiKey: string; baseURL?: string };
+  realtimeModelFor: (
+    instructions: string,
+    realtime: { providerName?: string; modelId?: string; apiKey?: string; baseURL?: string } | undefined,
+    env?: Record<string, string | undefined>,
+  ) => { model: string };
+  OPENAI_TURN_DETECTION: {
+    type: string;
+    silence_duration_ms: number;
+    create_response: boolean;
+    interrupt_response: boolean;
+  };
+  ELEVENLABS_REALTIME_BASE_URL: string;
+};
+let helpers: Helpers;
+beforeAll(async () => {
+  vi.stubEnv("AIMIS_AGENT_DISABLE_CLI", "1");
+  // Importing the LiveKit SDK is heavy under parallel test workers; give it a
+  // bounded but realistic budget instead of the default 10s hook timeout.
+  helpers = (await import("../../../scripts/livekit-agent.mjs")) as unknown as Helpers;
+}, 30000);
+
+describe("single LiveKit agent routing", () => {
+  it("routes generator and interviewer dispatches by metadata role", () => {
+    expect(helpers.roleForMetadata({ role: "generator" })).toBe("generator");
+    expect(helpers.roleForMetadata({ role: "interviewer" })).toBe("interviewer");
+    expect(helpers.roleForMetadata({})).toBe("interviewer");
+    expect(helpers.roleForMetadata(null)).toBe("interviewer");
+  });
+});
+
+describe("LiveKit interviewer agent", () => {
+  it("uses the interview context in instructions and forbids invented facts", () => {
+    const instructions = helpers.buildInstructions({
+      jobRole: "Backend Engineer",
+      jobDescription: "Design APIs",
+    });
+    expect(instructions).toContain("Backend Engineer");
+    expect(instructions).toContain("Design APIs");
+    expect(instructions).toMatch(/never invent/i);
+  });
+
+  it("extracts plain text from chat content parts", () => {
+    expect(helpers.itemText([{ type: "text", text: "Tell me more." }])).toBe("Tell me more.");
+    expect(helpers.itemText("Hello")).toBe("Hello");
+    expect(helpers.itemText([])).toBe("");
+  });
+});
+
+describe("turn ending patience", () => {
+  it("makes both the Gemini Live and non-realtime paths slightly more patient", () => {
+    expect(helpers.REALTIME_INPUT_CONFIG).toEqual({
+      automaticActivityDetection: {
+        endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
+        silenceDurationMs: 1200,
+      },
+    });
+    expect(helpers.REALTIME_TRANSCRIPTION_CONFIG).toEqual({
+      inputAudioTranscription: { mode: "SMART" },
+      outputAudioTranscription: {},
+    });
+    expect(helpers.TURN_HANDLING).toEqual({
+      endpointing: { mode: "fixed", minDelay: 800, maxDelay: 1200 },
+    });
+    expect(helpers.OPENAI_TURN_DETECTION).toEqual({
+      type: "server_vad",
+      silence_duration_ms: 1200,
+      create_response: true,
+      interrupt_response: true,
+    });
+  });
+});
+
+describe("provider-neutral realtime selection", () => {
+  it("keeps Google as the default only when no provider is dispatched", () => {
+    const config = helpers.realtimeProviderConfig(undefined, {
+      GOOGLE_GENERATIVE_AI_API_KEY: "env-google",
+    });
+    expect(config).toMatchObject({
+      providerName: "google",
+      modelId: "gemini-3.8-live-extended-thinking",
+      apiKey: "env-google",
+    });
+  });
+
+  it("never borrows another provider's credential", () => {
+    expect(() =>
+      helpers.realtimeProviderConfig(
+        { providerName: "openai", modelId: "gpt-live-1.1", apiKey: "" },
+        { GOOGLE_GENERATIVE_AI_API_KEY: "env-google" },
+      ),
+    ).toThrow(/No openai credential/i);
+    expect(() =>
+      helpers.realtimeProviderConfig(
+        { providerName: "elevenlabs", modelId: "eleven_realtime_v1_mini" },
+        { OPENAI_API_KEY: "env-openai" },
+      ),
+    ).toThrow(/No elevenlabs credential/i);
+    expect(() =>
+      helpers.realtimeProviderConfig({ providerName: "fish-audio", modelId: "fish-live-3" }),
+    ).toThrow(/not supported/i);
+    // A malformed dispatch must not silently default to Gemini.
+    expect(() =>
+      helpers.realtimeProviderConfig({ modelId: "gpt-live-1.1", apiKey: "key" }),
+    ).toThrow(/missing its realtime provider/i);
+  });
+
+  it("sends ElevenLabs to its compatibility base URL with the client secret", () => {
+    const config = helpers.realtimeProviderConfig(
+      {
+        providerName: "elevenlabs",
+        modelId: "eleven_realtime_v1_mini",
+        apiKey: "client-secret",
+      },
+      {},
+    );
+    expect(config.baseURL).toBe(helpers.ELEVENLABS_REALTIME_BASE_URL);
+    const model = helpers.realtimeModelFor("instructions", {
+      providerName: "elevenlabs",
+      modelId: "eleven_realtime_v1_mini",
+      apiKey: "client-secret",
+    });
+    expect(model.model).toBe("eleven_realtime_v1_mini");
+  });
+
+  it("resolves a custom ElevenLabs row by canonical host", () => {
+    const config = helpers.realtimeProviderConfig(
+      {
+        providerName: "my-elevenlabs",
+        modelId: "eleven_realtime_v1_mini",
+        apiKey: "client-secret",
+        baseURL: "https://api.elevenlabs.io/v1/convai/realtime",
+      },
+      {},
+    );
+    expect(config.providerName).toBe("elevenlabs");
+    expect(config.baseURL).toBe("https://api.elevenlabs.io/v1/convai/realtime");
+  });
+
+  it("builds the OpenAI model that matches the exact configured family", () => {
+    const live = helpers.realtimeModelFor("instructions", {
+      providerName: "openai",
+      modelId: "gpt-live-1.1",
+      apiKey: "openai-key",
+    });
+    expect(live.constructor.name).toBe("GPTLiveModel");
+    expect(live.model).toBe("gpt-live-1.1");
+
+    const realtime = helpers.realtimeModelFor("instructions", {
+      providerName: "openai",
+      modelId: "gpt-realtime",
+      apiKey: "openai-key",
+    });
+    expect(realtime.constructor.name).toBe("RealtimeModel");
+    expect(realtime.model).toBe("gpt-realtime");
+  });
+
+  it("maps the ElevenLabs base URL onto its WebSocket wire without doubling the path", async () => {
+    const { processBaseURL } = await import(
+      "@livekit/agents/llm/openai_realtime/realtime_model"
+    );
+    expect(
+      processBaseURL({
+        baseURL: helpers.ELEVENLABS_REALTIME_BASE_URL,
+        model: "eleven_realtime_v1_mini",
+        isAzure: false,
+        azureDeployment: undefined,
+        apiVersion: undefined,
+      }),
+    ).toBe(
+      "wss://api.elevenlabs.io/v1/convai/realtime?model=eleven_realtime_v1_mini",
+    );
+  });
+});
+
+/** Pure data-channel guards; no LiveKit room, worker or network is involved. */
+describe("typed planner turns", () => {
+  const participant = { identity: "candidate-1a2b3c4d" };
+  const room = {
+    localParticipant: { identity: "agent" },
+    remoteParticipants: new Map([["candidate-1a2b3c4d", {}]]),
+  };
+  const packet = (text: string) => new TextEncoder().encode(JSON.stringify({ text }));
+
+  it("accepts a well-formed answer from a known candidate participant", () => {
+    expect(helpers.parseTypedTurn(packet(" I want a technical interview "), participant, room)).toBe(
+      "I want a technical interview",
+    );
+  });
+
+  it("rejects senders that are not minted candidate participants in the room", () => {
+    expect(helpers.parseTypedTurn(packet("hi"), undefined, room)).toBeNull();
+    expect(helpers.parseTypedTurn(packet("hi"), {}, room)).toBeNull();
+    expect(helpers.parseTypedTurn(packet("hi"), { identity: "agent" }, room)).toBeNull();
+    expect(helpers.parseTypedTurn(packet("hi"), { identity: "candidate-other" }, room)).toBeNull();
+    // The agent's own identity must never be accepted even if it carries the prefix.
+    expect(
+      helpers.parseTypedTurn(packet("hi"), participant, {
+        localParticipant: { identity: "candidate-1a2b3c4d" },
+        remoteParticipants: room.remoteParticipants,
+      }),
+    ).toBeNull();
+  });
+
+  it("rejects malformed, empty and oversized payloads", () => {
+    expect(helpers.parseTypedTurn(new Uint8Array(), participant, room)).toBeNull();
+    expect(helpers.parseTypedTurn(new TextEncoder().encode("{not json"), participant, room)).toBeNull();
+    expect(helpers.parseTypedTurn(new TextEncoder().encode(JSON.stringify({ text: 7 })), participant, room)).toBeNull();
+    expect(helpers.parseTypedTurn(packet("   "), participant, room)).toBeNull();
+    expect(helpers.parseTypedTurn(packet("x".repeat(helpers.TYPED_TURN_MAX_CHARS + 1)), participant, room)).toBeNull();
+    expect(helpers.parseTypedTurn(new Uint8Array(9000), participant, room)).toBeNull();
+  });
+});
+

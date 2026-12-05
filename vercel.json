@@ -1,0 +1,10 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "buildCommand": "pnpm prisma generate && pnpm build",
+  "crons": [
+    {
+      "path": "/api/internal/purge-expired",
+      "schedule": "0 3 * * *"
+    }
+  ]
+}

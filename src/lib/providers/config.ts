@@ -1,16 +1,27 @@
 import { z } from "zod";
-import type { UserProviderConfiguration } from "@/generated/prisma/client";
+import { Prisma, type UserProviderConfiguration } from "@/generated/prisma/client";
 import { db } from "@/lib/db";
 import { decryptApiKey, encryptApiKey } from "./encryption";
-import { CAPABILITIES, getPresetAdapter, type Capability } from "./registry";
+// Admin-fixed realtime model IDs are enforced on create and on PATCH (runtime batch).
+import { applyRealtimeModelRules } from "./realtime-models";
+import {
+  CAPABILITIES,
+  getPresetAdapter,
+  GOOGLE_TTS_MODEL_IDS,
+  PRESET_ADAPTERS,
+  type Capability,
+} from "./registry";
+import type { ProviderRoute } from "./provider-route";
 import { evaluateBaseUrl } from "./ssrf";
 
 /**
  * Provider configuration service (approved component → module home,
- * docs/ARCHITECTURE.md §3). One row per (user, providerName); the JSONB
- * `capabilities_json` maps each served capability to its own settings, so
- * ASR/LLM/TTS stay independently configurable (AIMIS rule) even when one
- * provider serves several capabilities.
+ * docs/ARCHITECTURE.md §3). A row holds one provider's credentials plus the
+ * JSONB `capabilities_json` map of the capabilities it serves. The same
+ * provider may have one row per capability (e.g. Google for ASR and Google
+ * for LLM); a duplicate is only rejected when the SAME capability would be
+ * served twice. Runtime exclusivity (realtime vs custom) is high-level only.
+ * When names repeat, callers pin the exact row with its configuration id.
  *
  * Write-only credentials (FR-PROVIDER, ADR-0005): the API key is encrypted on
  * save and never read back through this module's output types. The ONLY
@@ -22,6 +33,7 @@ import { evaluateBaseUrl } from "./ssrf";
 const PROVIDER_NAME_MAX = 120; // user_provider_configuration.provider_name VARCHAR(120)
 const BASE_URL_MAX = 2048; // user_provider_configuration.base_url VARCHAR(2048)
 const MODEL_ID_MAX = 200;
+const VOICE_ID_MAX = 200;
 const API_KEY_MAX = 4096;
 
 export const PROVIDER_TYPES = ["preset", "custom"] as const;
@@ -38,6 +50,17 @@ export const capabilitySettingsSchema = z.object({
     .trim()
     .min(1, "model_id is required.")
     .max(MODEL_ID_MAX, `model_id must be at most ${MODEL_ID_MAX} characters.`),
+  /**
+   * Optional provider voice id (FR-PROVIDER-004). Stored WITH the capability
+   * it belongs to; omitting it means "provider default" and keeps every
+   * existing row valid. Never a display name and never substituted.
+   */
+  voiceId: z
+    .string()
+    .trim()
+    .min(1)
+    .max(VOICE_ID_MAX, `voice_id must be at most ${VOICE_ID_MAX} characters.`)
+    .optional(),
 });
 
 /** Capability → settings map; at least one capability must be configured. */
@@ -72,6 +95,8 @@ export const providerConfigPatchSchema = z
     apiKey: z.string().trim().min(1).max(API_KEY_MAX).optional(),
     capabilities: capabilitiesJsonSchema.optional(),
     isEnabled: z.boolean().optional(),
+    /** Version read by the client; stale writes conflict instead of overwriting. */
+    configurationVersion: z.number().int().nonnegative().optional(),
   })
   .strict();
 
@@ -80,6 +105,8 @@ export type ProviderConfigPatch = z.infer<typeof providerConfigPatchSchema>;
 export type ProviderConfigErrorCode =
   | "not_found"
   | "config_exists"
+  | "config_ambiguous"
+  | "config_conflict"
   | "missing_credential"
   | "invalid_base_url"
   | "capability_not_supported"
@@ -112,6 +139,12 @@ export interface ProviderConfigSummary {
   capabilities: CapabilitiesJson;
   credentialStatus: CredentialStatus;
   isEnabled: boolean;
+  /**
+   * Capabilities the server's outbound resolver would route to this row right
+   * now. Supplied by the service so the configurator never re-implements the
+   * resolver's dedicated-row / validity / mode rules in the browser.
+   */
+  resolvedFor: Capability[];
   configurationVersion: number;
   updatedAt: string;
 }
@@ -145,8 +178,14 @@ export function validateProviderTarget(
     return { normalizedBaseUrl: null };
   }
 
-  // Custom OpenAI-compatible endpoint.
-  if (getPresetAdapter(input.providerName)) {
+  // Custom OpenAI-compatible endpoint. A user label is case-insensitively
+  // reserved: "ElevenLabs" must not shadow the preset just because the exact
+  // key is lowercase (runtime dispatch would otherwise treat it as a preset).
+  if (
+    PRESET_ADAPTERS.some(
+      (preset) => preset.providerName.toLowerCase() === input.providerName.trim().toLowerCase(),
+    )
+  ) {
     throw new ProviderConfigError(
       "reserved_preset_name",
       "This name is reserved by a preset provider; choose a different name for a custom endpoint.",
@@ -179,10 +218,20 @@ export function validateProviderRules(
   if (input.providerType === "preset") {
     const preset = getPresetAdapter(input.providerName)!;
     for (const capability of Object.keys(input.capabilities)) {
-      if (!preset.capabilities.includes(capability as Capability)) {
+      // Google TTS speaks the native Interactions wire, but only for the two
+      // approved Gemini TTS models. Reject any other id here rather than save
+      // a configuration the runtime and probe would reject on every answer.
+      const settings = input.capabilities[capability as Capability]!;
+      const googleTtsUnsupported =
+        input.providerName === "google" &&
+        capability === "tts" &&
+        !GOOGLE_TTS_MODEL_IDS.has(settings.modelId);
+      if (googleTtsUnsupported || !preset.capabilities.includes(capability as Capability)) {
         throw new ProviderConfigError(
           "capability_not_supported",
-          `Preset "${preset.displayName}" does not support the ${capability} capability.`,
+          googleTtsUnsupported
+            ? "This Google TTS model is not supported. Choose an approved Gemini TTS model."
+            : `Preset "${preset.displayName}" does not support the ${capability} capability.`,
         );
       }
     }
@@ -260,14 +309,59 @@ function toSummary(row: SelectedConfig): ProviderConfigSummary {
     capabilities: capabilitiesJsonSchema.parse(row.capabilitiesJson),
     credentialStatus: row.credentialStatus as CredentialStatus,
     isEnabled: row.isEnabled,
+    // Filled in by withResolvedFor() before a summary leaves the service.
+    resolvedFor: [],
     configurationVersion: row.configurationVersion,
     updatedAt: row.updatedAt.toISOString(),
   };
 }
 
-async function findOwnedConfig(userId: string, providerName: string) {
+/**
+ * Only `undefined` means "no id restriction": an empty string is a supplied
+ * value and must be rejected, not silently treated as omitted. Validating here
+ * keeps every filter/PATCH/probe/DELETE path from bypassing the id restriction
+ * or leaking a database error as a 500.
+ */
+function parseOptionalConfigId(configId?: string): string | undefined {
+  if (configId === undefined) return undefined;
+  return z.uuid().parse(configId);
+}
+
+/**
+ * Looks up a row by provider name. When several rows share a name (the same
+ * provider may serve several capabilities), configId pins the exact row;
+ * otherwise the first row is used for backwards-compatible callers.
+ */
+/**
+ * Serializes the check-then-write for same-name capability exclusivity. A
+ * serializable snapshot makes a concurrent conflicting write fail with P2034;
+ * bounded retries let the loser re-read and either accept the winner or return
+ * config_exists. No lock is held across an await outside the transaction.
+ */
+async function withSerializableRetry<T>(
+  work: (tx: Prisma.TransactionClient) => Promise<T>,
+): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await db.$transaction(work, {
+        isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+      });
+    } catch (error) {
+      const conflict =
+        error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2034";
+      if (!conflict || attempt >= 2) throw error;
+    }
+  }
+}
+
+async function findOwnedConfig(userId: string, providerName: string, configId?: string) {
+  const id = parseOptionalConfigId(configId);
   return db.userProviderConfiguration.findFirst({
-    where: { userId, providerName },
+    where: {
+      userId,
+      providerName,
+      ...(id !== undefined ? { userProviderConfigurationId: id } : {}),
+    },
   });
 }
 
@@ -277,8 +371,49 @@ async function findOwnedConfig(userId: string, providerName: string) {
  * return type carries write-only credential material: it must never be
  * serialised into a client response or a log.
  */
-export async function findOwnedConfigRow(userId: string, providerName: string) {
-  return findOwnedConfig(userId, providerName);
+export async function findOwnedConfigRow(
+  userId: string,
+  providerName: string,
+  configId?: string,
+) {
+  return findOwnedConfig(userId, providerName, configId);
+}
+
+/* --------------------------- runtime mode ----------------------------------- */
+
+export const RUNTIME_MODES = ["realtime", "custom"] as const;
+export type RuntimeMode = (typeof RUNTIME_MODES)[number];
+
+/** The explicitly chosen runtime; null means a legacy account with no choice yet. */
+export async function getActiveRuntimeMode(userId: string): Promise<RuntimeMode | null> {
+  const parsedUser = parseUserId(userId);
+  const account = await db.userAccount.findUnique({
+    where: { userId: parsedUser },
+    select: { activeRuntimeMode: true },
+  });
+  const mode = account?.activeRuntimeMode;
+  return mode === "realtime" || mode === "custom" ? mode : null;
+}
+
+/**
+ * Switching modes never deletes or rewrites saved configurations: it only
+ * records which runtime is active. Rows of the other mode stay in the
+ * database and are simply ignored for the duration of that mode.
+ */
+export async function setActiveRuntimeMode(
+  userId: string,
+  mode: RuntimeMode,
+): Promise<void> {
+  const parsedUser = parseUserId(userId);
+  // Use the same account row lock as capability activation and mode inference,
+  // so a mode switch cannot interleave with a locked coverage/read decision.
+  await db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT user_id FROM user_account WHERE user_id = ${parsedUser}::uuid FOR UPDATE`;
+    await tx.userAccount.update({
+      where: { userId: parsedUser },
+      data: { activeRuntimeMode: mode },
+    });
+  });
 }
 
 /**
@@ -303,6 +438,20 @@ export async function createProviderConfiguration(
   }
   const { normalizedBaseUrl } = validateProviderRules(parsed);
 
+  // Kept from the runtime batch: realtime model IDs are admin-fixed on every
+  // write for PRE-CONFIGURED presets (a PATCH must not smuggle in an arbitrary
+  // model either). Custom OpenAI-compatible rows keep their exact chosen ID.
+  let capabilities = parsed.capabilities;
+  if (parsed.providerType === "preset") {
+    try {
+      capabilities = applyRealtimeModelRules(parsed.capabilities, parsed.providerName);
+    } catch {
+      throw new ProviderConfigError(
+        "invalid_input",
+        "This realtime provider is not available for configuration.",
+      );
+    }
+  }
   if (!parsed.apiKey) {
     throw new ProviderConfigError(
       "missing_credential",
@@ -310,31 +459,75 @@ export async function createProviderConfiguration(
     );
   }
 
-  const existing = await findOwnedConfig(parsedUser, parsed.providerName);
-  if (existing) {
-    throw new ProviderConfigError(
-      "config_exists",
-      `A configuration named "${parsed.providerName}" already exists. Update it instead.`,
-    );
-  }
-
+  // Legacy accounts get their first runtime inferred from the row they add,
+  // but the inference must be committed with that row: a failed insert must
+  // not strand the account in a mode with no usable configuration. Confirm the
+  // account exists before this path so a zero-row update cannot be mistaken
+  // for a successful inference.
+  const account = await db.userAccount.findUnique({
+    where: { userId: parsedUser },
+    select: { userId: true },
+  });
+  if (!account) throw new ProviderConfigError("not_found", "Account not found.");
+  // Scoring gates reports, not an interview runtime: a scorer-only row must
+  // neither infer `custom` nor hide an existing realtime row. Only the first
+  // interview-capable configuration infers a mode.
+  const interviewCapability = (["realtime", "llm", "asr", "tts"] as const).some(
+    (capability) => capability in capabilities,
+  );
+  const inferredMode: RuntimeMode | null = interviewCapability
+    ? capabilities.realtime
+      ? "realtime"
+      : "custom"
+    : null;
   const { envelope, encryptionKeyVersion } = encryptApiKey(parsed.apiKey);
 
-  const created = await db.userProviderConfiguration.create({
-    data: {
-      userId: parsedUser,
-      providerType: parsed.providerType,
-      providerName: parsed.providerName,
-      baseUrl: normalizedBaseUrl,
-      // TextEncoder (not Buffer.from): the generated Bytes type is
-      // Uint8Array, and driver adapters deliver/expect raw byte views.
-      encryptedApiKey: new TextEncoder().encode(envelope),
-      encryptionKeyVersion,
-      capabilitiesJson: parsed.capabilities,
-      credentialStatus: "unvalidated",
-    },
+  const created = await withSerializableRetry(async (tx) => {
+    // Same account lock as explicit mode switches and capability activation.
+    await tx.$queryRaw`SELECT user_id FROM user_account WHERE user_id = ${parsedUser}::uuid FOR UPDATE`;
+    // Atomic conditional write: infer the mode only while the account still
+    // has none. A concurrent explicit choice between the check and here wins.
+    if (inferredMode) {
+      await tx.userAccount.updateMany({
+        where: { userId: parsedUser, activeRuntimeMode: null },
+        data: { activeRuntimeMode: inferredMode },
+      });
+    }
+
+    // Runtime exclusivity is high-level only (realtime vs custom). The same
+    // provider may be configured again for a DIFFERENT capability; only a row
+    // already serving one of the requested capabilities is a duplicate.
+    const existingRows = await tx.userProviderConfiguration.findMany({
+      where: { userId: parsedUser, providerName: parsed.providerName },
+      select: { capabilitiesJson: true },
+    });
+    const duplicate = existingRows.some((row) => {
+      const served = capabilitiesJsonSchema.parse(row.capabilitiesJson);
+      return Object.keys(capabilities).some((capability) => capability in served);
+    });
+    if (duplicate) {
+      throw new ProviderConfigError(
+        "config_exists",
+        `"${parsed.providerName}" is already configured for this capability. Update that configuration instead.`,
+      );
+    }
+
+    return tx.userProviderConfiguration.create({
+      data: {
+        userId: parsedUser,
+        providerType: parsed.providerType,
+        providerName: parsed.providerName,
+        baseUrl: normalizedBaseUrl,
+        // TextEncoder (not Buffer.from): the generated Bytes type is
+        // Uint8Array, and driver adapters deliver/expect raw byte views.
+        encryptedApiKey: new TextEncoder().encode(envelope),
+        encryptionKeyVersion,
+        capabilitiesJson: capabilities,
+        credentialStatus: "unvalidated",
+      },
+    });
   });
-  return toSummary(created);
+  return resolvedSummary(parsedUser, toSummary(created));
 }
 
 /**
@@ -348,6 +541,7 @@ export async function updateProviderConfiguration(
   userId: string,
   providerName: string,
   patch: unknown,
+  configId?: string,
 ): Promise<ProviderConfigSummary> {
   const parsedUser = parseUserId(userId);
 
@@ -361,7 +555,7 @@ export async function updateProviderConfiguration(
     );
   }
 
-  const row = await findOwnedConfig(parsedUser, providerName);
+  const row = await findOwnedConfig(parsedUser, providerName, configId);
   if (!row) {
     throw new ProviderConfigError("not_found", "Provider configuration not found.");
   }
@@ -384,17 +578,34 @@ export async function updateProviderConfiguration(
 
   if (parsed.capabilities !== undefined) {
     const nextType = row.providerType as ProviderType;
+    // Admin-fixed realtime models apply on EVERY write to PRE-CONFIGURED
+    // presets; custom rows keep their exact model id.
+    let capabilities: CapabilitiesJson = parsed.capabilities;
+    if (nextType === "preset") {
+      try {
+        capabilities = applyRealtimeModelRules(
+          parsed.capabilities,
+          row.providerName,
+        ) as CapabilitiesJson;
+      } catch {
+        throw new ProviderConfigError(
+          "invalid_input",
+          "This realtime provider is not available for configuration.",
+        );
+      }
+    }
     const rules = validateProviderRules({
       providerType: nextType,
       providerName: row.providerName,
       baseUrl: nextType === "custom" ? (parsed.baseUrl ?? row.baseUrl ?? undefined) : undefined,
-      capabilities: parsed.capabilities,
+      capabilities,
     });
     if (nextType === "custom" && parsed.baseUrl !== undefined) {
       data.baseUrl = rules.normalizedBaseUrl;
     }
-    if (stableStringify(currentCapabilities) !== stableStringify(parsed.capabilities)) {
-      data.capabilitiesJson = parsed.capabilities;
+    if (stableStringify(currentCapabilities) !== stableStringify(capabilities)) {
+      // The sibling check is performed atomically with the write below.
+      data.capabilitiesJson = capabilities;
       materialChange = true;
     }
   } else if (parsed.baseUrl !== undefined) {
@@ -440,12 +651,171 @@ export async function updateProviderConfiguration(
     data.isEnabled = parsed.isEnabled;
   }
 
-  const updated = await db.userProviderConfiguration.update({
-    where: { userProviderConfigurationId: row.userProviderConfigurationId },
-    data,
-    select: CONFIG_SELECT,
+  const updated = await withSerializableRetry(async (tx) => {
+    if (data.capabilitiesJson !== undefined) {
+      // Same invariant as creation, checked inside the same serializable
+      // transaction as the write: a concurrent conflicting PATCH must lose
+      // with config_exists rather than create a duplicate capability route.
+      const siblings = await tx.userProviderConfiguration.findMany({
+        where: {
+          userId: parsedUser,
+          providerName: row.providerName,
+          NOT: { userProviderConfigurationId: row.userProviderConfigurationId },
+        },
+        select: { capabilitiesJson: true },
+      });
+      const overlap = siblings.some((sibling) => {
+        const served = capabilitiesJsonSchema.parse(sibling.capabilitiesJson);
+        return Object.keys(data.capabilitiesJson!).some((capability) => capability in served);
+      });
+      if (overlap) {
+        throw new ProviderConfigError(
+          "config_exists",
+          `"${row.providerName}" is already configured for one of these capabilities. Update that configuration instead.`,
+        );
+      }
+    }
+    if (parsed.configurationVersion !== undefined) {
+      // Conditional on the version the client read: a concurrent write that
+      // bumped the version makes this update match zero rows, so we fail with
+      // a conflict and the UI can re-read instead of overwriting it.
+      const claim = await tx.userProviderConfiguration.updateMany({
+        where: {
+          userProviderConfigurationId: row.userProviderConfigurationId,
+          configurationVersion: parsed.configurationVersion,
+        },
+        data,
+      });
+      if (claim.count === 0) {
+        throw new ProviderConfigError(
+          "config_conflict",
+          "This configuration changed while it was being edited. Reload and try again.",
+        );
+      }
+      return tx.userProviderConfiguration.findFirstOrThrow({
+        where: { userProviderConfigurationId: row.userProviderConfigurationId },
+        select: CONFIG_SELECT,
+      });
+    }
+    return tx.userProviderConfiguration.update({
+      where: { userProviderConfigurationId: row.userProviderConfigurationId },
+      data,
+      select: CONFIG_SELECT,
+    });
   });
-  return toSummary(updated);
+  return resolvedSummary(parsedUser, toSummary(updated));
+}
+
+/**
+ * Shared selection rule for the outbound route and the credential-free UI
+ * indicator. `rows` must already be enabled and ordered newest first. A row
+ * dedicated to just this capability takes precedence, but only when it is
+ * usable: realtime is valid-only, and custom mode requires a VALID credential
+ * for every interview capability, so a dedicated row with a failed or never
+ * validated credential must not hide a working mixed row. Both rules filter
+ * BEFORE the dedicated pool is built, which keeps outbound routing, readiness
+ * and the indicator in agreement. Scorer gates
+ * reports rather than an interview call, so it keeps its mode-independent
+ * resolution. Within the pool a validated row wins, then (where the pool is
+ * not valid-only) the newest row.
+ */
+export type SelectionCandidate = {
+  userProviderConfigurationId: string;
+  capabilitiesJson: unknown;
+  credentialStatus: string;
+};
+
+export function pickServingRow<T extends SelectionCandidate>(
+  rows: T[],
+  capability: Capability,
+  activeMode: RuntimeMode | null,
+): T | null {
+  const serving = rows.filter((candidate) => {
+    const caps = capabilitiesJsonSchema.parse(candidate.capabilitiesJson);
+    if (!(capability in caps)) return false;
+    // Scoring gates reports, not an interview runtime, so its configured row
+    // stays resolvable in either mode.
+    if (capability === "scorer") return true;
+    // A realtime route is only usable in realtime mode. A mixed row still
+    // serves its custom routes below; it is never a realtime route in custom.
+    if (capability === "realtime") return activeMode !== "custom" && Boolean(caps.realtime);
+    if (activeMode === "realtime") return Boolean(caps.realtime);
+    if (activeMode === "custom") {
+      // A mixed row still serves its non-realtime routes in custom mode.
+      return !caps.realtime || Object.keys(caps).some((key) => key !== "realtime");
+    }
+    return true;
+  });
+  // Filter the invalid/unvalidated rows BEFORE the dedicated pool is built so
+  // a broken dedicated row cannot shadow a validated mixed row. Realtime is
+  // always valid-only; custom mode applies the same rule to every interview
+  // capability because no custom route may run on an unproven credential.
+  const validOnly =
+    capability === "realtime" || (activeMode === "custom" && capability !== "scorer");
+  const usable = validOnly
+    ? serving.filter((candidate) => candidate.credentialStatus === "valid")
+    : serving;
+  const dedicated = usable.filter((candidate) => {
+    const caps = capabilitiesJsonSchema.parse(candidate.capabilitiesJson);
+    // Scorer gates reports rather than a runtime call, so it does not make a
+    // row mixed for routing purposes.
+    const runtimeCaps = Object.keys(caps).filter((key) => key !== "scorer");
+    return (
+      capability in caps &&
+      runtimeCaps.length === (capability === "scorer" ? 0 : 1) &&
+      (capability === "scorer" || runtimeCaps[0] === capability)
+    );
+  });
+  const pool = dedicated.length > 0 ? dedicated : usable;
+  return (
+    pool.find((candidate) => candidate.credentialStatus === "valid") ??
+    (validOnly ? undefined : pool[0]) ??
+    null
+  );
+}
+
+/** Enabled rows + active mode, the shared input to routing and the indicator. */
+async function loadSelectionContext(userId: string): Promise<{
+  rows: SelectedConfig[];
+  mode: RuntimeMode | null;
+}> {
+  const [rows, mode] = await Promise.all([
+    db.userProviderConfiguration.findMany({
+      where: { userId, isEnabled: true },
+      select: CONFIG_SELECT,
+      orderBy: { updatedAt: "desc" },
+    }),
+    getActiveRuntimeMode(userId),
+  ]);
+  return { rows, mode };
+}
+
+/** Attach the server's per-capability pick to credential-free summaries. */
+export function withResolvedFor(
+  summaries: ProviderConfigSummary[],
+  enabledRows: SelectionCandidate[],
+  mode: RuntimeMode | null,
+): ProviderConfigSummary[] {
+  const activeIds = new Map<Capability, string>();
+  for (const capability of CAPABILITIES) {
+    const chosen = pickServingRow(enabledRows, capability, mode);
+    if (chosen) activeIds.set(capability, chosen.userProviderConfigurationId);
+  }
+  return summaries.map((summary) => ({
+    ...summary,
+    resolvedFor: CAPABILITIES.filter(
+      (capability) => activeIds.get(capability) === summary.userProviderConfigurationId,
+    ),
+  }));
+}
+
+/** Re-annotate a single-row response (create / PATCH / activate). */
+async function resolvedSummary(
+  userId: string,
+  summary: ProviderConfigSummary,
+): Promise<ProviderConfigSummary> {
+  const { rows, mode } = await loadSelectionContext(userId);
+  return withResolvedFor([summary], rows, mode)[0]!;
 }
 
 /** Credential-free listing of the caller's configurations. */
@@ -453,12 +823,21 @@ export async function listProviderConfigurations(
   userId: string,
 ): Promise<ProviderConfigSummary[]> {
   const parsedUser = parseUserId(userId);
-  const rows = await db.userProviderConfiguration.findMany({
-    where: { userId: parsedUser },
-    select: CONFIG_SELECT,
-    orderBy: { providerName: "asc" },
-  });
-  return rows.map(toSummary);
+  const [rows, mode] = await Promise.all([
+    db.userProviderConfiguration.findMany({
+      where: { userId: parsedUser },
+      select: CONFIG_SELECT,
+      // Most recently changed first: after a mode switch the newest matching
+      // configuration is the one the runtime should prefer.
+      orderBy: { updatedAt: "desc" },
+    }),
+    getActiveRuntimeMode(parsedUser),
+  ]);
+  return withResolvedFor(
+    rows.map(toSummary),
+    rows.filter((row) => row.isEnabled),
+    mode,
+  );
 }
 
 /**
@@ -470,28 +849,30 @@ export async function listProviderConfigurations(
 export async function resolveForOutboundCall(
   userId: string,
   capability: Capability,
-): Promise<{
-  providerName: string;
-  providerType: ProviderType;
-  baseUrl: string;
-  modelId: string;
-  apiKey: string;
-}> {
+  options: { ignoreActiveMode?: boolean; mode?: RuntimeMode | null } = {},
+): Promise<ProviderRoute> {
   const parsedUser = parseUserId(userId);
   if (!CAPABILITIES.includes(capability)) {
     throw new ProviderConfigError("invalid_input", "Unknown capability.");
   }
 
-  // Deterministic when several enabled configurations serve the same
-  // capability: the oldest configuration wins (flagged for owner review —
-  // per-capability priority is not an approved requirement yet).
+  // Selection is shared verbatim with the credential-free UI indicator so
+  // the dropdown shows the row the runtime will actually use. Rows with a
+  // failed/unvalidated credential are filtered before the dedicated pool is
+  // built (always for realtime, and for every interview capability in custom
+  // mode); see pickServingRow().
+  const activeMode =
+    options.mode !== undefined
+      ? options.mode
+      : options.ignoreActiveMode
+        ? null
+        : await getActiveRuntimeMode(parsedUser);
   const rows = await db.userProviderConfiguration.findMany({
     where: { userId: parsedUser, isEnabled: true },
-    orderBy: { createdAt: "asc" },
+    // Latest configuration first; a validated connection still wins below.
+    orderBy: { updatedAt: "desc" },
   });
-  const row = rows.find(
-    (candidate) => capability in capabilitiesJsonSchema.parse(candidate.capabilitiesJson),
-  );
+  const row = pickServingRow(rows, capability, activeMode);
   if (!row) {
     throw new ProviderConfigError(
       "not_found",
@@ -540,22 +921,251 @@ export async function resolveForOutboundCall(
     providerType: row.providerType as ProviderType,
     baseUrl,
     modelId,
+    // Capability-scoped voice choice (FR-PROVIDER-004); absent means the
+    // provider's own default voice at synthesis time.
+    voiceId: capabilities[capability]?.voiceId,
     // Prisma 7 driver adapters deliver Bytes as Uint8Array (no Buffer
     // toString encodings); decode explicitly to the envelope string.
     apiKey: decryptApiKey(new TextDecoder().decode(envelopeBytes)),
   };
 }
 
+/**
+ * Credential-free resolution of the enabled provider + model for a
+ * capability (ADR-0005). For the case where the server must know WHICH
+ * provider model the candidate has enabled without making an outbound call
+ * (e.g. rendering the live-voice room page, which shows the model id):
+ * resolves the oldest enabled row serving the capability and returns
+ * only the provider name and model id. It never reads or decrypts
+ * `encrypted_api_key` (write-only invariant), and the result is not an
+ * authorization to call the provider.
+ *
+ * Fails closed with `ProviderConfigError` when no enabled row serves the
+ * capability or the capability has no configured model — callers must
+ * explain the situation to the user (the room page surfaces the reason and
+ * how to fix it); they never fail silently.
+ */
+export async function resolveEnabledModel(
+  userId: string,
+  capability: Capability,
+): Promise<{ providerName: string; modelId: string }> {
+  const parsedUser = parseUserId(userId);
+  if (!CAPABILITIES.includes(capability)) {
+    throw new ProviderConfigError("invalid_input", "Unknown capability.");
+  }
+
+  const rows = await db.userProviderConfiguration.findMany({
+    where: { userId: parsedUser, isEnabled: true },
+    orderBy: { createdAt: "asc" },
+    // Credential-free resolution: never read (let alone decrypt) the key.
+    select: { providerType: true, providerName: true, capabilitiesJson: true },
+  });
+  const row = rows.find(
+    (candidate) => capability in capabilitiesJsonSchema.parse(candidate.capabilitiesJson),
+  );
+  if (!row) {
+    throw new ProviderConfigError(
+      "not_found",
+      `No enabled provider configuration serves the ${capability} capability.`,
+    );
+  }
+  if (row.providerType === "preset" && !getPresetAdapter(row.providerName)) {
+    // Registry drift vs stored data — fail closed, same as the outbound path.
+    throw new ProviderConfigError(
+      "unknown_preset",
+      `Preset "${row.providerName}" is no longer registered.`,
+    );
+  }
+
+  const capabilities = capabilitiesJsonSchema.parse(row.capabilitiesJson);
+  const modelId = capabilities[capability]?.modelId;
+  if (!modelId) {
+    throw new ProviderConfigError(
+      "not_found",
+      `The configuration does not define a model for the ${capability} capability.`,
+    );
+  }
+  return { providerName: row.providerName, modelId };
+}
+
 /** Deletes an owned configuration row (credentials destroyed with it). */
+export async function setActiveCapability(
+  userId: string,
+  providerName: string,
+  capability: unknown,
+): Promise<ProviderConfigSummary> {
+  const parsedUser = parseUserId(userId);
+  const parsed = z
+    .object({
+      capability: z.enum(CAPABILITIES, {
+        error: "Unknown capability.",
+      }),
+    })
+    .strict()
+    .safeParse({ capability });
+  if (!parsed.success) {
+    throw new ProviderConfigError(
+      "invalid_input",
+      parsed.error.issues[0]?.message ?? "Unknown capability.",
+    );
+  }
+  const cap = parsed.data.capability;
+
+  const updated = await db.$transaction(async (tx) => {
+    // Serialize activations for this user: overlapping calls (double submit,
+    // two dashboard tabs) must see each other's committed writes, instead of
+    // both reading "no active row" and enabling one row each.
+    await tx.$queryRaw`SELECT user_id FROM user_account WHERE user_id = ${parsedUser}::uuid FOR UPDATE`;
+    // Read the mode inside the locked transaction: all mode-writing paths use
+    // this same account lock, so coverage decisions see the protected value.
+    const account = await tx.userAccount.findUnique({
+      where: { userId: parsedUser },
+      select: { activeRuntimeMode: true },
+    });
+    const rawMode = account?.activeRuntimeMode;
+    const activeMode: RuntimeMode | null =
+      rawMode === "realtime" || rawMode === "custom" ? rawMode : null;
+
+    const sameProvider = await tx.userProviderConfiguration.findMany({
+      where: { userId: parsedUser, providerName },
+    });
+    if (sameProvider.length === 0) {
+      throw new ProviderConfigError(
+        "not_found",
+        "Provider configuration not found.",
+      );
+    }
+    // One provider name may have several rows, one per capability. Select the
+    // row that actually serves the requested capability, never an arbitrary
+    // first row in database order.
+    const row = sameProvider.find(
+      (candidate) => cap in capabilitiesJsonSchema.parse(candidate.capabilitiesJson),
+    );
+    if (!row) {
+      throw new ProviderConfigError(
+        "capability_not_supported",
+        `The configuration does not serve the ${cap} capability.`,
+      );
+    }
+
+    // Apply the same enable gate as PATCH before disabling anything: a failed
+    // probe must not replace a working configuration with a broken one.
+    assertEnablementAllowed(
+      row.credentialStatus as "unvalidated" | "valid" | "invalid",
+      true,
+    );
+    // Realtime routing is valid-only (see pickServingRow): an unvalidated
+    // target must not displace a working realtime row before it has been
+    // proven by the capability probe.
+    if (cap === "realtime" && row.credentialStatus !== "valid") {
+      throw new ProviderConfigError(
+        "probe_failed",
+        "Test the realtime configuration before making it active.",
+      );
+    }
+
+    // Deactivate other enabled rows that serve the capability, but keep a
+    // shared row enabled when it is the only enabled row for one of its OTHER
+    // capabilities: ASR, LLM and TTS are independently configurable, so a
+    // switch must not silently remove another capability's selection.
+    const candidates = await tx.userProviderConfiguration.findMany({
+      where: { userId: parsedUser, isEnabled: true },
+      select: {
+        userProviderConfigurationId: true,
+        capabilitiesJson: true,
+        credentialStatus: true,
+      },
+    });
+    const servedBy = (candidate: { capabilitiesJson: unknown }): CapabilitiesJson =>
+      capabilitiesJsonSchema.parse(candidate.capabilitiesJson);
+    // Count coverage only when the outbound resolver would actually select the
+    // kept row for that capability. Reuse pickServingRow() with the active mode
+    // so an LLM-only row is not treated as a replacement in realtime mode (the
+    // resolver only returns LLM rows that also serve realtime there). A staying
+    // row therefore counts only when the resolver could route `other` to it.
+    const covers = (kept: SelectionCandidate, other: Capability): boolean =>
+      pickServingRow([kept], other, activeMode) !== null;
+    // The chosen row plus rows that do not serve this capability are never
+    // disabled; only these can keep another capability available.
+    const staying = [
+      row,
+      ...candidates.filter((candidate) => !(cap in servedBy(candidate))),
+    ];
+    const toDisable = candidates
+      .filter((candidate) => {
+        if (candidate.userProviderConfigurationId === row.userProviderConfigurationId) return false;
+        const caps = servedBy(candidate);
+        if (!(cap in caps)) return false;
+        return !Object.keys(caps).some(
+          (other) =>
+            other !== cap &&
+            !staying.some(
+              (kept) =>
+                kept.userProviderConfigurationId !== candidate.userProviderConfigurationId &&
+                covers(kept, other as Capability),
+            ),
+        );
+      })
+      .map((candidate) => candidate.userProviderConfigurationId);
+    if (toDisable.length > 0) {
+      await tx.userProviderConfiguration.updateMany({
+        where: { userProviderConfigurationId: { in: toDisable } },
+        data: { isEnabled: false },
+      });
+    }
+    await tx.userProviderConfiguration.update({
+      where: { userProviderConfigurationId: row.userProviderConfigurationId },
+      data: { isEnabled: true, configurationVersion: { increment: 1 } },
+    });
+
+    return tx.userProviderConfiguration.findFirstOrThrow({
+      where: { userProviderConfigurationId: row.userProviderConfigurationId },
+      select: CONFIG_SELECT,
+    });
+  });
+  // Annotate after commit so the indicator reflects every row this activation
+  // just enabled/disabled, not a stale pre-transaction snapshot.
+  return resolvedSummary(parsedUser, toSummary(updated));
+}
+
 export async function deleteProviderConfiguration(
   userId: string,
   providerName: string,
+  configId?: string,
 ): Promise<void> {
   const parsedUser = parseUserId(userId);
-  const result = await db.userProviderConfiguration.deleteMany({
+  const id = parseOptionalConfigId(configId);
+  if (id !== undefined) {
+    const result = await db.userProviderConfiguration.deleteMany({
+      where: { userId: parsedUser, providerName, userProviderConfigurationId: id },
+    });
+    if (result.count === 0) {
+      throw new ProviderConfigError("not_found", "Provider configuration not found.");
+    }
+    return;
+  }
+
+  // Name-only deletion is retained for a single row. Several rows of the same
+  // name are legal (one per capability), so deleting all of them by name would
+  // be destructive; require an explicit id instead.
+  const matches = await db.userProviderConfiguration.findMany({
     where: { userId: parsedUser, providerName },
+    select: { userProviderConfigurationId: true },
   });
-  if (result.count === 0) {
+  if (matches.length === 0) {
     throw new ProviderConfigError("not_found", "Provider configuration not found.");
   }
+  if (matches.length > 1) {
+    throw new ProviderConfigError(
+      "config_ambiguous",
+      `Multiple "${providerName}" configurations exist. Specify a configuration id to delete one.`,
+    );
+  }
+  await db.userProviderConfiguration.deleteMany({
+    where: {
+      userId: parsedUser,
+      providerName,
+      userProviderConfigurationId: matches[0]!.userProviderConfigurationId,
+    },
+  });
 }

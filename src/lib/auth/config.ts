@@ -5,6 +5,7 @@ import { db } from "@/lib/db";
 import { getAuthEnv } from "./env";
 import { hashPassword, verifyPassword } from "./password";
 import { credentialsSchema } from "./validation";
+import { purgeExpiredAccount } from "@/lib/account/service";
 
 /**
  * Unknown email → run one dummy Argon2 verification so the response time does
@@ -47,14 +48,24 @@ export const authConfig: NextAuthConfig = {
         });
         if (!account) return consumeDummyVerification();
 
-        // Only active accounts may authenticate: pending_deletion and
-        // deactivated accounts are locked out even with valid credentials.
-        if (account.accountStatus !== "active") return null;
+        // Deactivated accounts are locked out. Pending-deletion accounts may
+        // sign in to export data or cancel before the grace period ends.
+        if (
+          account.accountStatus !== "active" &&
+          account.accountStatus !== "pending_deletion"
+        ) {
+          return null;
+        }
 
         if (
           !(await verifyPassword(account.passwordHash, parsed.data.password))
         ) {
           return null;
+        }
+
+        if (account.accountStatus === "pending_deletion") {
+          const purged = await purgeExpiredAccount(account.userId);
+          if (purged) return null;
         }
 
         return {

@@ -3,22 +3,24 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Mic } from "lucide-react";
 import { typedTurnSchema } from "@/lib/interview/validation";
+import { evaluationModeLabel } from "@/lib/interview/labels";
 import type { SessionSummary, TranscriptMessage } from "@/lib/interview/service";
 
 /**
- * Meeting-room controls (FR-INTERVIEW-003/004/011), reference-design-adapted: a
- * two-participant layout (AI interviewer tile + candidate tile), the latest
- * interviewer question in a full-width bar, and the AIMIS additions the
- * reference lacks — a chronological conversation sidebar with speaker
- * attribution, AI thinking/listening states driven by real request state,
- * and an explicit mic control (disabled until the realtime voice loop, M2
- * slices 9–10, resolves ASR for the session). State always comes from the
- * backend transcript API — this component renders it and never invents
- * interviewer turns locally.
+ * Meeting-room controls: a two-participant layout (AI interviewer tile +
+ * candidate tile), the latest interviewer question in a full-width bar, and a
+ * chronological conversation sidebar with speaker attribution. State always
+ * comes from the backend transcript API — this component renders it and never
+ * invents interviewer turns locally.
  */
 
 const SESSION_STATUS_WORDS: Record<string, { word: string; dot: string; text: string }> = {
   created: { word: "Set up", dot: "bg-ink-muted/60", text: "text-ink-muted" },
+  scheduled: {
+    word: "Ready",
+    dot: "bg-ink-muted/60",
+    text: "text-ink-muted",
+  },
   active: {
     word: "In progress",
     dot: "bg-emerald-400",
@@ -31,9 +33,6 @@ const SESSION_STATUS_WORDS: Record<string, { word: string; dot: string; text: st
     text: "text-red-400",
   },
 };
-
-const FIELD_CLASS =
-  "h-11 rounded-full border border-transparent bg-raised px-5 text-sm text-ink outline-none transition-colors placeholder:text-ink-muted focus:border-emerald-400/70 focus:ring-2 focus:ring-emerald-400/20";
 
 interface RoomControlsProps {
   initialSession: SessionSummary;
@@ -141,7 +140,6 @@ export function RoomControls({
   /**
    * AI interviewer state, from real request state only: thinking while a
    * turn is in flight, listening while the room waits on the candidate.
-   * A "speaking" state arrives with the voice loop (TTS, slices 9–10).
    */
   const interviewerState = (() => {
     if (session.status === "failed") {
@@ -150,7 +148,7 @@ export function RoomControls({
     if (session.status === "completed") {
       return { word: "Completed", tone: "text-ink-soft", dot: "bg-ink-soft" };
     }
-    if (session.status === "created") {
+    if (session.status === "created" || session.status === "scheduled") {
       return pending
         ? { word: "Connecting…", tone: "text-ink-muted", dot: "bg-ink-muted/60 animate-pulse" }
         : { word: "Ready", tone: "text-ink-muted", dot: "bg-ink-muted/60" };
@@ -183,12 +181,8 @@ export function RoomControls({
               {session.jobRole}
             </h1>
             <p className="mt-0.5 truncate text-sm text-ink-muted">
-              {session.categoryNameSnapshot} interview,{" "}
-              {session.evaluationMode} evaluation,{" "}
-              {session.runtimeMode === "preset_realtime"
-                ? "pre-configured realtime agents"
-                : "custom configuration"}{" "}
-              runtime.
+              {session.categoryNameSnapshot} interview ·{" "}
+              {evaluationModeLabel(session.evaluationMode)} feedback
             </p>
           </div>
         </div>
@@ -236,7 +230,7 @@ export function RoomControls({
           <div>
             <p className="text-lg font-semibold text-ink">You</p>
             <p className="mt-1 text-xs text-ink-muted">
-              Typed answers now; voice arrives with the realtime loop
+              Your answers are saved to the transcript
             </p>
           </div>
         </div>
@@ -298,13 +292,13 @@ export function RoomControls({
         </p>
       ) : null}
 
-      {session.status === "created" ? (
+      {(session.status === "created" || session.status === "scheduled") ? (
         <div className="flex flex-col items-center gap-2">
           <button
             type="button"
             disabled={pending}
             onClick={() => postLifecycle("start")}
-            className="inline-flex h-11 cursor-pointer items-center justify-center rounded-full bg-emerald-400 px-6 text-sm font-semibold text-emerald-950 outline-none transition-all hover:bg-emerald-300 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
+            className="btn-primary"
           >
             {pending ? "Starting…" : "Start interview"}
           </button>
@@ -320,8 +314,8 @@ export function RoomControls({
             <button
               type="button"
               disabled
-              title="Voice input arrives with the realtime voice loop"
-              aria-label="Microphone (voice input not active yet)"
+              title="Voice input is not available in this room. Type your answer below."
+              aria-label="Microphone unavailable - type your answer"
               className="inline-flex h-11 w-11 shrink-0 cursor-not-allowed items-center justify-center rounded-full border border-line bg-raised text-ink-muted"
             >
               <Mic className="h-4 w-4" aria-hidden />
@@ -332,12 +326,12 @@ export function RoomControls({
               onChange={(event) => setAnswerText(event.target.value)}
               placeholder="Type your answer…"
               disabled={pending}
-              className={`${FIELD_CLASS} min-w-0 flex-1`}
+              className="field min-w-0 flex-1"
             />
             <button
               type="submit"
               disabled={pending || answerText.trim().length === 0}
-              className="inline-flex h-11 shrink-0 cursor-pointer items-center rounded-full bg-emerald-400 px-6 text-sm font-semibold text-emerald-950 outline-none transition-all hover:bg-emerald-300 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
+              className="btn-primary shrink-0"
             >
               {pending ? "Sending…" : "Send"}
             </button>
@@ -357,16 +351,15 @@ export function RoomControls({
 
       {session.status === "completed" ? (
         <p className="text-center text-sm text-ink-soft">
-          This interview is completed. Your full transcript is saved for
-          review; the written report arrives with the evaluation slice.
+          This interview is complete. Your transcript is saved here, and your
+          feedback report will appear on the feedback page when it is ready.
         </p>
       ) : null}
 
       {session.status === "failed" ? (
         <p className="text-center text-sm text-ink-soft">
-          This interview failed
-          {session.failureCode ? ` (${session.failureCode})` : ""}. You can
-          start a new interview from the dashboard.
+          This interview could not be completed. You can start a new interview
+          from the dashboard.
         </p>
       ) : null}
     </div>
