@@ -173,6 +173,40 @@ describe("reduceCumulativeSnapshot", () => {
     ).toEqual({ kind: "restart", delta: "I am a software engineer." });
   });
 
+  it("recognises a sentence boundary before a closing quote", () => {
+    // The lead ends in `."`, which is still a sentence boundary. Without it the
+    // replayed `Mixed interview.` was kept as part of the new answer.
+    expect(
+      reduceCumulativeSnapshot(
+        "Mixed interview.",
+        "Mixed interview.",
+        'He said "use Vue." Mixed interview.',
+      ),
+    ).toEqual({ kind: "tail", delta: 'He said "use Vue."' });
+  });
+
+  it("keeps a quoted answer whole when the committed answer trails it", () => {
+    // The closing quote must not make the boundary look internal: the whole
+    // quoted sentence is the new answer, and only the replay is dropped.
+    expect(
+      reduceCumulativeSnapshot(
+        "I also reviewed PRs.",
+        "I also reviewed PRs.",
+        'He said "I am done." I also reviewed PRs.',
+      ),
+    ).toEqual({ kind: "tail", delta: 'He said "I am done."' });
+  });
+
+  it("keeps the whole snapshot when it only quotes a finished sentence", () => {
+    expect(
+      reduceCumulativeSnapshot(
+        "Mixed interview.",
+        "Mixed interview.",
+        'He said "I am done." I also reviewed PRs.',
+      ),
+    ).toEqual({ kind: "restart", delta: 'He said "I am done." I also reviewed PRs.' });
+  });
+
   it("ignores a re-sent older cumulative", () => {
     const committed = "I used Vue for the frontend. I wrote component tests for the design system.";
     expect(

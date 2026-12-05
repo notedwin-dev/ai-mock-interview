@@ -14,10 +14,19 @@ describe("pending answer buffer", () => {
     expect(pending).toEqual({ generation: 3, text: "I led the migration of our billing service." });
   });
 
-  it("ignores a repeated segment and blank text", () => {
-    const once = appendPendingSegment(EMPTY_PENDING_ANSWER, 1, "Frontend engineer.");
-    expect(appendPendingSegment(once, 1, "Frontend engineer.")).toBe(once);
-    expect(appendPendingSegment(once, 1, "   ")).toBe(once);
+  it("ignores a replayed segment and blank text", () => {
+    const once = appendPendingSegment(EMPTY_PENDING_ANSWER, 1, "Frontend engineer.", "final-1");
+    expect(appendPendingSegment(once, 1, "Frontend engineer.", "final-1")).toBe(once);
+    expect(appendPendingSegment(once, 1, "   ", "final-2")).toBe(once);
+  });
+
+  it("keeps two identical answers from different provider boundaries", () => {
+    let pending: PendingAnswer = EMPTY_PENDING_ANSWER;
+    pending = appendPendingSegment(pending, 7, "Yes");
+    pending = appendPendingSegment(pending, 7, "Yes");
+    expect(pending.text).toBe("Yes Yes");
+    // The merged answer is handed over in speaking order.
+    expect(takePendingAnswer(pending, 7).text).toBe("Yes Yes");
   });
 
   it("drops the previous answer when the microphone generation changes", () => {

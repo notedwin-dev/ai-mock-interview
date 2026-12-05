@@ -266,8 +266,16 @@ export async function streamFishTts(
             },
           }),
         );
-        for (const chunk of chunks) {
-          socket.send(encodeMsgpack({ event: "text", text: chunk }));
+        // Text events have no whitespace contract of their own: Fish expects the
+        // client to send the spaces between words, and `splitSpeechChunks`
+        // trims each chunk. Put one separator back after every frame except the
+        // last, so a split mid-sentence stays `alpha alpha` instead of
+        // `alphaalpha` and `there. How` does not become `there.How`. The final
+        // frame carries no trailing space, so the reply never ends in one that
+        // the provider could read as a pause.
+        for (const [index, chunk] of chunks.entries()) {
+          const text = index < chunks.length - 1 ? `${chunk} ` : chunk;
+          socket.send(encodeMsgpack({ event: "text", text }));
         }
         // One flush for the whole reply: Fish starts a separate synthesis job
         // per flush, and a per-sentence flush stalled the greeting mid-answer.

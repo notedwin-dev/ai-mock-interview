@@ -87,6 +87,9 @@ function containsEmDash(value: string): boolean {
   return value.includes("\u2014");
 }
 
+/** Closing quotes and brackets that may trail a sentence terminator. */
+const CLOSING_MARK = /["'\u201d\u2019)\]]/u;
+
 interface SentenceBoundaryScan {
   /** UTF-16 units consumed by the terminator run and any trailing closers. */
   length: number;
@@ -126,7 +129,7 @@ function scanSentenceBoundaryAt(
     const next = characterAt(value, index);
     if (
       next !== undefined &&
-      (/[。！？｡.!?…]/u.test(next) || /["'”’)\]]/u.test(next))
+      (/[。！？｡.!?…]/u.test(next) || CLOSING_MARK.test(next))
     ) {
       if (/[。！？｡]/u.test(next)) hasCjkTerminator = true;
       index += next.length;
@@ -414,11 +417,17 @@ function cumulativeTrailingRepeatCut(
   return start;
 }
 
-/** True when `text` ends at a sentence or segment boundary. */
+/**
+ * True when `text` ends at a sentence or segment boundary. A quoted or
+ * parenthesised sentence ends in `."` or `.)`, so the closing marks that
+ * `scanSentenceBoundaryAt` folds into the terminator run are skipped first.
+ */
 function endsAtSegmentBoundary(text: string): boolean {
-  const trimmed = text.trimEnd();
-  if (!trimmed) return false;
-  const last = Array.from(trimmed).at(-1) ?? "";
+  const chars = Array.from(text.trimEnd());
+  let end = chars.length - 1;
+  while (end >= 0 && CLOSING_MARK.test(chars[end]!)) end -= 1;
+  if (end < 0) return false;
+  const last = chars[end]!;
   return /[.!?…。！？｡]/u.test(last) || last === "\u2014";
 }
 

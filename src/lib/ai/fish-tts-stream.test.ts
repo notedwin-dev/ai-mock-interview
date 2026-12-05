@@ -232,6 +232,33 @@ describe("Fish live TTS", () => {
   });
 
   /**
+   * Fish joins consecutive text events without inserting whitespace itself, and
+   * `splitSpeechChunks` trims each chunk, so the separator at a split point has
+   * to be sent explicitly or `alpha alpha` arrives as `alphaalpha`.
+   */
+  it("re-adds the separator between text frames", async () => {
+    const socket = new FakeSocket();
+    const answer = Array.from({ length: 40 }, (_, index) => `token${index}`).join(" ");
+    expect(answer.length).toBeGreaterThan(180);
+    await streamFishTts(
+      { ...route, modelId: "s1" },
+      answer,
+      { onAudio: () => undefined, socketFactory: () => socket, stopGraceMs: 0 },
+    );
+
+    const texts = socket.sent
+      .map((bytes) => decodeMsgpack(bytes))
+      .filter((frame) => frame?.event === "text")
+      .map((frame) => String(frame?.text));
+    // A split mid-sentence keeps the space, so the frames reconstruct the
+    // spoken text exactly instead of merging two words.
+    expect(texts.length).toBeGreaterThan(1);
+    expect(texts.join("")).toBe(answer);
+    expect(texts.slice(0, -1).every((text) => text.endsWith(" "))).toBe(true);
+    expect(texts.at(-1)?.endsWith(" ")).toBe(false);
+  });
+
+  /**
    * The greeting stalled between sentences because each flush started its own
    * synthesis job. The reply is buffered and flushed once, and `stop` now waits
    * for the audio to go quiet so the tail is never cut.
