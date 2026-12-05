@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   findSessions: vi.fn(),
   deleteObject: vi.fn(),
   queryRaw: vi.fn(),
+  transaction: vi.fn(),
 }));
 
 vi.mock("@/lib/db", () => {
@@ -19,12 +20,14 @@ vi.mock("@/lib/db", () => {
       deleteMany: mocks.deleteMany,
     },
   };
+  // The row delete still runs in one short interactive transaction; tests run
+  // the callback against the same mocked client.
+  mocks.transaction.mockImplementation(
+    (run: (client: typeof transactionClient) => unknown) => run(transactionClient),
+  );
   return {
     db: {
-      // The purge runs inside one interactive transaction; tests execute the
-      // callback against the same mocked client.
-      $transaction: (run: (client: typeof transactionClient) => unknown) =>
-        run(transactionClient),
+      $transaction: mocks.transaction,
       userAccount: {
         updateMany: mocks.updateMany,
         findUnique: mocks.findUnique,
@@ -138,7 +141,7 @@ describe("account deletion service", () => {
     });
   });
 
-  it("deletes stored objects inside the transaction before removing the row", async () => {
+  it("deletes stored objects before opening the short row-delete transaction", async () => {
     const deadline = new Date(Date.now() - 1_000);
     mocks.findUnique.mockResolvedValue({
       accountStatus: "pending_deletion",
@@ -150,14 +153,26 @@ describe("account deletion service", () => {
     mocks.deleteObject.mockResolvedValue(undefined);
 
     await expect(purgeExpiredAccount(USER_ID)).resolves.toBe(true);
-    expect(mocks.queryRaw).toHaveBeenCalled();
+
+    // Once outside the pre-check, once under the row lock.
+    expect(mocks.findUnique).toHaveBeenCalledTimes(2);
     expect(mocks.deleteObject).toHaveBeenCalledWith("resumes/a.pdf");
+    // Storage work finishes before the row lock is taken, so a slow store can
+    // never hold the lock or exhaust the transaction timeout.
     expect(mocks.deleteObject.mock.invocationCallOrder[0]!).toBeLessThan(
-      mocks.deleteMany.mock.invocationCallOrder[0]!,
+      mocks.transaction.mock.invocationCallOrder[0]!,
     );
+    expect(mocks.queryRaw).toHaveBeenCalled();
+    expect(mocks.deleteMany).toHaveBeenCalledWith({
+      where: {
+        userId: USER_ID,
+        accountStatus: "pending_deletion",
+        deletionDeadlineAt: deadline,
+      },
+    });
   });
 
-  it("rolls the purge back when a stored object cannot be deleted", async () => {
+  it("surfaces a storage failure without opening the transaction or deleting the row", async () => {
     mocks.findUnique.mockResolvedValue({
       accountStatus: "pending_deletion",
       deletionDeadlineAt: new Date(Date.now() - 1_000),
@@ -166,16 +181,28 @@ describe("account deletion service", () => {
     });
     mocks.deleteObject.mockRejectedValue(new Error("storage unavailable"));
 
+    // Not caught inside the purge: the caller decides how to retry.
     await expect(purgeExpiredAccount(USER_ID)).rejects.toThrow("storage unavailable");
+    expect(mocks.transaction).not.toHaveBeenCalled();
+    expect(mocks.queryRaw).not.toHaveBeenCalled();
     expect(mocks.deleteMany).not.toHaveBeenCalled();
   });
 
-  it("does nothing when the account row cannot be locked", async () => {
+  it("stops when the row disappeared before the locked transaction", async () => {
+    mocks.findUnique
+      .mockResolvedValueOnce({
+        accountStatus: "pending_deletion",
+        deletionDeadlineAt: new Date(Date.now() - 1_000),
+        candidateProfile: { resumes: [{ storageKey: "resumes/a.pdf" }] },
+        sessions: [],
+      })
+      .mockResolvedValueOnce(null);
     mocks.queryRaw.mockResolvedValue([]);
+    mocks.deleteObject.mockResolvedValue(undefined);
 
     await expect(purgeExpiredAccount(USER_ID)).resolves.toBe(false);
-    expect(mocks.findUnique).not.toHaveBeenCalled();
-    expect(mocks.deleteObject).not.toHaveBeenCalled();
+    expect(mocks.queryRaw).toHaveBeenCalled();
+    expect(mocks.deleteMany).not.toHaveBeenCalled();
   });
 
   it("keeps an expired request that is not pending", async () => {
@@ -185,6 +212,59 @@ describe("account deletion service", () => {
       candidateProfile: null,
       sessions: [],
     });
+
+    await expect(purgeExpiredAccount(USER_ID)).resolves.toBe(false);
+    expect(mocks.transaction).not.toHaveBeenCalled();
+    expect(mocks.deleteObject).not.toHaveBeenCalled();
+    expect(mocks.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("keeps an account whose grace period has not ended", async () => {
+    mocks.findUnique.mockResolvedValue({
+      accountStatus: "pending_deletion",
+      deletionDeadlineAt: new Date(Date.now() + 60_000),
+      candidateProfile: { resumes: [{ storageKey: "resumes/a.pdf" }] },
+      sessions: [],
+    });
+
+    await expect(purgeExpiredAccount(USER_ID)).resolves.toBe(false);
+    expect(mocks.deleteObject).not.toHaveBeenCalled();
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+
+  it("refuses the row delete when the locked row is no longer pending", async () => {
+    mocks.findUnique
+      .mockResolvedValueOnce({
+        accountStatus: "pending_deletion",
+        deletionDeadlineAt: new Date(Date.now() - 1_000),
+        candidateProfile: null,
+        sessions: [],
+      })
+      .mockResolvedValueOnce({
+        accountStatus: "active",
+        deletionDeadlineAt: null,
+      });
+    mocks.deleteObject.mockResolvedValue(undefined);
+
+    await expect(purgeExpiredAccount(USER_ID)).resolves.toBe(false);
+    expect(mocks.queryRaw).toHaveBeenCalled();
+    expect(mocks.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("refuses the row delete when the locked deadline is not the one inspected", async () => {
+    const inspected = new Date(Date.now() - 1_000);
+    mocks.findUnique
+      .mockResolvedValueOnce({
+        accountStatus: "pending_deletion",
+        deletionDeadlineAt: inspected,
+        candidateProfile: null,
+        sessions: [],
+      })
+      .mockResolvedValueOnce({
+        accountStatus: "pending_deletion",
+        deletionDeadlineAt: new Date(inspected.getTime() + 7 * 24 * 60 * 60 * 1000),
+      });
+    mocks.deleteObject.mockResolvedValue(undefined);
 
     await expect(purgeExpiredAccount(USER_ID)).resolves.toBe(false);
     expect(mocks.deleteMany).not.toHaveBeenCalled();

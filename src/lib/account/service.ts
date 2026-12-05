@@ -121,14 +121,60 @@ export async function cancelAccountDeletion(
   return state;
 }
 
+/**
+ * Permanently purges one account whose grace period has ended.
+ *
+ * Stored objects are deleted *outside* the database transaction, one by one,
+ * before the row is removed. A large account can own hundreds of objects and a
+ * store can be slower than a transaction timeout; doing that work inside the
+ * transaction meant a late object rolled everything back and every retry
+ * repeated all deletes. Outside it, a crash before the row delete leaves the
+ * account pending and past its deadline, and the next attempt simply re-issues
+ * deletes for objects that are already gone (`deleteObject` treats a missing
+ * key as success), so progress is never lost. Storage errors are deliberately
+ * not swallowed here: the sweep retries them and the interactive callers turn
+ * them into their normal pending-deletion result.
+ *
+ * The row delete then runs in a short transaction that locks the row and
+ * re-checks the status and the exact deadline read before the storage work.
+ * A concurrent cancel cannot race it: cancelAccountDeletion only restores a
+ * request whose deadline is still in the future, so a row that was expired at
+ * the pre-check cannot become active again while its objects are being removed.
+ * The lock still serialises overlapping sweeps; the conditional delete is kept
+ * as a final guard.
+ */
 export async function purgeExpiredAccount(userId: string): Promise<boolean> {
+  const account = await db.userAccount.findUnique({
+    where: { userId },
+    select: {
+      accountStatus: true,
+      deletionDeadlineAt: true,
+      candidateProfile: {
+        select: { resumes: { select: { storageKey: true } } },
+      },
+      sessions: {
+        select: { recordings: { select: { storageKey: true } } },
+      },
+    },
+  });
+  if (!account) return false;
+  if (account.accountStatus !== "pending_deletion") return false;
+  const deadlineAt = account.deletionDeadlineAt;
+  if (!deadlineAt || deadlineAt.getTime() > Date.now()) return false;
+
+  const storageKeys = [
+    ...(account.candidateProfile?.resumes.map((resume) => resume.storageKey) ?? []),
+    ...account.sessions.flatMap((session) =>
+      session.recordings.map((recording) => recording.storageKey),
+    ),
+  ];
   const objectStore = getObjectStore();
-  // One transaction owns the whole purge: the account row is locked, every
-  // stored object is deleted, and only then is the row (and its cascades)
-  // removed. Holding the lock stops a concurrent cancel from interleaving, and
-  // deleting objects first means a storage failure rolls the transaction back
-  // and leaves the account pending for the next sweep instead of removing the
-  // row and orphanings its files.
+  for (const storageKey of storageKeys) {
+    // Not caught: the caller decides whether a failed delete is retried (the
+    // sweep) or becomes a normal pending-deletion sign-in result.
+    await objectStore.deleteObject(storageKey);
+  }
+
   return db.$transaction(
     async (tx) => {
       const locked = await tx.$queryRaw<Array<{ user_id: string }>>`
@@ -136,46 +182,27 @@ export async function purgeExpiredAccount(userId: string): Promise<boolean> {
       `;
       if (locked.length === 0) return false;
 
-      const account = await tx.userAccount.findUnique({
+      const current = await tx.userAccount.findUnique({
         where: { userId },
-        select: {
-          accountStatus: true,
-          deletionDeadlineAt: true,
-          candidateProfile: {
-            select: { resumes: { select: { storageKey: true } } },
-          },
-          sessions: {
-            select: { recordings: { select: { storageKey: true } } },
-          },
-        },
+        select: { accountStatus: true, deletionDeadlineAt: true },
       });
-      if (!account) return false;
-      if (account.accountStatus !== "pending_deletion") return false;
+      if (!current) return false;
+      if (current.accountStatus !== "pending_deletion") return false;
       if (
-        !account.deletionDeadlineAt ||
-        account.deletionDeadlineAt.getTime() > Date.now()
+        !current.deletionDeadlineAt ||
+        current.deletionDeadlineAt.getTime() > Date.now() ||
+        // A request recreated after a cancellation carries a new deadline;
+        // never remove objects that were selected for an older request.
+        current.deletionDeadlineAt.getTime() !== deadlineAt.getTime()
       ) {
         return false;
       }
 
-      const storageKeys = [
-        ...(account.candidateProfile?.resumes.map((resume) => resume.storageKey) ?? []),
-        ...account.sessions.flatMap((session) =>
-          session.recordings.map((recording) => recording.storageKey),
-        ),
-      ];
-      for (const storageKey of storageKeys) {
-        // Deliberately not caught: a failed delete aborts the transaction.
-        await objectStore.deleteObject(storageKey);
-      }
-
-      // Conditional delete kept as a second guard: the row must still be the
-      // pending request this transaction inspected.
       const deleted = await tx.userAccount.deleteMany({
         where: {
           userId,
           accountStatus: "pending_deletion",
-          deletionDeadlineAt: account.deletionDeadlineAt,
+          deletionDeadlineAt: deadlineAt,
         },
       });
       return deleted.count > 0;

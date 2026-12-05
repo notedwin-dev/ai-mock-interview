@@ -9,7 +9,16 @@ export const instant = false;
 export default async function AccountDeletionPage() {
   const { account } = await requireAccount({ allowPendingDeletion: true });
 
-  if (await purgeExpiredAccount(account.userId)) {
+  let purged = false;
+  try {
+    purged = await purgeExpiredAccount(account.userId);
+  } catch {
+    // A retryable storage failure must not replace the deletion state with an
+    // error page: the account is still pending and the next sweep (or the next
+    // visit) retries the purge, while the user can still export data.
+    console.error("account deletion page: purge attempt failed");
+  }
+  if (purged) {
     redirect("/signin");
   }
 

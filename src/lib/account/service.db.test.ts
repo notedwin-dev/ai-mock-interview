@@ -3,8 +3,9 @@ import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PrismaPg } from "@prisma/adapter-pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { PrismaClient } from "@/generated/prisma/client";
+import { db as appDb } from "@/lib/db";
 import { exportAccountData, purgeExpiredAccount, purgeExpiredAccounts } from "./service";
 
 /**
@@ -134,6 +135,66 @@ d("account export (integration)", () => {
     await expect(access(filePath)).rejects.toThrow();
     // A second purge is a no-op (idempotent background retry).
     await expect(purgeExpiredAccount(account.userId)).resolves.toBe(false);
+  });
+
+  it("keeps an expired row pending when the row delete fails and finishes on retry", async () => {
+    const account = await db.userAccount.create({
+      data: {
+        email: `purge-retry-${Date.now().toString(36)}@example.com`,
+        passwordHash: "argon2id-test-hash",
+        accountRole: "candidate",
+        accountStatus: "pending_deletion",
+        deletionRequestedAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000),
+        deletionDeadlineAt: new Date(Date.now() - 24 * 60 * 60 * 1000),
+      },
+    });
+    await db.candidateProfile.create({
+      data: {
+        userId: account.userId,
+        displayName: "Retry Test",
+        skillsJson: [],
+        educationJson: [],
+        experienceJson: [],
+        portfolioLinksJson: [],
+      },
+    });
+    const storageKey = `resumes/${account.userId}/${randomUUID()}`;
+    const filePath = path.join(storageRoot, ...storageKey.split("/"));
+    await mkdir(path.dirname(filePath), { recursive: true });
+    await writeFile(filePath, "resume-bytes");
+    await db.candidateResume.create({
+      data: {
+        profileUserId: account.userId,
+        originalFileName: "retry.pdf",
+        storageKey,
+        mimeType: "application/pdf",
+        fileSizeBytes: 12n,
+      },
+    });
+
+    // Objects are removed before the row transaction now, so simulate the row
+    // delete failing after that storage progress: the byte is gone, the row
+    // must stay pending, and the retry must still finish.
+    const transactionSpy = vi
+      .spyOn(appDb, "$transaction")
+      .mockRejectedValueOnce(new Error("simulated row-delete failure"));
+    try {
+      await expect(purgeExpiredAccount(account.userId)).rejects.toThrow(
+        "simulated row-delete failure",
+      );
+    } finally {
+      transactionSpy.mockRestore();
+    }
+
+    await expect(access(filePath)).rejects.toThrow();
+    expect(
+      (await db.userAccount.findUnique({ where: { userId: account.userId } }))?.accountStatus,
+    ).toBe("pending_deletion");
+
+    // The retry re-issues the idempotent deletes and removes the row.
+    await expect(purgeExpiredAccount(account.userId)).resolves.toBe(true);
+    expect(await db.userAccount.findUnique({ where: { userId: account.userId } })).toBeNull();
+    expect(await db.candidateResume.count({ where: { profileUserId: account.userId } })).toBe(0);
   });
 
   it("sweeps expired accounts but leaves active and not-yet-due accounts alone", async () => {
