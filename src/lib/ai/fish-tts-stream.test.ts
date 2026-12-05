@@ -165,6 +165,7 @@ describe("Fish live TTS", () => {
       {
         onAudio: (chunk) => audio.push(chunk),
         socketFactory: () => socket,
+        stopGraceMs: 0,
       },
     );
 
@@ -177,5 +178,35 @@ describe("Fish live TTS", () => {
     expect(frames.filter((frame) => frame?.event === "flush")).toHaveLength(2);
     expect(frames.at(-1)?.event).toBe("stop");
     expect(audio).toEqual([new Uint8Array([1, 2, 3])]);
+  });
+
+  /**
+   * Fish discards the rest of the turn when `stop` arrives in the same tick as
+   * the text frames: the socket never emits `finish` and the greeting stops
+   * mid-sentence (measured 378 KB truncated vs 470 KB complete).
+   */
+  it("defers the stop frame so the provider keeps the whole turn", async () => {
+    const socket = new FakeSocket();
+    const pending = streamFishTts(
+      {
+        providerName: "fish-audio",
+        providerType: "preset",
+        baseUrl: "https://api.fish.audio",
+        modelId: "s2-pro",
+        apiKey: "test-key",
+        voiceId: "voice-1",
+      },
+      "First sentence. Second sentence.",
+      { onAudio: () => undefined, socketFactory: () => socket, stopGraceMs: 30 },
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const beforeStop = socket.sent.map((bytes) => decodeMsgpack(bytes));
+    expect(beforeStop.filter((frame) => frame?.event === "text")).toHaveLength(2);
+    expect(beforeStop.some((frame) => frame?.event === "stop")).toBe(false);
+
+    await pending;
+    const frames = socket.sent.map((bytes) => decodeMsgpack(bytes));
+    expect(frames.at(-1)?.event).toBe("stop");
   });
 });

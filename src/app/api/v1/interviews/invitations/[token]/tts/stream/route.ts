@@ -6,6 +6,10 @@ import { resolveInvitation } from "@/lib/interview/invitations";
 import { db } from "@/lib/db";
 import { resolveForOutboundCall, runtimeModeForSession } from "@/lib/providers/config";
 
+// Fish free tier can take ~60 s to synthesize a long reply; the default 30 s
+// deadline truncated the audio mid-sentence.
+export const maxDuration = 300;
+
 const bodySchema = z.object({ sequenceNumber: z.number().int().positive() }).strict();
 
 /**
