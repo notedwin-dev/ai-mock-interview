@@ -19,6 +19,12 @@ export interface DispatchContext {
   experienceLevel?: string | null;
   techStack?: string[];
   questionCount?: number | null;
+  /**
+   * The approved first interview question. Both runtimes ask it verbatim so the
+   * candidate hears the same opening whether the account runs realtime or the
+   * composed pipeline.
+   */
+  firstQuestion?: string | null;
   /** Owner-provided profile background, used only to tailor questions. */
   candidateContext?: string | null;
   /**
@@ -124,6 +130,7 @@ export async function dispatchInterviewerAgent(
       experienceLevel: context.experienceLevel,
       techStack: context.techStack,
       questionCount: context.questionCount,
+      firstQuestion: context.firstQuestion ?? null,
       candidateContext: context.candidateContext ?? null,
       appBaseUrl: context.appBaseUrl ?? null,
       realtime: context.realtime,

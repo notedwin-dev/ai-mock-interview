@@ -8,6 +8,10 @@ import { resolveForOutboundCall, runtimeModeForSession } from "@/lib/providers/c
 import type { ProviderRoute } from "@/lib/providers/provider-route";
 import { InterviewError } from "./service";
 import { DEFAULT_PRIMARY_QUESTIONS } from "./question-plan";
+import {
+  interviewOpening,
+  interviewOpeningInstruction,
+} from "./interview-opening.mjs";
 import { IDEMPOTENCY_KEY_PATTERN } from "@/lib/utils/constants";
 import { z } from "zod";
 
@@ -528,7 +532,7 @@ function roomInstructions(context: RoomContext, primaryCount: number): string {
       : "",
     "Ask short, focused questions and never invent facts about the candidate.",
     primaryCount === 0
-      ? "This is the first turn. Greet the candidate in one short sentence, mention the evaluation mode, then ask the first interview question. Do not wait for the candidate to speak first."
+      ? interviewOpeningInstruction(context)
       : `You have asked ${primaryCount} of ${limit} primary questions. Continue from the transcript below.`,
     planned.length > 0
       ? `The primary questions are fixed and pre-approved. Ask them in order. ${nextPlanned ? `The next planned primary question is: "${nextPlanned}".` : "There are no planned primary questions left."} When you are ready to move to the next primary question, set messageKind to primary_question; the server will use the exact planned question. Never invent, rewrite or repeat a primary question.`
@@ -1215,7 +1219,11 @@ export async function runOpeningTurn(
         // The fixed first question needs no model call: greet deterministically
         // and ask the exact confirmed question.
         plannedPrimaryText: firstPlanned
-          ? `Welcome to your ${finalContext.jobRole} mock interview. We'll use ${finalContext.evaluationMode} evaluation mode. ${firstPlanned}`
+          ? interviewOpening({
+              jobRole: finalContext.jobRole,
+              evaluationMode: finalContext.evaluationMode,
+              firstQuestion: firstPlanned,
+            })
           : undefined,
       });
     } catch (error) {

@@ -12,6 +12,7 @@ import {
   greeting,
   TOOL_PARAMETERS,
 } from "../src/lib/interview/generation-contract.mjs";
+import { interviewOpeningInstruction } from "../src/lib/interview/interview-opening.mjs";
 import {
   AIMIS_ELEVENLABS_REALTIME_BASE_URL,
   AIMIS_REALTIME_MODEL_ID,
@@ -117,6 +118,19 @@ export function itemText(content) {
     .trim();
 }
 
+/**
+ * The shared first-turn instruction used by the agent config AND the opening
+ * reply. Keeping one function means the realtime worker cannot drift from the
+ * composed room's opening greeting or question order.
+ */
+export function buildOpeningPrompt(meta) {
+  return interviewOpeningInstruction({
+    jobRole: meta?.jobRole,
+    evaluationMode: meta?.evaluationMode,
+    firstQuestion: meta?.firstQuestion,
+  });
+}
+
 export function buildInstructions(meta) {
   const role = meta.jobRole || "the target role";
   const jd = meta.jobDescription || "no job description was supplied";
@@ -138,7 +152,7 @@ export function buildInstructions(meta) {
     // other language. Let the provider auto-detect (owner decision 2026-11-29).
     "Ask one short question at a time, then listen. Use natural follow-ups to probe missing evidence.",
     "Never invent facts about the candidate, the role or the company. Do not discuss protected traits.",
-    "Greet the candidate, explain the evaluation mode briefly, then ask the first question.",
+    buildOpeningPrompt(meta),
   ].join(" ");
 }
 
@@ -623,7 +637,7 @@ export async function runInterviewerJob(ctx, meta) {
   });
 
   await session.start({ agent: new voice.Agent({ instructions: buildInstructions(meta) }), room: ctx.room });
-  await session.generateReply({ instructions: "greet the candidate and ask the first interview question" });
+  await session.generateReply({ instructions: buildOpeningPrompt(meta) });
 }
 
 /* --------------------------------- entry ----------------------------------- */

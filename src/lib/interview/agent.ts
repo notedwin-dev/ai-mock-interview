@@ -1,6 +1,10 @@
 import { generateStructured, type LlmRoute, type StructuredOptions } from "@/lib/ai/llm";
 import { db } from "@/lib/db";
-import { resolveForOutboundCall } from "@/lib/providers/config";
+import {
+  getActiveRuntimeMode,
+  listProviderConfigurations,
+  resolveForOutboundCall,
+} from "@/lib/providers/config";
 import {
   buildComposedInstructions,
   mapAnswersToConfig,
@@ -16,6 +20,7 @@ import {
   type CreatedInterview,
 } from "./service";
 import type { InterviewSetupInput } from "./validation";
+import { selectRuntime } from "./runtime";
 
 /**
  * Planner turn service (FR-SETUP-006; backlog slice 25). It gathers the six
@@ -312,8 +317,15 @@ export async function createInterviewFromAgentConfig(
   }
 
   const createSession = deps.createSession ?? createInterviewSession;
-  // Strictness maps 1:1 to the approved evaluation mode vocabulary; the
-  // runtime uses the custom pipeline (native realtime remains a later path).
+  // Strictness maps 1:1 to the approved evaluation mode vocabulary. The
+  // runtime is the account's ACTIVE mode, resolved exactly like the planner UI
+  // (`selectRuntime` handles a legacy null column): the planner must never
+  // force the composed pipeline on a realtime account. The interview itself is
+  // independent of how it was planned.
+  const runtime = selectRuntime(
+    await listProviderConfigurations(userId),
+    await getActiveRuntimeMode(userId),
+  );
   return createSession(userId, {
     jobRole: parsed.config.jobRole,
     jobDescription: parsed.config.jobDescription || undefined,
@@ -322,6 +334,6 @@ export async function createInterviewFromAgentConfig(
     questionCount: parsed.config.questionCount,
     categoryId: category.categoryId,
     evaluationMode: parsed.config.strictness,
-    runtimeMode: "custom",
+    runtimeMode: runtime.mode === "custom" ? "custom" : "preset_realtime",
   }, idempotencyKey);
 }

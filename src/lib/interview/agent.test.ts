@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { LlmRoute } from "@/lib/ai/llm";
 import {
   AGENT_FIELDS,
@@ -14,6 +14,44 @@ import {
   GENERATION_FIELDS,
   mapAnswersToConfig,
 } from "./generation-contract.mjs";
+
+// The planner must create the session in the account's ACTIVE runtime. Provider
+// resolution is stubbed so these tests never touch Prisma.
+const providerMocks = vi.hoisted(() => ({
+  activeMode: vi.fn(),
+  listRows: vi.fn(),
+}));
+
+vi.mock("@/lib/providers/config", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/providers/config")>();
+  return {
+    ...actual,
+    getActiveRuntimeMode: providerMocks.activeMode,
+    listProviderConfigurations: providerMocks.listRows,
+  };
+});
+
+const CUSTOM_ROWS = [
+  {
+    providerName: "google",
+    providerType: "preset",
+    baseUrl: null,
+    isEnabled: true,
+    credentialStatus: "valid",
+    capabilities: { asr: { modelId: "a" }, llm: { modelId: "l" }, tts: { modelId: "t" } },
+  },
+] as never;
+
+const REALTIME_ROWS = [
+  {
+    providerName: "google",
+    providerType: "preset",
+    baseUrl: null,
+    isEnabled: true,
+    credentialStatus: "valid",
+    capabilities: { realtime: { modelId: "r" } },
+  },
+] as never;
 
 /**
  * Hermetic tests for the AI Interview Agent (FR-SETUP-006). The LLM and the
@@ -339,6 +377,13 @@ describe("createInterviewFromAgentConfig", () => {
     category: "technical",
   } as const;
 
+  beforeEach(() => {
+    providerMocks.activeMode.mockReset();
+    providerMocks.listRows.mockReset();
+    providerMocks.activeMode.mockResolvedValue("custom");
+    providerMocks.listRows.mockResolvedValue(CUSTOM_ROWS);
+  });
+
   it("maps strictness and category onto the existing session creation contract", async () => {
     const createSession = vi.fn(async () => ({ sessionId: "new-session" }) as never);
     const findCategory = vi.fn(async () => ({ categoryId: "category-uuid" }));
@@ -358,6 +403,25 @@ describe("createInterviewFromAgentConfig", () => {
       runtimeMode: "custom",
     }, undefined);
     expect(session).toMatchObject({ sessionId: "new-session" });
+  });
+
+  it("creates a realtime session when the account's active runtime is realtime", async () => {
+    providerMocks.activeMode.mockResolvedValue("realtime");
+    providerMocks.listRows.mockResolvedValue(REALTIME_ROWS);
+    const createSession = vi.fn(async () => ({ sessionId: "new-session" }) as never);
+    const findCategory = vi.fn(async () => ({ categoryId: "category-uuid" }));
+
+    await createInterviewFromAgentConfig(
+      USER_ID,
+      { config, missingFields: [] },
+      { findCategory, createSession },
+    );
+
+    expect(createSession).toHaveBeenCalledWith(
+      USER_ID,
+      expect.objectContaining({ runtimeMode: "preset_realtime" }),
+      undefined,
+    );
   });
 
   it("replays an existing session before checking category availability", async () => {
