@@ -121,8 +121,12 @@ export interface ConversationAdapter {
    * Drops the words currently buffered for this answer without committing
    * them, leaving capture open. Called when a typed answer replaces buffered
    * voice; speech captured after that point is a new answer and still submits.
+   *
+   * The result says whether capture is listening again afterwards. The hook
+   * must not infer that from an error code: a provider that fails silently, or
+   * one whose microphone never stopped, would both look the same otherwise.
    */
-  discardSpoken(): Promise<void>;
+  discardSpoken(): Promise<DiscardResult>;
   /**
    * Ends the call and speaks `closing` as the last turn. The caller passes the
    * sentence only after `script.complete()` resolved, so a failed save cannot
@@ -133,9 +137,16 @@ export interface ConversationAdapter {
   dispose(): Promise<void>;
 }
 
+/**
+ * What a discard did to capture. `resumed` is true only when speech captured
+ * after this call will reach the provider.
+ */
+export interface DiscardResult {
+  resumed: boolean;
+}
+
 /** First-turn input: content and the ready question, no provider detail. */
-export interface ConversationStart {
-  candidateName: string | null;
+export interface ConversationStart {  candidateName: string | null;
   greeting: string;
   asksReady: boolean;
 }
@@ -162,6 +173,8 @@ export interface ConversationScript {
  * `finish(closing)`; v3 added identified `turnCommitted` and `retract`; v4 added
  * a way to drop a superseded voice answer; v5 replaces that flag with the two
  * explicit operations the hook actually needs - `stopCapture` (stop only, for
- * completion) and `discardSpoken` (drop this answer, keep listening).
+ * completion) and `discardSpoken` (drop this answer, keep listening); v6 has
+ * `discardSpoken` report whether capture actually resumed, so the hook stops
+ * inferring microphone state from an error code.
  */
-export const CONVERSATION_CONTRACT_VERSION = 5;
+export const CONVERSATION_CONTRACT_VERSION = 6;
