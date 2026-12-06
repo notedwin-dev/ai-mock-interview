@@ -32,6 +32,7 @@ function makeView(overrides: Partial<ConversationRoomView> = {}): ConversationRo
     onToggleMute: () => {},
     submitTyped: () => {},
     retry: null,
+    rejoinRequired: false,
     finish: () => {},
     ...overrides,
   };

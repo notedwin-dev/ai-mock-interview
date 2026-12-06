@@ -27,7 +27,6 @@ import { ConversationShell } from "@/components/interview/conversation/Conversat
 import { useConversationRoom } from "@/components/interview/conversation/use-conversation-room";
 import { GenerationConfirmation } from "@/components/interview/GenerationConfirmation";
 import type { ConfirmableConfig } from "@/components/interview/GenerationConfirmation";
-import { REALTIME_RECONNECT_MESSAGES } from "@/components/interview/InterviewRoom";
 import {
   completeComposedGeneration,
   startComposedGeneration,
@@ -361,12 +360,11 @@ export function PlannerRoom({ mode, candidateName = null }: PlannerRoomProps) {
     setBoot(createPlannerBoot(mode, candidateName));
   }, [candidateName, mode]);
 
+  // Rejoin is its own signal, not a retry: an accepted typed answer clears the
+  // retry action so it cannot be replayed, and the candidate must still be able
+  // to reconnect after a disconnect.
   const rejoinAvailable =
-    mode === "realtime" &&
-    view.status !== "done" &&
-    view.retry !== null &&
-    view.error !== null &&
-    REALTIME_RECONNECT_MESSAGES.has(view.error);
+    mode === "realtime" && view.status !== "done" && view.rejoinRequired;
 
   const subtitle = readyReview
     ? "Review the plan before you continue."

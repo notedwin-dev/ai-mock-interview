@@ -28,27 +28,10 @@ import type { InvitationView } from "@/lib/interview/invitations";
 import { evaluationModeLabel } from "@/lib/interview/labels";
 
 /**
- * The realtime adapter's disconnect notice.
- *
- * The adapter emits this with code "room_disconnected", but exports neither
- * the code nor the message, and useConversationRoom reduces the event to the
- * message in `view.error`. Matching this exact text is therefore the only
- * disconnect signal the page can use without changing the hook or adapter.
+ * The room needs a fresh adapter, not a retry of the old one. The hook reports
+ * that as its own `rejoinRequired` signal, because an accepted typed answer
+ * clears the retry action so it cannot be replayed.
  */
-const REALTIME_DISCONNECT_MESSAGE =
-  "The live room disconnected. Rejoin to continue the interview.";
-
-/**
- * Realtime failures that mean the room or worker never reached a usable state.
- * The adapter reports these with the verbatim messages below because it exports
- * neither codes nor constants. A fresh adapter/attempt is the only recovery:
- * the realtime `start()` is once-only, so retrying it cannot reconnect.
- */
-export const REALTIME_RECONNECT_MESSAGES: ReadonlySet<string> = new Set([
-  REALTIME_DISCONNECT_MESSAGE,
-  "The live room could not be reached. Your room token may have been refused.",
-  "The AI interviewer did not start the conversation in time. Try again.",
-]);
 
 /**
  * The realtime interviewer worker does not handle typed turns, so the page must
@@ -395,11 +378,7 @@ function InterviewRoomView({
   // adapter, not the hook's last-action retry. A composed failure must stay on
   // the generic retry path and must never rebuild its adapter.
   const rejoinAvailable =
-    isPresetRealtime &&
-    view.status !== "done" &&
-    view.retry !== null &&
-    view.error !== null &&
-    REALTIME_RECONNECT_MESSAGES.has(view.error);
+    isPresetRealtime && view.status !== "done" && view.rejoinRequired;
 
   // The realtime worker has no typed-answer handler, so this page shows an
   // annotated but inert typed bar. The composed interview and both planners
