@@ -51,7 +51,18 @@ export type ConversationEvent =
   | { type: "caption"; speaker: ConversationLine["speaker"]; text: string; itemId?: string; final: boolean }
   | { type: "reply"; text: string; itemId?: string }
   | { type: "speaking"; speaking: boolean }
-  | { type: "turnCommitted"; text: string; source: TurnSource }
+  | {
+      type: "turnCommitted";
+      text: string;
+      source: TurnSource;
+      /**
+       * Identity of this submission when the caller has one (a turn id, a
+       * request id). Replays of the same id are dropped; two genuine answers
+       * with the same words stay distinct. Without an id the reducer can only
+       * dedupe identical text from the same source, which loses a real repeat.
+       */
+      id?: string;
+    }
   | { type: "readyToFinish" }
   | { type: "done" }
   | { type: "error"; error: ConversationErrorInfo };
