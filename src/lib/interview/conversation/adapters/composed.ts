@@ -31,6 +31,7 @@ import type {
   ConversationEvent,
   ConversationKind,
   ConversationStart,
+  MicOptions,
   TurnSource,
 } from "../contract";
 
@@ -40,6 +41,13 @@ export interface ComposedUtterance {
   /** Stable identity for the transcript line, when the surface has one. */
   itemId?: string;
   /**
+   * Assessment unit this line belongs to, when the surface reports one. The
+   * adapter carries it to the next answer so a retry that arrives after the
+   * server moved to a new question is rejected instead of being attached to
+   * the wrong unit.
+   */
+  unitId?: string | null;
+  /**
    * Opaque speech handle understood by the transport that produced it (for the
    * interviewer this is the persisted message sequence number; for the planner
    * it may be absent because the speech route takes text). The adapter never
@@ -48,9 +56,22 @@ export interface ComposedUtterance {
   speech?: unknown;
 }
 
+/** A persisted turn restored on reload: rendered, never spoken. */
+export interface ComposedHistoryTurn {
+  speaker: "interviewer" | "candidate";
+  text: string;
+  itemId?: string;
+}
+
 export interface ComposedOpening {
-  /** Interviewer utterances in speaking order. At least the opening line. */
+  /**
+   * Interviewer utterances still to be spoken. Empty when the conversation
+   * resumes with nothing new to say, in which case `history` carries the
+   * transcript the candidate already has.
+   */
   utterances: ComposedUtterance[];
+  /** Persisted turns, oldest first, restored without speaking them. */
+  history?: ComposedHistoryTurn[];
 }
 
 export interface ComposedReply {
@@ -70,6 +91,12 @@ export interface ComposedTurnInput {
   source: TurnSource;
   /** Sent to the surface so a retry is deduplicated by the server. */
   idempotencyKey: string;
+  /**
+   * Assessment unit the answer belongs to. The surface rejects the answer when
+   * the conversation has already moved on, so a late retry cannot be attached
+   * to the next question.
+   */
+  expectedUnitId?: string | null;
 }
 
 export interface ComposedCaptureHandlers {
@@ -301,11 +328,13 @@ export function createComposedAdapter(
 
   /** Synchronous mirror of the last speaking event; the relay gate reads it. */
   let speaking = false;
+  /** Number of interviewer utterances currently audible (opening and replies overlap). */
+  let speakingCount = 0;
   let capture: ComposedCaptureSession | null = null;
   let captureGeneration = 0;
-  /** Segment suppressed because `finalize` will submit it itself. */
-  const suppressedFinals = new Map<string, number>();
   let pendingCommit: PendingCommit | null = null;
+  /** Assessment unit of the question on screen; sent with the next answer. */
+  let currentUnitId: string | null = null;
   let commitChain: Promise<unknown> = Promise.resolve();
   let micChain: Promise<unknown> = Promise.resolve();
 
@@ -373,44 +402,79 @@ export function createComposedAdapter(
     return run;
   }
 
-  function takeSuppressed(key: string): boolean {
-    const count = suppressedFinals.get(key);
-    if (!count) return false;
-    if (count <= 1) suppressedFinals.delete(key);
-    else suppressedFinals.set(key, count - 1);
-    return true;
-  }
-
-  function suppressFinal(line: { text: string; itemId?: string }): void {
-    const key = line.itemId ?? line.text.trim();
-    suppressedFinals.set(key, (suppressedFinals.get(key) ?? 0) + 1);
-  }
-
   async function speakAll(utterances: ComposedUtterance[]): Promise<void> {
     if (utterances.length === 0) return;
+    // The opening and a typed-answer reply run on separate queues and can be
+    // audible together. Count active calls so the first one to finish does not
+    // open the mic relay while the other is still playing.
+    speakingCount += 1;
     speaking = true;
-    emit({ type: "speaking", speaking: true });
-    emitStatus("speaking");
-    for (const utterance of utterances) {
-      if (disposed || !utterance.text.trim()) continue;
-      const controller = beginAbort();
-      try {
-        // Streamed first, unary only when the stream is refused: the transport
-        // owns that order, the adapter never retries or switches provider.
-        await port().speak(utterance, { signal: controller.signal });
-      } catch (cause) {
-        if (!disposed) {
-          // Playback failure is visible but does not discard the text or the
-          // turn. There is nothing to retry automatically: the words remain on
-          // screen and the conversation can continue.
-          emitError(mapComposedError(cause, COMPOSED_ERROR_FALLBACKS.speech), false);
+    if (speakingCount === 1) {
+      emit({ type: "speaking", speaking: true });
+      emitStatus("speaking");
+    }
+    try {
+      for (const utterance of utterances) {
+        if (disposed || !utterance.text.trim()) continue;
+        const controller = beginAbort();
+        try {
+          // Streamed first, unary only when the stream is refused: the transport
+          // owns that order, the adapter never retries or switches provider.
+          await port().speak(utterance, { signal: controller.signal });
+        } catch (cause) {
+          if (!disposed) {
+            // Playback failure is visible but does not discard the text or the
+            // turn. There is nothing to retry automatically: the words remain on
+            // screen and the conversation can continue.
+            emitError(mapComposedError(cause, COMPOSED_ERROR_FALLBACKS.speech), false);
+          }
+        } finally {
+          endAbort(controller);
         }
-      } finally {
-        endAbort(controller);
+      }
+    } finally {
+      speakingCount = Math.max(0, speakingCount - 1);
+      if (speakingCount === 0) {
+        speaking = false;
+        emit({ type: "speaking", speaking: false });
       }
     }
-    speaking = false;
-    emit({ type: "speaking", speaking: false });
+  }
+
+  /**
+   * Remembers the assessment unit of the newest interviewer line, so the next
+   * answer names it and a late retry cannot land on the following question.
+   */
+  function trackUnit(lines: readonly ComposedUtterance[]): void {
+    for (const line of lines) {
+      if (line.unitId) currentUnitId = line.unitId;
+    }
+  }
+
+  /**
+   * Renders the turns the candidate already saw before a reload. They are
+   * shown, never spoken, and never posted again.
+   */
+  function emitHistory(lines: readonly ComposedHistoryTurn[]): void {
+    for (const line of lines) {
+      const text = line.text.trim();
+      if (!text) continue;
+      emit({
+        type: "caption",
+        speaker: line.speaker,
+        text,
+        final: true,
+        ...(line.itemId ? { itemId: line.itemId } : {}),
+      });
+      if (line.speaker === "candidate") {
+        emit({
+          type: "turnCommitted",
+          text,
+          source: "voice",
+          ...(line.itemId ? { id: `voice:${line.itemId}` } : {}),
+        });
+      }
+    }
   }
 
   async function postTurn(
@@ -432,6 +496,7 @@ export function createComposedAdapter(
           text,
           source,
           idempotencyKey: identity.id,
+          ...(currentUnitId ? { expectedUnitId: currentUnitId } : {}),
         },
         { signal },
       );
@@ -452,6 +517,9 @@ export function createComposedAdapter(
         ...(utterance.itemId ? { itemId: utterance.itemId } : {}),
       });
     }
+    // The reply holds the next question, so it names the unit this answer
+    // belongs to; a retry that arrives late is rejected by the surface.
+    trackUnit(reply.utterances);
     await speakAll(reply.utterances);
 
     if (reply.endCall && !readyToFinish) {
@@ -468,10 +536,12 @@ export function createComposedAdapter(
     signal: AbortSignal,
   ): Promise<string | null> {
     try {
+      // The transport contract guarantees the finalized segment is not also
+      // delivered as a final caption, so this is the only copy. Nothing is
+      // suppressed here: doing so would drop a genuine answer with the same
+      // words (or id) from the next capture session.
       const line = await session.finalize({ signal });
-      const text = flushableText(line);
-      if (line && text) suppressFinal(line);
-      return text;
+      return flushableText(line);
     } catch (cause) {
       // Never leave the microphone running because transcription failed.
       if (!disposed) {
@@ -493,10 +563,6 @@ export function createComposedAdapter(
         if (generation !== captureGeneration) return;
         const text = line.text;
         if (!text.trim()) return;
-        if (line.final) {
-          const key = line.itemId ?? text.trim();
-          if (takeSuppressed(key)) return;
-        }
         emit({
           type: "caption",
           speaker: "candidate",
@@ -510,6 +576,24 @@ export function createComposedAdapter(
         emitError(mapComposedError(cause, COMPOSED_ERROR_FALLBACKS.mic));
       },
     };
+  }
+
+  /**
+   * Re-send the last voice answer whose submission failed. Finalize already
+   * consumed the transcript, so the retained text is the only copy; reusing its
+   * identity keeps a server retry deduplicated by the idempotency key. A typed
+   * failure is left to the hook, which retries through `commitTurn`.
+   */
+  async function retryPendingVoice(): Promise<void> {
+    if (disposed) return;
+    const pending = pendingCommit;
+    if (!pending || pending.source !== "voice") return;
+    const controller = beginAbort();
+    try {
+      await enqueueCommit(() => postTurn(pending.text, "voice", controller.signal));
+    } finally {
+      endAbort(controller);
+    }
   }
 
   function releaseControllers(): void {
@@ -529,6 +613,12 @@ export function createComposedAdapter(
       if (startPromise) return startPromise;
 
       const run = async (): Promise<void> => {
+        // The opening can be queued behind another microphone action; if the
+        // adapter was disposed meanwhile, do not allocate a controller or open
+        // a conversation after teardown.
+        if (disposed) {
+          throw fail(new Error("disposed"), COMPOSED_ERROR_FALLBACKS.disposed, false);
+        }
         const controller = beginAbort();
         try {
           emitStatus("connecting");
@@ -540,7 +630,10 @@ export function createComposedAdapter(
             },
             { signal: controller.signal },
           );
-          if (opening.utterances.length === 0) {
+          // A reload resumes a conversation that already has a transcript and
+          // nothing new to say; that is a valid opening, not an empty one.
+          const history = opening.history ?? [];
+          if (opening.utterances.length === 0 && history.length === 0) {
             throw new ComposedTransportError(
               "opening_empty",
               "The interviewer had nothing to say.",
@@ -548,12 +641,17 @@ export function createComposedAdapter(
             );
           }
 
+          if (history.length > 0) emitHistory(history);
+          trackUnit(opening.utterances);
+
           emitStatus("ready");
           for (let index = 0; index < opening.utterances.length; index += 1) {
             const utterance = opening.utterances[index];
-            if (index === 0) {
+            if (index === 0 && history.length === 0) {
               // The greeting is the opening line. The transport may combine it
-              // with the first question, as the interviewer opening does.
+              // with the first question, as the interviewer opening does. When
+              // history is restored the call is already open, so the next line
+              // is a reply to a pinned unit rather than a fresh opening.
               emit({ type: "opening", text: utterance.text });
             } else {
               emit({
@@ -584,6 +682,13 @@ export function createComposedAdapter(
         );
       }
       return enqueueCommit(() => {
+        // A submission queued behind an in-flight one must not start after
+        // teardown: dispose aborted the earlier controller, not this one.
+        if (disposed) {
+          return Promise.reject(
+            fail(new Error("disposed"), COMPOSED_ERROR_FALLBACKS.disposed, false),
+          );
+        }
         const controller = beginAbort();
         return postTurn(text, source, controller.signal).finally(() => {
           endAbort(controller);
@@ -594,22 +699,36 @@ export function createComposedAdapter(
     async flushSpoken(): Promise<void> {
       if (disposed) return;
       const session = capture;
-      if (!session) return;
+      if (!session) {
+        // The transcript was already consumed by an earlier flush; if that
+        // submission failed, the retained words are still owed to the server.
+        await retryPendingVoice();
+        return;
+      }
       const controller = beginAbort();
       try {
         const text = await captureFinalize(session, controller.signal);
-        if (!text) return;
-        // Contract: muting is a submit, not a delete. Post the words that were
-        // already delivered; a rejection reaches the hook so it can retry.
-        await enqueueCommit(() => postTurn(text, "voice", controller.signal));
+        if (text) {
+          // Contract: muting is a submit, not a delete. Post the words that were
+          // already delivered; a rejection reaches the hook so it can retry.
+          await enqueueCommit(() => postTurn(text, "voice", controller.signal));
+          return;
+        }
       } finally {
         endAbort(controller);
       }
+      // Finalize returned nothing: either silence or a transcript that an
+      // earlier flush consumed before its submission failed.
+      await retryPendingVoice();
     },
 
-    setMic(on: boolean): Promise<void> {
+    setMic(on: boolean, options?: MicOptions): Promise<void> {
       if (disposed) return Promise.resolve();
+      const discardSpoken = options?.discardSpoken === true;
       return enqueueMic(async () => {
+        // Do not touch providers or start capture when this task runs after
+        // disposal, even though the call that queued it saw a live adapter.
+        if (disposed) return;
         if (on) {
           if (capture) return;
           const controller = beginAbort();
@@ -635,29 +754,59 @@ export function createComposedAdapter(
         }
 
         const session = capture;
-        if (!session) return;
+        if (!session) {
+          if (discardSpoken) {
+            // The typed answer that replaced this voice answer is already on
+            // its way; there is nothing to flush and nothing to resend.
+            pendingCommit = null;
+            return;
+          }
+          // A retry of a mute whose transcript was already consumed by the
+          // failed flush must resend that answer, not drop it.
+          await retryPendingVoice();
+          return;
+        }
         capture = null;
         // Invalidate the generation before awaiting so a late window or
         // caption from this session can never commit.
         captureGeneration += 1;
         const controller = beginAbort();
+        let failure: unknown = null;
         try {
           // Flush the final partial on stop. This is idempotent with a prior
           // flushSpoken: the transport returns each segment at most once.
           const text = await captureFinalize(session, controller.signal);
-          if (text) await enqueueCommit(() => postTurn(text, "voice", controller.signal));
-        } catch (cause) {
-          if (!disposed) {
-            throw fail(cause, COMPOSED_ERROR_FALLBACKS.turn);
-          }
-        } finally {
+          // Release the microphone before waiting on the turn request or its
+          // reply: a stalled submit must not leave capture open after mute.
           try {
             await session.stop();
           } catch {
             // The capture is already closed; teardown still completes.
           }
+          if (discardSpoken) {
+            // A typed answer replaced this voice answer: close the utterance
+            // but throw the words away, and forget any held voice commit so a
+            // later retry cannot post them.
+            pendingCommit = null;
+          } else if (text && !disposed) {
+            try {
+              await enqueueCommit(() =>
+                postTurn(text, "voice", controller.signal),
+              );
+            } catch (cause) {
+              // Keep the retained text and key so the hook's Retry can resend
+              // it even though the capture session is gone.
+              failure = cause;
+            }
+          } else if (!text) {
+            await retryPendingVoice();
+          }
+        } finally {
           endAbort(controller);
           if (!disposed) emitStatus("ready");
+        }
+        if (failure && !disposed) {
+          throw fail(failure, COMPOSED_ERROR_FALLBACKS.turn);
         }
       });
     },
@@ -705,8 +854,8 @@ export function createComposedAdapter(
       if (disposePromise) return disposePromise;
       disposed = true;
       speaking = false;
+      speakingCount = 0;
       readyToFinish = false;
-      suppressedFinals.clear();
       pendingCommit = null;
       // Release listeners as well as media: the hook will resubscribe on a
       // remount. "done" has already been delivered before dispose runs.
