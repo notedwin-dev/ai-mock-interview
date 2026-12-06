@@ -1406,9 +1406,11 @@ export function createInterviewerComposedTransport(
     };
 
     /**
-     * A gate that is open now proves this window holds candidate audio. This is
-     * sampled immediately after capture starts (not only on the periodic tick)
-     * because a one-word answer can be muted before the first 250 ms sample.
+     * Record that a sample or frame observed the gate open while this window
+     * was capturing. This is sampled immediately after capture starts (not only
+     * on the periodic tick) because a one-word answer can be muted before the
+     * first 250 ms sample. Once `stopped` is set, the mute-time flush can no
+     * longer make the window eligible.
      */
     function markWindowEligible(): void {
       if (stopped) return;
@@ -1496,9 +1498,11 @@ export function createInterviewerComposedTransport(
     /** Stop the recorder and return its eligible trailing window. */
     function releaseCapture(): Promise<BatchWindow | null> {
       if (released) return released;
-      // Sample before `stopped` closes the gate for good: a short answer may be
-      // muted before any periodic sample observed the relay as active.
-      markWindowEligible();
+      // Muting may only close the window, never open it. A gate that turns
+      // active at mute says nothing about audio recorded while the interviewer
+      // held the floor, so opening it here would retain their voice as the
+      // candidate's answer. The window is eligible only when a sample or a
+      // recorded frame observed the gate open while this window was capturing.
       stopped = true;
       released = (async () => {
         try {

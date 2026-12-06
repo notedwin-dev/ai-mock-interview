@@ -756,6 +756,31 @@ describe("createInterviewerComposedTransport", () => {
     expect(harness.tracks[0]!.stop).toHaveBeenCalledTimes(1);
   });
 
+  it("drops a window whose gate only opened at mute", async () => {
+    vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+    const harness = createHarness({ asrMode: "batch" });
+    let active = false;
+    const session = await harness.openBatchCapture({ isRelayActive: () => active });
+    const recorder = FakeMediaRecorder.instances[0]!;
+
+    // The interviewer holds the floor for the whole window, so the initial
+    // eligibility sample reads the gate as closed.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    recorder.emit(new Blob([new Uint8Array([1, 2, 3])], { type: "audio/webm" }));
+
+    // The interviewer finishes exactly when the candidate mutes: the gate
+    // opens at the mute boundary, after a window with no eligible frames.
+    active = true;
+
+    const line = await session.finalize({ signal: harness.signal });
+
+    expect(line).toBeNull();
+    expect(
+      harness.calls.filter((call) => call.url.endsWith("/transcribe")),
+    ).toHaveLength(0);
+    expect(harness.tracks[0]!.stop).toHaveBeenCalledTimes(1);
+  });
+
   it("returns earlier window text that finishes after mute", async () => {
     vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
     let releaseFirst: () => void = () => undefined;
