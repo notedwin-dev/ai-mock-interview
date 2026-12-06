@@ -15,6 +15,7 @@ import {
   type FailedSpokenAnswer,
   latestFailedSpokenAnswer,
   mergeOpenTurnPartial,
+  micRelayActive,
   type QueuedTurnSnapshot,
   removeFailedSpokenAnswer,
   shouldPreserveNewerDraft,
@@ -301,6 +302,15 @@ describe("failed spoken answer retention", () => {
 describe("microphone speaking detection", () => {
   const window = (amplitude: number, length = 512) => new Float32Array(length).fill(amplitude);
 
+  it("forwards candidate audio only while the interviewer is silent", () => {
+    const idle = { relayStopped: false, stale: false, speaking: false };
+    expect(micRelayActive(idle)).toBe(true);
+    // The interviewer's voice comes out of the speakers; forwarding now would
+    // transcribe the interviewer's sentence as the candidate's answer.
+    expect(micRelayActive({ ...idle, speaking: true })).toBe(false);
+    expect(micRelayActive({ ...idle, relayStopped: true })).toBe(false);
+    expect(micRelayActive({ ...idle, stale: true })).toBe(false);
+  });
   it("measures the captured window's real level", () => {
     expect(computeMicRms(window(0))).toBe(0);
     expect(computeMicRms(window(0.25))).toBeCloseTo(0.25);

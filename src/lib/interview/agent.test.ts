@@ -340,15 +340,9 @@ describe("runAgentTurn", () => {
   });
 
   it("rejects malformed conversation input before calling the provider", async () => {
-    const resolveRoute = vi.fn(async () => route);
-    const generate = vi.fn(async () => llmOutput);
-    const base = {
-      resolveRoute,
-      resolveUserName: async () => "Adrian",
-      generate: generate as never,
-    };
-
-    expect(() => agentTurnInputSchema.parse({ messages: [] })).toThrow();
+    // An empty conversation is the server-initiated opening turn: the
+    // interviewer speaks first, so no candidate message exists yet.
+    expect(() => agentTurnInputSchema.parse({ messages: [] })).not.toThrow();
     // Follow-up questions are allowed: no conversation-length cap.
     expect(() =>
       agentTurnInputSchema.parse({
@@ -361,10 +355,31 @@ describe("runAgentTurn", () => {
     expect(() =>
       agentTurnInputSchema.parse({ messages: [{ role: "candidate", content: "x".repeat(5001) }] }),
     ).toThrow();
-    await expect(
-      runAgentTurn(USER_ID, { messages: [] }, base),
-    ).rejects.toMatchObject({ code: "invalid_input" });
-    expect(generate).not.toHaveBeenCalled();
+    expect(() => agentTurnInputSchema.parse({ messages: [{}] })).toThrow();
+  });
+
+  it("opens the call without a candidate message and instructs the greeting", async () => {
+    const generate = vi.fn(
+      async (_route: LlmRoute, options: { instructions: string; prompt: string }) => {
+        expect(options.instructions).toContain("This is the first turn");
+        expect(options.instructions).toContain("Begin your reply with the exact greeting above");
+        expect(options.prompt).toBe("Begin the call now.");
+        return llmOutput;
+      },
+    );
+
+    const result = await runAgentTurn(
+      USER_ID,
+      { messages: [] },
+      {
+        resolveRoute: async () => route,
+        resolveUserName: async () => "Adrian",
+        generate: generate as never,
+      },
+    );
+
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(result.reply).toBe(llmOutput.reply);
   });
 });
 

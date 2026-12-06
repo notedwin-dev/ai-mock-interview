@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   completeComposedGeneration,
-  OPENING,
   postComposedTurn,
   postJson,
   startComposedGeneration,
@@ -20,10 +19,6 @@ afterEach(() => {
 });
 
 describe("composed planner turn client", () => {
-  it("keeps the opening turn text stable", () => {
-    expect(OPENING).toBe("Let's start planning my interview.");
-  });
-
   it("posts a turn to the token-scoped composed-generation endpoint", async () => {
     const fetchMock = vi.fn(async () => reply({ result: { reply: "Hi", missingFields: [], config: null, ready: false } }));
     vi.stubGlobal("fetch", fetchMock);

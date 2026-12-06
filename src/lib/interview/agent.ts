@@ -105,7 +105,10 @@ export const agentTurnInputSchema = z
           })
           .strict(),
       )
-      .min(1),
+      // An empty conversation is the server-initiated opening turn: the
+      // interviewer speaks first, exactly like the realtime path, so the
+      // candidate never appears to have said something they did not.
+      .max(60),
   })
   .strict();
 export type AgentTurnInput = z.infer<typeof agentTurnInputSchema>;
@@ -176,12 +179,18 @@ export async function runAgentTurn(
     // The composed planner returns structured JSON, not the realtime worker's
     // submit_interview_config tool call. The shared conversational base keeps
     // the greeting, question order and strictness wording identical.
+    // The opening turn has no candidate message at all, so the interviewer
+    // speaks first. A single message is still treated as an opening for older
+    // clients and for a candidate who answers before the greeting is shown.
     instructions: buildComposedInstructions(userName, {
-      opening: parsed.messages.length === 1,
+      opening: parsed.messages.length <= 1,
     }),
-    prompt: parsed.messages
-      .map((message) => `${message.role}: ${message.content}`)
-      .join("\n"),
+    prompt:
+      parsed.messages.length === 0
+        ? "Begin the call now."
+        : parsed.messages
+            .map((message) => `${message.role}: ${message.content}`)
+            .join("\n"),
   };
   const route = await (deps.resolveRoute ?? defaultResolveRoute)(userId);
   const generate = deps.generate ?? generateStructured;

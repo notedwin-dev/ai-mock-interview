@@ -23,7 +23,6 @@ import {
 } from "@/lib/interview/planner/audio-capture";
 import {
   completeComposedGeneration,
-  OPENING,
   postComposedTurn,
   postJson,
   startComposedGeneration,
@@ -399,6 +398,20 @@ function startMicLevelMonitor(
 }
 
 /**
+ * Half-duplex rule for the composed planner: the candidate's microphone audio
+ * is forwarded to speech recognition only while the interviewer is silent.
+ * The interviewer's TTS leaves the speakers, so forwarding during playback
+ * transcribes the interviewer's own sentence as the candidate's answer.
+ */
+export function micRelayActive(state: {
+  relayStopped: boolean;
+  stale: boolean;
+  speaking: boolean;
+}): boolean {
+  return !state.relayStopped && !state.stale && !state.speaking;
+}
+
+/**
  * Composed-mode planner adapter. It uses only the caller's custom providers:
  * speech recognition for candidate speech, the interviewer model for turns and
  * speech output for the interviewer's voice. No LiveKit room, token or
@@ -417,7 +430,16 @@ export function useComposedPlanner(): VoiceRoomShellProps {
   const [micStarting, setMicStarting] = useState(false);
   const [busy, setBusy] = useState(false);
   const [isAgentSpeaking, setIsAgentSpeaking] = useState(false);
-  // Real microphone activity, not caption presence: the shell's green pulse is
+  // Synchronous mirror of the speaking indicator. The PCM relay reads it per
+  // capture window, so the candidate's microphone audio is never forwarded
+  // while the interviewer's voice is playing. Without this, TTS output from the
+  // speakers is transcribed as the candidate and the "answer" is the
+  // interviewer's own sentence (half-duplex, like a phone call).
+  const speakingRef = useRef(false);
+  const markSpeaking = useCallback((value: boolean) => {
+    speakingRef.current = value;
+    setIsAgentSpeaking(value);
+  }, []);  // Real microphone activity, not caption presence: the shell's green pulse is
   // lit while the candidate actually speaks.
   const [isUserSpeaking, setIsUserSpeaking] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -444,6 +466,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
   const completedRef = useRef(false);
   const startedRef = useRef<Promise<string> | null>(null);
   const openingRef = useRef(false);
+  const runOpeningRef = useRef<() => Promise<void>>(async () => {});
   const partialRef = useRef("");
   // Mirrors the on-screen caption so a mid-answer bridge failure can hand the
   // candidate's words back to the typed field instead of clearing them.
@@ -615,7 +638,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
           body: speech.body,
           isCurrent,
           play: playPcmStream,
-          setSpeaking: setIsAgentSpeaking,
+          setSpeaking: markSpeaking,
         });
         return;
       }
@@ -631,21 +654,21 @@ export function useComposedPlanner(): VoiceRoomShellProps {
       audioElementRef.current = audio;
       audio.onended = () => {
         if (audioElementRef.current !== audio) return;
-        setIsAgentSpeaking(false);
+        markSpeaking(false);
         audioElementRef.current = null;
       };
-      setIsAgentSpeaking(true);
+      markSpeaking(true);
       void audio.play().catch(() => {
         // A superseded turn's rejected play() must not clear the indicator
         // that a newer utterance just set (same guard as `onended`).
         if (audioElementRef.current !== audio) return;
-        setIsAgentSpeaking(false);
+        markSpeaking(false);
         audioElementRef.current = null;
       });
     } catch {
       // The planner text remains visible; only the voice is lost.
     }
-  }, [playPcmStream, stopStreamingAudio, stopUnaryPlayback]);
+  }, [markSpeaking, playPcmStream, stopStreamingAudio, stopUnaryPlayback]);
 
   const complete = useCallback(async (id: string, result: AgentResult) => {
     if (completedRef.current || !result.ready || !result.config) return;
@@ -804,6 +827,38 @@ export function useComposedPlanner(): VoiceRoomShellProps {
     runTurnRef.current = runTurn;
   }, [runTurn]);
 
+  // The composed planner opens like the realtime one: the interviewer speaks
+  // first. An empty conversation tells the server to greet and ask the first
+  // question, so no synthetic candidate line is recorded or shown.
+  const runOpening = useCallback(async (): Promise<void> => {
+    const id = idRef.current;
+    if (!id || completedRef.current || !mountedRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setError(null);
+    const response = await postComposedTurn(id, []);
+    busyRef.current = false;
+    setBusy(false);
+    if (!mountedRef.current) return;
+    if (!response.ok) {
+      setError(response.message);
+      return;
+    }
+    const result = response.data.result;
+    const withReply: ChatMessage[] = [
+      ...messagesRef.current,
+      { role: "agent", content: result.reply },
+    ];
+    messagesRef.current = withReply;
+    setMessages(withReply);
+    void speak(id, result.reply);
+    if (result.ready && result.config) void complete(id, result);
+  }, [complete, speak]);
+
+  useEffect(() => {
+    runOpeningRef.current = runOpening;
+  }, [runOpening]);
+
   // Browser back/forward can restore a finished planner from bfcache with its
   // confirmation state intact. Only a finished planner reloads into a new
   // generation; an unfinished one keeps its transcript and typed draft.
@@ -856,7 +911,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
         }
         if (!active || openingRef.current) return;
         openingRef.current = true;
-        await runTurnRef.current(OPENING);
+        await runOpeningRef.current();
       } catch (cause) {
         if (!active) return;
         setError(cause instanceof Error ? cause.message : "Interview generation could not start.");
@@ -1179,7 +1234,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
             if (relayStopped) return;
             uploader.push(base64);
           },
-          { isActive: () => !relayStopped && !isStale() },
+          { isActive: () => micRelayActive({ relayStopped, stale: isStale(), speaking: speakingRef.current }) },
         );
         teardownRef.current = () => {
           relayStopped = true;
