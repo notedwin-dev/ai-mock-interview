@@ -448,6 +448,160 @@ export async function stopCaptureAndResend(input: {
 }
 
 /**
+ * A failed mute flush keeps the provider capture and the answer the adapter
+ * still owns. The retry is therefore another flush, never a caption
+ * resubmission: the adapter replays the finalized answer under its original
+ * identity, or finalizes the retained tail again. Capture is released only
+ * after the flush succeeds, so a failed upload cannot discard that audio.
+ */
+export interface VoiceFlushReleaseOutcome {
+  flushError: unknown | null;
+  stopError: unknown | null;
+}
+
+export async function flushThenReleaseCapture(input: {
+  flushSpoken: () => Promise<void>;
+  stopCapture: () => Promise<void>;
+}): Promise<VoiceFlushReleaseOutcome> {
+  let flushError: unknown | null = null;
+  try {
+    await input.flushSpoken();
+  } catch (cause) {
+    flushError = cause;
+  }
+  // The adapter still holds the answer; stopCapture would drop the trailing
+  // recording, so it is never called for a flush that failed.
+  if (flushError !== null) return { flushError, stopError: null };
+
+  let stopError: unknown | null = null;
+  try {
+    await input.stopCapture();
+  } catch (cause) {
+    stopError = cause;
+  }
+  return { flushError: null, stopError };
+}
+
+/**
+ * The only retry that may follow a failed mute flush. A failed flush asks for
+ * another flush; a flush that already succeeded but could not release capture
+ * asks for a stop-only release. The second case must never resubmit, or a later
+ * retry stores the same answer twice.
+ */
+export function nextVoiceRetry(
+  outcome: VoiceFlushReleaseOutcome,
+): "flush" | "release" | null {
+  if (outcome.flushError !== null) return "flush";
+  if (outcome.stopError !== null) return "release";
+  return null;
+}
+
+/**
+ * A failed discard may only report itself when no retry is active. Overwriting
+ * an active typed-answer retry would hide the answer the candidate still needs
+ * to resend. A discard failure alone never offers a typed retry.
+ */
+export interface DiscardFailureDecision {
+  action: "keep" | "report";
+  error: string | null;
+  retryable: boolean;
+}
+
+export function discardFailureState(input: {
+  activeRetry: boolean;
+  message: string;
+}): DiscardFailureDecision {
+  if (input.activeRetry) {
+    return { action: "keep", error: null, retryable: true };
+  }
+  return { action: "report", error: input.message, retryable: false };
+}
+
+/**
+ * The view state while `adapter.discardSpoken()` restarts the relay. Capture is
+ * genuinely not listening during the restart, so the microphone is reported as
+ * off but busy (the shell renders that as "starting"), never as on. The busy
+ * flag clears only when the restart settles; the microphone returns on only
+ * when capture resumed.
+ */
+export type MicRestartOutcome = "pending" | "resumed" | "failed";
+
+export function micStateAfterRestart(input: {
+  micWasOn: boolean;
+  outcome: MicRestartOutcome;
+}): { micOn: boolean; micBusy: boolean } {
+  if (!input.micWasOn) return { micOn: false, micBusy: false };
+  if (input.outcome === "pending") return { micOn: false, micBusy: true };
+  if (input.outcome === "resumed") return { micOn: true, micBusy: false };
+  return { micOn: false, micBusy: false };
+}
+
+/**
+ * The adapter reports a failed capture restart as a retryable microphone error,
+ * not as a rejected discardSpoken() (it still resolves so the typed answer is
+ * unaffected). Only these codes may mark a discard restart as failed; a typed
+ * turn failure arriving in the same window keeps its own retry.
+ */
+const MIC_RESTART_ERROR_CODES = new Set([
+  "mic_failed",
+  "capture_busy",
+  "capture_failed",
+]);
+
+export function isMicRestartError(code: string): boolean {
+  return MIC_RESTART_ERROR_CODES.has(code);
+}
+
+/**
+ * What tapping the microphone control means. A microphone that is off while a
+ * voice answer is still owed (a refused finalize keeps the recording, a refused
+ * submission keeps the finalized text) must not call setMic(true) first: the
+ * adapter may still hold a finalized, no-longer-forwarding session, so that
+ * would show a live microphone that hears nothing. The tap therefore retries
+ * the retained answer through flushSpoken with its original identity, releases
+ * the session once that succeeds, and only then opens a fresh capture.
+ */
+export type MicTapAction = "stop" | "resumeVoice" | "start";
+
+export function micTapAction(input: {
+  micOn: boolean;
+  voiceRetryPending: boolean;
+}): MicTapAction {
+  if (input.micOn) return "stop";
+  return input.voiceRetryPending ? "resumeVoice" : "start";
+}
+
+/** Browser-side bound for waiting on a mute flush before saving. */
+export const COMPLETION_FLUSH_TIMEOUT_MS = 8000;
+
+export type CompletionFlushOutcome = "idle" | "settled" | "timeout";
+
+/**
+ * Completion waits for a mute flush that is still in flight so the saved
+ * interview includes its last voice answer. The wait is bounded: a provider
+ * that never settles must not hold the save forever. Trade-off, documented by
+ * choice: on timeout the save proceeds and refusing a turn that lands after
+ * completion stays the adapter's responsibility (it already owns the closed
+ * flag). Waiting is preferred to aborting, because an aborted flush would drop
+ * the one answer the candidate just spoke.
+ */
+export async function settleInFlightFlush<T>(input: {
+  inFlight: Promise<T> | null;
+  timeoutMs: number;
+  scheduleTimeout: (ms: number) => Promise<unknown>;
+}): Promise<CompletionFlushOutcome> {
+  if (!input.inFlight) return "idle";
+  const settled = input.inFlight.then(
+    () => "settled" as const,
+    () => "settled" as const,
+  );
+  const timeout = input.scheduleTimeout(input.timeoutMs).then(
+    () => "timeout" as const,
+  );
+  return Promise.race([settled, timeout]);
+}
+
+/**
  * Decide the next microphone action. Muting is the submit gesture: it flushes
  * the buffered caption (when there is one) and then stops capture. A typed
  * answer arms nothing here; it drops only the utterance it replaced through
@@ -650,7 +804,8 @@ type RetryAction =
   | { type: "commit"; text: string; source: TurnSource; identity?: VoiceAnswer }
   | { type: "flush" }
   | { type: "setMic"; on: boolean }
-  | { type: "stopAndResend"; text: string }
+  | { type: "voice" }
+  | { type: "releaseCapture" }
   | { type: "complete" }
   | { type: "finish" };
 
@@ -723,6 +878,13 @@ export function useConversationRoom({
   const captionItemIdRef = useRef<string | null>(null);
   const lastActionRef = useRef<RetryAction | null>(null);
   const failedActionRef = useRef<RetryAction | null>(null);
+  // The flush a mute (or its retry) is still waiting on. Completion waits for
+  // it (bounded) so the last voice answer cannot miss the save.
+  const flushInFlightRef = useRef<Promise<unknown> | null>(null);
+  // The relay restart a typed answer's discard is performing, if any. The
+  // adapter resolves discardSpoken() even when the restart failed, so this
+  // records the failure reported while the restart window was open.
+  const discardRestartRef = useRef<{ failed: boolean } | null>(null);
   const completionRunningRef = useRef(false);
   const completionFailedRef = useRef(false);
   const persistedRef = useRef(false);
@@ -755,6 +917,28 @@ export function useConversationRoom({
     const pendingCtx = levelCtxRef.current;
     levelCtxRef.current = null;
     if (pendingCtx) closeMicAudioContext(pendingCtx);
+  }, []);
+
+  // Remember a flush until it settles so completion can wait for it. The
+  // returned promise is the tracked one, so awaiting it still propagates the
+  // provider failure to the caller.
+  const trackFlush = useCallback(<T,>(run: Promise<T>): Promise<T> => {
+    let tracked: Promise<T> | null = null;
+    const clear = () => {
+      if (flushInFlightRef.current === tracked) flushInFlightRef.current = null;
+    };
+    tracked = run.then(
+      (value) => {
+        clear();
+        return value;
+      },
+      (cause) => {
+        clear();
+        throw cause;
+      },
+    );
+    flushInFlightRef.current = tracked;
+    return tracked;
   }, []);
 
   const beginCompletion = useCallback(async (force = false) => {
@@ -790,6 +974,21 @@ export function useConversationRoom({
 
     completionRunningRef.current = true;
     micBusyRef.current = wasMicOn;
+    // A mute flush that has not settled yet still owns the last voice answer.
+    // Save only after it settles, with a bounded wait so a stalled provider
+    // cannot hold completion forever. On timeout the save proceeds by design;
+    // the adapter refuses a turn that lands after completion.
+    await settleInFlightFlush({
+      inFlight: flushInFlightRef.current,
+      timeoutMs: COMPLETION_FLUSH_TIMEOUT_MS,
+      scheduleTimeout: (ms) =>
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, ms);
+        }),
+    });
+    if (!mountedRef.current || generation !== adapterGenerationRef.current) {
+      return;
+    }
     await releaseCaptureForCompletion(adapter, wasMicOn);
     if (!mountedRef.current || generation !== adapterGenerationRef.current) {
       return;
@@ -1062,6 +1261,25 @@ export function useConversationRoom({
           // room is still starting must retry startup, even when the start call
           // itself already resolved; other retryable errors replay the last
           // action we started.
+          const restarting = discardRestartRef.current;
+          if (restarting && isMicRestartError(event.error.code)) {
+            // The relay restart failed after a typed answer superseded voice.
+            // The typed answer is unaffected, and the settle path turns the
+            // microphone off. A discard failure alone never offers a typed
+            // retry, and it must not overwrite one that already exists.
+            restarting.failed = true;
+            const decision = discardFailureState({
+              activeRetry: failedActionRef.current !== null,
+              message:
+                event.error.message.trim() ||
+                "The microphone could not be restarted.",
+            });
+            if (decision.action === "report") {
+              failedActionRef.current = null;
+              update({ retryable: false, error: decision.error });
+            }
+            break;
+          }
           const startupFailed =
             viewRef.current.adapterStatus === "connecting" ||
             viewRef.current.adapterStatus === "idle";
@@ -1253,36 +1471,25 @@ export function useConversationRoom({
 
     // Muting is a submit gesture: flush the words the provider already heard
     // before capture stops. An empty caption is a no-op, not an error.
-    let flushFailed = false;
     if (plan.kind === "stop" && plan.flush) {
-      const action: RetryAction = { type: "flush" };
-      lastActionRef.current = action;
-      try {
-        await adapter.flushSpoken();
-      } catch (cause) {
-        // The answer is still owed. The retry must release capture and resend
-        // it, whether or not the immediate stop below succeeds.
-        flushFailed = true;
+      const flushAction: RetryAction = { type: "voice" };
+      lastActionRef.current = flushAction;
+      const outcome = await flushThenReleaseCapture({
+        flushSpoken: () => trackFlush(adapter.flushSpoken()),
+        stopCapture: () => adapter.stopCapture(),
+      });
+      if (outcome.flushError !== null) {
+        // Nothing was submitted, so capture and the retained answer stay with
+        // the adapter. The retry is another flush (same identity, same tail);
+        // stopping here would discard audio the upload never sent.
+        failure = { action: flushAction, cause: outcome.flushError };
+      } else if (outcome.stopError !== null) {
+        // The answer reached the server. Only releasing capture is left; mute
+        // would submit the same answer a second time.
         failure = {
-          action: { type: "stopAndResend", text: bufferedText },
-          cause,
+          action: { type: "releaseCapture" },
+          cause: outcome.stopError,
         };
-      }
-    }
-
-    if (flushFailed) {
-      // A failed flush must still reach the stop. Use the stop-only operation so
-      // this path cannot post or retry a turn while recovering.
-      if (failure) lastActionRef.current = failure.action;
-      try {
-        await adapter.stopCapture();
-      } catch (cause) {
-        if (!failure) {
-          failure = {
-            action: { type: "stopAndResend", text: bufferedText },
-            cause,
-          };
-        }
       }
     } else {
       const stopAction: RetryAction = { type: "setMic", on: false };
@@ -1290,7 +1497,7 @@ export function useConversationRoom({
       try {
         await adapter.setMic(false);
       } catch (cause) {
-        if (!failure) failure = { action: stopAction, cause };
+        failure = { action: stopAction, cause };
       }
     }
 
@@ -1301,6 +1508,10 @@ export function useConversationRoom({
     micBusyRef.current = false;
 
     if (failure) {
+      // The adapter keeps the failed flush's session but closes its relay, so
+      // the microphone is honestly off. The answer and its audio are still
+      // retained there; Retry flushes that answer again under the same identity,
+      // and stopCapture is deliberately not called on this path.
       failedActionRef.current = failure.action;
       update({
         micOn: false,
@@ -1310,7 +1521,7 @@ export function useConversationRoom({
         retryable: true,
         error: messageFrom(
           failure.cause,
-          failure.action.type === "stopAndResend"
+          failure.action.type === "voice"
             ? "Your answer could not be sent."
             : "The microphone could not be stopped.",
         ),
@@ -1318,7 +1529,65 @@ export function useConversationRoom({
       return;
     }
     update({ micOn: false, micBusy: false, isUserSpeaking: false, micLevel: 0 });
-  }, [adapter, stopMicLevel, update]);
+  }, [adapter, stopMicLevel, trackFlush, update]);
+
+  const resumeVoiceAndCapture = useCallback(async () => {
+    if (micBusyRef.current) return;
+    const generation = adapterGenerationRef.current;
+    const retry: RetryAction = { type: "voice" };
+    lastActionRef.current = retry;
+    micBusyRef.current = true;
+    update({
+      micBusy: true,
+      isUserSpeaking: false,
+      micLevel: 0,
+      error: null,
+      retryable: false,
+    });
+    // Submit the retained answer before asking for a microphone again. The
+    // adapter's flush replays the finalized text under its original key, or
+    // finalizes the retained recording again; a plain setMic(true) could land
+    // on that stale session and show a live microphone that captures nothing.
+    const outcome = await flushThenReleaseCapture({
+      flushSpoken: () => trackFlush(adapter.flushSpoken()),
+      stopCapture: () => adapter.stopCapture(),
+    });
+    if (!mountedRef.current || generation !== adapterGenerationRef.current) {
+      return;
+    }
+    const next = nextVoiceRetry(outcome);
+    if (next !== null) {
+      failedActionRef.current =
+        next === "release" ? { type: "releaseCapture" } : retry;
+      micBusyRef.current = false;
+      update({
+        micOn: false,
+        micBusy: false,
+        retryable: true,
+        error: messageFrom(
+          outcome.flushError ?? outcome.stopError,
+          next === "flush"
+            ? "Your answer could not be sent."
+            : "The microphone could not be stopped.",
+        ),
+      });
+      return;
+    }
+    micBusyRef.current = false;
+    failedActionRef.current = null;
+    if (
+      closedRef.current ||
+      persistedRef.current ||
+      completionRunningRef.current ||
+      completionFailedRef.current
+    ) {
+      update({ micOn: false, micBusy: false });
+      return;
+    }
+    // The retained session is released, so this starts a fresh capture rather
+    // than resuming a dead one. startMic owns the permission and failure path.
+    await startMic();
+  }, [adapter, startMic, trackFlush, update]);
 
   const onToggleMute = useCallback(() => {
     if (
@@ -1330,12 +1599,18 @@ export function useConversationRoom({
     ) {
       return;
     }
-    if (micOnRef.current) {
+    const tap = micTapAction({
+      micOn: micOnRef.current,
+      voiceRetryPending: failedActionRef.current?.type === "voice",
+    });
+    if (tap === "stop") {
       void stopMic();
+    } else if (tap === "resumeVoice") {
+      void resumeVoiceAndCapture();
     } else {
       void startMic();
     }
-  }, [startMic, stopMic]);
+  }, [resumeVoiceAndCapture, startMic, stopMic]);
 
   const submitTyped = useCallback(
     (text: string) => {
@@ -1361,25 +1636,71 @@ export function useConversationRoom({
       commitOrderRef.current = decision.state;
       if (decision.superseded) {
         // The typed answer owns this turn. Drop only the utterance currently
-        // buffered, at the moment of typing: capture stays open, so speech the
+        // buffered, at the moment of typing: the relay restarts, so speech the
         // candidate starts afterwards is a new answer that a later mute still
         // submits normally. The caption is cleared so the replaced words cannot
         // be flushed later.
         captionItemIdRef.current = null;
         update({ candidateCaption: "" });
+        const micWasOn = micOnRef.current;
+        const restart = micWasOn ? { failed: false } : null;
+        discardRestartRef.current = restart;
+        if (micWasOn) {
+          // discardSpoken finalizes and restarts the relay. During that gap
+          // audio reaches neither the old nor the new capture session, so the
+          // microphone is reported as starting rather than on.
+          const pending = micStateAfterRestart({
+            micWasOn,
+            outcome: "pending",
+          });
+          micOnRef.current = pending.micOn;
+          micBusyRef.current = pending.micBusy;
+          update({ ...pending, isUserSpeaking: false, micLevel: 0 });
+        }
         void discardSupersededAnswer({
           superseded: decision.superseded,
           discardSpoken: () => adapter.discardSpoken(),
         }).then((cause) => {
-          if (cause === null) return;
           if (!mountedRef.current || activeAdapterRef.current !== adapter) return;
-          update({
-            retryable: false,
-            error: messageFrom(
+          if (discardRestartRef.current === restart) {
+            discardRestartRef.current = null;
+          }
+          if (micWasOn) {
+            const canResume =
+              cause === null &&
+              restart !== null &&
+              !restart.failed &&
+              !closedRef.current &&
+              !persistedRef.current &&
+              !completionRunningRef.current &&
+              !completionFailedRef.current;
+            const state = micStateAfterRestart({
+              micWasOn,
+              outcome: canResume ? "resumed" : "failed",
+            });
+            micOnRef.current = state.micOn;
+            micBusyRef.current = state.micBusy;
+            update(state);
+            if (!canResume) {
+              // Completion may have started during the restart, or the relay
+              // never came back. Release capture without submitting anything.
+              void adapter.stopCapture().catch(() => undefined);
+            }
+          }
+          if (cause === null) return;
+          const decision = discardFailureState({
+            activeRetry: failedActionRef.current !== null,
+            message: messageFrom(
               cause,
               "The replaced spoken answer could not be discarded.",
             ),
           });
+          // A discard failure must not overwrite an active retry (typically the
+          // typed answer that caused the discard). Alone it reports, without
+          // offering a typed retry that does not exist.
+          if (decision.action === "report") {
+            update({ error: decision.error, retryable: decision.retryable });
+          }
         });
       }
       setTypedDraft("");
@@ -1411,28 +1732,102 @@ export function useConversationRoom({
         if (action.on) void startMic();
         else void stopMic();
         break;
-      case "stopAndResend": {
+      case "voice": {
         void (async () => {
-          const retry: RetryAction = {
-            type: "stopAndResend",
-            text: action.text,
-          };
+          const generation = adapterGenerationRef.current;
+          const retry: RetryAction = { type: "voice" };
           lastActionRef.current = retry;
-          const outcome = await stopCaptureAndResend({
+          micBusyRef.current = true;
+          update({ micBusy: true, isUserSpeaking: false, micLevel: 0 });
+          const outcome = await flushThenReleaseCapture({
+            flushSpoken: () => trackFlush(adapter.flushSpoken()),
             stopCapture: () => adapter.stopCapture(),
-            resend: () => enqueueCommit(action.text, "voice"),
           });
-          if (!mountedRef.current) return;
-          if (outcome.stopError !== null || outcome.resendError !== null) {
+          if (
+            !mountedRef.current ||
+            generation !== adapterGenerationRef.current
+          ) {
+            return;
+          }
+          const next = nextVoiceRetry(outcome);
+          if (next === null) {
+            stopMicLevel();
+            micOnRef.current = false;
+            micBusyRef.current = false;
+            failedActionRef.current = null;
+            update({
+              micOn: false,
+              micBusy: false,
+              isUserSpeaking: false,
+              micLevel: 0,
+              retryable: false,
+              error: null,
+            });
+            return;
+          }
+          // A failed flush keeps the answer and its capture: retry the flush. A
+          // successful flush that could not stop capture keeps only the
+          // release; resubmitting here would store the answer twice.
+          failedActionRef.current =
+            next === "release" ? { type: "releaseCapture" } : retry;
+          micBusyRef.current = false;
+          update({
+            retryable: true,
+            // A failed flush retained the session with its relay closed; a
+            // failed release left capture stopping. Both are honestly off.
+            micOn: false,
+            micBusy: false,
+            error: messageFrom(
+              outcome.flushError ?? outcome.stopError,
+              next === "flush"
+                ? "Your answer could not be sent."
+                : "The microphone could not be stopped.",
+            ),
+          });
+        })();
+        break;
+      }
+      case "releaseCapture": {
+        void (async () => {
+          const generation = adapterGenerationRef.current;
+          const retry: RetryAction = { type: "releaseCapture" };
+          lastActionRef.current = retry;
+          try {
+            await adapter.stopCapture();
+          } catch (cause) {
+            if (
+              !mountedRef.current ||
+              generation !== adapterGenerationRef.current
+            ) {
+              return;
+            }
             failedActionRef.current = retry;
             update({
               retryable: true,
-              error: messageFrom(
-                outcome.stopError ?? outcome.resendError,
-                "Your answer could not be sent.",
-              ),
+              micOn: false,
+              micBusy: false,
+              error: messageFrom(cause, "The microphone could not be stopped."),
             });
+            return;
           }
+          if (
+            !mountedRef.current ||
+            generation !== adapterGenerationRef.current
+          ) {
+            return;
+          }
+          stopMicLevel();
+          micOnRef.current = false;
+          micBusyRef.current = false;
+          failedActionRef.current = null;
+          update({
+            micOn: false,
+            micBusy: false,
+            isUserSpeaking: false,
+            micLevel: 0,
+            retryable: false,
+            error: null,
+          });
         })();
         break;
       }
@@ -1449,6 +1844,8 @@ export function useConversationRoom({
     retryStart,
     startMic,
     stopMic,
+    stopMicLevel,
+    trackFlush,
     update,
   ]);
 
@@ -1478,6 +1875,8 @@ export function useConversationRoom({
       speakingRef.current = false;
       micOnRef.current = false;
       micBusyRef.current = false;
+      flushInFlightRef.current = null;
+      discardRestartRef.current = null;
       completionRunningRef.current = false;
       completionFailedRef.current = false;
       persistedRef.current = false;
@@ -1509,6 +1908,8 @@ export function useConversationRoom({
       speakingRef.current = false;
       micOnRef.current = false;
       micBusyRef.current = false;
+      flushInFlightRef.current = null;
+      discardRestartRef.current = null;
 
       const token = {};
       pendingDisposesRef.current.push({ adapter, token });

@@ -1,15 +1,23 @@
 import { describe, expect, it } from "vitest";
 import {
+  COMPLETION_FLUSH_TIMEOUT_MS,
   EMPTY_COMMIT_ORDER,
   applyRetract,
   committedCandidateLine,
   completeThenClose,
   createStartGate,
+  discardFailureState,
   discardSupersededAnswer,
+  flushThenReleaseCapture,
+  isMicRestartError,
   isSupersededVoice,
+  micStateAfterRestart,
+  micTapAction,
   nextCommitAction,
   nextMicAction,
+  nextVoiceRetry,
   releaseCaptureForCompletion,
+  settleInFlightFlush,
   shouldDispatchCommit,
   statusAfterCompletion,
   stopCaptureAndResend,
@@ -789,5 +797,238 @@ describe("applyRetract", () => {
     expect(result.clearedActiveCaption).toBe(false);
     expect(result.activeCandidateItemId).toBe("c1");
     expect(result.lines).toEqual([lines[0]]);
+  });
+});
+
+describe("flushThenReleaseCapture (failed voice answer recovery)", () => {
+  it("retries the adapter's retained finalized answer with its original identity", async () => {
+    // The caption said "I built"; the provider finalized "I built an API" and
+    // the submission then failed. Retry must send the finalized answer, once.
+    const caption = "I built";
+    const committed: Array<{ text: string; key: string }> = [];
+    let owed: { text: string; key: string } | null = null;
+    let uploads = 0;
+    const flushSpoken = async () => {
+      uploads += 1;
+      if (uploads === 1) {
+        owed = { text: "I built an API", key: "voice:1" };
+        throw new Error("provider rejected the turn");
+      }
+      if (owed) {
+        committed.push(owed);
+        owed = null;
+      }
+    };
+    const stopCapture = async () => undefined;
+
+    const first = await flushThenReleaseCapture({
+      flushSpoken,
+      stopCapture,
+    });
+    expect(first.flushError).not.toBeNull();
+    expect(nextVoiceRetry(first)).toBe("flush");
+
+    const retry = await flushThenReleaseCapture({
+      flushSpoken,
+      stopCapture,
+    });
+    expect(nextVoiceRetry(retry)).toBeNull();
+    expect(committed).toEqual([{ text: "I built an API", key: "voice:1" }]);
+    expect(committed.map((entry) => entry.text)).not.toContain(caption);
+  });
+
+  it("keeps the original key while a resend still fails", async () => {
+    let owed: { text: string; key: string } | null = null;
+    let acceptedKey: string | null = null;
+    const flushSpoken = async () => {
+      if (!owed) {
+        owed = { text: "final answer", key: "voice:7" };
+        throw new Error("still failing");
+      }
+      acceptedKey = owed.key;
+      owed = null;
+    };
+    const stopCapture = async () => undefined;
+
+    const first = await flushThenReleaseCapture({
+      flushSpoken,
+      stopCapture,
+    });
+    const second = await flushThenReleaseCapture({
+      flushSpoken,
+      stopCapture,
+    });
+    expect(nextVoiceRetry(first)).toBe("flush");
+    expect(nextVoiceRetry(second)).toBeNull();
+    expect(acceptedKey).toBe("voice:7");
+  });
+
+  it("does not release capture, or drop the tail, while the flush failed", async () => {
+    let stopCalls = 0;
+    const flushSpoken = async () => {
+      throw new Error("upload failed");
+    };
+    const stopCapture = async () => {
+      stopCalls += 1;
+    };
+
+    const outcome = await flushThenReleaseCapture({
+      flushSpoken,
+      stopCapture,
+    });
+    expect(outcome).toEqual({
+      flushError: expect.any(Error),
+      stopError: null,
+    });
+    // stopCapture is the transport stop that discards the retained recording.
+    expect(stopCalls).toBe(0);
+    expect(nextVoiceRetry(outcome)).toBe("flush");
+  });
+
+  it("after a successful flush a later retry only releases capture", async () => {
+    let flushCalls = 0;
+    const flushSpoken = async () => {
+      flushCalls += 1;
+    };
+    let stopCalls = 0;
+    const stopCapture = async () => {
+      stopCalls += 1;
+      if (stopCalls === 1) throw new Error("stop failed");
+    };
+
+    const first = await flushThenReleaseCapture({
+      flushSpoken,
+      stopCapture,
+    });
+    expect(first.flushError).toBeNull();
+    expect(nextVoiceRetry(first)).toBe("release");
+    expect(flushCalls).toBe(1);
+
+    // The hook retries "release" with stopCapture only, never with mute.
+    await stopCapture();
+    expect(stopCalls).toBe(2);
+    expect(flushCalls).toBe(1);
+  });
+});
+
+describe("discardFailureState", () => {
+  it("keeps an active typed-answer retry visible", () => {
+    const decision = discardFailureState({
+      activeRetry: true,
+      message: "discard failed",
+    });
+    expect(decision.action).toBe("keep");
+    expect(decision.error).toBeNull();
+    expect(decision.retryable).toBe(true);
+  });
+
+  it("reports a discard failure alone without offering a typed retry", () => {
+    const decision = discardFailureState({
+      activeRetry: false,
+      message: "discard failed",
+    });
+    expect(decision).toEqual({
+      action: "report",
+      error: "discard failed",
+      retryable: false,
+    });
+  });
+});
+
+describe("micStateAfterRestart", () => {
+  it("reports the relay restart as busy and not on", () => {
+    const state = micStateAfterRestart({
+      micWasOn: true,
+      outcome: "pending",
+    });
+    expect(state).toEqual({ micOn: false, micBusy: true });
+    // This is exactly what the shell renders as micStarting.
+    expect(state.micBusy && !state.micOn).toBe(true);
+  });
+
+  it("turns the microphone back on only when capture resumed", () => {
+    expect(
+      micStateAfterRestart({ micWasOn: true, outcome: "resumed" }),
+    ).toEqual({ micOn: true, micBusy: false });
+    expect(
+      micStateAfterRestart({ micWasOn: true, outcome: "failed" }),
+    ).toEqual({ micOn: false, micBusy: false });
+  });
+
+  it("still submits the new answer on a mute after the resume", () => {
+    const resumed = micStateAfterRestart({
+      micWasOn: true,
+      outcome: "resumed",
+    });
+    expect(
+      nextMicAction({ micOn: resumed.micOn, bufferedCaption: "new words" }),
+    ).toEqual({ kind: "stop", flush: true });
+  });
+});
+
+describe("isMicRestartError", () => {
+  it("recognises a failed capture restart but not a typed turn failure", () => {
+    expect(isMicRestartError("mic_failed")).toBe(true);
+    expect(isMicRestartError("capture_busy")).toBe(true);
+    expect(isMicRestartError("capture_failed")).toBe(true);
+    expect(isMicRestartError("turn_failed")).toBe(false);
+    expect(isMicRestartError("flush_failed")).toBe(false);
+  });
+});
+
+describe("micTapAction", () => {
+  it("retries the retained answer instead of silently starting a dead capture", () => {
+    expect(micTapAction({ micOn: true, voiceRetryPending: false })).toBe("stop");
+    expect(micTapAction({ micOn: false, voiceRetryPending: false })).toBe("start");
+    // A failed flush leaves the adapter holding the answer; resuming voice
+    // submits it under its original identity and releases the session before a
+    // fresh capture opens.
+    expect(micTapAction({ micOn: false, voiceRetryPending: true })).toBe(
+      "resumeVoice",
+    );
+  });
+});
+
+describe("settleInFlightFlush", () => {
+  it("is idle when no flush is in flight", async () => {
+    const outcome = await settleInFlightFlush({
+      inFlight: null,
+      timeoutMs: COMPLETION_FLUSH_TIMEOUT_MS,
+      scheduleTimeout: async () => undefined,
+    });
+    expect(outcome).toBe("idle");
+  });
+
+  it("waits for the in-flight mute flush before completion may save", async () => {
+    const flush = deferred();
+    const timeout = deferred();
+    let settled = false;
+    const waiting = settleInFlightFlush({
+      inFlight: flush.promise,
+      timeoutMs: COMPLETION_FLUSH_TIMEOUT_MS,
+      scheduleTimeout: () => timeout.promise,
+    }).then((outcome) => {
+      settled = true;
+      return outcome;
+    });
+
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    flush.resolve();
+    expect(await waiting).toBe("settled");
+    expect(settled).toBe(true);
+  });
+
+  it("bounds the wait so a stalled provider cannot block the save", async () => {
+    const flush = deferred();
+    const timeout = deferred();
+    const waiting = settleInFlightFlush({
+      inFlight: flush.promise,
+      timeoutMs: 5,
+      scheduleTimeout: () => timeout.promise,
+    });
+    timeout.resolve();
+    expect(await waiting).toBe("timeout");
+    flush.resolve();
   });
 });
