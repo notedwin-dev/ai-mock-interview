@@ -84,14 +84,19 @@ export async function requestAccountDeletion(
 export async function cancelAccountDeletion(
   userId: string,
 ): Promise<AccountDeletionState> {
-  const now = new Date();
   const result = await db.userAccount.updateMany({
-    // Only a request whose grace period is still open can be cancelled; after
-    // the deadline the pending request is final and the purge owns the row.
+    // Only a request whose grace period is still open and whose purge has not
+    // claimed the row can be cancelled. After the deadline the pending request
+    // is final; once `purgeStartedAt` is set the purge may already have removed
+    // stored objects, so reactivating the row would leave it pointing at
+    // deleted bytes. The deadline is compared with a timestamp taken as late as
+    // possible (at dispatch) so a handler delayed across the deadline cannot
+    // restore the account using an earlier clock reading.
     where: {
       userId,
       accountStatus: "pending_deletion",
-      deletionDeadlineAt: { gt: now },
+      purgeStartedAt: null,
+      deletionDeadlineAt: { gt: new Date() },
     },
     data: {
       accountStatus: "active",
@@ -100,18 +105,32 @@ export async function cancelAccountDeletion(
       deactivatedAt: null,
     },
   });
-  const state = await getAccountDeletionState(userId);
-  if (!state) {
+  const account = await db.userAccount.findUnique({
+    where: { userId },
+    select: {
+      accountStatus: true,
+      deletionRequestedAt: true,
+      deletionDeadlineAt: true,
+      purgeStartedAt: true,
+    },
+  });
+  if (!account) {
     throw new AccountDeletionError("not_found", "Account not found.");
   }
+  const state = toDeletionState(account);
   if (result.count === 0 && state.status === "pending_deletion") {
     // The zero-row update can also mean a retried POST recreated the request
     // after the conditional write ran, so the pending row we read may not be
-    // the one whose grace period elapsed. Only refuse when its deadline has
-    // genuinely passed (or is missing); a pending request with a future
-    // deadline is still cancellable and its state is returned as-is.
+    // the one whose grace period elapsed. Only refuse when it is already being
+    // purged or its deadline has genuinely passed (or is missing); a pending
+    // request with a future deadline and no claim is still cancellable and its
+    // state is returned as-is.
     const deadline = state.deadlineAt ? Date.parse(state.deadlineAt) : Number.NaN;
-    if (!Number.isFinite(deadline) || deadline <= now.getTime()) {
+    if (
+      account.purgeStartedAt ||
+      !Number.isFinite(deadline) ||
+      deadline <= Date.now()
+    ) {
       throw new AccountDeletionError(
         "deletion_expired",
         "The deletion grace period has ended; this account can no longer be restored.",
@@ -124,31 +143,77 @@ export async function cancelAccountDeletion(
 /**
  * Permanently purges one account whose grace period has ended.
  *
- * Stored objects are deleted *outside* the database transaction, one by one,
- * before the row is removed. A large account can own hundreds of objects and a
- * store can be slower than a transaction timeout; doing that work inside the
- * transaction meant a late object rolled everything back and every retry
- * repeated all deletes. Outside it, a crash before the row delete leaves the
- * account pending and past its deadline, and the next attempt simply re-issues
- * deletes for objects that are already gone (`deleteObject` treats a missing
- * key as success), so progress is never lost. Storage errors are deliberately
- * not swallowed here: the sweep retries them and the interactive callers turn
- * them into their normal pending-deletion result.
+ * Order: cheap pre-check, non-cancellable claim, storage deletes, conditional
+ * row delete. Stored objects are deleted *outside* the database transaction,
+ * one by one, before the row is removed. A large account can own hundreds of
+ * objects and a store can be slower than a transaction timeout; doing that work
+ * inside the transaction meant a late object rolled everything back and every
+ * retry repeated all deletes. Outside it, a crash before the row delete leaves
+ * the account pending and past its deadline, and the next attempt simply
+ * re-issues deletes for objects that are already gone (`deleteObject` treats a
+ * missing key as success), so progress is never lost. Storage errors are
+ * deliberately not swallowed here: the sweep retries them and the interactive
+ * callers turn them into their normal pending-deletion result.
  *
- * The row delete then runs in a short transaction that locks the row and
- * re-checks the status and the exact deadline read before the storage work.
- * A concurrent cancel cannot race it: cancelAccountDeletion only restores a
- * request whose deadline is still in the future, so a row that was expired at
- * the pre-check cannot become active again while its objects are being removed.
- * The lock still serialises overlapping sweeps; the conditional delete is kept
- * as a final guard.
+ * The claim (`purgeStartedAt`) is what makes cancellation safe: it is written
+ * before any object is removed and `cancelAccountDeletion` refuses a claimed
+ * row. A cancel whose handler started before the deadline but reaches the
+ * database afterwards therefore cannot flip the row back to `active` while its
+ * bytes are being deleted. The claim is a cancellation fence, not a worker
+ * lease: re-claiming an already claimed row is allowed (and refreshes the
+ * timestamp) so an interrupted purge, including one whose row delete failed,
+ * can be retried immediately. Overlapping sweeps stay safe because the deletes
+ * are idempotent and the row delete is conditional; the row lock in the final
+ * transaction still serialises them.
  */
 export async function purgeExpiredAccount(userId: string): Promise<boolean> {
+  const inspected = await db.userAccount.findUnique({
+    where: { userId },
+    select: { accountStatus: true, deletionDeadlineAt: true },
+  });
+  if (!inspected) return false;
+  if (inspected.accountStatus !== "pending_deletion") return false;
+  const deadlineAt = inspected.deletionDeadlineAt;
+  if (!deadlineAt || deadlineAt.getTime() > Date.now()) return false;
+
+  // Claim before touching storage. The exact deadline pins the claim to the
+  // request that was inspected: a request recreated after a cancellation has a
+  // different deadline and must never have its objects removed by this sweep.
+  const claimed = await db.$transaction(
+    async (tx) => {
+      const claim = await tx.userAccount.updateMany({
+        where: {
+          userId,
+          accountStatus: "pending_deletion",
+          deletionDeadlineAt: deadlineAt,
+          purgeStartedAt: null,
+        },
+        data: { purgeStartedAt: new Date() },
+      });
+      if (claim.count > 0) return true;
+      // Resume an interrupted purge: the row is already fenced against
+      // cancellation, so re-assert the claim instead of waiting for a stale
+      // window. The timestamp is refreshed to record this attempt.
+      const resumed = await tx.userAccount.updateMany({
+        where: {
+          userId,
+          accountStatus: "pending_deletion",
+          deletionDeadlineAt: deadlineAt,
+          purgeStartedAt: { not: null },
+        },
+        data: { purgeStartedAt: new Date() },
+      });
+      return resumed.count > 0;
+    },
+    { timeout: 15_000 },
+  );
+  if (!claimed) return false;
+
+  // The row is fenced now, so the keys cannot become reachable again while the
+  // sweep runs; read them after the claim, never before it.
   const account = await db.userAccount.findUnique({
     where: { userId },
     select: {
-      accountStatus: true,
-      deletionDeadlineAt: true,
       candidateProfile: {
         select: { resumes: { select: { storageKey: true } } },
       },
@@ -158,9 +223,6 @@ export async function purgeExpiredAccount(userId: string): Promise<boolean> {
     },
   });
   if (!account) return false;
-  if (account.accountStatus !== "pending_deletion") return false;
-  const deadlineAt = account.deletionDeadlineAt;
-  if (!deadlineAt || deadlineAt.getTime() > Date.now()) return false;
 
   const storageKeys = [
     ...(account.candidateProfile?.resumes.map((resume) => resume.storageKey) ?? []),
@@ -184,10 +246,15 @@ export async function purgeExpiredAccount(userId: string): Promise<boolean> {
 
       const current = await tx.userAccount.findUnique({
         where: { userId },
-        select: { accountStatus: true, deletionDeadlineAt: true },
+        select: {
+          accountStatus: true,
+          deletionDeadlineAt: true,
+          purgeStartedAt: true,
+        },
       });
       if (!current) return false;
       if (current.accountStatus !== "pending_deletion") return false;
+      if (!current.purgeStartedAt) return false;
       if (
         !current.deletionDeadlineAt ||
         current.deletionDeadlineAt.getTime() > Date.now() ||

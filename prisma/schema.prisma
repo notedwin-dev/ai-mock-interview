@@ -62,6 +62,10 @@ model UserAccount {
   emailVerifiedAt     DateTime? @map("email_verified_at") @db.Timestamptz(6)
   deletionRequestedAt DateTime? @map("deletion_requested_at") @db.Timestamptz(6)
   deletionDeadlineAt  DateTime? @map("deletion_deadline_at") @db.Timestamptz(6)
+  /// Set when a purge claims the row before it deletes stored objects. A set
+  /// value makes the deletion final: cancellation must never restore an
+  /// account whose resume/recording bytes may already be gone.
+  purgeStartedAt      DateTime? @map("purge_started_at") @db.Timestamptz(6)
   deactivatedAt       DateTime? @map("deactivated_at") @db.Timestamptz(6)
   createdAt           DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt           DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)

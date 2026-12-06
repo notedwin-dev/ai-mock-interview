@@ -6,7 +6,12 @@ import { PrismaPg } from "@prisma/adapter-pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { PrismaClient } from "@/generated/prisma/client";
 import { db as appDb } from "@/lib/db";
-import { exportAccountData, purgeExpiredAccount, purgeExpiredAccounts } from "./service";
+import {
+  cancelAccountDeletion,
+  exportAccountData,
+  purgeExpiredAccount,
+  purgeExpiredAccounts,
+} from "./service";
 
 /**
  * Integration coverage for the account export (FR-AUTH deletion grace): the
@@ -137,6 +142,63 @@ d("account export (integration)", () => {
     await expect(purgeExpiredAccount(account.userId)).resolves.toBe(false);
   });
 
+  it("refuses a cancellation that arrives after the purge claimed the row", async () => {
+    const account = await db.userAccount.create({
+      data: {
+        email: `purge-claimed-${Date.now().toString(36)}@example.com`,
+        passwordHash: "argon2id-test-hash",
+        accountRole: "candidate",
+        accountStatus: "pending_deletion",
+        deletionRequestedAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000),
+        deletionDeadlineAt: new Date(Date.now() - 24 * 60 * 60 * 1000),
+        // Simulates a purge that has already fenced cancellation and may be
+        // deleting stored objects outside its transaction.
+        purgeStartedAt: new Date(Date.now() - 1_000),
+      },
+    });
+    await db.candidateProfile.create({
+      data: {
+        userId: account.userId,
+        displayName: "Claimed Purge",
+        skillsJson: [],
+        educationJson: [],
+        experienceJson: [],
+        portfolioLinksJson: [],
+      },
+    });
+    const storageKey = `resumes/${account.userId}/${randomUUID()}`;
+    const filePath = path.join(storageRoot, ...storageKey.split("/"));
+    await mkdir(path.dirname(filePath), { recursive: true });
+    await writeFile(filePath, "claimed-resume-bytes");
+    await db.candidateResume.create({
+      data: {
+        profileUserId: account.userId,
+        originalFileName: "claimed.pdf",
+        storageKey,
+        mimeType: "application/pdf",
+        fileSizeBytes: 20n,
+      },
+    });
+
+    try {
+      // A cancel racing the purge must not reactivate the row. The resumed
+      // purge then proves the claim is retryable rather than a dead end.
+      await expect(cancelAccountDeletion(account.userId)).rejects.toMatchObject({
+        code: "deletion_expired",
+      });
+      const claimed = await db.userAccount.findUnique({ where: { userId: account.userId } });
+      expect(claimed?.accountStatus).toBe("pending_deletion");
+      expect(claimed?.purgeStartedAt).not.toBeNull();
+
+      await expect(purgeExpiredAccount(account.userId)).resolves.toBe(true);
+      expect(await db.userAccount.findUnique({ where: { userId: account.userId } })).toBeNull();
+      expect(await db.candidateResume.count({ where: { profileUserId: account.userId } })).toBe(0);
+      await expect(access(filePath)).rejects.toThrow();
+    } finally {
+      await db.userAccount.deleteMany({ where: { userId: account.userId } });
+    }
+  });
+
   it("keeps an expired row pending when the row delete fails and finishes on retry", async () => {
     const account = await db.userAccount.create({
       data: {
@@ -172,12 +234,21 @@ d("account export (integration)", () => {
       },
     });
 
-    // Objects are removed before the row transaction now, so simulate the row
-    // delete failing after that storage progress: the byte is gone, the row
-    // must stay pending, and the retry must still finish.
-    const transactionSpy = vi
-      .spyOn(appDb, "$transaction")
-      .mockRejectedValueOnce(new Error("simulated row-delete failure"));
+    // The claim transaction must succeed, then the final row-delete transaction
+    // fails after the objects are already gone: the row must stay pending with
+    // its claim recorded, and the retry must still finish.
+    const originalTransaction = appDb.$transaction.bind(appDb);
+    let transactionCalls = 0;
+    const transactionSpy = vi.spyOn(appDb, "$transaction").mockImplementation(((
+      fn: Parameters<typeof originalTransaction>[0],
+      options?: Parameters<typeof originalTransaction>[1],
+    ) => {
+      transactionCalls += 1;
+      if (transactionCalls > 1) {
+        return Promise.reject(new Error("simulated row-delete failure"));
+      }
+      return originalTransaction(fn, options);
+    }) as never);
     try {
       await expect(purgeExpiredAccount(account.userId)).rejects.toThrow(
         "simulated row-delete failure",
@@ -187,9 +258,9 @@ d("account export (integration)", () => {
     }
 
     await expect(access(filePath)).rejects.toThrow();
-    expect(
-      (await db.userAccount.findUnique({ where: { userId: account.userId } }))?.accountStatus,
-    ).toBe("pending_deletion");
+    const afterFailure = await db.userAccount.findUnique({ where: { userId: account.userId } });
+    expect(afterFailure?.accountStatus).toBe("pending_deletion");
+    expect(afterFailure?.purgeStartedAt).not.toBeNull();
 
     // The retry re-issues the idempotent deletes and removes the row.
     await expect(purgeExpiredAccount(account.userId)).resolves.toBe(true);
