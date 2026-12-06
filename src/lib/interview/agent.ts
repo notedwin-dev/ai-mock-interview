@@ -7,6 +7,7 @@ import {
 } from "@/lib/providers/config";
 import {
   buildComposedInstructions,
+  COMPOSED_READY_LINE,
   mapAnswersToConfig,
   questionForField,
 } from "@/lib/interview/generation-contract.mjs";
@@ -95,13 +96,12 @@ function collectedAnswers(output: AgentLlmOutput): Record<AgentField, string> {
 }
 
 /**
- * The composed planner's closing turn. Kept identical to the sentence in
- * `buildComposedInstructions` (generation-contract.mjs) and asserted by a test;
- * the realtime worker's closing line is only spoken after the save, so this
- * line says "ready to review" instead of claiming the interview exists.
+ * The composed planner's closing turn: the shared constant, so the instruction
+ * text and the spoken sentence can never drift. The realtime worker's closing
+ * line is only spoken after the save, so this line says "ready to review"
+ * instead of claiming the interview exists.
  */
-export const COMPOSED_READY_REPLY =
-  "Your interview plan is ready to review. Thank you for the call.";
+export const COMPOSED_READY_REPLY = COMPOSED_READY_LINE;
 
 /** Correction used when the model claims a save that did not happen. */
 export const COMPOSED_NOT_READY_REPLY = "I have not created the interview yet.";
