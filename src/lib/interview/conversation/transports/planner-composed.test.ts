@@ -120,12 +120,23 @@ class FakeMediaRecorder {
    * exact control over every chunk.
    */
   static flushOnTimeslice = false;
+  /**
+   * The WebM initialisation data a real recorder writes into its first chunk:
+   * EBML magic plus one byte that identifies the recorder generation. It is
+   * prepended to the first blob this instance emits, never to later ones, so a
+   * stream that starts at a later chunk can be told apart from a headerless
+   * fragment. This models the contract, not the browser's byte layout.
+   */
+  readonly header = new Uint8Array([
+    0x1a, 0x45, 0xdf, 0xa3, FakeMediaRecorder.instances.length,
+  ]);
   mimeType = "audio/webm";
   state: "inactive" | "recording" = "inactive";
   stopBlob: Blob | null = new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/webm" });
   ondataavailable: ((event: { data: Blob }) => void) | null = null;
   onstop: (() => void) | null = null;
   private sliceTimer: ReturnType<typeof setInterval> | null = null;
+  private emittedFirst = false;
   start = vi.fn((timeslice?: number) => {
     this.state = "recording";
     if (!FakeMediaRecorder.flushOnTimeslice || !timeslice) return;
@@ -152,7 +163,11 @@ class FakeMediaRecorder {
   }
 
   emit(data: Blob): void {
-    this.ondataavailable?.({ data });
+    const first = !this.emittedFirst;
+    this.emittedFirst = true;
+    this.ondataavailable?.({
+      data: first ? new Blob([this.header, data], { type: data.type }) : data,
+    });
   }
 }
 
@@ -215,6 +230,36 @@ function unaryAudio(): Response {
 
 function bodyOf(init: RequestInit): Record<string, unknown> {
   return JSON.parse(String(init.body)) as Record<string, unknown>;
+}
+
+function uploadedBytes(body: Record<string, unknown>): Uint8Array {
+  return new Uint8Array(Buffer.from(String(body.audioBase64), "base64"));
+}
+
+/** First index of `needle` in `haystack`, or -1. */
+function indexOfBytes(haystack: Uint8Array, needle: Uint8Array): number {
+  outer: for (let i = 0; i + needle.length <= haystack.length; i += 1) {
+    for (let j = 0; j < needle.length; j += 1) {
+      if (haystack[i + j] !== needle[j]) continue outer;
+    }
+    return i;
+  }
+  return -1;
+}
+
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  const total = parts.reduce((sum, part) => sum + part.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+function byte(...values: number[]): Uint8Array {
+  return Uint8Array.from(values);
 }
 
 function deferred<T>() {
@@ -847,10 +892,13 @@ describe("planner composed transport", () => {
     let active = true;
     const handlers = captureHandlers({ isRelayActive: () => active });
     const session = await beginBatchCapture(transport, handlers, controller.signal);
-    const recorder = FakeMediaRecorder.instances[0]!;
-    recorder.stopBlob = null;
+    // Emit on the generation that is currently recording: a dropped window
+    // closes its recorder and the next window comes from a fresh one.
     const emit = (byte: number): void => {
-      recorder.emit(new Blob([new Uint8Array([byte])], { type: "audio/webm" }));
+      const current =
+        FakeMediaRecorder.instances[FakeMediaRecorder.instances.length - 1]!;
+      current.stopBlob = null;
+      current.emit(new Blob([new Uint8Array([byte])], { type: "audio/webm" }));
     };
 
     emit(1); // window starts active
@@ -863,7 +911,115 @@ describe("planner composed transport", () => {
     const result = await session.finalize({ signal: controller.signal });
     expect(result).toBeNull();
     expect(uploads).toHaveLength(1);
-    expect(uploads[0]).toBe(toBase64(new Uint8Array([1, 4]).buffer));
+    // Window 3 is dropped inside a generation, so window 4 comes from a new
+    // recorder with its own header rather than a headerless continuation.
+    expect(uploads[0]).toBe(
+      toBase64(
+        new Uint8Array([
+          0x1a, 0x45, 0xdf, 0xa3, 0x00, 0x01,
+          0x1a, 0x45, 0xdf, 0xa3, 0x01, 0x04,
+        ]).buffer,
+      ),
+    );
+
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("starts the upload with initialisation data when the first window is dropped", async () => {
+    const uploads: Array<Record<string, unknown>> = [];
+    route(isBatch, (_url, init) => {
+      uploads.push(bodyOf(init));
+      return json({ text: "" });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    let active = false; // the interviewer is speaking when capture starts
+    const handlers = captureHandlers({ isRelayActive: () => active });
+    const session = await beginBatchCapture(transport, handlers, controller.signal);
+    const firstGeneration = FakeMediaRecorder.instances[0]!;
+    firstGeneration.stopBlob = null;
+    const emit = (byte: number): void => {
+      const generation = FakeMediaRecorder.instances[FakeMediaRecorder.instances.length - 1]!;
+      generation.stopBlob = null;
+      generation.emit(new Blob([new Uint8Array([byte])], { type: "audio/webm" }));
+    };
+
+    emit(0x11); // interviewer window, no trustworthy start sample
+    active = true; // the answer begins
+    emit(0x22); // closes the playback window; the answer resumes mid-window
+    emit(0x33); // first window of the fresh generation
+
+    const result = await session.finalize({ signal: controller.signal });
+
+    expect(result).toBeNull();
+    expect(uploads).toHaveLength(1);
+    const uploaded = uploadedBytes(uploads[0]!);
+    const answerGeneration =
+      FakeMediaRecorder.instances[FakeMediaRecorder.instances.length - 1]!;
+    // The header of the generation that owns the answer is the first thing the
+    // provider sees, not the retained fragment of the discarded first window.
+    expect(Array.from(uploaded)).toEqual(
+      Array.from(concatBytes([answerGeneration.header, byte(0x33)])),
+    );
+    expect(indexOfBytes(uploaded, byte(0x11))).toBe(-1);
+    expect(indexOfBytes(uploaded, byte(0x22))).toBe(-1);
+
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("keeps the sequence decodable when a later window is dropped", async () => {
+    const uploads: Array<Record<string, unknown>> = [];
+    route(isBatch, (_url, init) => {
+      uploads.push(bodyOf(init));
+      return json({ text: "" });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    let active = true;
+    const handlers = captureHandlers({ isRelayActive: () => active });
+    const session = await beginBatchCapture(transport, handlers, controller.signal);
+    const firstGeneration = FakeMediaRecorder.instances[0]!;
+    firstGeneration.stopBlob = null;
+    const emit = (byte: number): void => {
+      const generation = FakeMediaRecorder.instances[FakeMediaRecorder.instances.length - 1]!;
+      generation.stopBlob = null;
+      generation.emit(new Blob([new Uint8Array([byte])], { type: "audio/webm" }));
+    };
+
+    emit(0x11); // the answer, header-first
+    active = false;
+    emit(0x22); // window ends inactive: dropped without rolling
+    active = true;
+    emit(0x33); // window starts inactive: dropped, and the recorder rolls
+    emit(0x44); // the answer resumes header-first in a fresh generation
+
+    const result = await session.finalize({ signal: controller.signal });
+
+    expect(result).toBeNull();
+    expect(uploads).toHaveLength(1);
+    const uploaded = uploadedBytes(uploads[0]!);
+    const answerGeneration =
+      FakeMediaRecorder.instances[FakeMediaRecorder.instances.length - 1]!;
+    // Every retained run is a complete header-first sequence, and the dropped
+    // bytes are not carried into the concatenation.
+    expect(Array.from(uploaded)).toEqual(
+      Array.from(
+        concatBytes([
+          firstGeneration.header,
+          byte(0x11),
+          answerGeneration.header,
+          byte(0x44),
+        ]),
+      ),
+    );
+    expect(indexOfBytes(uploaded, firstGeneration.header)).toBe(0);
+    expect(indexOfBytes(uploaded, answerGeneration.header)).toBe(
+      firstGeneration.header.length + 1,
+    );
+    expect(indexOfBytes(uploaded, byte(0x22))).toBe(-1);
+    expect(indexOfBytes(uploaded, byte(0x33))).toBe(-1);
 
     await session.stop();
     await transport.dispose();
@@ -1470,10 +1626,11 @@ describe("planner composed transport", () => {
     const session = await beginBatchCapture(transport, handlers, controller.signal, () => {
       active = true;
     });
-    const recorder = FakeMediaRecorder.instances[0]!;
-    recorder.stopBlob = null;
     const emit = (byte: number): void => {
-      recorder.emit(new Blob([new Uint8Array([byte])], { type: "audio/webm" }));
+      const current =
+        FakeMediaRecorder.instances[FakeMediaRecorder.instances.length - 1]!;
+      current.stopBlob = null;
+      current.emit(new Blob([new Uint8Array([byte])], { type: "audio/webm" }));
     };
 
     emit(1); // a fully eligible window
@@ -1481,12 +1638,17 @@ describe("planner composed transport", () => {
     await new Promise((resolve) => setTimeout(resolve, 300));
     active = true; // and ends before the next chunk boundary
     emit(2); // both ends active, but this window overlapped playback
+    // Dropping the window rolled the recorder; the replacement must not flush
+    // a fake trailing chunk at finalize.
+    FakeMediaRecorder.instances[FakeMediaRecorder.instances.length - 1]!.stopBlob = null;
 
     const result = await session.finalize({ signal: controller.signal });
 
     expect(result).toBeNull();
     expect(uploads).toHaveLength(1);
-    expect(uploads[0]).toBe(toBase64(new Uint8Array([1]).buffer));
+    expect(uploads[0]).toBe(
+      toBase64(new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x00, 0x01]).buffer),
+    );
 
     await session.stop();
     await transport.dispose();

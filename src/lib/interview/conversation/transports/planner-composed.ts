@@ -329,17 +329,22 @@ async function claimTail(
 
 type AsrMode = "stream" | "batch";
 
-interface BatchRuntime {
-  handlers: ComposedCaptureHandlers;
-  stream: MediaStream;
-  recorder: MediaRecorder | null;
-  recordingDone: Promise<void> | null;
-  settleRecording: (() => void) | null;
-  mimeType: string;
-  chunks: Blob[];
-  sawActiveAudio: boolean;
-  stopped: boolean;
-  finalizing: boolean;
+/**
+ * One `MediaRecorder` generation. The browser writes the WebM container
+ * initialisation data into a recorder's first chunk, so a generation can only
+ * be appended to from that chunk onward: dropping the first one leaves a
+ * headerless stream, and dropping one in the middle leaves a hole. A window
+ * that must not be uploaded therefore closes the generation instead of being
+ * skipped inside it.
+ */
+interface BatchRun {
+  recorder: MediaRecorder;
+  /** The run's first chunk was retained, so the header is in the upload. */
+  headerKept: boolean;
+  /** The run was rolled; chunks after this point are ignored. */
+  closed: boolean;
+  /** Chunks this recorder delivered, retained or not. */
+  chunkCount: number;
   /**
    * The relay gate at the start of the window the next chunk belongs to, or
    * null while this capture generation is still being activated. A chunk that
@@ -353,6 +358,22 @@ interface BatchRuntime {
    * state at both ends alone is not proof the window was fully eligible.
    */
   windowSawInactive: boolean;
+  done: Promise<void>;
+  settle: (() => void) | null;
+}
+
+interface BatchRuntime {
+  handlers: ComposedCaptureHandlers;
+  stream: MediaStream;
+  recorderCtor: typeof MediaRecorder;
+  /** The generation currently recording, or null between generations. */
+  run: BatchRun | null;
+  /** Retained chunks of every generation, in capture order. */
+  chunks: Blob[];
+  mimeType: string;
+  sawActiveAudio: boolean;
+  stopped: boolean;
+  finalizing: boolean;
   /** Samples the gate between chunk boundaries. */
   sampleTimer: ReturnType<typeof setTimeout> | null;
   finalizeConsumed: boolean;
@@ -1062,24 +1083,40 @@ export function createPlannerComposedTransport({
     );
   }
 
-  /** Stop the recorder, if it is still running, and wait for its final chunk. */
+  /**
+   * Abandon a recorder generation. Its stop-time chunk belongs to the window
+   * being dropped, so the generation is closed before that flush can arrive.
+   */
+  function discardBatchRun(run: BatchRun | null): void {
+    if (!run || run.closed) return;
+    run.closed = true;
+    try {
+      run.recorder.stop();
+    } catch {
+      const settle = run.settle;
+      run.settle = null;
+      settle?.();
+    }
+  }
+
+  /** Stop the generation, if it is still running, and wait for its final chunk. */
   async function stopBatchRecorder(runtime: BatchRuntime): Promise<void> {
-    const recorder = runtime.recorder;
-    runtime.recorder = null;
-    const settle = () => {
-      const resolve = runtime.settleRecording;
-      runtime.settleRecording = null;
-      resolve?.();
-    };
-    if (!recorder || recorder.state === "inactive") {
-      settle();
+    const run = runtime.run;
+    runtime.run = null;
+    if (!run) return;
+    if (run.recorder.state === "inactive") {
+      const settle = run.settle;
+      run.settle = null;
+      settle?.();
       return;
     }
-    const done = runtime.recordingDone;
+    const done = run.done;
     try {
-      recorder.stop();
+      run.recorder.stop();
     } catch {
-      settle();
+      const settle = run.settle;
+      run.settle = null;
+      settle?.();
     }
     if (done) {
       // A recorder that never reports its last chunk (a suspended tab, a
@@ -1089,7 +1126,9 @@ export function createPlannerComposedTransport({
       );
       await Promise.race([done, deadline]);
     }
-    runtime.recordingDone = null;
+    // The final chunk is delivered before the stop event and was handled
+    // above; anything after this belongs to a generation we no longer append.
+    run.closed = true;
   }
 
   async function stopBatch(runtime: BatchRuntime): Promise<void> {
@@ -1208,11 +1247,22 @@ export function createPlannerComposedTransport({
 
   /** Record one gate observation for the window in progress. */
   function observeBatchGate(runtime: BatchRuntime, active: boolean): void {
-    if (runtime.activeAtWindowStart === null) {
-      runtime.activeAtWindowStart = active;
+    const run = runtime.run;
+    if (!run || run.closed) {
+      // A generation that could not be started, or was rolled without a
+      // replacement, is retried from the periodic sample while the gate is
+      // open, so a transient MediaRecorder failure does not silently end the
+      // answer.
+      if (active && !runtime.stopped && !runtime.finalizing) {
+        createBatchRun(runtime, true);
+      }
       return;
     }
-    if (!active) runtime.windowSawInactive = true;
+    if (run.activeAtWindowStart === null) {
+      run.activeAtWindowStart = active;
+      return;
+    }
+    if (!active) run.windowSawInactive = true;
   }
 
   /**
@@ -1239,6 +1289,113 @@ export function createPlannerComposedTransport({
     runtime.sampleTimer = null;
   }
 
+  /**
+   * Start one recorder generation. Every retained sequence must begin with the
+   * container initialisation data the browser writes into a recorder's first
+   * chunk, so a generation is only ever appended to from its own first chunk.
+   * When a window cannot be uploaded, the generation is rolled instead of
+   * leaving a hole (see `handleBatchChunk`).
+   *
+   * The recorder keeps running while the gate is closed so a reopened gate is
+   * noticed at the next 100 ms window boundary; only chunks of eligible windows
+   * are retained, so no interviewer audio reaches the upload.
+   */
+  function createBatchRun(
+    runtime: BatchRuntime,
+    activeAtStart: boolean | null,
+  ): BatchRun | null {
+    if (runtime.stopped) return null;
+    let recorder: MediaRecorder;
+    try {
+      recorder = new runtime.recorderCtor(runtime.stream);
+    } catch {
+      runtime.run = null;
+      return null;
+    }
+    const run: BatchRun = {
+      recorder,
+      headerKept: false,
+      closed: false,
+      chunkCount: 0,
+      activeAtWindowStart: activeAtStart,
+      windowSawInactive: false,
+      done: Promise.resolve(),
+      settle: null,
+    };
+    run.done = new Promise<void>((resolve) => {
+      run.settle = resolve;
+    });
+    recorder.ondataavailable = (event: BlobEvent) => {
+      handleBatchChunk(runtime, run, event);
+    };
+    recorder.onstop = () => {
+      const settle = run.settle;
+      run.settle = null;
+      settle?.();
+    };
+    try {
+      // Flush while recording so a window contaminated by playback is only as
+      // long as one timeslice, not the whole answer.
+      recorder.start(BATCH_CHUNK_TIMESLICE_MS);
+    } catch {
+      run.closed = true;
+      const settle = run.settle;
+      run.settle = null;
+      settle?.();
+      runtime.run = null;
+      return null;
+    }
+    runtime.run = run;
+    return run;
+  }
+
+  function handleBatchChunk(
+    runtime: BatchRuntime,
+    run: BatchRun,
+    event: BlobEvent,
+  ): void {
+    if (run.closed) return;
+    if (runtime.stopped && !runtime.finalizing) return;
+    if (!event.data || event.data.size === 0) return;
+    run.chunkCount += 1;
+
+    const activeNow = runtime.handlers.isRelayActive();
+    const previous = run.activeAtWindowStart;
+    // The first window begins before the adapter activates this generation,
+    // so it has no trustworthy start sample: keep it when it ends active, and
+    // keep it at finalize because unmuting then muting before the first
+    // recorder tick is a real answer, not silence.
+    const startedActive = previous ?? (runtime.finalizing ? true : activeNow);
+    // On mute the gate is already false when the trailing flush arrives, but
+    // the window it covers started while the candidate was still speaking.
+    const candidateEligible = runtime.finalizing
+      ? startedActive
+      : activeNow && startedActive;
+    // A generation may only be appended to from its own first chunk, which
+    // carries the initialisation data. A later chunk without it would upload a
+    // headerless stream.
+    const eligible =
+      candidateEligible &&
+      !run.windowSawInactive &&
+      (run.chunkCount === 1 || run.headerKept);
+    if (eligible) {
+      runtime.chunks.push(event.data);
+      run.headerKept = true;
+      runtime.sawActiveAudio = true;
+    } else if (!runtime.finalizing && activeNow) {
+      // The gate is open, so the answer may already have resumed. Rolling here
+      // keeps the retained stream header-first: the dropped window is not
+      // skipped inside a live generation, a fresh one starts with its own
+      // header. The same 100 ms resolution is kept, only the encoder restarts.
+      discardBatchRun(run);
+      createBatchRun(runtime, activeNow);
+      return;
+    }
+    // The chunk closes this window and opens the next one.
+    run.activeAtWindowStart = activeNow;
+    run.windowSawInactive = false;
+  }
+
   async function startBatchCapture(
     handlers: ComposedCaptureHandlers,
     signal: AbortSignal,
@@ -1250,27 +1407,16 @@ export function createPlannerComposedTransport({
       throw batchUnavailableError();
     }
 
-    let recorder: MediaRecorder;
-    try {
-      recorder = new Ctor(stream);
-    } catch {
-      await removeTrackedStream(stream);
-      throw batchUnavailableError();
-    }
-
     const runtime: BatchRuntime = {
       handlers,
       stream,
-      recorder,
-      recordingDone: null,
-      settleRecording: null,
+      recorderCtor: Ctor,
+      run: null,
       mimeType: "",
       chunks: [],
       sawActiveAudio: false,
       stopped: false,
       finalizing: false,
-      activeAtWindowStart: null,
-      windowSawInactive: false,
       sampleTimer: null,
       finalizeConsumed: false,
       finalizePromise: null,
@@ -1278,53 +1424,15 @@ export function createPlannerComposedTransport({
       itemId: `${newCaptureId()}-0`,
     };
 
-    // Chunks are kept only while the adapter says audio belongs to this
-    // answer; an interviewer-speaking or stale window is dropped as recorded.
-    // The gate is sampled again at each window boundary and between boundaries:
-    // a chunk whose window overlapped playback can arrive after `speaking` has
-    // cleared, and two active samples at the ends alone do not prove the whole
-    // window was the candidate's.
-    recorder.ondataavailable = (event: BlobEvent) => {
-      if (runtime.stopped && !runtime.finalizing) return;
-      if (!event.data || event.data.size === 0) return;
-      const activeNow = runtime.handlers.isRelayActive();
-      const previous = runtime.activeAtWindowStart;
-      // The first window begins before the adapter activates this generation,
-      // so it has no trustworthy start sample: keep it when it ends active, and
-      // keep it at finalize because unmuting then muting before the first
-      // recorder tick is a real answer, not silence.
-      const startedActive = previous ?? (runtime.finalizing ? true : activeNow);
-      // On mute the gate is already false when the trailing flush arrives, but
-      // the window it covers started while the candidate was still speaking.
-      const eligible = runtime.finalizing
-        ? startedActive
-        : activeNow && startedActive;
-      if (eligible && !runtime.windowSawInactive) {
-        runtime.chunks.push(event.data);
-        runtime.sawActiveAudio = true;
-      }
-      // The chunk closes this window and opens the next one.
-      runtime.activeAtWindowStart = activeNow;
-      runtime.windowSawInactive = false;
-    };
-    runtime.recordingDone = new Promise<void>((resolve) => {
-      runtime.settleRecording = resolve;
-    });
-    recorder.onstop = () => {
-      const resolve = runtime.settleRecording;
-      runtime.settleRecording = null;
-      resolve?.();
-    };
-
-    try {
-      // Flush while recording so a window contaminated by playback is only as
-      // long as one timeslice, not the whole answer.
-      recorder.start(BATCH_CHUNK_TIMESLICE_MS);
-    } catch {
+    // The first generation starts before the adapter activates this capture
+    // generation, so its first window ends before any trustworthy start sample
+    // exists; that window is still kept when it belongs to the answer.
+    const first = createBatchRun(runtime, null);
+    if (!first) {
       await removeTrackedStream(stream);
       throw batchUnavailableError();
     }
-    runtime.mimeType = recorderWindowMime(recorder.mimeType, undefined);
+    runtime.mimeType = recorderWindowMime(first.recorder.mimeType, undefined);
     batch = runtime;
 
     // The adapter activates this capture generation only after startCapture()
@@ -1334,9 +1442,7 @@ export function createPlannerComposedTransport({
     const probe = setTimeout(() => {
       timers.delete(probe);
       if (runtime.stopped || disposed) return;
-      if (runtime.activeAtWindowStart === null) {
-        observeBatchGate(runtime, handlers.isRelayActive());
-      }
+      observeBatchGate(runtime, handlers.isRelayActive());
     }, 0);
     timers.add(probe);
     scheduleBatchGateSample(runtime);
