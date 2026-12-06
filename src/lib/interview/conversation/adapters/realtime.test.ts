@@ -5,6 +5,7 @@ import { overlayModel } from "../projection";
 import { initialConversationState, reduceConversation } from "../state";
 import {
   REALTIME_ROOM_EVENT,
+  RealtimeTurnCancelledError,
   createRealtimeAdapter,
   type RealtimeHistoryTurn,
   type RealtimeRoom,
@@ -1421,6 +1422,137 @@ describe("createRealtimeAdapter capture lifecycle", () => {
     await adapter.dispose();
   });
 
+  it("reports capture resumed when the room stays connected after a discard", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    await adapter.start(startInput());
+    room.publishDataMock.mockClear();
+
+    await expect(adapter.discardSpoken()).resolves.toEqual({ resumed: true });
+
+    // The packet reached a live room, so speech that follows is capturable.
+    expect(room.publishDataMock).toHaveBeenCalledTimes(1);
+    expect(room.connected).toBe(true);
+
+    await adapter.dispose();
+  });
+
+  it("reports capture not resumed when the room disconnects while the discard publishes", async () => {
+    const room = new FakeRoom();
+    let release: () => void = () => undefined;
+    room.publishDataMock.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return undefined;
+    });
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    await adapter.start(startInput());
+    room.publishDataMock.mockClear();
+
+    const discard = adapter.discardSpoken();
+    // The publication is in flight when the room drops. It still settles, but
+    // later speech cannot reach the provider.
+    room.emit(REALTIME_ROOM_EVENT.disconnected);
+    release();
+
+    await expect(discard).resolves.toEqual({ resumed: false });
+    expect(room.publishDataMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels a typed answer waiting on the discard when the room disconnects", async () => {
+    const room = new FakeRoom();
+    let release: () => void = () => undefined;
+    room.publishDataMock.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return undefined;
+    });
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+    // A buffered draft the typed answer is about to replace, so the typed
+    // commit must wait behind the discard publication.
+    room.emitData({
+      speaker: "candidate",
+      itemId: "candidate-7",
+      text: "Half an ans",
+      isFinal: false,
+      revision: 0,
+    });
+    room.publishDataMock.mockClear();
+
+    const discard = adapter.discardSpoken();
+    const typed = adapter.commitTurn("Typed answer", "typed");
+    expect(room.publishDataMock).toHaveBeenCalledTimes(1);
+
+    room.emit(REALTIME_ROOM_EVENT.disconnected);
+    release();
+
+    // The typed packet never reached the dead room, and the caller can tell
+    // this apart from a successful commit so it keeps the candidate's text.
+    const [discardOutcome, typedOutcome] = await Promise.allSettled([
+      discard,
+      typed,
+    ]);
+    expect(typedOutcome.status).toBe("rejected");
+    if (typedOutcome.status === "rejected") {
+      expect(typedOutcome.reason).toBeInstanceOf(RealtimeTurnCancelledError);
+      expect((typedOutcome.reason as RealtimeTurnCancelledError).code).toBe(
+        "turn_cancelled",
+      );
+    }
+    expect(discardOutcome).toEqual({
+      status: "fulfilled",
+      value: { resumed: false },
+    });
+    expect(room.publishDataMock).toHaveBeenCalledTimes(1);
+    expect(events.filter((event) => event.type === "turnCommitted")).toEqual([]);
+    // The cancellation is not reported as a publication failure; the room's
+    // own disconnect error already told the candidate what happened.
+    expect(
+      events.some(
+        (event) =>
+          event.type === "error" && event.error.code === "typed_turn_failed",
+      ),
+    ).toBe(false);
+  });
+
+  it("rejects a typed answer with cancellation once the room is gone", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+    room.emit(REALTIME_ROOM_EVENT.disconnected);
+    room.publishDataMock.mockClear();
+
+    await expect(adapter.commitTurn("Typed answer", "typed")).rejects.toBeInstanceOf(
+      RealtimeTurnCancelledError,
+    );
+
+    expect(room.publishDataMock).not.toHaveBeenCalled();
+    expect(events.filter((event) => event.type === "turnCommitted")).toEqual([]);
+  });
+
   it("orders the typed answer behind the discard that supersedes speech", async () => {
     const room = new FakeRoom();
     let release: () => void = () => undefined;
@@ -1505,12 +1637,28 @@ describe("createRealtimeAdapter capture lifecycle", () => {
 
     await adapter.dispose();
     release();
-    await Promise.all([discard, typed]);
+    const [discardOutcome, typedOutcome] = await Promise.allSettled([
+      discard,
+      typed,
+    ]);
 
     // The adapter died while the commit was waiting: the typed packet must not
-    // reach the worker, and no commit may be reported.
+    // reach the worker, no commit may be reported, and the caller must learn
+    // the turn was cancelled so it can restore the draft it cleared.
     expect(room.publishDataMock).toHaveBeenCalledTimes(1);
     expect(events.filter((event) => event.type === "turnCommitted")).toEqual([]);
+    expect(typedOutcome.status).toBe("rejected");
+    if (typedOutcome.status === "rejected") {
+      expect(typedOutcome.reason).toBeInstanceOf(RealtimeTurnCancelledError);
+      expect((typedOutcome.reason as RealtimeTurnCancelledError).info).toEqual({
+        code: "turn_cancelled",
+        message:
+          "Your answer was not sent because the interview connection closed.",
+        retryable: false,
+      });
+    }
+    // The discard also reports that capture did not resume.
+    expect(discardOutcome).toEqual({ status: "fulfilled", value: { resumed: false } });
   });
 
   it("keeps both operations safe after dispose", async () => {
@@ -1528,11 +1676,31 @@ describe("createRealtimeAdapter capture lifecycle", () => {
     const disconnects = room.disconnectMock.mock.calls.length;
 
     await expect(adapter.stopCapture()).resolves.toBeUndefined();
-    await expect(adapter.discardSpoken()).resolves.toEqual({ resumed: true });
+    // No room remains, so later speech cannot reach the provider; the discard
+    // must not claim capture resumed.
+    await expect(adapter.discardSpoken()).resolves.toEqual({ resumed: false });
 
     expect(room.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalled();
     expect(room.publishDataMock).not.toHaveBeenCalled();
     expect(room.disconnectMock).toHaveBeenCalledTimes(disconnects);
+  });
+
+  it("reports capture not resumed for a discard on a disposed adapter", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    await adapter.start(startInput());
+    await adapter.dispose();
+    room.localParticipant.setMicrophoneEnabled.mockClear();
+    room.publishDataMock.mockClear();
+
+    await expect(adapter.discardSpoken()).resolves.toEqual({ resumed: false });
+
+    expect(room.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalled();
+    expect(room.publishDataMock).not.toHaveBeenCalled();
   });
 });
 

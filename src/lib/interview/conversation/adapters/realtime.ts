@@ -263,6 +263,34 @@ function errorInfo(
   return { code, message, retryable };
 }
 
+/**
+ * A typed commit that was cancelled because the room it was queued for is no
+ * longer usable. Nothing was published, so the caller must keep the
+ * candidate's text instead of treating the turn as sent. The code separates
+ * this expected cancellation from a failed publication, which is retryable;
+ * the message is safe to show.
+ */
+export class RealtimeTurnCancelledError extends Error {
+  readonly info: ConversationErrorInfo;
+  /** Mirrors `info.code` so a caller can match it without adapter imports. */
+  readonly code: string;
+  /** Mirrors `info.retryable`; a cancelled turn is never retried. */
+  readonly retryable: boolean;
+
+  constructor() {
+    const info = errorInfo(
+      "turn_cancelled",
+      "Your answer was not sent because the interview connection closed.",
+      false,
+    );
+    super(info.message);
+    this.name = "RealtimeTurnCancelledError";
+    this.info = info;
+    this.code = info.code;
+    this.retryable = info.retryable;
+  }
+}
+
 /* -------------------------------- adapter --------------------------------- */
 
 export function createRealtimeAdapter(
@@ -1086,7 +1114,11 @@ export function createRealtimeAdapter(
       // final transcript). This adapter must not send them again. The
       // observation is emitted from the caption stream instead, source "voice".
       if (source === "voice") return;
-      if (disposed || closed) return;
+      // A typed answer that reaches a closed adapter was already accepted by
+      // the surface (which cleared its draft). Resolving here would silently
+      // lose it, so report a cancellation the surface can act on. A replaced
+      // adapter's rejection is ignored by the caller it no longer belongs to.
+      if (disposed || closed) throw new RealtimeTurnCancelledError();
 
       const trimmed = text.trim().slice(0, TYPED_TURN_MAX_CHARS);
       if (!trimmed) return;
@@ -1119,10 +1151,12 @@ export function createRealtimeAdapter(
             }
           }
           // New in v6: waiting for the discard can outlive the adapter. A
-          // dispose() during that wait must not publish a typed packet into a
-          // room that is already gone, so re-check before sending. Returning
-          // inside try still releases the echo claim and pending entry below.
-          if (disposed || closed) return;
+          // dispose() or disconnect during that wait must not publish a typed
+          // packet into a room that is already gone, so re-check before
+          // sending and report the cancellation. Resolving here would tell the
+          // surface the answer was committed when nothing was sent, and the
+          // surface has already cleared the draft.
+          if (disposed || closed) throw new RealtimeTurnCancelledError();
           // The worker reads typed input from this reliable data channel and
           // validates the sender identity itself. Publishing is the entire
           // browser-side commit for a realtime typed turn.
@@ -1133,6 +1167,11 @@ export function createRealtimeAdapter(
           sent = true;
           emit({ type: "turnCommitted", text: trimmed, source: "typed", id });
         } catch (error) {
+          // A cancellation is not a publication failure: it says nothing was
+          // sent, and the connection's own error is already reported. Rethrow
+          // it unchanged so the caller can restore the draft without treating
+          // the turn as retryable.
+          if (error instanceof RealtimeTurnCancelledError) throw error;
           const message =
             error instanceof Error && error.message
               ? error.message
@@ -1195,7 +1234,10 @@ export function createRealtimeAdapter(
     },
 
     async discardSpoken(): Promise<DiscardResult> {
-      if (disposed || closed) return { resumed: true };
+      // No usable room remains, so speech captured after this point cannot
+      // reach the provider: `resumed` must be false, not true. Nothing is
+      // published and the microphone is never touched.
+      if (disposed || closed) return { resumed: false };
       // Realtime voice is buffered and committed by the worker, so the browser
       // cannot drop an utterance locally. It only says which displayed caption
       // a typed answer replaced; the worker decides what is dropped. The
@@ -1228,6 +1270,10 @@ export function createRealtimeAdapter(
       } finally {
         if (discardPublish === pending) discardPublish = null;
       }
+      // The publication can settle after the room dropped. Later speech would
+      // not reach the provider, so a discard into a room that is no longer
+      // connected must not claim capture resumed.
+      if (disposed || closed || !connected) return { resumed: false };
       return { resumed: true };
     },
 
