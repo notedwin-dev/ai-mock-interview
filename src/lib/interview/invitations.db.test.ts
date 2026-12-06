@@ -224,6 +224,22 @@ d("invitation links (TT-21)", () => {
     expect(await db.interviewAssessmentUnit.count({ where: { sessionId: session.sessionId } })).toBe(1);
   });
 
+  it("stores the caption frame id so a live caption can match its own turn", async () => {
+    const session = await makeSession({ status: "active", startedAt: new Date() });
+    const store = (await import("./room-store")).createDefaultRoomStore();
+    const saved = await store.appendRealtimeMessage(session.sessionId, {
+      speaker: "candidate",
+      contentText: "I led the migration.",
+      clientId: "evt-caption",
+      captionItemId: "candidate-item-7",
+    });
+    // The turn and its live caption reconcile by identity, not by text, so a
+    // truncated caption still matches the full persisted answer.
+    expect(saved.captionItemId).toBe("candidate-item-7");
+    const listed = await store.messages(session.sessionId);
+    expect(listed.at(-1)?.captionItemId).toBe("candidate-item-7");
+  });
+
   it("groups realtime follow-ups into the active unit and opens a unit per new question", async () => {
     // A live line never starts an interview: keep the fixture running.
     const session = await makeSession({ status: "active", startedAt: new Date() });

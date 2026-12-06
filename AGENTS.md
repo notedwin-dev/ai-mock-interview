@@ -152,6 +152,14 @@ Refer to Notion for complete implementation requirements.
 - Run `pnpm verify` before opening any PR (see §7). Merge gates: a passing
   CI `verify` run, CodeRabbit review resolved, and owner approval. No direct
   pushes to `main` or `staging`.
+- **CodeRabbit reviews are findings, never a status.** A green CodeRabbit check,
+  a `skipping` check, or a rate-limited run does not mean "no changes requested".
+  Before a PR is treated as review-clean, read every review object and inline
+  comment (`gh api --paginate repos/<owner>/<repo>/pulls/<n>/reviews` and
+  `gh api --paginate repos/<owner>/<repo>/pulls/<n>/comments`) and confirm each
+  finding is fixed or explicitly accepted by the owner in writing. Never merge
+  while a finding is open, including one an earlier round deferred as a "heavy
+  lift".
 - **Worktree branches:** create worktrees from `staging`, not `main`. Worktrees
   are short-lived verification/refactor environments; `staging` is the integration
   line where all feature work lands before promotion to `main`.

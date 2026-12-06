@@ -138,7 +138,9 @@ describe("composed generation routes", () => {
     expect(failedBody).not.toContain("sk-secret");
     expect(failedBody).not.toContain("secret.host");
 
-    const invalid = await turn(turnRequest({ messages: [] }), ctx);
+    // An empty conversation is the server-initiated opening turn (the
+    // interviewer speaks first), so the malformed case is a blank message.
+    const invalid = await turn(turnRequest({ messages: [{ role: "agent", content: "   " }] }), ctx);
     expect(invalid.status).toBe(400);
   });
 

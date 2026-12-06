@@ -83,7 +83,9 @@ import {
  *   capability is reported validated — a token alone proves only the HTTP
  *   setup call.
  * - Fish Audio live TTS: `wss://api.fish.audio/v1/tts/live` with the exact
- *   `model` connection header and a MessagePack `start` frame.
+ *   `model` connection header and a MessagePack `start` frame; Fish only
+ *   synthesises after text plus `flush`, so the probe sends `start` (no text),
+ *   one `text` frame and `flush`, then waits for `audio`.
  * - Fish Audio realtime ASR: `wss://api.fish.audio/v1/asr/realtime` with a
  *   MessagePack `config` frame; success is the `session_started` frame.
  * For both Fish capabilities WebSocket is the default; if the socket path
@@ -753,6 +755,15 @@ const ELEVENLABS_PROBE_VOICE_ID = "JBFqnCBsd6RMkjVDRZzb";
 const GOOGLE_PROBE_VOICE_ID = GOOGLE_TTS_DEFAULT_VOICE;
 const FISH_AUDIO_WS_TTS_PATH = "/v1/tts/live";
 const FISH_AUDIO_WS_ASR_PATH = "/v1/asr/realtime";
+/**
+ * Fish Audio's free tier accepts the socket immediately but queues synthesis,
+ * so the first `audio` frame can arrive long after the handshake. Measured
+ * 6 Dec 2026 on `s2.1-pro-free`: ~0.7-0.9 s when idle and up to ~30 s when the
+ * account is queueing. The probe only asks for one word, so a 25 s bound
+ * separates "busy queue" from a socket that will never answer without making
+ * the owner wait for the full provider backlog.
+ */
+const FISH_TTS_PROBE_TIMEOUT_MS = 25_000;
 // Google's documented Live API endpoint uses a DOT between the service and
 // method names: `...GenerativeService.BidiGenerateContent`. A slash there
 // returns HTTP 404 during the WebSocket handshake. Verified against
@@ -1127,14 +1138,36 @@ export async function probeProviderConfiguration(
         const stream = await probeWebSocketSession({
           url: `${wsRoot}${FISH_AUDIO_WS_TTS_PATH}`,
           headers: { authorization: `Bearer ${apiKey}`, model: settings.modelId },
-          openFrame: encodeMsgpack({
-            event: "start",
-            request: { text: "ping", format: "mp3", latency: "balanced" },
-          }),
+          // Fish buffers text until `flush`: a lone `start` (even one carrying
+          // text) never produces a frame and the probe timed out. Mirror the
+          // runtime wire: start without text, one text frame, then flush,
+          // and accept the first `audio` frame. No `stop`, so the provider is
+          // never asked to synthesise more than the single probe word.
+          openFrames: [
+            encodeMsgpack({
+              event: "start",
+              request: {
+                text: "",
+                format: "pcm",
+                sample_rate: 24_000,
+                latency: "low",
+                // The runtime wire sends the candidate's saved voice as
+                // `reference_id`. Sending it here as well means an unknown or
+                // deleted voice fails the test instead of passing on a voice
+                // the interview cannot actually use ("Reference not found"
+                // comes back as an error frame, which fishTtsFrameVerdict
+                // rejects). No substitution: an invalid voice is reported.
+                ...(settings.voiceId ? { reference_id: settings.voiceId } : {}),
+              },
+            }),
+            encodeMsgpack({ event: "text", text: "ping" }),
+            encodeMsgpack({ event: "flush" }),
+          ],
           // Decode the MessagePack reply: a `finish` with reason "error" (or an
           // error event) must fail this wire, not count as a successful ping.
           classifyFrame: fishTtsFrameVerdict,
           awaitServerFrame: true,
+          timeoutMs: FISH_TTS_PROBE_TIMEOUT_MS,
           factory: socketFactory,
         });
         if (stream.ok) {

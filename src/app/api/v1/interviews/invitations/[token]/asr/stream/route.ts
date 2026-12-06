@@ -9,13 +9,13 @@ import { getDecisionsApiKey } from "@/lib/interview/decisions-env";
 import { hashInvitationToken } from "@/lib/interview/invitation-token";
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
 import { createStreamOrder } from "@/lib/interview/stream-order";
-import { subtractCommittedText } from "@/lib/interview/cumulative-transcript";
+import { reduceCumulativeSnapshot } from "@/lib/interview/cumulative-transcript";
 import {
   DECISION_TIMEOUT_MS,
   decideBargeIn,
   decideTurnCompletion,
 } from "@/lib/interview/turn-decision";
-import { resolveForOutboundCall } from "@/lib/providers/config";
+import { resolveForOutboundCall, runtimeModeForSession } from "@/lib/providers/config";
 import { ASR_STREAM_MAX_AGE_MS } from "@/lib/utils/constants";
 import { z } from "zod";
 
@@ -67,6 +67,13 @@ interface StreamSession {
    */
   segmentCumulative: string;
   providerBaseline: string;
+  /**
+   * Furthest provider cumulative snapshot accepted for this bridge. It is kept
+   * across provider boundaries (unlike `providerBaseline`, which only moves at
+   * a boundary) so a stale or rolled-back snapshot cannot rewind the cursor and
+   * replay answers that were already committed.
+   */
+  providerWatermark: string;
   /** PCM captured since the last provider boundary (the active segment). */
   segmentAudio: Buffer[];
   /**
@@ -437,7 +444,12 @@ function flushFinalAnswer(entry: StreamSession) {
     segmentsText(entry.turnSegments),
     segmentsText(entry.pendingSegments),
   );
-  if (text.trim()) emitTranscript(entry, text);
+  if (!text.trim()) return;
+  // Teardown has no later boundary that could close this answer, so publish
+  // the transcript and its decisive boundary together: a closing answer must
+  // not be left waiting for an event the route can no longer send.
+  emitTranscript(entry, text);
+  emitDecisiveFinal(entry, entry.revision);
 }
 
 /**
@@ -471,6 +483,26 @@ function emitTranscript(entry: StreamSession, text: string): void {
   const trimmed = text.trim();
   if (!trimmed) return;
   entry.push(`data: ${JSON.stringify({ type: "transcript", text: trimmed })}\n\n`);
+}
+
+/**
+ * The semantic gate closed this answer: the client may submit its buffered
+ * segments exactly once. `revision` identifies the answer the boundary belongs
+ * to, captured before any later segment can join the next one.
+ */
+function emitDecisiveFinal(entry: StreamSession, revision: number): void {
+  entry.push(
+    `data: ${JSON.stringify({ type: "final", decisive: true, revision })}\n\n`,
+  );
+}
+
+/**
+ * The semantic gate examined this boundary and kept the answer open (the
+ * candidate is still speaking). The client must not submit its buffered
+ * segments on a deadline; it keeps collecting until a decisive `final`.
+ */
+function emitGateHolding(entry: StreamSession, revision: number): void {
+  entry.push(`data: ${JSON.stringify({ type: "holding", revision })}\n\n`);
 }
 
 /**
@@ -539,8 +571,12 @@ async function maybeFinishTurn(entry: StreamSession): Promise<void> {
 
   // No semantic gate: keep the provider boundary as the documented fallback.
   if (!entry.turnDecisionEnabled || audioBytes === 0) {
+    // Capture the finalized revision before the next queued answer can start:
+    // its own boundary must not be reported as this answer's revision.
+    const revision = entry.revision;
     emitTranscript(entry, text);
     commitSegments(entry, entry.turnSegments.slice());
+    emitDecisiveFinal(entry, revision);
     if (startPendingAnswer(entry)) void maybeFinishTurn(entry);
     return;
   }
@@ -563,6 +599,7 @@ async function maybeFinishTurn(entry: StreamSession): Promise<void> {
     if (!decision || decision.complete) {
       emitTranscript(entry, text);
       commitSegments(entry, decided);
+      emitDecisiveFinal(entry, revision);
       // A later final that settled during this decision is a separate answer.
       if (startPendingAnswer(entry)) entry.decisionPending = true;
       return;
@@ -571,7 +608,9 @@ async function maybeFinishTurn(entry: StreamSession): Promise<void> {
     // this answer plus any queued segment, so re-emitting a partial from
     // `turnSegments` would make the caption regress when a newer segment has
     // already been shown. Incomplete decisions never change the candidate's
-    // text.
+    // text. Tell the client the answer stays open so its deadline safety net
+    // cannot split the answer while the candidate keeps speaking.
+    emitGateHolding(entry, revision);
     // A later final already settled: combine it into this still-open answer,
     // then let the semantic gate judge the combined text and audio.
     if (startPendingAnswer(entry)) entry.decisionPending = true;
@@ -717,7 +756,9 @@ export async function GET(
     if (!interview) return jsonError(404, "invitation_not_found", "This interview link is not available.");
     let resolved;
     try {
-      resolved = await resolveForOutboundCall(interview.userId, "asr");
+      resolved = await resolveForOutboundCall(interview.userId, "asr", {
+      mode: runtimeModeForSession(interview.runtimeMode),
+    });
     } catch {
       return jsonError(409, "voice_not_configured", "No speech-recognition provider is enabled.");
     }
@@ -806,12 +847,23 @@ export async function GET(
               // tail belongs to this answer; the rest was already committed
               // (or is already part of the open answer).
               const raw = text.trim();
+              if (!raw) return;
+              const reduction = reduceCumulativeSnapshot(
+                entry.providerBaseline,
+                entry.providerWatermark,
+                raw,
+              );
+              if (reduction.kind === "stale") {
+                // A rolled-back snapshot must not rewind the cursor, clear the
+                // open segment or re-emit words that were already delivered.
+                return;
+              }
               entry.segmentCumulative = raw;
-              const delta = subtractCommittedText(entry.providerBaseline, raw);
-              entry.segmentTranscript = delta;
-              if (!delta) return;
+              entry.providerWatermark = raw;
+              entry.segmentTranscript = reduction.delta;
+              if (!reduction.delta) return;
               entry.push(
-                `data: ${JSON.stringify({ type: "partial", text: appendTranscript(captionText(entry), delta) })}\n\n`,
+                `data: ${JSON.stringify({ type: "partial", text: appendTranscript(captionText(entry), reduction.delta) })}\n\n`,
               );
             },
             onFinal: () => {
@@ -894,6 +946,7 @@ export async function GET(
           segmentTranscript: "",
           segmentCumulative: "",
           providerBaseline: "",
+          providerWatermark: "",
           segmentAudio: [],
           finalizingAudio: null,
           turnSegments: [],

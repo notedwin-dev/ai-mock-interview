@@ -1,10 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
-import { assertPcmUploadOk, createBoundedPcmUploader } from "./pcm-upload";
+import { assertPcmUploadOk, createBoundedPcmUploader, mergePcmBase64 } from "./pcm-upload";
 
 function deferred() {
   let resolve!: () => void;
   const promise = new Promise<void>((done) => { resolve = done; });
   return { promise, resolve };
+}
+
+/** A tiny stand-in for one 16-bit PCM window with recognisable bytes. */
+function windowPcm(byte: number): string {
+  return btoa(String.fromCharCode(byte, byte));
 }
 
 describe("bounded PCM uploader", () => {
@@ -154,5 +159,39 @@ describe("bounded PCM uploader", () => {
 
     expect(upload).toHaveBeenCalledTimes(1);
     expect(onFailure).not.toHaveBeenCalled();
+  });
+
+  it("coalesces windows queued behind an in-flight request into one upload", async () => {
+    const gate = deferred();
+    const uploaded: string[] = [];
+    const upload = vi.fn(async (payload: string) => {
+      uploaded.push(payload);
+      if (uploaded.length === 1) await gate.promise;
+    });
+    const uploader = createBoundedPcmUploader({
+      upload,
+      onFailure: vi.fn(),
+      maxPending: 6,
+      merge: mergePcmBase64,
+    });
+
+    expect(uploader.push(windowPcm(1))).toBe(true);
+    expect(uploader.push(windowPcm(2))).toBe(true);
+    expect(uploader.push(windowPcm(3))).toBe(true);
+    await Promise.resolve();
+    // The first request is still in flight, so the rest wait.
+    expect(uploaded).toHaveLength(1);
+
+    gate.resolve();
+    await uploader.stop();
+    // A slow link would otherwise add one window of lag per round trip.
+    expect(upload).toHaveBeenCalledTimes(2);
+    expect(uploaded[1]).toBe(mergePcmBase64([windowPcm(2), windowPcm(3)]));
+  });
+
+  it("concatenates coalesced PCM windows in capture order without gaps", () => {
+    const merged = mergePcmBase64([windowPcm(10), windowPcm(20), windowPcm(30)]);
+    const bytes = Uint8Array.from(atob(merged), (char) => char.charCodeAt(0));
+    expect([...bytes]).toEqual([10, 10, 20, 20, 30, 30]);
   });
 });

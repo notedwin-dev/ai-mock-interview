@@ -1,11 +1,11 @@
 // Privacy-safe LLM errors and the TT-8 boundary parser are both needed here.
 import { after } from "next/server";
-import { jsonError, llmErrorProviderResponse, parseJsonBody } from "@/lib/api/respond";
+import { jsonError, llmErrorProviderResponse, parseJsonBody, providerConfigErrorResponse } from "@/lib/api/respond";
 import { LlmError } from "@/lib/ai/llm";
 import { synthesizeSpeech, TtsError } from "@/lib/ai/tts";
 import { ensureAndRunEvaluation } from "@/lib/evaluation/service";
 import type { ProviderRoute } from "@/lib/providers/provider-route";
-import { resolveForOutboundCall } from "@/lib/providers/config";
+import { ProviderConfigError, resolveForOutboundCall } from "@/lib/providers/config";
 import { resolveInvitation } from "@/lib/interview/invitations";
 import { RoomError, runRoomTurn } from "@/lib/interview/room";
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
@@ -29,6 +29,12 @@ function mapError(error: unknown): Response {
   if (error instanceof TtsError) {
     // Wire failures are already credential-free; keep the stable envelope.
     return jsonError(409, "tts_unavailable", error.message);
+  }
+  if (error instanceof ProviderConfigError) {
+    // A realtime session can lack a validated composed LLM row. That is a
+    // setup problem the candidate can act on, so return its stable envelope
+    // instead of a generic 500.
+    return providerConfigErrorResponse(error);
   }
   if (error instanceof LlmError) {
     return llmErrorProviderResponse(error);
@@ -76,7 +82,15 @@ export async function POST(
       tts: {
         resolveRoute: async (userId: string): Promise<ProviderRoute | null> => {
           try {
-            const resolved = await resolveForOutboundCall(userId, "tts");
+            // Typed-turn speech is a composed capability: resolve it
+            // mode-agnostically (see the rule in room.ts), because a realtime
+            // provider row need not also carry tts. It must still be a
+            // validated row: the selected runtime decides the pipeline, the
+            // composed voice is never an unvalidated credential.
+            const resolved = await resolveForOutboundCall(userId, "tts", {
+              ignoreActiveMode: true,
+              requireValidated: true,
+            });
             return {
               providerName: resolved.providerName,
               providerType: resolved.providerType,

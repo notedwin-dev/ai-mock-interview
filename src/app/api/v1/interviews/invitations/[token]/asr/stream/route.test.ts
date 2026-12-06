@@ -145,12 +145,29 @@ async function startBridge() {
   return { streamId, session: mocks.sessions.at(-1)!, reader, decoder };
 }
 
-async function readEvent(
+async function readRawEvent(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   decoder: TextDecoder,
 ): Promise<unknown> {
   const { value } = await reader.read();
   return JSON.parse(decoder.decode(value).replace(/^data: /, "").trim());
+}
+
+/**
+ * Read the next answer-bearing event (`partial` or `transcript`). Provider
+ * boundary markers (`final`, `holding`) are consumed transparently so tests
+ * about answer text do not have to repeat them; the boundary protocol itself
+ * is asserted with `readRawEvent` in the dedicated tests below.
+ */
+async function readEvent(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  decoder: TextDecoder,
+): Promise<unknown> {
+  for (;;) {
+    const event = (await readRawEvent(reader, decoder)) as { type?: unknown };
+    if (event.type === "final" || event.type === "holding") continue;
+    return event;
+  }
 }
 
 describe("ASR live-stream route", () => {
@@ -357,6 +374,95 @@ describe("ASR live-stream route", () => {
     expect(session.close).not.toHaveBeenCalled();
   });
 
+  it("emits a decisive final exactly when the semantic gate completes an answer", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+
+    callbacks.onTranscript?.("I used React.");
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+
+    expect(await readRawEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "I used React.",
+    });
+    expect(await readRawEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "I used React.",
+    });
+    // The client waits for this boundary before submitting the answer.
+    expect(await readRawEvent(reader, decoder)).toEqual({
+      type: "final",
+      decisive: true,
+      revision: 1,
+    });
+  });
+
+  it("emits a decisive final for a boundary committed without the semantic gate", async () => {
+    mocks.getDecisionsApiKey.mockReturnValue(null);
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+
+    callbacks.onTranscript?.("fallback answer");
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+
+    // The documented no-gate fallback still publishes a decisive boundary, so
+    // the client does not have to guess when the answer is complete.
+    expect(mocks.decideTurnCompletion).not.toHaveBeenCalled();
+    expect(await readRawEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "fallback answer",
+    });
+    expect(await readRawEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "fallback answer",
+    });
+    expect(await readRawEvent(reader, decoder)).toEqual({
+      type: "final",
+      decisive: true,
+      revision: 1,
+    });
+  });
+
+  it("emits a decisive final when teardown flushes an answer the gate left open", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+    mocks.decideTurnCompletion.mockResolvedValueOnce({
+      complete: false,
+      scores: { is_turn_complete: 0.4, is_thinking_pause: 0.8, is_filler_only: 0.1 },
+      decidedAt: 1,
+    });
+
+    callbacks.onTranscript?.("half an answer");
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+    expect(await readRawEvent(reader, decoder)).toEqual({
+      type: "partial",
+      text: "half an answer",
+    });
+    expect(await readRawEvent(reader, decoder)).toEqual({
+      type: "holding",
+      revision: 1,
+    });
+
+    // No provider boundary can arrive after teardown: the close-time flush
+    // must publish the transcript together with its decisive final.
+    callbacks.onClose?.();
+    expect(await readRawEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "half an answer",
+    });
+    expect(await readRawEvent(reader, decoder)).toEqual({
+      type: "final",
+      decisive: true,
+      revision: 1,
+    });
+  });
+
   it("emits one transcript for cumulative input chunks", async () => {
     const { streamId, reader, decoder } = await startBridge();
     expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
@@ -414,6 +520,195 @@ describe("ASR live-stream route", () => {
       type: "transcript",
       text: "I wrote tests for the components.",
     });
+  });
+
+  it("does not let a re-sent older cumulative become another answer", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+    const first = "Recently I have been building a project called IMIS.";
+    const second = "IMIS is an AI mock interview system, and I am the solo developer.";
+
+    callbacks.onTranscript?.(first);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: first });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: first });
+
+    expect((await POST(postRequest(streamId, B), ctx)).status).toBe(200);
+    callbacks.onTranscript?.(`${first} ${second}`);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: second });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: second });
+
+    // The provider re-sends the cumulative as it stood before the second
+    // answer (a stale or rolled-back hypothesis). Every word of it was already
+    // committed, so it must not become a third answer and must not move the
+    // provider cursor backwards.
+    callbacks.onTranscript?.(first);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const third = "We also reviewed pull requests together.";
+    callbacks.onTranscript?.(`${first} ${second} ${third}`);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+
+    // Nothing was emitted for the replay: the third answer follows the second
+    // directly and contains only its own words.
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: third });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: third });
+  });
+
+  it("reduces a revised cumulative to only the new tail", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+    const committed =
+      "I used Vue for the frontend and wrote component tests for the whole design system.";
+
+    callbacks.onTranscript?.(committed);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: committed });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: committed });
+
+    // SMART re-decodes the committed words as context grows: the answer is the
+    // same, but one earlier word changed, so an exact prefix match is gone and
+    // the whole session transcript must not replay as the next answer.
+    expect((await POST(postRequest(streamId, B), ctx)).status).toBe(200);
+    const tail = "I also reviewed pull requests.";
+    callbacks.onTranscript?.(
+      `I used React for the frontend and wrote component tests for the whole design system. ${tail}`,
+    );
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: tail });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: tail });
+  });
+
+  it("keeps the whole answer when the provider restarts its cumulative", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+    const committed = "I used Vue for the frontend and wrote component tests.";
+
+    callbacks.onTranscript?.(committed);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: committed });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: committed });
+
+    // The provider dropped its cumulative text and started a new transcript
+    // buffer. This answer shares nothing with the committed one, so all of it
+    // is new speech.
+    expect((await POST(postRequest(streamId, B), ctx)).status).toBe(200);
+    const restarted = "My favourite framework is React because the ecosystem is mature.";
+    callbacks.onTranscript?.(restarted);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: restarted });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: restarted });
+  });
+
+  it("keeps a short restarted answer that prefixes the committed one", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+    const committed = "I used React for the frontend and wrote component tests.";
+
+    callbacks.onTranscript?.(committed);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: committed });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: committed });
+
+    // A restarted answer can be shorter than, and a prefix of, what was already
+    // committed. It is new speech, not a replay: dropping it would lose the
+    // answer entirely.
+    expect((await POST(postRequest(streamId, B), ctx)).status).toBe(200);
+    const restarted = "I used React.";
+    callbacks.onTranscript?.(restarted);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: restarted });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: restarted });
+  });
+
+  it("replaces unsettled text with a shorter SMART snapshot", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+    const draft = "I built the service with React.";
+    const corrected = "I built the service.";
+
+    callbacks.onTranscript?.(draft);
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: draft });
+
+    // SMART self-corrects by retracting words it has not settled yet. The
+    // shorter snapshot is authoritative, so the finalized answer must not keep
+    // the retracted words.
+    callbacks.onTranscript?.(corrected);
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: corrected });
+
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: corrected });
+  });
+
+  it("keeps a restarted answer whose opening overlaps the committed suffix", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+    const committed = "For the frontend I wrote component tests for the whole design system.";
+
+    callbacks.onTranscript?.(committed);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: committed });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: committed });
+
+    // The restarted answer begins with the committed suffix. Anchoring on that
+    // run before checking the opening would trim the start of the new answer.
+    expect((await POST(postRequest(streamId, B), ctx)).status).toBe(200);
+    const restarted =
+      "I wrote component tests for the whole design system. I also reviewed pull requests.";
+    callbacks.onTranscript?.(restarted);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: restarted });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: restarted });
+  });
+
+  it("strips the previous answer when the provider puts it at the end", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    expect((await POST(postRequest(streamId, A), ctx)).status).toBe(200);
+    const callbacks = mocks.opened[0]!.callbacks;
+    const previous = "Mixed interview.";
+
+    callbacks.onTranscript?.(previous);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: previous });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: previous });
+
+    // The provider re-sends the previous answer after the new one instead of
+    // before it. Committing the snapshot whole would attribute both answers to
+    // this turn.
+    expect((await POST(postRequest(streamId, B), ctx)).status).toBe(200);
+    const answer = "Junior frontend engineer.";
+    callbacks.onTranscript?.(`${answer} ${previous}`);
+    callbacks.onFinal?.();
+    await delay(undefined, 200);
+
+    expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: answer });
+    expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: answer });
   });
 
   it("keeps repeated opening words when a finalized delta follows an incomplete segment", async () => {
@@ -502,9 +797,15 @@ describe("ASR live-stream route", () => {
     // The semantic gate says the answer is still in progress. The only
     // caption is the one the provider partial already showed; an incomplete
     // decision must not re-emit it.
-    expect(await readEvent(reader, decoder)).toEqual({
+    expect(await readRawEvent(reader, decoder)).toEqual({
       type: "partial",
       text: "I was saying",
+    });
+    // The gate kept the answer open, and the server says so: the client must
+    // not commit a half-spoken answer on its own deadline.
+    expect(await readRawEvent(reader, decoder)).toEqual({
+      type: "holding",
+      revision: 1,
     });
 
     callbacks.onTranscript?.("and then I finished");
@@ -512,13 +813,19 @@ describe("ASR live-stream route", () => {
     await delay(undefined, 200);
 
     // The second segment is combined with the first, then committed once.
-    expect(await readEvent(reader, decoder)).toEqual({
+    expect(await readRawEvent(reader, decoder)).toEqual({
       type: "partial",
       text: "I was saying and then I finished",
     });
-    expect(await readEvent(reader, decoder)).toEqual({
+    expect(await readRawEvent(reader, decoder)).toEqual({
       type: "transcript",
       text: "I was saying and then I finished",
+    });
+    // The gate completed the combined answer: one decisive boundary.
+    expect(await readRawEvent(reader, decoder)).toEqual({
+      type: "final",
+      decisive: true,
+      revision: 2,
     });
     expect(mocks.decideTurnCompletion).toHaveBeenNthCalledWith(
       2,

@@ -12,6 +12,7 @@ import {
   greeting,
   TOOL_PARAMETERS,
 } from "../src/lib/interview/generation-contract.mjs";
+import { interviewOpeningInstruction } from "../src/lib/interview/interview-opening.mjs";
 import {
   AIMIS_ELEVENLABS_REALTIME_BASE_URL,
   AIMIS_REALTIME_MODEL_ID,
@@ -117,6 +118,19 @@ export function itemText(content) {
     .trim();
 }
 
+/**
+ * The shared first-turn instruction used by the agent config AND the opening
+ * reply. Keeping one function means the realtime worker cannot drift from the
+ * composed room's opening greeting or question order.
+ */
+export function buildOpeningPrompt(meta) {
+  return interviewOpeningInstruction({
+    jobRole: meta?.jobRole,
+    evaluationMode: meta?.evaluationMode,
+    firstQuestion: meta?.firstQuestion,
+  });
+}
+
 export function buildInstructions(meta) {
   const role = meta.jobRole || "the target role";
   const jd = meta.jobDescription || "no job description was supplied";
@@ -138,7 +152,7 @@ export function buildInstructions(meta) {
     // other language. Let the provider auto-detect (owner decision 2026-11-29).
     "Ask one short question at a time, then listen. Use natural follow-ups to probe missing evidence.",
     "Never invent facts about the candidate, the role or the company. Do not discuss protected traits.",
-    "Greet the candidate, explain the evaluation mode briefly, then ask the first question.",
+    buildOpeningPrompt(meta),
   ].join(" ");
 }
 
@@ -255,7 +269,9 @@ function captionPublisher(ctx) {
 
   function publish(speaker, text, isFinal, itemId) {
     if (!text) return itemId;
-    const id = itemId || `${speaker}-unknown`;
+    // The persisted row stores this same id (max 120 chars), so a live caption
+    // always matches its own turn by identity, never by text.
+    const id = (itemId || `${speaker}-unknown`).slice(0, 120);
     const previous = lastByItem.get(id);
     // Throttle only redundant partials: identical text is never republished,
     // and a same/shorter draft inside the grace window is superseded by the
@@ -565,10 +581,20 @@ export async function runInterviewerJob(ctx, meta) {
   let queue = Promise.resolve();
   let lineCounter = 0;
 
-  const persist = (speaker, text, createdAt) => {
+  const persist = (speaker, text, createdAt, captionItemId) => {
     if (!meta.inviteToken || !text) return queue;
     const clientId = `lk-${createdAt || Date.now()}-${speaker}-${++lineCounter}`;
-    const body = { messages: [{ speaker, content: text, clientId }] };
+    const body = {
+      messages: [
+        {
+          speaker,
+          content: text,
+          clientId,
+          // The caption frame identity; the column caps at 120 characters.
+          captionItemId: captionItemId ? String(captionItemId).slice(0, 120) : undefined,
+        },
+      ],
+    };
     const url = `${apiBase}/api/v1/interviews/invitations/${encodeURIComponent(meta.inviteToken)}/realtime/transcript`;
     queue = queue.then(async () => {
       let status = "network_error";
@@ -594,8 +620,9 @@ export async function runInterviewerJob(ctx, meta) {
     const text = String(event.transcript ?? "").trim();
     if (!text) return;
     // Stream partials now; only the final is persisted to the transcript.
-    publish("candidate", text, Boolean(event.isFinal), resolveCandidateId(event));
-    if (event.isFinal) persist("candidate", text);
+    const captionItemId = resolveCandidateId(event);
+    publish("candidate", text, Boolean(event.isFinal), captionItemId);
+    if (event.isFinal) persist("candidate", text, undefined, captionItemId);
   });
   session.on(voice.AgentSessionEventTypes.ConversationItemAdded, (event) => {
     if (event.item?.role !== "assistant") return;
@@ -604,12 +631,13 @@ export async function runInterviewerJob(ctx, meta) {
     // The interviewer's words are model-generated, so the first public point
     // at which we know them is the final item. The SDK's incremental output
     // transcription is only exposed through internal APIs, which we do not use.
-    publish("agent", text, true, String(event.item?.id ?? publish.draftId("agent")));
-    persist("interviewer", text, event.createdAt);
+    const captionItemId = String(event.item?.id ?? publish.draftId("agent"));
+    publish("agent", text, true, captionItemId);
+    persist("interviewer", text, event.createdAt, captionItemId);
   });
 
   await session.start({ agent: new voice.Agent({ instructions: buildInstructions(meta) }), room: ctx.room });
-  await session.generateReply({ instructions: "greet the candidate and ask the first interview question" });
+  await session.generateReply({ instructions: buildOpeningPrompt(meta) });
 }
 
 /* --------------------------------- entry ----------------------------------- */

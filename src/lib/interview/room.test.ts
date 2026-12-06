@@ -17,6 +17,15 @@ import {
   UnitConflictError,
 } from "./unit-conflict";
 
+// The default typed-turn resolver is exercised once below; every other test
+// injects its own route. Mocking only the outbound resolver keeps that path
+// hermetic while proving which selection options it passes.
+const configMocks = vi.hoisted(() => ({ resolveForOutboundCall: vi.fn() }));
+vi.mock("@/lib/providers/config", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/providers/config")>();
+  return { ...actual, resolveForOutboundCall: configMocks.resolveForOutboundCall };
+});
+
 /**
  * Hermetic tests for the token-scoped interview room (FR-INTERVIEW-002/004,
  * FR-SETUP-008). The persistence seam and the LLM are faked; no network or
@@ -3647,6 +3656,33 @@ describe("runRoomTurn", () => {
     });
     expect(result.audioBase64).toBe(Buffer.from([4, 5]).toString("base64"));
     expect(result.audioMimeType).toBe("audio/wav");
+  });
+
+  it("resolves a typed turn's LLM mode-agnostically in a realtime session", async () => {
+    // Regression: the session mode governs the interviewer pipeline, but a typed
+    // answer is composed (LLM + TTS). A preset_realtime session must still route
+    // its LLM through the row that serves `llm`, not a realtime-scoped lookup
+    // that throws not_found because the realtime row carries no llm capability.
+    configMocks.resolveForOutboundCall.mockReset();
+    configMocks.resolveForOutboundCall.mockResolvedValue(llmRoute);
+    const { store, messages } = fakeStore({ ...context, runtimeMode: "preset_realtime" });
+
+    const result = await runRoomTurn(TOKEN, { contentText: "my answer" }, {
+      store,
+      generate: async () => ({
+        interviewerText: "Tell me more.",
+        messageKind: "follow_up_question" as const,
+        endCall: false,
+      }),
+    });
+
+    expect(configMocks.resolveForOutboundCall).toHaveBeenCalledWith(
+      context.userId,
+      "llm",
+      { ignoreActiveMode: true, requireValidated: true },
+    );
+    expect(result.messages).toHaveLength(2);
+    expect(messages).toHaveLength(2);
   });
 
   it("keeps legacy text-only turns for non-custom sessions", async () => {
