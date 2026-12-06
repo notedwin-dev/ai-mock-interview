@@ -202,6 +202,34 @@ describe("createScriptedAdapter", () => {
     expect(seen).toEqual([]);
   });
 
+  it("records stopCapture and discardSpoken without submitting", async () => {
+    const adapter = createScriptedAdapter([
+      {
+        type: "caption",
+        speaker: "candidate",
+        text: "replaced answer",
+        itemId: "answer-3",
+        final: true,
+      },
+    ]);
+    adapter.emitNext();
+
+    await adapter.stopCapture();
+    await adapter.discardSpoken();
+
+    const seen: ConversationEvent[] = [];
+    adapter.subscribe((event) => seen.push(event));
+    await adapter.flushSpoken();
+
+    // The discarding mute drops the current words; it never posts them.
+    expect(seen).toEqual([]);
+    expect(adapter.calls.map((call) => call.step)).toEqual([
+      "stopCapture",
+      "discardSpoken",
+      "flushSpoken",
+    ]);
+  });
+
   it("clears voice words superseded by a successful typed submit", async () => {
     const adapter = createScriptedAdapter([
       {

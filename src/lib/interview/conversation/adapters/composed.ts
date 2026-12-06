@@ -31,7 +31,6 @@ import type {
   ConversationEvent,
   ConversationKind,
   ConversationStart,
-  MicOptions,
   TurnSource,
 } from "../contract";
 
@@ -61,6 +60,12 @@ export interface ComposedHistoryTurn {
   speaker: "interviewer" | "candidate";
   text: string;
   itemId?: string;
+  /**
+   * Assessment unit of an interviewer row, when the surface reports one. A
+   * history-only reload has no live utterance to track, so this is what pins
+   * the first answer after the reload to the question on screen.
+   */
+  unitId?: string | null;
 }
 
 export interface ComposedOpening {
@@ -333,6 +338,13 @@ export function createComposedAdapter(
   let capture: ComposedCaptureSession | null = null;
   let captureGeneration = 0;
   let pendingCommit: PendingCommit | null = null;
+  /**
+   * A finalized voice answer whose submission failed and that is still owed to
+   * the server. It is kept separately from `pendingCommit` so a typed
+   * submission cannot erase it: a typed success clears the in-flight identity,
+   * never the words the candidate already spoke.
+   */
+  let owedVoice: PendingCommit | null = null;
   /** Assessment unit of the question on screen; sent with the next answer. */
   let currentUnitId: string | null = null;
   let commitChain: Promise<unknown> = Promise.resolve();
@@ -457,6 +469,13 @@ export function createComposedAdapter(
    */
   function emitHistory(lines: readonly ComposedHistoryTurn[]): void {
     for (const line of lines) {
+      // A history-only reload has no live utterance, so the last restored
+      // question's unit is the only thing that can pin the next answer. Without
+      // it `postTurn` would omit `expectedUnitId` and the server's stale-unit
+      // guard would be skipped for the first answer after the reload.
+      if (line.speaker === "interviewer" && line.unitId) {
+        currentUnitId = line.unitId;
+      }
       const text = line.text.trim();
       if (!text) continue;
       emit({
@@ -481,11 +500,15 @@ export function createComposedAdapter(
     rawText: string,
     source: TurnSource,
     signal: AbortSignal,
+    retained: PendingCommit | null = null,
   ): Promise<void> {
     const text = rawText.trim();
     if (!text) return;
 
-    const identity = nextCommitIdentity(pendingCommit, text, source, createId);
+    // An explicit retained identity (a resend of an owed voice answer) keeps its
+    // original key even when a later submission replaced `pendingCommit`.
+    const identity =
+      retained ?? nextCommitIdentity(pendingCommit, text, source, createId);
     pendingCommit = identity;
     emitStatus("thinking");
 
@@ -502,11 +525,17 @@ export function createComposedAdapter(
       );
     } catch (cause) {
       // Keep the key: a hook retry with the same answer must be deduplicated by
-      // the server even if the first request was actually persisted.
+      // the server even if the first request was actually persisted. A voice
+      // answer is also owed until it succeeds or is discarded, independently of
+      // any typed answer that may commit meanwhile.
+      if (source === "voice") owedVoice = identity;
       throw fail(cause, COMPOSED_ERROR_FALLBACKS.turn);
     }
 
-    pendingCommit = null;
+    if (pendingCommit === identity) pendingCommit = null;
+    // Only the answer this record describes is settled. A later voice answer
+    // succeeding must not mark an earlier owed one as delivered.
+    if (source === "voice" && owedVoice?.id === identity.id) owedVoice = null;
     emit({ type: "turnCommitted", text, source, id: identity.id });
 
     for (const utterance of reply.utterances) {
@@ -531,24 +560,21 @@ export function createComposedAdapter(
     emitStatus("listening");
   }
 
-  async function captureFinalize(
+  /**
+   * Finalize the current utterance. Throws when the provider refused the
+   * upload: the caller keeps the capture session so a retry can finalize the
+   * same audio again instead of losing the only copy of the answer.
+   */
+  async function finalizeCapture(
     session: ComposedCaptureSession,
     signal: AbortSignal,
   ): Promise<string | null> {
-    try {
-      // The transport contract guarantees the finalized segment is not also
-      // delivered as a final caption, so this is the only copy. Nothing is
-      // suppressed here: doing so would drop a genuine answer with the same
-      // words (or id) from the next capture session.
-      const line = await session.finalize({ signal });
-      return flushableText(line);
-    } catch (cause) {
-      // Never leave the microphone running because transcription failed.
-      if (!disposed) {
-        emitError(mapComposedError(cause, COMPOSED_ERROR_FALLBACKS.flush));
-      }
-      return null;
-    }
+    // The transport contract guarantees the finalized segment is not also
+    // delivered as a final caption, so this is the only copy. Nothing is
+    // suppressed here: doing so would drop a genuine answer with the same
+    // words (or id) from the next capture session.
+    const line = await session.finalize({ signal });
+    return flushableText(line);
   }
 
   function captureHandlers(generation: number): ComposedCaptureHandlers {
@@ -583,14 +609,25 @@ export function createComposedAdapter(
    * consumed the transcript, so the retained text is the only copy; reusing its
    * identity keeps a server retry deduplicated by the idempotency key. A typed
    * failure is left to the hook, which retries through `commitTurn`.
+   *
+   * The identity is re-checked inside the commit queue: `flushSpoken` and a
+   * mute can queue a retry for the same answer at the same time. If the first
+   * one succeeds it clears the record, and the second must skip instead of
+   * posting the same words under a fresh key (which the server would store as a
+   * second answer).
    */
   async function retryPendingVoice(): Promise<void> {
     if (disposed) return;
-    const pending = pendingCommit;
-    if (!pending || pending.source !== "voice") return;
+    const owed = owedVoice;
+    if (!owed) return;
     const controller = beginAbort();
     try {
-      await enqueueCommit(() => postTurn(pending.text, "voice", controller.signal));
+      await enqueueCommit(async () => {
+        if (disposed) return;
+        const current = owedVoice;
+        if (!current || current.id !== owed.id) return;
+        await postTurn(current.text, "voice", controller.signal, current);
+      });
     } finally {
       endAbort(controller);
     }
@@ -707,7 +744,15 @@ export function createComposedAdapter(
       }
       const controller = beginAbort();
       try {
-        const text = await captureFinalize(session, controller.signal);
+        let text: string | null;
+        try {
+          text = await finalizeCapture(session, controller.signal);
+        } catch (cause) {
+          // Keep the capture session: the words only exist in the provider
+          // buffer, and dropping the session would destroy them. A retry calls
+          // finalize again on the same session.
+          throw fail(cause, COMPOSED_ERROR_FALLBACKS.flush);
+        }
         if (text) {
           // Contract: muting is a submit, not a delete. Post the words that were
           // already delivered; a rejection reaches the hook so it can retry.
@@ -722,9 +767,8 @@ export function createComposedAdapter(
       await retryPendingVoice();
     },
 
-    setMic(on: boolean, options?: MicOptions): Promise<void> {
+    setMic(on: boolean): Promise<void> {
       if (disposed) return Promise.resolve();
-      const discardSpoken = options?.discardSpoken === true;
       return enqueueMic(async () => {
         // Do not touch providers or start capture when this task runs after
         // disposal, even though the call that queued it saw a live adapter.
@@ -755,53 +799,45 @@ export function createComposedAdapter(
 
         const session = capture;
         if (!session) {
-          if (discardSpoken) {
-            // The typed answer that replaced this voice buffer is already on
-            // its way, and no capture is open, so there is nothing new to
-            // flush. A commit held from an earlier failed submission belongs to
-            // a different answer and is still owed, so it is left alone.
-            return;
-          }
           // A retry of a mute whose transcript was already consumed by the
           // failed flush must resend that answer, not drop it.
           await retryPendingVoice();
           return;
         }
-        capture = null;
-        // Invalidate the generation before awaiting so a late window or
-        // caption from this session can never commit.
-        captureGeneration += 1;
-        // An answer held from an earlier failed submission is owed to the
-        // server and belongs to a different utterance than the one being
-        // discarded, so remember it across the flush.
-        const heldBefore = pendingCommit;
+
         const controller = beginAbort();
+        let text: string | null;
+        try {
+          text = await finalizeCapture(session, controller.signal);
+        } catch (cause) {
+          endAbort(controller);
+          // Finalize is the upload. If it is refused the session is kept: it
+          // holds the only copy of the answer, so a later mute can finalize the
+          // same audio again instead of making the candidate speak again.
+          throw fail(cause, COMPOSED_ERROR_FALLBACKS.flush);
+        }
+
         let failure: unknown = null;
         try {
-          // Flush the final partial on stop. This is idempotent with a prior
-          // flushSpoken: the transport returns each segment at most once.
-          const text = await captureFinalize(session, controller.signal);
-          // Release the microphone before waiting on the turn request or its
-          // reply: a stalled submit must not leave capture open after mute.
+          // The upload succeeded, so release the microphone before waiting on
+          // the turn request or its reply: a stalled submit must not leave
+          // capture open after mute.
+          capture = null;
+          captureGeneration += 1;
           try {
             await session.stop();
           } catch {
             // The capture is already closed; teardown still completes.
           }
-          if (discardSpoken) {
-            // A typed answer replaced this voice answer: close the utterance
-            // but throw this capture's words away. Only an answer held from
-            // before this capture survives, because those words were already
-            // delivered and are still owed to the server.
-            pendingCommit = heldBefore;
-          } else if (text && !disposed) {
+
+          if (text && !disposed) {
             try {
               await enqueueCommit(() =>
                 postTurn(text, "voice", controller.signal),
               );
             } catch (cause) {
-              // Keep the retained text and key so the hook's Retry can resend
-              // it even though the capture session is gone.
+              // postTurn retained the text and its original key as the owed
+              // voice answer, so the hook's Retry can resend it.
               failure = cause;
             }
           } else if (!text) {
@@ -813,6 +849,78 @@ export function createComposedAdapter(
         }
         if (failure && !disposed) {
           throw fail(failure, COMPOSED_ERROR_FALLBACKS.turn);
+        }
+      });
+    },
+
+    stopCapture(): Promise<void> {
+      if (disposed) return Promise.resolve();
+      return enqueueMic(async () => {
+        if (disposed) return;
+        const session = capture;
+        if (!session) return;
+        // Invalidate the generation before awaiting so a late window or
+        // caption from this session can never commit.
+        capture = null;
+        captureGeneration += 1;
+        try {
+          await session.stop();
+        } catch {
+          // The capture is already closed; teardown still completes.
+        }
+      });
+    },
+
+    discardSpoken(): Promise<void> {
+      if (disposed) return Promise.resolve();
+      return enqueueMic(async () => {
+        if (disposed) return;
+        const session = capture;
+        if (!session) return;
+        // Both transports close the provider session when they finalize: the
+        // planner deletes its bridge and the interviewer stops its recorder, so
+        // listening does not survive a finalize. Release the old session and
+        // start a new one, or speech started after the typed answer is lost.
+        capture = null;
+        const controller = beginAbort();
+        try {
+          try {
+            await session.finalize({ signal: controller.signal });
+          } catch (cause) {
+            // Visible but not fatal: the typed answer that replaced this voice
+            // buffer continues.
+            if (!disposed) {
+              emitError(
+                mapComposedError(cause, COMPOSED_ERROR_FALLBACKS.flush),
+                false,
+              );
+            }
+          }
+          if (disposed) return;
+          const generation = captureGeneration + 1;
+          try {
+            const next = await port().startCapture(
+              captureHandlers(generation),
+              { signal: controller.signal },
+            );
+            if (disposed || generation !== captureGeneration + 1) {
+              await next.stop();
+              return;
+            }
+            captureGeneration = generation;
+            capture = next;
+          } catch (cause) {
+            // Capture failed to restart. The typed answer is unaffected, and the
+            // hook can start the microphone again.
+            if (!disposed) {
+              emitError(
+                mapComposedError(cause, COMPOSED_ERROR_FALLBACKS.mic),
+                true,
+              );
+            }
+          }
+        } finally {
+          endAbort(controller);
         }
       });
     },
@@ -863,6 +971,7 @@ export function createComposedAdapter(
       speakingCount = 0;
       readyToFinish = false;
       pendingCommit = null;
+      owedVoice = null;
       // Release listeners as well as media: the hook will resubscribe on a
       // remount. "done" has already been delivered before dispose runs.
       listeners.clear();
