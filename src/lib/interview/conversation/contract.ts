@@ -83,20 +83,18 @@ export type ConversationEvent =
  *   adapter dedupes an in-flight submission, never a text for the whole call.
  * - `flushSpoken` commits the words already delivered by the provider and
  *   resolves when they are posted; it must not clear or park them.
- * - `setMic(false)` stops capture only. Committing is the hook's decision,
- *   because muting submits what was said.
+ * - `setMic(false)` is mute, and mute submits: it commits what the candidate
+ *   said, or resends an answer an earlier failed submission still owes.
+ * - `stopCapture` is the stop-only operation. It releases provider capture and
+ *   posts nothing and retries nothing, so completion can release the
+ *   microphone without a turn landing after the save started.
+ * - `discardSpoken` closes the utterance that is currently buffered and throws
+ *   those words away, leaving capture open. The hook calls it at the moment a
+ *   typed answer replaces buffered voice, so speech the candidate starts after
+ *   typing is still captured and still submits.
  * - Events are delivered in order; `subscribe` is additive and returns an
  *   unsubscribe function.
  */
-/** Extra instruction for {@link ConversationAdapter.setMic}. */
-export interface MicOptions {
-  /**
-   * Drop buffered voice text instead of committing it. Set when a typed answer
-   * replaced the buffered voice answer, so muting afterwards must not post the
-   * words the candidate already replaced.
-   */
-  discardSpoken?: boolean;
-}
 
 export interface ConversationAdapter {
   readonly kind: ConversationKind;
@@ -108,11 +106,23 @@ export interface ConversationAdapter {
   commitTurn(text: string, source: TurnSource): Promise<void>;
   flushSpoken(): Promise<void>;
   /**
-   * Starts or stops capture. `options.discardSpoken` means the buffered voice
-   * answer was replaced by a typed one: stop capture and drop those words
-   * instead of committing them, so a later mute cannot resurrect them.
+   * Starts capture, or mutes. Muting submits: the buffered answer is posted, or
+   * an answer an earlier failed submission still owns is resent with its
+   * original identity. Use `stopCapture` when nothing may be posted.
    */
-  setMic(on: boolean, options?: MicOptions): Promise<void>;
+  setMic(on: boolean): Promise<void>;
+  /**
+   * Stops provider capture without posting or retrying a turn. Completion
+   * calls this before saving so a turn cannot land after the save started.
+   * Safe to call when capture is not running.
+   */
+  stopCapture(): Promise<void>;
+  /**
+   * Drops the words currently buffered for this answer without committing
+   * them, leaving capture open. Called when a typed answer replaces buffered
+   * voice; speech captured after that point is a new answer and still submits.
+   */
+  discardSpoken(): Promise<void>;
   /**
    * Ends the call and speaks `closing` as the last turn. The caller passes the
    * sentence only after `script.complete()` resolved, so a failed save cannot
@@ -149,8 +159,9 @@ export interface ConversationScript {
 
 /**
  * Version of the adapter/script shape. v2 added `start(input)` and
- * `finish(closing)`; v3 added identified `turnCommitted` and `retract`; v4 adds
- * `setMic(on, { discardSpoken })` so a typed answer can replace a buffered
- * voice answer without a later mute resurrecting it.
+ * `finish(closing)`; v3 added identified `turnCommitted` and `retract`; v4 added
+ * a way to drop a superseded voice answer; v5 replaces that flag with the two
+ * explicit operations the hook actually needs - `stopCapture` (stop only, for
+ * completion) and `discardSpoken` (drop this answer, keep listening).
  */
-export const CONVERSATION_CONTRACT_VERSION = 4;
+export const CONVERSATION_CONTRACT_VERSION = 5;
