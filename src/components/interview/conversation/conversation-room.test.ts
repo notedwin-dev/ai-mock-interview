@@ -5,12 +5,14 @@ import {
   committedCandidateLine,
   completeThenClose,
   createStartGate,
+  discardSupersededAnswer,
   isSupersededVoice,
   nextCommitAction,
   nextMicAction,
   releaseCaptureForCompletion,
   shouldDispatchCommit,
   statusAfterCompletion,
+  stopCaptureAndResend,
   upsertConversationLine,
   type CommitOrderState,
 } from "./use-conversation-room";
@@ -345,75 +347,96 @@ describe("createStartGate", () => {
 });
 
 describe("nextMicAction", () => {
-  it("discards the buffered voice after a typed answer supersedes it", () => {
-    const typed = nextCommitAction(EMPTY_COMMIT_ORDER, {
-      type: "typed",
-      text: "typed answer",
-      buffered: { text: "spoken answer", itemId: "item-1" },
-    });
-    expect(typed.superseded).not.toBeNull();
-
-    const plan = nextMicAction({
-      micOn: true,
-      discardSpoken: typed.superseded !== null,
-      bufferedCaption: "",
-    });
-    expect(plan).toEqual({
-      kind: "stop",
-      flush: false,
-      options: { discardSpoken: true },
-      discardSpoken: false,
-    });
-  });
-
   it("keeps a plain mute submitting what was said", () => {
     expect(
       nextMicAction({
         micOn: true,
-        discardSpoken: false,
         bufferedCaption: "  my answer  ",
       }),
-    ).toEqual({ kind: "stop", flush: true, discardSpoken: false });
+    ).toEqual({ kind: "stop", flush: true });
   });
 
   it("does not flush an empty caption on a plain mute", () => {
     expect(
       nextMicAction({
         micOn: true,
-        discardSpoken: false,
         bufferedCaption: "   ",
       }),
-    ).toEqual({ kind: "stop", flush: false, discardSpoken: false });
+    ).toEqual({ kind: "stop", flush: false });
   });
 
-  it("consumes the discard flag after the action that uses it", () => {
-    const discard = nextMicAction({
-      micOn: true,
-      discardSpoken: true,
-      bufferedCaption: "spoken answer",
-    });
-    expect(discard.discardSpoken).toBe(false);
-
-    const nextMute = nextMicAction({
-      micOn: true,
-      discardSpoken: discard.discardSpoken,
-      bufferedCaption: "spoken answer",
-    });
-    expect(nextMute).toEqual({
-      kind: "stop",
-      flush: true,
-      discardSpoken: false,
-    });
-  });
-
-  it("clears the flag when a fresh capture starts", () => {
+  it("starts capture when the microphone is off", () => {
     expect(
       nextMicAction({
         micOn: false,
-        discardSpoken: true,
-        bufferedCaption: "spoken answer",
+        bufferedCaption: "leftover words",
       }),
-    ).toEqual({ kind: "start", flush: false, discardSpoken: false });
+    ).toEqual({ kind: "start", flush: false });
+  });
+});
+
+describe("typed answer superseding buffered voice", () => {
+  it("drops only the replaced utterance at typing time; a later mute submits the later speech", async () => {
+    const calls: string[] = [];
+    const typed = nextCommitAction(EMPTY_COMMIT_ORDER, {
+      type: "typed",
+      text: "typed answer",
+      buffered: { text: "spoken answer", itemId: "item-1" },
+    });
+
+    // At the moment of typing the adapter is told to drop what it had buffered,
+    // which leaves capture open. Nothing is deferred to the mute.
+    const failure = await discardSupersededAnswer({
+      superseded: typed.superseded,
+      discardSpoken: async () => {
+        calls.push("discard");
+      },
+    });
+    expect(failure).toBeNull();
+    expect(calls).toEqual(["discard"]);
+
+    // Speech the candidate starts after typing is a new answer: the mute plan
+    // flushes and submits it, and it is not discarded.
+    const laterSpeech = nextCommitAction(typed.state, {
+      type: "voiceFinal",
+      text: "spoken after typing",
+      itemId: "item-2",
+    });
+    expect(laterSpeech.submit).toEqual({
+      text: "spoken after typing",
+      source: "voice",
+    });
+    expect(
+      nextMicAction({
+        micOn: true,
+        bufferedCaption: "spoken after typing",
+      }),
+    ).toEqual({ kind: "stop", flush: true });
+    expect(calls).toEqual(["discard"]);
+  });
+
+  it("does not call the adapter when nothing was replaced", async () => {
+    let calls = 0;
+    const failure = await discardSupersededAnswer({
+      superseded: null,
+      discardSpoken: async () => {
+        calls += 1;
+      },
+    });
+    expect(failure).toBeNull();
+    expect(calls).toBe(0);
+  });
+
+  it("returns a discard failure instead of throwing it", async () => {
+    const failure = new Error("discard failed");
+    await expect(
+      discardSupersededAnswer({
+        superseded: { text: "spoken", itemId: "item-1" },
+        discardSpoken: async () => {
+          throw failure;
+        },
+      }),
+    ).resolves.toBe(failure);
   });
 });
 
@@ -521,14 +544,14 @@ describe("statusAfterCompletion", () => {
 });
 
 describe("releaseCaptureForCompletion", () => {
-  it("stops provider capture before completion can proceed", async () => {
-    const calls: boolean[] = [];
+  it("stops provider capture with the stop-only operation", async () => {
+    const calls: string[] = [];
     const stop = deferred();
     let settled = false;
     const releasing = releaseCaptureForCompletion(
       {
-        setMic: async (on: boolean) => {
-          calls.push(on);
+        stopCapture: async () => {
+          calls.push("stopCapture");
           await stop.promise;
         },
       },
@@ -537,7 +560,7 @@ describe("releaseCaptureForCompletion", () => {
       settled = true;
     });
 
-    expect(calls).toEqual([false]);
+    expect(calls).toEqual(["stopCapture"]);
     await Promise.resolve();
     expect(settled).toBe(false);
 
@@ -546,12 +569,27 @@ describe("releaseCaptureForCompletion", () => {
     expect(settled).toBe(true);
   });
 
+  it("never uses the submitting mute path during completion", async () => {
+    const calls: string[] = [];
+    const adapter = {
+      setMic: async () => {
+        calls.push("setMic");
+      },
+      stopCapture: async () => {
+        calls.push("stopCapture");
+      },
+    };
+    await releaseCaptureForCompletion(adapter, true);
+    // A setMic call here could post or retry a turn after completion started.
+    expect(calls).toEqual(["stopCapture"]);
+  });
+
   it("does not touch an adapter whose microphone is already off", async () => {
-    const calls: boolean[] = [];
+    const calls: string[] = [];
     await releaseCaptureForCompletion(
       {
-        setMic: async (on: boolean) => {
-          calls.push(on);
+        stopCapture: async () => {
+          calls.push("stopCapture");
         },
       },
       false,
@@ -563,7 +601,7 @@ describe("releaseCaptureForCompletion", () => {
     await expect(
       releaseCaptureForCompletion(
         {
-          setMic: async () => {
+          stopCapture: async () => {
             throw new Error("capture stop failed");
           },
         },
@@ -571,19 +609,105 @@ describe("releaseCaptureForCompletion", () => {
       ),
     ).resolves.toBeUndefined();
   });
+});
 
-  it("discards held speech when a typed answer superseded it", async () => {
-    const calls: Array<boolean | undefined> = [];
-    await releaseCaptureForCompletion(
-      {
-        setMic: async (_on, options) => {
-          calls.push(options?.discardSpoken);
-        },
+describe("stopCaptureAndResend", () => {
+  it("stops capture before resending the retained answer", async () => {
+    const calls: string[] = [];
+    const outcome = await stopCaptureAndResend({
+      stopCapture: async () => {
+        calls.push("stop");
       },
-      true,
-      { discardSpoken: true },
-    );
-    expect(calls).toEqual([true]);
+      resend: async () => {
+        calls.push("resend");
+      },
+    });
+    expect(calls).toEqual(["stop", "resend"]);
+    expect(outcome).toEqual({ stopError: null, resendError: null });
+  });
+
+  it("still resends when the stop rejects and surfaces the stop error", async () => {
+    const failure = new Error("stop failed");
+    const calls: string[] = [];
+    const outcome = await stopCaptureAndResend({
+      stopCapture: async () => {
+        calls.push("stop");
+        throw failure;
+      },
+      resend: async () => {
+        calls.push("resend");
+      },
+    });
+    expect(calls).toEqual(["stop", "resend"]);
+    expect(outcome.stopError).toBe(failure);
+    expect(outcome.resendError).toBeNull();
+  });
+
+  it("surfaces a resend failure after capture stops", async () => {
+    const failure = new Error("resend failed");
+    const outcome = await stopCaptureAndResend({
+      stopCapture: async () => undefined,
+      resend: async () => {
+        throw failure;
+      },
+    });
+    expect(outcome.stopError).toBeNull();
+    expect(outcome.resendError).toBe(failure);
+  });
+});
+
+describe("hydrated candidate answers", () => {
+  it("never submits a restored answer echoed as a caption after its commit", () => {
+    // The adapter emits restored history as turnCommitted; if a final caption
+    // for the same item follows, the hook must not queue it as a new turn.
+    const committed = nextCommitAction(EMPTY_COMMIT_ORDER, {
+      type: "turnCommitted",
+      text: "saved answer",
+      id: "item-1",
+    });
+    const echo = nextCommitAction(committed.state, {
+      type: "voiceFinal",
+      text: "saved answer",
+      itemId: "item-1",
+    });
+    expect(echo.submit).toBeNull();
+    expect(echo.dropped).toBe("committed");
+    expect(echo.state.submittedItemIds).toEqual([]);
+  });
+
+  it("still submits a genuinely new candidate answer after hydration", () => {
+    const committed = nextCommitAction(EMPTY_COMMIT_ORDER, {
+      type: "turnCommitted",
+      text: "saved answer",
+      id: "item-1",
+    });
+    const fresh = nextCommitAction(committed.state, {
+      type: "voiceFinal",
+      text: "a new answer",
+      itemId: "item-2",
+    });
+    expect(fresh.submit).toEqual({ text: "a new answer", source: "voice" });
+    expect(fresh.dropped).toBeNull();
+  });
+
+  it("keeps the restored item suppressed on a later replay", () => {
+    const committed = nextCommitAction(EMPTY_COMMIT_ORDER, {
+      type: "turnCommitted",
+      text: "saved answer",
+      id: "item-1",
+    });
+    const echo = nextCommitAction(committed.state, {
+      type: "voiceFinal",
+      text: "saved answer",
+      itemId: "item-1",
+    });
+    const replay = nextCommitAction(echo.state, {
+      type: "voiceFinal",
+      text: "saved answer",
+      itemId: "item-1",
+    });
+    expect(replay.submit).toBeNull();
+    expect(replay.dropped).toBe("committed");
   });
 });
 
