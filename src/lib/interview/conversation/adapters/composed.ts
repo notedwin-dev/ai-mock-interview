@@ -31,6 +31,7 @@ import type {
   ConversationEvent,
   ConversationKind,
   ConversationStart,
+  DiscardResult,
   TurnSource,
 } from "../contract";
 
@@ -130,7 +131,11 @@ export interface ComposedCaptureSession {
     text: string;
     itemId?: string;
   } | null>;
-  /** Stop capture and release the relay, SSE, uploader and microphone. */
+  /**
+   * Stop capture and release the relay, SSE, uploader and microphone. Must also
+   * release any server-side stream registration (the planner sends DELETE), so
+   * a restart after a discard is not refused during the server's close grace.
+   */
   stop(): Promise<void>;
 }
 
@@ -358,6 +363,14 @@ export function createComposedAdapter(
    */
   let captureRetained = false;
   let captureGeneration = 0;
+  /**
+   * Assessment unit the retained recording was spoken for. Captured when the
+   * mute (or flush) that keeps the session begins, because a typed answer can
+   * advance the conversation while the batch upload is still being retried. The
+   * recovered transcript must name the unit the candidate answered, not the one
+   * now on screen, or the server would accept an old answer for a new question.
+   */
+  let retainedUnitId: string | null = null;
   let pendingCommit: PendingCommit | null = null;
   /**
    * A finalized voice answer whose submission failed and that is still owed to
@@ -663,6 +676,30 @@ export function createComposedAdapter(
   }
 
   /**
+   * Submit a transcript recovered from a capture session. The unit is the one
+   * active when mute began, not the one on screen when the upload finally
+   * completed: a typed answer may have advanced the conversation meanwhile, and
+   * the old words must not be attached to the new question. Identity is built
+   * inside the commit queue so an earlier failed attempt keeps its key.
+   */
+  function postCaptured(
+    text: string,
+    unitId: string | null,
+    signal: AbortSignal,
+  ): Promise<void> {
+    return enqueueCommit(() => {
+      const identity = nextCommitIdentity(
+        pendingCommit,
+        text,
+        "voice",
+        createId,
+        unitId,
+      );
+      return postTurn(text, "voice", signal, identity);
+    });
+  }
+
+  /**
    * Settle a retained (refused-finalize) session before a fresh capture can
    * start. Only one capture may exist per transport, and stopping the retained
    * session without finalizing would destroy the only copy of those words. The
@@ -673,6 +710,9 @@ export function createComposedAdapter(
   async function settleRetainedCapture(): Promise<void> {
     const session = capture;
     if (!session) return;
+    // Pin the unit before the await: a typed answer can advance the
+    // conversation while the retained recording is being uploaded.
+    const unitId = retainedUnitId;
     const controller = beginAbort();
     try {
       let text: string | null;
@@ -687,6 +727,7 @@ export function createComposedAdapter(
       // starting another capture or the next start would be capture_busy.
       capture = null;
       captureRetained = false;
+      retainedUnitId = null;
       captureGeneration += 1;
       try {
         await session.stop();
@@ -694,7 +735,7 @@ export function createComposedAdapter(
         // The capture is already closed; teardown still completes.
       }
       if (text && !disposed) {
-        await enqueueCommit(() => postTurn(text, "voice", controller.signal));
+        await postCaptured(text, unitId, controller.signal);
       }
     } finally {
       endAbort(controller);
@@ -810,6 +851,12 @@ export function createComposedAdapter(
         await retryPendingVoice();
         return;
       }
+      // Mute starts now: the transcript belongs to the unit on screen at this
+      // moment, even if a typed answer advances the unit before the upload
+      // finishes or a retry recovers the retained recording. A session that is
+      // already retained keeps the unit pinned when its first mute began.
+      const unitId = captureRetained ? retainedUnitId : currentUnitId;
+      retainedUnitId = unitId;
       const controller = beginAbort();
       try {
         let text: string | null;
@@ -826,7 +873,7 @@ export function createComposedAdapter(
         if (text) {
           // Contract: muting is a submit, not a delete. Post the words that were
           // already delivered; a rejection reaches the hook so it can retry.
-          await enqueueCommit(() => postTurn(text, "voice", controller.signal));
+          await postCaptured(text, unitId, controller.signal);
           return;
         }
       } finally {
@@ -852,6 +899,12 @@ export function createComposedAdapter(
             await settleRetainedCapture();
             if (disposed) return;
           }
+          // An answer whose transcription succeeded but whose submission failed
+          // is still owed after the capture was released. Resend it with its
+          // original key and unit before a new capture opens; otherwise the
+          // restart skips it and a later failed answer can replace it.
+          await retryPendingVoice();
+          if (disposed) return;
           const controller = beginAbort();
           try {
             const generation = captureGeneration + 1;
@@ -866,6 +919,7 @@ export function createComposedAdapter(
             captureGeneration = generation;
             capture = session;
             captureRetained = false;
+            retainedUnitId = null;
             emitStatus("listening");
           } catch (cause) {
             throw fail(cause, COMPOSED_ERROR_FALLBACKS.mic);
@@ -884,6 +938,12 @@ export function createComposedAdapter(
         }
 
         const controller = beginAbort();
+        // Mute starts now: the recording answers the unit on screen at this
+        // moment, even if a typed answer advances the unit before the upload
+        // is retried. A session that was already refused keeps the unit pinned
+        // when its first mute began.
+        const unitId = captureRetained ? retainedUnitId : currentUnitId;
+        retainedUnitId = unitId;
         let text: string | null;
         try {
           text = await finalizeCapture(session, controller.signal);
@@ -905,6 +965,7 @@ export function createComposedAdapter(
           // capture open after mute.
           capture = null;
           captureRetained = false;
+          retainedUnitId = null;
           captureGeneration += 1;
           try {
             await session.stop();
@@ -914,9 +975,7 @@ export function createComposedAdapter(
 
           if (text && !disposed) {
             try {
-              await enqueueCommit(() =>
-                postTurn(text, "voice", controller.signal),
-              );
+              await postCaptured(text, unitId, controller.signal);
             } catch (cause) {
               // postTurn retained the text and its original key as the owed
               // voice answer, so the hook's Retry can resend it.
@@ -945,6 +1004,7 @@ export function createComposedAdapter(
         // caption from this session can never commit.
         capture = null;
         captureRetained = false;
+        retainedUnitId = null;
         captureGeneration += 1;
         try {
           await session.stop();
@@ -954,12 +1014,11 @@ export function createComposedAdapter(
       });
     },
 
-    discardSpoken(): Promise<void> {
-      if (disposed) return Promise.resolve();
-      return enqueueMic(async () => {
-        if (disposed) return;
+    discardSpoken(): Promise<DiscardResult> {
+      return enqueueMic(async (): Promise<DiscardResult> => {
+        if (disposed) return { resumed: false };
         const session = capture;
-        if (!session) return;
+        if (!session) return { resumed: false };
         // Both transports close the provider session when they finalize: the
         // planner deletes its bridge and the interviewer stops its recorder, so
         // listening does not survive a finalize. Release the old session and
@@ -972,8 +1031,15 @@ export function createComposedAdapter(
         // generation first so no late window or caption from this session can
         // commit while it is being stopped. A separately owed voice answer is
         // untouched: this discards only the current buffer.
+        //
+        // The transport's stop() is also responsible for releasing the
+        // server-side stream slot (the planner sends DELETE). A stream that is
+        // only closed by the browser stays registered for the server's grace
+        // window; two such discards would make the restart a stream_limit. The
+        // adapter cannot send that request without transcribing the audio.
         capture = null;
         captureRetained = false;
+        retainedUnitId = null;
         captureGeneration += 1;
         const controller = beginAbort();
         try {
@@ -982,7 +1048,7 @@ export function createComposedAdapter(
           } catch {
             // The capture is already closed; the restart below still runs.
           }
-          if (disposed) return;
+          if (disposed) return { resumed: false };
           const generation = captureGeneration + 1;
           try {
             const next = await port().startCapture(
@@ -991,20 +1057,25 @@ export function createComposedAdapter(
             );
             if (disposed || generation !== captureGeneration + 1) {
               await next.stop();
-              return;
+              return { resumed: false };
             }
             captureGeneration = generation;
             capture = next;
             captureRetained = false;
+            retainedUnitId = null;
+            return { resumed: true };
           } catch (cause) {
             // Capture failed to restart. The typed answer is unaffected, and the
-            // hook can start the microphone again.
+            // hook can start the microphone again. Reporting the failure here
+            // (rather than from the result) keeps the retryable microphone
+            // error that the hook uses to offer that retry.
             if (!disposed) {
               emitError(
                 mapComposedError(cause, COMPOSED_ERROR_FALLBACKS.mic),
                 true,
               );
             }
+            return { resumed: false };
           }
         } finally {
           endAbort(controller);
@@ -1066,6 +1137,7 @@ export function createComposedAdapter(
       const pendingCapture = capture;
       capture = null;
       captureRetained = false;
+      retainedUnitId = null;
       captureGeneration += 1;
       releaseControllers();
 
