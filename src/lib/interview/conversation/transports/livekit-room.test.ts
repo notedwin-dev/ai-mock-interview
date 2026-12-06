@@ -79,6 +79,11 @@ function createFakeRoom(
 ): Room {
   const room = {
     state: ConnectionState.Disconnected as ConnectionState,
+    canPlaybackAudio: true,
+    startAudio: vi.fn(async () => {
+      room.canPlaybackAudio = true;
+      emitter.emit(RoomEvent.AudioPlaybackStatusChanged);
+    }),
     localParticipant: {
       identity: "",
       setMicrophoneEnabled: async () => undefined,
@@ -194,6 +199,9 @@ describe("LiveKit room events", () => {
     expect(toLiveKitRoomEvent(REALTIME_ROOM_EVENT.disconnected)).toBe(
       RoomEvent.Disconnected,
     );
+    expect(
+      toLiveKitRoomEvent(REALTIME_ROOM_EVENT.audioPlaybackChanged),
+    ).toBe(RoomEvent.AudioPlaybackStatusChanged);
 
     // The adapter deliberately publishes LiveKit's own strings; a rename in
     // either module must fail this contract.
@@ -205,6 +213,9 @@ describe("LiveKit room events", () => {
       REALTIME_ROOM_EVENT.activeSpeakersChanged,
     );
     expect(RoomEvent.Disconnected).toBe(REALTIME_ROOM_EVENT.disconnected);
+    expect(RoomEvent.AudioPlaybackStatusChanged).toBe(
+      REALTIME_ROOM_EVENT.audioPlaybackChanged,
+    );
   });
 
   it("forwards every data packet argument unchanged and detaches by reference", () => {
@@ -627,6 +638,47 @@ describe("remote audio hosting", () => {
     expect(track.attach).not.toHaveBeenCalled();
 
     return port.disconnect();
+  });
+});
+
+/* ---------------------------- playback blocking --------------------------- */
+
+describe("remote audio playback blocking", () => {
+  interface PlaybackControls {
+    canPlaybackAudio: boolean;
+    startAudio: ReturnType<typeof vi.fn>;
+  }
+
+  it("reports blocked playback, resumes from the port, and clears on resume", async () => {
+    const emitter = new FakeRoomEmitter();
+    const room = createFakeRoom(emitter);
+    const controls = room as unknown as PlaybackControls;
+    const port = createLiveKitRoomWith(
+      { token: "invitation-1" },
+      () => room,
+      null,
+    );
+
+    const reported: boolean[] = [];
+    port.on(REALTIME_ROOM_EVENT.audioPlaybackChanged, () => {
+      reported.push(port.audioPlaybackBlocked);
+    });
+
+    expect(port.audioPlaybackBlocked).toBe(false);
+
+    // The browser refused autoplay after the remote track attached. LiveKit
+    // reports that only through the event, so the transport must track it.
+    controls.canPlaybackAudio = false;
+    emitter.emit(RoomEvent.AudioPlaybackStatusChanged);
+    expect(port.audioPlaybackBlocked).toBe(true);
+
+    await port.startAudio();
+    expect(controls.startAudio).toHaveBeenCalledTimes(1);
+    expect(port.audioPlaybackBlocked).toBe(false);
+    expect(reported).toEqual([true, false]);
+
+    await port.disconnect();
+    expect(emitter.count(RoomEvent.AudioPlaybackStatusChanged)).toBe(0);
   });
 });
 
