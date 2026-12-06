@@ -36,6 +36,7 @@ import type {
 import {
   CAPTION_TOPIC,
   LK_TRANSCRIPTION_TOPIC,
+  TYPED_TURN_MAX_CHARS,
   TYPED_TURN_TOPIC,
 } from "@/lib/utils/constants";
 
@@ -171,11 +172,9 @@ const DEFAULT_FINISH_TIMEOUT_MS = 12_000;
 const DEFAULT_ECHO_WINDOW_MS = 3_000;
 const NATIVE_TEXT_MAX_CHARS = 4_000;
 /**
- * Mirrors the worker's TYPED_TURN_MAX_CHARS (scripts/livekit-agent.mjs). The
- * worker rejects a longer packet, and the existing hook caps the draft input at
- * the same length; the adapter trims defensively before it publishes.
+ * The worker rejects a longer packet, and the existing hook caps the draft input
+ * at the same shared value; the adapter trims defensively before it publishes.
  */
-const TYPED_TURN_MAX_CHARS = 2_000;
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
