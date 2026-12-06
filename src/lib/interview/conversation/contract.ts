@@ -83,13 +83,29 @@ export type ConversationEvent =
  */
 export interface ConversationAdapter {
   readonly kind: ConversationKind;
-  start(): Promise<void>;
+  /**
+   * Opens the call. The greeting and the ready-pause decision travel with the
+   * call so the adapter never has to guess content or be constructed with it.
+   */
+  start(input: ConversationStart): Promise<void>;
   commitTurn(text: string, source: TurnSource): Promise<void>;
   flushSpoken(): Promise<void>;
   setMic(on: boolean): Promise<void>;
-  finish(): Promise<void>;
+  /**
+   * Ends the call and speaks `closing` as the last turn. The caller passes the
+   * sentence only after `script.complete()` resolved, so a failed save cannot
+   * be announced as done.
+   */
+  finish(closing: string): Promise<void>;
   subscribe(listener: (event: ConversationEvent) => void): () => void;
   dispose(): Promise<void>;
+}
+
+/** First-turn input: content and the ready question, no provider detail. */
+export interface ConversationStart {
+  candidateName: string | null;
+  greeting: string;
+  asksReady: boolean;
 }
 
 /**
@@ -109,4 +125,4 @@ export interface ConversationScript {
   complete(): Promise<void>;
 }
 
-export const CONVERSATION_CONTRACT_VERSION = 1;
+export const CONVERSATION_CONTRACT_VERSION = 2;
