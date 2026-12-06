@@ -9,6 +9,7 @@ import {
 } from "@/components/interview/conversation/use-conversation-room";
 import { createComposedAdapter } from "@/lib/interview/conversation/adapters/composed";
 import { createRealtimeAdapter } from "@/lib/interview/conversation/adapters/realtime";
+import type { RealtimeHistoryTurn } from "@/lib/interview/conversation/adapters/realtime";
 import type { ConversationAdapter } from "@/lib/interview/conversation/contract";
 import { interviewerScript } from "@/lib/interview/conversation/script";
 import { createInterviewerComposedTransport } from "@/lib/interview/conversation/transports/interviewer-composed";
@@ -99,6 +100,51 @@ function gateAdapterStart(
 }
 
 /**
+ * How long the room waits for the persisted transcript before starting
+ * anyway. The adapter has no hydration deadline of its own, so the page bounds
+ * it here; a timeout is treated as "no history", never as an error.
+ */
+const HISTORY_TIMEOUT_MS = 5_000;
+
+/**
+ * Load the turns the server already stored for this invitation, oldest first.
+ * The room needs them after a reload or a rejoin, where the adapter is rebuilt
+ * and holds no transcript of its own.
+ */
+async function loadPersistedTurns(
+  token: string,
+): Promise<readonly RealtimeHistoryTurn[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), HISTORY_TIMEOUT_MS);
+  try {
+    const response = await fetch(
+      `/api/v1/interviews/invitations/${encodeURIComponent(token)}/turns`,
+      { signal: controller.signal, headers: { accept: "application/json" } },
+    );
+    if (!response.ok) return [];
+    const body = (await response.json()) as {
+      messages?: readonly {
+        speakerType?: string;
+        contentText?: string;
+        captionItemId?: string | null;
+      }[];
+    };
+    return (body.messages ?? []).flatMap((message) => {
+      const speaker = message.speakerType;
+      const text = message.contentText;
+      if (!text) return [];
+      if (speaker !== "interviewer" && speaker !== "candidate") return [];
+      return [{ speaker, text, itemId: message.captionItemId ?? null }];
+    });
+  } catch {
+    // A slow or refused history load must not delay or break the room.
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Live interview room. Exactly one adapter is chosen from the session's
  * runtime mode and both runtimes then follow the same conversation path:
  * shared adapter contract, shared hook, shared shell, shared copy.
@@ -141,6 +187,11 @@ export function InterviewRoom({
             kind: "interviewer",
             candidateName: INTERVIEW_CANDIDATE_NAME,
             room: createLiveKitRoom({ surface: "interview", token }),
+            // The room is rebuilt on rejoin, so the transcript must come from
+            // the turns the server already persisted rather than from memory.
+            // A slow or failed load is not fatal: the adapter lets the live
+            // conversation continue and the next request tries again.
+            loadHistory: () => loadPersistedTurns(token),
           }),
           startGate,
         )
@@ -320,3 +371,4 @@ function InterviewRoomView({
     />
   );
 }
+
