@@ -1,5 +1,14 @@
 "use client";
 
+/**
+ * @deprecated Superseded by the shared conversation core: `useConversationRoom`
+ * with the composed adapter, rendered through `ConversationShell`. Kept
+ * temporarily as a reference implementation for the behaviour it encoded (mute
+ * submits, half-duplex capture, opening turn, turn ordering). Nothing in the app
+ * imports it any more; its own tests still exercise it. Do not add features
+ * here - fix the core instead, or the two rooms can drift again.
+ */
+
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { PhoneOff } from "lucide-react";
