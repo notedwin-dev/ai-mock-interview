@@ -4,6 +4,7 @@ import {
   AGENT_FIELDS,
   agentLlmOutputSchema,
   agentTurnInputSchema,
+  COMPOSED_READY_REPLY,
   createInterviewFromAgentConfig,
   runAgentTurn,
   type AgentLlmOutput,
@@ -13,6 +14,7 @@ import {
   buildInstructions,
   GENERATION_FIELDS,
   mapAnswersToConfig,
+  questionForField,
 } from "./generation-contract.mjs";
 
 // The planner must create the session in the account's ACTIVE runtime. Provider
@@ -107,6 +109,28 @@ describe("planner prompt and schema alignment", () => {
     expect(instructions).not.toContain("Do not wait to be asked before explaining the options");
   });
 
+  it("asks the same six questions and strictness explanation as the realtime prompt", () => {
+    const instructions = buildComposedInstructions("Adrian", { opening: false });
+    for (const field of GENERATION_FIELDS) {
+      expect(instructions).toContain(field.description);
+      // The deterministic repair question must be the realtime wording, not a
+      // paraphrase that only the composed path would ever speak.
+      expect(questionForField(field.name)).toBe(field.description);
+    }
+    expect(instructions).toContain("I can give feedback three ways");
+    expect(instructions).toContain("Which would you like?");
+    expect(instructions).toContain("do not read it as a bulleted list");
+    // The closing sentence is duplicated in agent.ts; this keeps it in sync.
+    expect(instructions).toContain(COMPOSED_READY_REPLY);
+  });
+
+  it("records every answer and accepts several details in one sentence", () => {
+    const instructions = buildComposedInstructions("Adrian", { opening: false });
+    expect(instructions).toContain("include every answer the candidate has given so far");
+    expect(instructions).toContain("One sentence may answer several fields");
+    expect(instructions).toContain("never ask again for a detail that is already answered");
+  });
+
   it("accepts follow-up turns beyond the old 13-message cap", () => {
     const messages = Array.from({ length: 40 }, (_, i) => ({
       role: i % 2 === 0 ? ("candidate" as const) : ("agent" as const),
@@ -168,15 +192,23 @@ describe("runAgentTurn", () => {
 
     expect(result.ready).toBe(true);
     expect(result.config).toEqual(mapAnswersToConfig(fullAnswers));
+    // The closing intent is the shared deterministic sentence, not whatever the
+    // model chose to say on the turn that completed the gather.
+    expect(result.reply).toBe(COMPOSED_READY_REPLY);
+    expect(result.reply).not.toContain("?");
   });
 
   it.each([
     { amount: "0", ready: false },
     { amount: "51", ready: false },
     { amount: "not-a-number", ready: false },
-    { amount: "five", ready: false },
-    { amount: "5", ready: true },
-  ])("validates the question budget $amount before declaring ready", async ({ amount, ready }) => {
+    { amount: "five or six", ready: false },
+    { amount: "five", ready: true, questionCount: 5 },
+    { amount: "ten", ready: true, questionCount: 10 },
+    { amount: "ten questions", ready: true, questionCount: 10 },
+    { amount: "twenty five", ready: true, questionCount: 25 },
+    { amount: "5", ready: true, questionCount: 5 },
+  ])("validates the question budget $amount before declaring ready", async ({ amount, ready, questionCount }) => {
     const generate = vi.fn(async () => ({
       reply: "Your plan is ready.",
       missingFields: [],
@@ -192,7 +224,7 @@ describe("runAgentTurn", () => {
     if (ready) {
       expect(result.ready).toBe(true);
       expect(result.missingFields).not.toContain("amount");
-      expect(result.config?.questionCount).toBe(5);
+      expect(result.config?.questionCount).toBe(questionCount);
     } else {
       expect(result.ready).toBe(false);
       expect(result.missingFields).toContain("amount");
@@ -236,9 +268,9 @@ describe("runAgentTurn", () => {
     );
 
     expect(result.ready).toBe(false);
-    expect(result.missingFields).toEqual(expect.arrayContaining(["amount", "strictness"]));
-    // Amount is behind strictness in the model's array but comes first in the
-    // shared required field order.
+    expect(result.missingFields).toEqual(["amount"]);
+    // Amount comes first in the shared required field order, and the model's
+    // stale strictness entry is dropped because the value is already valid.
     expect(result.reply).toContain("How many questions");
     expect(result.reply).not.toContain("feedback mode");
   });
@@ -283,7 +315,7 @@ describe("runAgentTurn", () => {
     expect(result.reply).toBe("Which feedback mode would you prefer?");
   });
 
-  it("treats an unnormalized strictness answer as missing and asks again", async () => {
+  it("accepts a natural strictness answer instead of re-asking a normalised value", async () => {
     const generate = vi.fn(async () => ({
       reply: "Got it!",
       missingFields: [],
@@ -296,9 +328,27 @@ describe("runAgentTurn", () => {
       generate: generate as never,
     });
 
+    expect(result.ready).toBe(true);
+    expect(result.config?.strictness).toBe("supportive");
+    expect(result.missingFields).not.toContain("strictness");
+  });
+
+  it("re-asks a genuinely ambiguous strictness answer instead of guessing", async () => {
+    const generate = vi.fn(async () => ({
+      reply: "Got it!",
+      missingFields: [],
+      ...fullAnswers,
+      strictness: "not sure",
+    }));
+    const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "not sure" }] }, {
+      resolveRoute: async () => route,
+      resolveUserName: async () => "Adrian",
+      generate: generate as never,
+    });
+
     expect(result.ready).toBe(false);
     expect(result.missingFields).toContain("strictness");
-    expect(result.reply).toContain("feedback mode");
+    expect(result.reply).toContain("How strict should the feedback be");
   });
 
   it("counts empty answers as missing even when the model reports none", async () => {
@@ -319,12 +369,12 @@ describe("runAgentTurn", () => {
     expect(result.missingFields).toEqual(["techstack"]);
   });
 
-  it("never exposes a generated config while required fields are still missing", async () => {
-    // Even with every answer present, an outstanding strictness answer blocks
-    // the mapped config — the model cannot short-circuit the gather phase.
+  it("keeps a free-text field missing when the model flags it as ambiguous", async () => {
+    // A non-empty value is not proof the answer addresses the question. For
+    // free-text fields only the model can judge that, so its signal is kept.
     const generate = vi.fn(async () => ({
-      reply: "How strict should the feedback be?",
-      missingFields: ["strictness"],
+      reply: "Could you tell me which role in your own words?",
+      missingFields: ["role"],
       ...fullAnswers,
     }));
 
@@ -336,7 +386,130 @@ describe("runAgentTurn", () => {
 
     expect(result.ready).toBe(false);
     expect(result.config).toBeNull();
-    expect(result.missingFields).toEqual(["strictness"]);
+    expect(result.missingFields).toEqual(["role"]);
+  });
+
+  it("does not re-ask a canonical field the model mistakenly flagged as missing", async () => {
+    // The model normalised strictness to "Rigorous" but still listed it as
+    // missing. Re-asking here made the candidate answer the same question twice.
+    const generate = vi.fn(async () => ({
+      reply: "How strict should the feedback be?",
+      missingFields: ["strictness"],
+      ...fullAnswers,
+    }));
+
+    const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "rigorous" }] }, {
+      resolveRoute: async () => route,
+      resolveUserName: async () => "Adrian",
+      generate: generate as never,
+    });
+
+    expect(result.ready).toBe(true);
+    expect(result.config?.strictness).toBe("rigorous");
+    expect(result.missingFields).toEqual([]);
+  });
+
+  it.each([
+    { field: "type", value: "Mix", expected: "general" },
+    { field: "type", value: "technical and behavioral", expected: "general" },
+    { field: "type", value: "Behavioural", expected: "behavioral" },
+    { field: "strictness", value: "still supportive", expected: "supportive" },
+    { field: "strictness", value: "Strict", expected: "rigorous" },
+  ] as const)("normalises $field '$value' without re-asking", async ({ field, value, expected }) => {
+    const generate = vi.fn(async () => ({
+      reply: "Got it!",
+      missingFields: [],
+      ...fullAnswers,
+      [field]: value,
+    }));
+    const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: value }] }, {
+      resolveRoute: async () => route,
+      resolveUserName: async () => "Adrian",
+      generate: generate as never,
+    });
+
+    expect(result.ready).toBe(true);
+    expect(result.missingFields).not.toContain(field);
+    if (field === "type") expect(result.config?.category).toBe(expected);
+    if (field === "strictness") expect(result.config?.strictness).toBe(expected);
+  });
+
+  it("accepts several fields answered in one follow-up sentence", async () => {
+    const generate = vi.fn(
+      async (_route: LlmRoute, options: { instructions: string; prompt: string }) => {
+        // This is a follow-up, not the opening turn.
+        expect(options.instructions).not.toContain("This is the first turn");
+        expect(options.prompt).toContain(
+          "candidate: I am a senior backend engineer, give me 8 rigorous Node.js questions",
+        );
+        return { reply: "Got it!", missingFields: [], ...fullAnswers, level: "Senior", amount: "8" };
+      },
+    );
+
+    const result = await runAgentTurn(
+      USER_ID,
+      {
+        messages: [
+          { role: "agent", content: "What role would you like to train for?" },
+          {
+            role: "candidate",
+            content: "I am a senior backend engineer, give me 8 rigorous Node.js questions",
+          },
+        ],
+      },
+      {
+        resolveRoute: async () => route,
+        resolveUserName: async () => "Adrian",
+        generate: generate as never,
+      },
+    );
+
+    expect(result.ready).toBe(true);
+    expect(result.config?.questionCount).toBe(8);
+    expect(result.missingFields).toEqual([]);
+  });
+
+  it("fails explicitly when the model claims submission but no config is produced", async () => {
+    // A tech-stack token above the config limit passes the JSON schema (the
+    // whole field is valid text) but cannot become a saved plan. The turn must
+    // not end silently with `ready: false`.
+    const generate = vi.fn(async () => ({
+      reply: "I have submitted your interview.",
+      missingFields: [],
+      ...fullAnswers,
+      techstack: "x".repeat(100),
+    }));
+
+    await expect(
+      runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "done" }] }, {
+        resolveRoute: async () => route,
+        resolveUserName: async () => "Adrian",
+        generate: generate as never,
+      }),
+    ).rejects.toMatchObject({
+      code: "generation_failed",
+      message: expect.stringContaining("nothing was saved"),
+    });
+  });
+
+  it("corrects a false completion claim while fields are still outstanding", async () => {
+    const generate = vi.fn(async () => ({
+      reply: "I have submitted your interview.",
+      missingFields: ["role"],
+      ...fullAnswers,
+      role: "",
+    }));
+
+    const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "hi" }] }, {
+      resolveRoute: async () => route,
+      resolveUserName: async () => "Adrian",
+      generate: generate as never,
+    });
+
+    expect(result.ready).toBe(false);
+    expect(result.reply).toContain("I have not created the interview yet.");
+    expect(result.reply).toContain("What role would you like to train for?");
+    expect(result.reply).not.toContain("I have submitted");
   });
 
   it("rejects malformed conversation input before calling the provider", async () => {

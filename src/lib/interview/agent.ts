@@ -94,6 +94,129 @@ function collectedAnswers(output: AgentLlmOutput): Record<AgentField, string> {
   };
 }
 
+/**
+ * The composed planner's closing turn. Kept identical to the sentence in
+ * `buildComposedInstructions` (generation-contract.mjs) and asserted by a test;
+ * the realtime worker's closing line is only spoken after the save, so this
+ * line says "ready to review" instead of claiming the interview exists.
+ */
+export const COMPOSED_READY_REPLY =
+  "Your interview plan is ready to review. Thank you for the call.";
+
+/** Correction used when the model claims a save that did not happen. */
+export const COMPOSED_NOT_READY_REPLY = "I have not created the interview yet.";
+
+/** The three fields with a canonical vocabulary; free text stays as spoken. */
+const CANONICAL_FIELDS: readonly AgentField[] = ["type", "amount", "strictness"];
+
+function answerWords(value: string): string[] {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+/**
+ * Canonical interview type. The candidate may say "mix", "general" or
+ * "technical and behavioral"; all of those are the same approved value. A
+ * value with no single recognised meaning stays empty so the field is re-asked
+ * instead of guessed.
+ */
+function canonicalType(value: string): string {
+  const tokens = answerWords(value);
+  const has = (words: readonly string[]) => tokens.some((token) => words.includes(token));
+  const technical = has(["technical", "tech"]);
+  const behavioral = has(["behavioral", "behavioural", "behavior", "behaviour"]);
+  // "Technical and behavioral" is the approved mixed interview, not one of the
+  // two halves.
+  if (technical && behavioral) return "mixed";
+  if (has(["mixed", "mix", "general"])) return "mixed";
+  if (technical) return "technical";
+  if (behavioral) return "behavioral";
+  return "";
+}
+
+const STRICTNESS_SYNONYMS: Record<"supportive" | "balanced" | "rigorous", readonly string[]> = {
+  supportive: ["supportive", "support", "gentle", "encouraging", "encouragement"],
+  balanced: ["balanced", "balance", "moderate", "realistic", "fair"],
+  rigorous: ["rigorous", "rigor", "strict", "demanding", "tough"],
+};
+
+/**
+ * Canonical feedback mode. "Still supportive" is supportive; "not strict" is
+ * ambiguous, because a negated mode is not the opposite mode. Anything that
+ * names two modes or carries a negation is left empty and therefore re-asked.
+ */
+function canonicalStrictness(value: string): string {
+  const tokens = answerWords(value);
+  if (tokens.some((token) => ["not", "no", "never", "neither", "nor"].includes(token))) return "";
+  const matches = (Object.keys(STRICTNESS_SYNONYMS) as (keyof typeof STRICTNESS_SYNONYMS)[]).filter(
+    (mode) => tokens.some((token) => STRICTNESS_SYNONYMS[mode].includes(token)),
+  );
+  return matches.length === 1 ? matches[0] : "";
+}
+
+const NUMBER_WORDS: Record<string, number> = {
+  one: 1,
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+  ten: 10,
+  eleven: 11,
+  twelve: 12,
+  thirteen: 13,
+  fourteen: 14,
+  fifteen: 15,
+  sixteen: 16,
+  seventeen: 17,
+  eighteen: 18,
+  nineteen: 19,
+  twenty: 20,
+  thirty: 30,
+  forty: 40,
+  fifty: 50,
+};
+
+/**
+ * Canonical question budget as digits. Exactly one number expression is
+ * accepted ("10", "10 questions", "ten", "twenty five"). A range or a choice
+ * ("between 5 and 10", "five or six") is ambiguous and stays empty so the
+ * amount is re-asked instead of being narrowed to a number the candidate did
+ * not choose.
+ */
+function canonicalAmount(value: string): string {
+  const text = value.trim().toLowerCase();
+  const digitGroups = text.match(/\d+/g);
+  if (digitGroups) return digitGroups.length === 1 ? String(Number.parseInt(digitGroups[0], 10)) : "";
+  const tokens = text.replace(/[^a-z\s-]/g, " ").split(/[\s-]+/).filter(Boolean);
+  const values = tokens
+    .filter((token) => NUMBER_WORDS[token] !== undefined)
+    .map((token) => NUMBER_WORDS[token]);
+  if (values.length === 1) return String(values[0]);
+  // "twenty five" / "forty two" is one number: a tens word followed by a unit.
+  if (values.length === 2 && values[0] >= 20 && values[0] % 10 === 0 && values[1] >= 1 && values[1] <= 9) {
+    return String(values[0] + values[1]);
+  }
+  return "";
+}
+
+const COMPLETION_CLAIM =
+  /\b(?:submitted|submitting|generated|created|saved|all set|ready to review|finished)\b/i;
+const COMPLETION_NEGATION =
+  /\b(?:not|never|no|cannot|failed|couldn['t]*|didn['t]*|isn['t]*|wasn['t]*|haven['t]*)\b/i;
+
+/** True when the model says it already saved the plan. */
+function claimsCompletion(reply: string): boolean {
+  return COMPLETION_CLAIM.test(reply) && !COMPLETION_NEGATION.test(reply);
+}
+
 export const agentTurnInputSchema = z
   .object({
     messages: z
@@ -196,33 +319,38 @@ export async function runAgentTurn(
   const generate = deps.generate ?? generateStructured;
   const output = agentLlmOutputSchema.parse(await generate(route, options));
 
-  // The model cannot bypass the gather phase: the config is derived from the
-  // six answers only when none is outstanding, through the shared mapping.
-  const answers = collectedAnswers(output);
+  // Canonicalise the three closed-vocabulary fields before deciding what is
+  // still missing. "mix", "ten" and "still supportive" are answers, not
+  // reasons to ask the candidate again; the spoken answers stay untouched.
+  const answers: Record<AgentField, string> = {
+    ...collectedAnswers(output),
+    type: canonicalType(output.type ?? ""),
+    amount: canonicalAmount(output.amount ?? ""),
+    strictness: canonicalStrictness(output.strictness ?? ""),
+  };
   // `mapAnswersToConfig` silently drops 0 / non-numeric amounts, and a value
   // above the schema maximum fails with no field named in the result. Either
   // case must keep the plan unready and ask for the amount again.
-  const normalizedAmount = answers.amount.trim();
-  const questionCount = /^\d{1,2}$/.test(normalizedAmount)
-    ? Number.parseInt(normalizedAmount, 10)
+  const questionCount = /^\d{1,2}$/.test(answers.amount)
+    ? Number.parseInt(answers.amount, 10)
     : Number.NaN;
   const amountValid =
     Number.isInteger(questionCount) &&
     questionCount >= MIN_QUESTION_COUNT &&
     questionCount <= MAX_QUESTION_COUNT;
-  const typeValid = ["technical", "behavioral", "mixed"].includes(answers.type.trim().toLowerCase());
-  const strictnessValid = ["supportive", "balanced", "rigorous"].includes(
-    answers.strictness.trim().toLowerCase(),
-  );
   const missingFields = [
     ...new Set<AgentField>([
-      ...output.missingFields,
+      // A recognised canonical value wins over a stale missing entry. The
+      // model sometimes lists a field it has already normalised (for example
+      // it returns "supportive" and still names strictness as missing), which
+      // used to make the candidate answer the same question twice. Free-text
+      // fields keep the model's ambiguity signal because only the model can
+      // judge whether an answer actually addresses them.
+      ...output.missingFields.filter(
+        (field) => !CANONICAL_FIELDS.includes(field) || answers[field].length === 0,
+      ),
       ...AGENT_FIELDS.filter(
-        (field) =>
-          answers[field].length === 0 ||
-          (field === "amount" && !amountValid) ||
-          (field === "type" && !typeValid) ||
-          (field === "strictness" && !strictnessValid),
+        (field) => answers[field].length === 0 || (field === "amount" && !amountValid),
       ),
     ]),
   ];
@@ -230,17 +358,31 @@ export async function runAgentTurn(
     ? agentConfigSchema.safeParse(mapAnswersToConfig(answers))
     : null;
   const config = mapped?.success ? mapped.data : null;
+  // The model said the plan was ready but no valid configuration came out of
+  // it. Ending silently here would leave the candidate on a dead screen with
+  // an unsaved interview, so fail loudly with the retryable route message.
+  if (missingFields.length === 0 && config === null) {
+    throw new AgentError(
+      "generation_failed",
+      "The interview could not be created from those details, so nothing was saved. Please try again.",
+    );
+  }
+  // Closing intent must not depend on the model's phrasing: when the plan is
+  // ready the candidate hears the shared deterministic sentence, never a
+  // question or a claim that something was saved. A false completion claim
+  // while fields are still outstanding is corrected before the repair question.
+  let reply = config ? COMPOSED_READY_REPLY : output.reply.trim();
+  if (!config && claimsCompletion(reply)) reply = COMPOSED_NOT_READY_REPLY;
+  if (!reply) reply = COMPOSED_NOT_READY_REPLY;
   // A model may acknowledge an answer without asking for the field that is
   // still missing (the classic "Got it!" dead end). Append a deterministic
   // question for the first outstanding field unless the reply already asks one.
   // Take that field from AGENT_FIELDS, not the model-ordered array, so the six
   // questions stay in the shared required order.
   const firstOutstanding = AGENT_FIELDS.find((field) => missingFields.includes(field));
-  const needsQuestion = firstOutstanding !== undefined && !output.reply.includes("?");
+  const needsQuestion = firstOutstanding !== undefined && !reply.includes("?");
   return {
-    reply: needsQuestion
-      ? `${output.reply.trim()} ${questionForField(firstOutstanding)}`
-      : output.reply,
+    reply: needsQuestion ? `${reply} ${questionForField(firstOutstanding)}` : reply,
     missingFields,
     config,
     ready: config !== null,
