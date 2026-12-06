@@ -907,7 +907,14 @@ export function createPlannerComposedTransport({
     }
 
     if (capture === runtime) capture = null;
-    if (!discard && runtime.streamId) {
+    // Release the server-side stream slot even when the caller discarded the
+    // transcript. A discard stops this provider session just as a finalize
+    // does, and the route counts a stream that received DELETE as no longer
+    // live, so keeping the request here would leave the slot occupied until the
+    // route's cleanup timer and a quick discard-restart cycle would 429.
+    // `finalizeCapture` clears `streamId` before its own discard stop, so this
+    // cannot send the same DELETE twice.
+    if (runtime.streamId) {
       const streamId = runtime.streamId;
       runtime.streamId = null;
       void deleteStream(streamId, lifecycle.signal);

@@ -1136,13 +1136,14 @@ describe("planner composed transport", () => {
     );
     started.source.emit({ type: "partial", text: "Not an answer." });
 
-    // stopCapture() releases provider capture and posts nothing; a discard or
-    // finalize that follows must not upload the buffered words either.
+    // stopCapture() releases provider capture and posts no audio; a finalize
+    // that follows must not upload the buffered words either. One DELETE is
+    // expected: closing the provider session frees the server's stream slot.
     await started.session.stop();
     await expect(
       started.session.finalize({ signal: controller.signal }),
     ).resolves.toBeNull();
-    expect(deletes).toBe(0);
+    expect(deletes).toBe(1);
 
     await transport.dispose();
   });

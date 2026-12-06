@@ -778,8 +778,11 @@ export async function GET(
       Boolean(decisionsApiKey) && (await hasAudioProcessingConsent(interview.userId));
     // Admission and insertion run without an intervening await, so concurrent
     // requests in this process cannot both pass the check.
+    // A stream that received DELETE is finishing, not live: its provider session
+    // is already closed, so it must not hold one of the two slots while the route
+    // waits for its final audio, or a discard-restart cycle would be refused.
     const active = [...streams.values()].filter(
-      (entry) => entry.sessionId === interview.sessionId,
+      (entry) => entry.sessionId === interview.sessionId && !entry.endRequested,
     ).length;
     if (active >= MAX_STREAMS_PER_INTERVIEW) {
       return jsonError(429, "stream_limit", "Too many live transcription streams are open.");

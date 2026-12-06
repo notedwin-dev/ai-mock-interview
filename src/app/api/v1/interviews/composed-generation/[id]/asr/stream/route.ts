@@ -423,7 +423,13 @@ export async function GET(
         "The configured speech-recognition provider does not support live transcription.",
       );
     }
-    const active = [...streams.values()].filter((entry) => entry.generationId === id).length;
+    // A stream that received DELETE is finishing, not live: its provider session
+    // is already closed, so it must not occupy one of the two slots while the
+    // route waits for its final audio. Otherwise a discard-restart cycle answers
+    // 429 even though nothing is transcribing.
+    const active = [...streams.values()].filter(
+      (entry) => entry.generationId === id && !entry.endRequested,
+    ).length;
     if (active >= MAX_STREAMS_PER_GENERATION) {
       return jsonError(429, "stream_limit", "Too many live transcription streams are open.");
     }
@@ -439,7 +445,7 @@ export async function GET(
     // before either registers its stream; nothing may await between this check
     // and the synchronous `streams.set` in the ReadableStream `start` below.
     const activeAfterAwait = [...streams.values()].filter(
-      (entry) => entry.generationId === id,
+      (entry) => entry.generationId === id && !entry.endRequested,
     ).length;
     if (activeAfterAwait >= MAX_STREAMS_PER_GENERATION) {
       return jsonError(429, "stream_limit", "Too many live transcription streams are open.");
