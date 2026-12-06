@@ -157,6 +157,10 @@ function findPersistedMatch(
     if (matched[index]) continue;
     const candidate = persisted[index]!;
     if (candidate.speaker !== line.speaker) continue;
+    // Only rows stored before captions carried ids may be matched by text. An
+    // id-bearing turn is a distinct answer even when its words repeat, so a
+    // live line with a new id must never be absorbed by an older stored turn.
+    if (candidate.itemId !== undefined) continue;
     if (candidate.text.trim() !== text) continue;
     return index;
   }

@@ -30,6 +30,37 @@ const REALTIME_DISCONNECT_MESSAGE =
   "The live room disconnected. Rejoin to continue the interview.";
 
 /**
+ * Realtime failures that mean the room or worker never reached a usable state.
+ * The adapter reports these with the verbatim messages below because it exports
+ * neither codes nor constants. A fresh adapter/attempt is the only recovery:
+ * the realtime `start()` is once-only, so retrying it cannot reconnect.
+ */
+export const REALTIME_RECONNECT_MESSAGES: ReadonlySet<string> = new Set([
+  REALTIME_DISCONNECT_MESSAGE,
+  "The live room could not be reached. Your room token may have been refused.",
+  "The AI interviewer did not start the conversation in time. Try again.",
+]);
+
+/**
+ * The realtime interviewer worker does not handle typed turns, so the page must
+ * not offer that action until worker support exists. The shared shell exposes
+ * the typed bar on every surface; a page-only view drops the draft changes and
+ * the submit, which keeps the control empty and its submit disabled. The
+ * adapter is guarded too, so no caller can publish a typed turn by another path.
+ */
+const TYPED_UNAVAILABLE_MESSAGE =
+  "Typed answers are not available in the live interview. Please speak your answer.";
+
+function lockTypedAnswers(view: ConversationRoomView): ConversationRoomView {
+  return {
+    ...view,
+    typedDraft: "",
+    setTypedDraft: () => undefined,
+    submitTyped: () => undefined,
+  };
+}
+
+/**
  * The invitation view carries no candidate name. The approved interviewer
  * greeting names the role and evaluation mode instead, so the contract's
  * candidate value is genuinely absent rather than overlooked.
@@ -95,6 +126,24 @@ function gateAdapterStart(
     dispose: () => {
       gate.release();
       return adapter.dispose();
+    },
+  };
+}
+
+/**
+ * Refuse a typed turn before it reaches the realtime adapter. The worker has no
+ * typed-answer handler, so publishing one would show a saved answer the
+ * interview never used. A rejection keeps the hook's error path honest instead
+ * of silently pretending the turn was accepted.
+ */
+function rejectTypedAnswers(adapter: ConversationAdapter): ConversationAdapter {
+  return {
+    ...adapter,
+    commitTurn(text, source) {
+      if (source === "typed") {
+        return Promise.reject(new Error(TYPED_UNAVAILABLE_MESSAGE));
+      }
+      return adapter.commitTurn(text, source);
     },
   };
 }
@@ -182,18 +231,20 @@ export function InterviewRoom({
     // joinRequested effect below opens it for autoJoin or a Join click.
     const startGate = createStartGate(!isPresetRealtime || attempt > 0);
     const conversationAdapter = isPresetRealtime
-      ? gateAdapterStart(
-          createRealtimeAdapter({
-            kind: "interviewer",
-            candidateName: INTERVIEW_CANDIDATE_NAME,
-            room: createLiveKitRoom({ surface: "interview", token }),
-            // The room is rebuilt on rejoin, so the transcript must come from
-            // the turns the server already persisted rather than from memory.
-            // A slow or failed load is not fatal: the adapter lets the live
-            // conversation continue and the next request tries again.
-            loadHistory: () => loadPersistedTurns(token),
-          }),
-          startGate,
+      ? rejectTypedAnswers(
+          gateAdapterStart(
+            createRealtimeAdapter({
+              kind: "interviewer",
+              candidateName: INTERVIEW_CANDIDATE_NAME,
+              room: createLiveKitRoom({ surface: "interview", token }),
+              // The room is rebuilt on rejoin, so the transcript must come from
+              // the turns the server already persisted rather than from memory.
+              // A slow or failed load is not fatal: the adapter lets the live
+              // conversation continue and the next request tries again.
+              loadHistory: () => loadPersistedTurns(token),
+            }),
+            startGate,
+          ),
         )
       : createComposedAdapter({
           kind: "interviewer",
@@ -306,21 +357,33 @@ function InterviewRoomView({
     !joinRequested &&
     view.status !== "done";
 
-  // Only the realtime adapter emits this disconnect. A composed failure must
-  // stay on the generic retry path and must never rebuild its adapter.
+  // A disconnected or never-joined realtime room is recovered with a new
+  // adapter, not the hook's last-action retry. A composed failure must stay on
+  // the generic retry path and must never rebuild its adapter.
   const rejoinAvailable =
     isPresetRealtime &&
     view.status !== "done" &&
     view.retry !== null &&
-    view.error === REALTIME_DISCONNECT_MESSAGE;
+    view.error !== null &&
+    REALTIME_RECONNECT_MESSAGES.has(view.error);
+
+  // The realtime worker has no typed-answer handler, so this page shows an
+  // annotated but inert typed bar. The composed interview and both planners
+  // keep the shared typed input.
+  const shellView = isPresetRealtime ? lockTypedAnswers(view) : view;
 
   return (
     <ConversationShell
-      view={view}
+      view={shellView}
       copy={{
         title: `Mock Interview for ${interview.jobRole}`,
         subtitle: `${interview.categoryNameSnapshot} - ${evaluationModeLabel(interview.evaluationMode)} mode`,
-        typedAriaLabel: "Your interview answer",
+        typedAriaLabel: isPresetRealtime
+          ? TYPED_UNAVAILABLE_MESSAGE
+          : "Your interview answer",
+        typedPlaceholder: isPresetRealtime
+          ? TYPED_UNAVAILABLE_MESSAGE
+          : undefined,
         typedSubmitVariant: "primary",
         endedMessage:
           "The interview has ended. Your transcript has been saved.",
