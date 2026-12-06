@@ -41,6 +41,43 @@ interface PlannerBoot {
   complete: () => Promise<void>;
 }
 
+/** A loaded plan, kept together with the generation it belongs to. */
+export interface PlanReview {
+  generationId: string;
+  config: ConfirmableConfig;
+}
+
+/**
+ * Read one polled plan body without letting an old generation leak into a new
+ * one.
+ *
+ * A rejoin replaces the boot and clears the review state, but a poll from the
+ * old boot can already have its response headers and finish reading the body
+ * afterwards. The cancellation check must therefore happen after the body
+ * await, and the generation id must travel with the config so confirmation
+ * posts the plan back to the generation that produced it rather than to
+ * whichever generation happens to be current.
+ */
+export async function readPlanReviewResponse(
+  response: Response,
+  generationId: string,
+  isCancelled: () => boolean,
+): Promise<PlanReview | null> {
+  const data = (await response.json().catch(() => null)) as {
+    status?: string;
+    config?: ConfirmableConfig | null;
+  } | null;
+  if (isCancelled()) return null;
+  if (
+    !data ||
+    (data.status !== "completed" && data.status !== "confirmed") ||
+    !data.config
+  ) {
+    return null;
+  }
+  return { generationId, config: data.config };
+}
+
 function createPlannerBoot(
   mode: RuntimeMode,
   candidateName: string | null,
@@ -147,7 +184,7 @@ export function PlannerRoom({ mode, candidateName = null }: PlannerRoomProps) {
     candidateName,
   });
 
-  const [readyConfig, setReadyConfig] = useState<ConfirmableConfig | null>(null);
+  const [readyReview, setReadyReview] = useState<PlanReview | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
 
   /**
@@ -171,7 +208,7 @@ export function PlannerRoom({ mode, candidateName = null }: PlannerRoomProps) {
   // but both end in the same record. Read that record so the page can offer the
   // same plan review either way.
   useEffect(() => {
-    if (reviewPhase === "inactive" || readyConfig) return;
+    if (reviewPhase === "inactive" || readyReview) return;
 
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -198,16 +235,13 @@ export function PlannerRoom({ mode, candidateName = null }: PlannerRoomProps) {
         );
         if (cancelled) return;
         if (response.ok) {
-          const data = (await response.json().catch(() => null)) as {
-            status?: string;
-            config?: ConfirmableConfig | null;
-          } | null;
-          if (
-            data &&
-            (data.status === "completed" || data.status === "confirmed") &&
-            data.config
-          ) {
-            setReadyConfig(data.config);
+          const review = await readPlanReviewResponse(
+            response,
+            generationId,
+            () => cancelled,
+          );
+          if (review) {
+            setReadyReview(review);
             return;
           }
         }
@@ -229,11 +263,13 @@ export function PlannerRoom({ mode, candidateName = null }: PlannerRoomProps) {
       cancelled = true;
       if (timer !== null) clearTimeout(timer);
     };
-  }, [boot, readyConfig, reviewPhase]);
+  }, [boot, readyReview, reviewPhase]);
 
   const confirmPlan = useCallback(
     async (config: ConfirmableConfig) => {
-      const generationId = boot.generationId();
+      // Confirm the generation the reviewed plan came from, never whichever
+      // boot is current when the button is clicked.
+      const generationId = readyReview?.generationId;
       if (!generationId) {
         throw new Error(
           "The interview could not be opened. Reload the page and try again.",
@@ -258,7 +294,7 @@ export function PlannerRoom({ mode, candidateName = null }: PlannerRoomProps) {
       }
       router.push(`/dashboard/interview/${body.sessionId}/ready`);
     },
-    [boot, router],
+    [readyReview, router],
   );
 
   const leave = useCallback(() => {
@@ -269,7 +305,7 @@ export function PlannerRoom({ mode, candidateName = null }: PlannerRoomProps) {
   // adapter, whose start is once-only. Rebuild the planner with a fresh room.
   const rejoin = useCallback(() => {
     if (mode === "custom") return;
-    setReadyConfig(null);
+    setReadyReview(null);
     setPlanError(null);
     setBoot(createPlannerBoot(mode, candidateName));
   }, [candidateName, mode]);
@@ -281,7 +317,7 @@ export function PlannerRoom({ mode, candidateName = null }: PlannerRoomProps) {
     view.error !== null &&
     REALTIME_RECONNECT_MESSAGES.has(view.error);
 
-  const subtitle = readyConfig
+  const subtitle = readyReview
     ? "Review the plan before you continue."
     : view.status === "done"
       ? "Your interview plan is ready."
@@ -289,8 +325,8 @@ export function PlannerRoom({ mode, candidateName = null }: PlannerRoomProps) {
         ? "The conversation needs your attention."
         : "Talk with your AI interviewer to shape the interview.";
 
-  const confirmation = readyConfig ? (
-    <GenerationConfirmation config={readyConfig} onConfirm={confirmPlan} />
+  const confirmation = readyReview ? (
+    <GenerationConfirmation config={readyReview.config} onConfirm={confirmPlan} />
   ) : undefined;
 
   return (

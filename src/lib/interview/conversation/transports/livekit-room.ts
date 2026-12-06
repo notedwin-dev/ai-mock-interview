@@ -173,6 +173,8 @@ const LIVEKIT_ROOM_EVENT: Record<RealtimeRoomEvent, RoomEvent> = {
   [REALTIME_ROOM_EVENT.transcriptionReceived]: RoomEvent.TranscriptionReceived,
   [REALTIME_ROOM_EVENT.activeSpeakersChanged]: RoomEvent.ActiveSpeakersChanged,
   [REALTIME_ROOM_EVENT.disconnected]: RoomEvent.Disconnected,
+  [REALTIME_ROOM_EVENT.audioPlaybackChanged]:
+    RoomEvent.AudioPlaybackStatusChanged,
 };
 
 export function toLiveKitRoomEvent(event: RealtimeRoomEvent): RoomEvent {
@@ -381,6 +383,13 @@ export function createLiveKitRoomWith(
   let closed = false;
   let connectPromise: Promise<void> | null = null;
   let generationId: string | undefined;
+  /**
+   * Mirrors `Room.canPlaybackAudio` for the surface. The browser can refuse to
+   * autoplay a subscribed remote track; LiveKit reports that through
+   * `AudioPlaybackStatusChanged` rather than rejecting `track.attach`, so the
+   * transport keeps the state and the page offers `startAudio()` from a click.
+   */
+  let audioPlaybackBlocked = false;
 
   /**
    * Remote audio tracks currently hosted in the document, keyed by the track
@@ -419,11 +428,19 @@ export function createLiveKitRoomWith(
     detachAllRemoteAudio();
   };
 
+  const handleAudioPlaybackStatusChanged: RealtimeRoomListener = () => {
+    audioPlaybackBlocked = room.canPlaybackAudio === false;
+  };
+
   // Bound at construction, before connect(), so a track that arrives with the
   // join response is never missed.
   emitter.on(RoomEvent.TrackSubscribed, handleTrackSubscribed);
   emitter.on(RoomEvent.TrackUnsubscribed, handleTrackUnsubscribed);
   emitter.on(RoomEvent.Disconnected, handleTrackRoomDisconnected);
+  emitter.on(
+    RoomEvent.AudioPlaybackStatusChanged,
+    handleAudioPlaybackStatusChanged,
+  );
 
   const disconnectOnce = createIdempotentAsyncAction(async () => {
     // Set before the first await so no new binding can be added while teardown
@@ -453,6 +470,10 @@ export function createLiveKitRoomWith(
     emitter.off(RoomEvent.TrackSubscribed, handleTrackSubscribed);
     emitter.off(RoomEvent.TrackUnsubscribed, handleTrackUnsubscribed);
     emitter.off(RoomEvent.Disconnected, handleTrackRoomDisconnected);
+    emitter.off(
+      RoomEvent.AudioPlaybackStatusChanged,
+      handleAudioPlaybackStatusChanged,
+    );
     detachAllRemoteAudio();
 
     await room.disconnect();
@@ -562,6 +583,18 @@ export function createLiveKitRoomWith(
     },
 
     disconnect: disconnectOnce,
+
+    get audioPlaybackBlocked(): boolean {
+      return audioPlaybackBlocked;
+    },
+
+    async startAudio(): Promise<void> {
+      if (closed) return;
+      await room.startAudio();
+      // `startAudio` resumes every hosted element; the event usually follows,
+      // but re-reading the flag keeps the surface correct without one.
+      audioPlaybackBlocked = room.canPlaybackAudio === false;
+    },
 
     registerTextStreamHandler(
       topic: string,
