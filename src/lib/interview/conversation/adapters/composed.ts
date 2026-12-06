@@ -756,9 +756,10 @@ export function createComposedAdapter(
         const session = capture;
         if (!session) {
           if (discardSpoken) {
-            // The typed answer that replaced this voice answer is already on
-            // its way; there is nothing to flush and nothing to resend.
-            pendingCommit = null;
+            // The typed answer that replaced this voice buffer is already on
+            // its way, and no capture is open, so there is nothing new to
+            // flush. A commit held from an earlier failed submission belongs to
+            // a different answer and is still owed, so it is left alone.
             return;
           }
           // A retry of a mute whose transcript was already consumed by the
@@ -770,6 +771,10 @@ export function createComposedAdapter(
         // Invalidate the generation before awaiting so a late window or
         // caption from this session can never commit.
         captureGeneration += 1;
+        // An answer held from an earlier failed submission is owed to the
+        // server and belongs to a different utterance than the one being
+        // discarded, so remember it across the flush.
+        const heldBefore = pendingCommit;
         const controller = beginAbort();
         let failure: unknown = null;
         try {
@@ -785,9 +790,10 @@ export function createComposedAdapter(
           }
           if (discardSpoken) {
             // A typed answer replaced this voice answer: close the utterance
-            // but throw the words away, and forget any held voice commit so a
-            // later retry cannot post them.
-            pendingCommit = null;
+            // but throw this capture's words away. Only an answer held from
+            // before this capture survives, because those words were already
+            // delivered and are still owed to the server.
+            pendingCommit = heldBefore;
           } else if (text && !disposed) {
             try {
               await enqueueCommit(() =>

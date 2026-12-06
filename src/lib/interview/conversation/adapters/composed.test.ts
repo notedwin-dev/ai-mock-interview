@@ -598,6 +598,31 @@ describe("createComposedAdapter mute flush", () => {
     expect(h.calls.submit).toHaveLength(0);
   });
 
+  it("keeps an earlier answer that is still owed when a later capture is discarded", async () => {
+    const h = harness({
+      finalizeQueue: [
+        { text: "First answer", itemId: "asr-1" },
+        { text: "Second answer", itemId: "asr-2" },
+      ],
+      submitFailures: 1,
+    });
+    await h.adapter.setMic(true);
+    await expect(h.adapter.setMic(false)).rejects.toBeInstanceOf(ComposedAdapterError);
+    expect(h.calls.submit).toHaveLength(1);
+
+    // A later capture is replaced by a typed answer and discarded. The first
+    // answer was already spoken and delivered, so it is still owed.
+    await h.adapter.setMic(true);
+    await h.adapter.setMic(false, { discardSpoken: true });
+    expect(h.calls.submit).toHaveLength(1);
+
+    // The next mute resends the owed answer with its original key, not the
+    // discarded words.
+    await h.adapter.setMic(false);
+    expect(h.calls.submit.map((call) => call.idempotencyKey)).toEqual(["id-1", "id-1"]);
+    expect(h.calls.submit[1]).toMatchObject({ text: "First answer", source: "voice" });
+  });
+
   it("does not carry caption suppression into the next capture session", async () => {
     const h = harness({ finalizeQueue: [{ text: "Yes" }] });
     await h.adapter.setMic(true);
