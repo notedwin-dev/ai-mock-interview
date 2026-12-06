@@ -33,6 +33,10 @@ class FakeRoom implements RealtimeRoom {
   };
   readonly handlers = new Map<RealtimeRoomEvent, Set<RealtimeRoomListener>>();
   readonly textHandlers = new Map<string, RealtimeTextStreamHandler>();
+  audioPlaybackBlocked = false;
+  readonly startAudioMock = vi.fn(async () => {
+    this.audioPlaybackBlocked = false;
+  });
   connected = false;
   listenersAtConnect = false;
   connectImpl = vi.fn(async () => {
@@ -52,6 +56,10 @@ class FakeRoom implements RealtimeRoom {
 
   disconnect(): Promise<void> {
     return this.disconnectMock();
+  }
+
+  startAudio(): Promise<void> {
+    return this.startAudioMock();
   }
 
   registerTextStreamHandler(topic: string, handler: RealtimeTextStreamHandler): void {
@@ -1108,12 +1116,16 @@ describe("createRealtimeAdapter typed turns", () => {
 });
 
 describe("createRealtimeAdapter finish", () => {
-  it("waits for the worker's done packet, then disconnects without speaking a closing", async () => {
+  it("disconnects an interviewer as soon as the caller's save is confirmed", async () => {
     const room = new FakeRoom();
     const adapter = createRealtimeAdapter({
       kind: "interviewer",
       candidateName: null,
       room,
+      // The pre-fix adapter waited this long for a `done` packet that only the
+      // planner worker publishes. A short budget keeps the regression test
+      // fast while still proving finish() does not take the planner path.
+      finishTimeoutMs: 200,
     });
     const events: ConversationEvent[] = [];
     adapter.subscribe((event) => events.push(event));
@@ -1121,7 +1133,13 @@ describe("createRealtimeAdapter finish", () => {
 
     const closing = "Thank you for your time. That concludes the interview.";
     const finished = adapter.finish(closing);
-    room.emitData({ done: true });
+    const settledWithoutDonePacket = await Promise.race([
+      finished.then(() => true),
+      wait(50).then(() => false),
+    ]);
+
+    // Regression: the interviewer must not wait for the planner-only `done`.
+    expect(settledWithoutDonePacket).toBe(true);
     await finished;
 
     expect(events.filter((event) => event.type === "done")).toHaveLength(1);
@@ -1131,6 +1149,12 @@ describe("createRealtimeAdapter finish", () => {
     // The browser never speaks the closing: it is not in any emitted line.
     expect(eventTexts(events)).not.toContain(closing);
     expect(room.disconnectMock).toHaveBeenCalledTimes(1);
+    expect(
+      events.some(
+        (event) =>
+          event.type === "error" && event.error.code === "worker_done_timeout",
+      ),
+    ).toBe(false);
 
     // A repeated finish after done is a no-op.
     await adapter.finish(closing);
@@ -1139,10 +1163,38 @@ describe("createRealtimeAdapter finish", () => {
     await adapter.dispose();
   });
 
-  it("emits a retryable error instead of hanging when done never arrives", async () => {
+  it("keeps a planner connected until the worker's done packet arrives", async () => {
     const room = new FakeRoom();
     const adapter = createRealtimeAdapter({
-      kind: "interviewer",
+      kind: "planner",
+      candidateName: null,
+      room,
+      finishTimeoutMs: 200,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+
+    const finished = adapter.finish("Thank you for your time.");
+    const settledWithoutDonePacket = await Promise.race([
+      finished.then(() => true),
+      wait(50).then(() => false),
+    ]);
+
+    expect(settledWithoutDonePacket).toBe(false);
+    room.emitData({ done: true });
+    await finished;
+
+    expect(events.filter((event) => event.type === "done")).toHaveLength(1);
+    expect(room.disconnectMock).toHaveBeenCalledTimes(1);
+
+    await adapter.dispose();
+  });
+
+  it("emits a retryable error instead of hanging when a planner's done never arrives", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "planner",
       candidateName: null,
       room,
       finishTimeoutMs: 10,
@@ -1187,6 +1239,80 @@ describe("createRealtimeAdapter finish", () => {
     expect(room.connectImpl).toHaveBeenCalledTimes(1);
 
     await adapter.dispose();
+  });
+});
+
+describe("createRealtimeAdapter capture lifecycle", () => {
+  it("stopCapture only disables the microphone", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+
+    await adapter.stopCapture();
+
+    expect(room.localParticipant.setMicrophoneEnabled).toHaveBeenCalledWith(
+      false,
+    );
+    // The worker owns voice persistence; completion must not post a turn.
+    expect(room.publishDataMock).not.toHaveBeenCalled();
+    expect(events.some((event) => event.type === "turnCommitted")).toBe(false);
+    expect(room.disconnectMock).not.toHaveBeenCalled();
+
+    await adapter.dispose();
+  });
+
+  it("discardSpoken is an honest no-op for worker-owned voice", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+    await adapter.setMic(true);
+    room.localParticipant.setMicrophoneEnabled.mockClear();
+    room.publishDataMock.mockClear();
+    events.length = 0;
+
+    await adapter.discardSpoken();
+
+    expect(room.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalled();
+    expect(room.publishDataMock).not.toHaveBeenCalled();
+    expect(events).toEqual([]);
+    expect(room.disconnectMock).not.toHaveBeenCalled();
+    expect(room.connected).toBe(true);
+
+    await adapter.dispose();
+  });
+
+  it("keeps both operations safe after dispose", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    await adapter.start(startInput());
+    await adapter.dispose();
+
+    room.localParticipant.setMicrophoneEnabled.mockClear();
+    room.publishDataMock.mockClear();
+    const disconnects = room.disconnectMock.mock.calls.length;
+
+    await expect(adapter.stopCapture()).resolves.toBeUndefined();
+    await expect(adapter.discardSpoken()).resolves.toBeUndefined();
+
+    expect(room.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalled();
+    expect(room.publishDataMock).not.toHaveBeenCalled();
+    expect(room.disconnectMock).toHaveBeenCalledTimes(disconnects);
   });
 });
 

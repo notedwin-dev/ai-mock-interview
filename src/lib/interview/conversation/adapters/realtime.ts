@@ -10,12 +10,14 @@
  * - translating the worker's caption packets and the native transcription
  *   stream into ordered conversation events,
  * - publishing a typed answer to the worker over the reliable data channel,
- * - waiting for the worker's `done` packet before disconnecting.
+ * - waiting for the planner worker's `done` packet before disconnecting (the
+ *   interviewer's save is confirmed by the page, so it disconnects at once).
  *
  * The worker owns everything that costs money or must be persisted: it speaks
- * the greeting and the closing, it commits voice and typed answers, and it
- * emits `done` only after its own save succeeded. The browser never persists a
- * realtime turn and never speaks a second closing or a greeting line.
+ * the greeting and the closing, it commits voice and typed answers, and the
+ * planner worker emits `done` only after its own save succeeded. The browser
+ * never persists a realtime turn and never speaks a second closing or a
+ * greeting line.
  *
  * The injected `RealtimeRoom` is a structural port, not a livekit-client
  * import. The page wiring wraps the real `Room` (which is why `connect` takes
@@ -48,6 +50,12 @@ export const REALTIME_ROOM_EVENT = {
   transcriptionReceived: "transcriptionReceived",
   activeSpeakersChanged: "activeSpeakersChanged",
   disconnected: "disconnected",
+  /**
+   * LiveKit's `AudioPlaybackStatusChanged`. A browser can refuse to autoplay
+   * remote audio; the event tells the surface to offer `startAudio()` from a
+   * user gesture instead of leaving the interviewer silent.
+   */
+  audioPlaybackChanged: "audioPlaybackChanged",
 } as const;
 
 export type RealtimeRoomEvent =
@@ -113,6 +121,16 @@ export interface RealtimeRoom {
   unregisterTextStreamHandler(topic: string): void;
   on(event: RealtimeRoomEvent, listener: RealtimeRoomListener): void;
   off(event: RealtimeRoomEvent, listener: RealtimeRoomListener): void;
+  /**
+   * True while the browser refuses to play remote audio. A surface listens for
+   * `audioPlaybackChanged` and offers `startAudio()` from a click.
+   */
+  readonly audioPlaybackBlocked: boolean;
+  /**
+   * Resumes remote audio playback. Browsers require this to run from a user
+   * gesture, so it is only ever called from a control the user clicks.
+   */
+  startAudio(): Promise<void>;
 }
 
 /* -------------------------------- options --------------------------------- */
@@ -140,8 +158,9 @@ export interface RealtimeAdapterOptions {
    */
   openingTimeoutMs?: number;
   /**
-   * How long to wait for the worker's `done` packet after `finish()`. Mirrors
-   * the existing room's closing safety wait.
+   * How long the planner waits for its worker's `done` packet after `finish()`.
+   * Mirrors the existing room's closing safety wait. The interviewer does not
+   * wait: its save is confirmed by the page before `finish()` is called.
    */
   finishTimeoutMs?: number;
   /**
@@ -1122,6 +1141,28 @@ export function createRealtimeAdapter(
       }
     },
 
+    async stopCapture(): Promise<void> {
+      if (disposed || closed) return;
+      // The worker owns voice capture and persistence; the browser never posts
+      // a voice turn. Completion therefore only needs to release the local
+      // microphone. Publishing, committing, or touching typed state here would
+      // create a turn after the save started, which is exactly what stopCapture
+      // exists to prevent.
+      try {
+        await room.localParticipant.setMicrophoneEnabled(false);
+      } catch {
+        // Best-effort, like a mute: the surface is moving to the safe state and
+        // must not receive a second failure during completion.
+      }
+    },
+
+    async discardSpoken(): Promise<void> {
+      // Realtime voice is buffered and committed by the worker, not the
+      // browser, so there is no local utterance to drop. This is an honest
+      // no-op, not a missing implementation: it must not disconnect, publish,
+      // or emit, and capture stays listening for the next answer.
+    },
+
     async finish(closing: string): Promise<void> {
       // The worker speaks the closing after its save succeeded. The browser
       // must never speak it again, so `closing` is only the contract's proof
@@ -1147,6 +1188,15 @@ export function createRealtimeAdapter(
 
       finishRequested = true;
       emitStatus("finishing");
+      // The interviewer's save is the browser's end-interview request, which
+      // already resolved before the hook called finish(). Only the planner's
+      // worker publishes a `done` packet, so waiting for one here would keep a
+      // finished interview connected until the timeout. Disconnect now and
+      // report done; the planner keeps the bounded worker wait below.
+      if (kind === "interviewer") {
+        await completeDone();
+        return;
+      }
       finishTimer = setTimeout(handleFinishTimeout, finishTimeoutMs);
       await new Promise<void>((resolve) => {
         finishResolve = resolve;

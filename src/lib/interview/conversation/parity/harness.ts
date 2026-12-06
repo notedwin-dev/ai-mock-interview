@@ -83,6 +83,8 @@ export type AdapterStep =
   | "commitTurn"
   | "flushSpoken"
   | "setMic"
+  | "stopCapture"
+  | "discardSpoken"
   | "finish";
 
 /** Everything the scripted adapter was asked to do, in call order. */
@@ -95,6 +97,8 @@ export type AdapterCall =
     }
   | { readonly step: "flushSpoken" }
   | { readonly step: "setMic"; readonly on: boolean }
+  | { readonly step: "stopCapture" }
+  | { readonly step: "discardSpoken" }
   | { readonly step: "finish"; readonly closing: string }
   | { readonly step: "dispose" };
 
@@ -149,6 +153,9 @@ function failureMessage(step: AdapterStep): string {
  *   nothing. That is what makes "mute submits" testable.
  * - `setMic(false)` only records that capture stopped. Committing is the
  *   caller's decision.
+ * - `stopCapture` records the stop-only operation and submits nothing.
+ * - `discardSpoken` drops the words buffered for the current answer and keeps
+ *   the (scripted) capture open.
  * - `finish(closing)` records the exact closing sentence and, only on success,
  *   emits `done`. A failed finish rejects and never claims completion.
  */
@@ -259,6 +266,23 @@ export function createScriptedAdapter(
     async setMic(on: boolean): Promise<void> {
       calls.push({ step: "setMic", on });
       if (failures.has("setMic")) throw new Error(failureMessage("setMic"));
+    },
+
+    async stopCapture(): Promise<void> {
+      calls.push({ step: "stopCapture" });
+      if (failures.has("stopCapture")) {
+        throw new Error(failureMessage("stopCapture"));
+      }
+    },
+
+    async discardSpoken(): Promise<void> {
+      calls.push({ step: "discardSpoken" });
+      if (failures.has("discardSpoken")) {
+        throw new Error(failureMessage("discardSpoken"));
+      }
+      // The current utterance is thrown away; any answer already committed is
+      // unaffected, so only the flush buffer is cleared.
+      buffer = null;
     },
 
     async finish(closing: string): Promise<void> {
@@ -842,6 +866,8 @@ function createFakeRealtimeRoom(): {
         return undefined;
       },
     },
+    audioPlaybackBlocked: false,
+    async startAudio(): Promise<void> {},
     async connect(): Promise<void> {},
     async disconnect(): Promise<void> {},
     registerTextStreamHandler(): void {},
