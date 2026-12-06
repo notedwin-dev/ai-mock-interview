@@ -87,11 +87,12 @@ describe("token-scoped room turns API", () => {
     await deps.tts.resolveRoute("11111111-1111-4111-8111-111111111111");
 
     // A typed turn's speech is a composed capability: the session's realtime
-    // mode must not scope the lookup to a row that carries no tts capability.
+    // mode must not scope the lookup to a row that carries no tts capability,
+    // and composed speech must never come from an unvalidated credential.
     expect(mocks.resolveForOutboundCall).toHaveBeenCalledWith(
       "11111111-1111-4111-8111-111111111111",
       "tts",
-      { ignoreActiveMode: true },
+      { ignoreActiveMode: true, requireValidated: true },
     );
   });
 

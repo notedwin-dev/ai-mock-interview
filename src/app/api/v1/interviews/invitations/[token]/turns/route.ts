@@ -78,9 +78,12 @@ export async function POST(
           try {
             // Typed-turn speech is a composed capability: resolve it
             // mode-agnostically (see the rule in room.ts), because a realtime
-            // provider row need not also carry tts.
+            // provider row need not also carry tts. It must still be a
+            // validated row: the selected runtime decides the pipeline, the
+            // composed voice is never an unvalidated credential.
             const resolved = await resolveForOutboundCall(userId, "tts", {
               ignoreActiveMode: true,
+              requireValidated: true,
             });
             return {
               providerName: resolved.providerName,

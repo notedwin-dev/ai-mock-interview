@@ -530,6 +530,35 @@ d("provider configuration service (integration)", () => {
     expect(tts.modelId).toBe("tts-1");
   });
 
+  it("never composes a capability from an unvalidated credential", async () => {
+    const userId = await createUser();
+    // The only enabled tts row was never probed. Mode-agnostic resolution
+    // without the guard returns it; the composed-capability rule must not.
+    await createProviderConfiguration(userId, {
+      ...customInput,
+      providerName: "unvalidated-tts",
+      capabilities: { tts: { modelId: "tts-1" } },
+    });
+
+    const plain = await resolveForOutboundCall(userId, "tts", { ignoreActiveMode: true });
+    expect(plain.providerName).toBe("unvalidated-tts");
+    await expect(
+      resolveForOutboundCall(userId, "tts", {
+        ignoreActiveMode: true,
+        requireValidated: true,
+      }),
+    ).rejects.toMatchObject({ code: "not_found" });
+
+    // Validating the same row makes it selectable again — no substitution.
+    await markValid(userId, "unvalidated-tts");
+    const validated = await resolveForOutboundCall(userId, "tts", {
+      ignoreActiveMode: true,
+      requireValidated: true,
+    });
+    expect(validated.providerName).toBe("unvalidated-tts");
+    expect(validated.modelId).toBe("tts-1");
+  });
+
   it("never resolves an unvalidated realtime credential for launch", async () => {
     const userId = await createUser();
     await createProviderConfiguration(userId, {

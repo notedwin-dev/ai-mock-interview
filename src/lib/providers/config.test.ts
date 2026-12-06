@@ -417,6 +417,32 @@ describe("shared capability selection (resolver + UI indicator)", () => {
     );
   });
 
+  it("requireValidated rejects an unvalidated row even as the only enabled row in mode-agnostic selection", () => {
+    const rows = [
+      candidate("only-tts", { tts: { modelId: "tts-1" } }, "unvalidated"),
+    ];
+    // Default mode-agnostic selection accepts it (the pre-existing behaviour
+    // that composed lookups must not rely on); the explicit option must not.
+    expect(pickServingRow(rows, "tts", null)?.userProviderConfigurationId).toBe("only-tts");
+    expect(pickServingRow(rows, "tts", null, { requireValidated: true })).toBeNull();
+  });
+
+  it("requireValidated prefers a validated serving row and leaves custom mode unchanged", () => {
+    const rows = [
+      candidate("newer-unvalidated", { tts: { modelId: "new" } }, "unvalidated"),
+      candidate("validated", { tts: { modelId: "valid" } }, "valid"),
+    ];
+    expect(
+      pickServingRow(rows, "tts", null, { requireValidated: true })
+        ?.userProviderConfigurationId,
+    ).toBe("validated");
+    // Plain custom-mode rules already reject unvalidated rows and are unchanged.
+    expect(pickServingRow(rows, "tts", "custom")?.userProviderConfigurationId).toBe(
+      "validated",
+    );
+    expect(pickServingRow(rows.slice(0, 1), "tts", "custom")).toBeNull();
+  });
+
   it("keeps scorer resolvable in custom mode without a validated credential", () => {
     const rows = [
       candidate("scorer-only", { scorer: { modelId: "judge" } }, "unvalidated"),

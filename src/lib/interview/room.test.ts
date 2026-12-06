@@ -3679,7 +3679,7 @@ describe("runRoomTurn", () => {
     expect(configMocks.resolveForOutboundCall).toHaveBeenCalledWith(
       context.userId,
       "llm",
-      { ignoreActiveMode: true },
+      { ignoreActiveMode: true, requireValidated: true },
     );
     expect(result.messages).toHaveLength(2);
     expect(messages).toHaveLength(2);

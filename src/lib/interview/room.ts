@@ -1320,14 +1320,17 @@ async function completeTurn(
     // reply, resolved by resolveRoomTtsRoute) is separate from the session mode.
     // Realtime provider rows need not carry llm/tts, so scoping these lookups to
     // "realtime" makes an ordinary typed answer unsendable in a realtime
-    // session. Resolve them mode-agnostically instead: ignoreActiveMode selects
-    // whichever enabled row actually serves the capability (a valid serving row
-    // is preferred), which is not a provider substitution or a silent fallback.
+    // session. Resolve them mode-agnostically instead: ignoreActiveMode +
+    // requireValidated selects whichever enabled row actually serves the
+    // capability, and only when that row's credential is proven. The selected
+    // runtime still decides the pipeline; the composed LLM is never an
+    // unvalidated credential and never a silent substitution.
     // ASR deliberately stays session-mode-scoped: a realtime session never
     // uses it.
     const route = await (deps.resolveRoute ?? (async (userId: string) => {
       const resolved = await resolveForOutboundCall(userId, "llm", {
         ignoreActiveMode: true,
+        requireValidated: true,
       });
       return {
         providerName: resolved.providerName,

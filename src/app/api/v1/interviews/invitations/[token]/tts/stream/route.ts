@@ -63,9 +63,12 @@ export async function POST(
   try {
     // A persisted interviewer reply is composed-pipeline speech: resolve it
     // mode-agnostically (see the rule in room.ts) so a realtime session whose
-    // realtime row does not carry tts can still stream its typed reply.
+    // realtime row does not carry tts can still stream its typed reply. The
+    // composed voice must come from a validated row -- mode-agnostic never
+    // means accepting an unvalidated credential.
     resolved = await resolveForOutboundCall(session.userId, "tts", {
       ignoreActiveMode: true,
+      requireValidated: true,
     });
   } catch {
     return jsonError(409, "voice_not_configured", "No text-to-speech provider is enabled.");
