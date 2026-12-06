@@ -11,7 +11,8 @@ import { reduceCumulativeSnapshot } from "@/lib/interview/cumulative-transcript"
 import { getDecisionsApiKey } from "@/lib/interview/decisions-env";
 import { assertComposedOwner, GenerationError } from "@/lib/interview/generation";
 import { createStreamOrder } from "@/lib/interview/stream-order";
-import { continuedSpeaking } from "@/lib/interview/pcm-speech";import { decideTurnCompletion } from "@/lib/interview/turn-decision";
+import { continuedSpeaking } from "@/lib/interview/pcm-speech";
+import { decideTurnCompletion } from "@/lib/interview/turn-decision";
 import { resolveForOutboundCall } from "@/lib/providers/config";
 import { ASR_STREAM_MAX_AGE_MS } from "@/lib/utils/constants";
 
@@ -203,9 +204,12 @@ async function handleFinal(id: string): Promise<void> {
         : segmentReduction.delta
       : entry.transcript
   ).trim();
-  if (rawCumulative) {
+  if (rawCumulative && segmentReduction?.kind !== "stale") {
+    // A stale snapshot contributes no new speech. Advancing either cursor to it
+    // would move the committed boundary backwards, so the next longer snapshot
+    // would replay the words in between as a new answer's prefix.
     entry.providerBaseline = rawCumulative;
-    if (segmentReduction?.kind !== "stale") entry.providerWatermark = rawCumulative;
+    entry.providerWatermark = rawCumulative;
   }
   // Take ownership of the buffer now: PCM arriving during the request belongs
   // to the NEXT turn decision, not to this one.
@@ -224,7 +228,9 @@ async function handleFinal(id: string): Promise<void> {
   const revision = ++entry.revision;
   entry.push(sse({ type: "final", revision }));
   const closeAnswer = () => {
-    if (rawCumulative) entry.answerBaseline = rawCumulative;
+    if (rawCumulative && segmentReduction?.kind !== "stale") {
+      entry.answerBaseline = rawCumulative;
+    }
   };
   // Decide the deferred case FIRST. A final that arrives while an earlier
   // decision is still pending often has no PCM of its own (that final detached

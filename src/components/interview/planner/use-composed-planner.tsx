@@ -411,6 +411,54 @@ export function micRelayActive(state: {
   return !state.relayStopped && !state.stale && !state.speaking;
 }
 
+export interface MicMutePlan {
+  /** The one answer to commit now, or null when nothing was spoken. */
+  submit: string | null;
+  /** Muting never parks spoken text in the typed field. */
+  typedDraft: null;
+  /** Keep the caption visible while the commit is posted (or when it is final). */
+  keepCaption: boolean;
+}
+
+/**
+ * Muting is a submit gesture, not a retraction: in a real interview, closing
+ * your mouth does not take back words the interviewer already heard. The text
+ * the provider has already transcribed is committed as the current answer, and
+ * it is never moved into the typed field. A draft that already became a
+ * conversation line is left alone, so muting cannot delete it.
+ */
+export function planMicMute(state: {
+  /** Text the quiet committer already armed for this draft. */
+  armedText: string;
+  /** The live draft/caption the candidate can see. */
+  draftText: string;
+  /** True when the draft already became a conversation line. */
+  committed: boolean;
+}): MicMutePlan {
+  if (state.committed) return { submit: null, typedDraft: null, keepCaption: true };
+  const text = state.armedText.trim() || state.draftText.trim();
+  return text
+    ? { submit: text, typedDraft: null, keepCaption: true }
+    : { submit: null, typedDraft: null, keepCaption: false };
+}
+
+/**
+ * Batch-capture rule for the planner. A recorder window is a whole answer
+ * fragment, so it cannot be trimmed like a PCM window: a window that ends while
+ * the interviewer is speaking is echo and must be discarded rather than
+ * transcribed. A stopped window (mute/unmount) is dropped too.
+ */
+export function shouldSubmitCaptureWindow(state: {
+  stopped: boolean;
+  hasAudio: boolean;
+  speaking: boolean;
+}): boolean {
+  return (
+    shouldSubmitBatchWindow({ stopped: state.stopped, hasAudio: state.hasAudio }) &&
+    !state.speaking
+  );
+}
+
 /**
  * Composed-mode planner adapter. It uses only the caller's custom providers:
  * speech recognition for candidate speech, the interviewer model for turns and
@@ -439,7 +487,8 @@ export function useComposedPlanner(): VoiceRoomShellProps {
   const markSpeaking = useCallback((value: boolean) => {
     speakingRef.current = value;
     setIsAgentSpeaking(value);
-  }, []);  // Real microphone activity, not caption presence: the shell's green pulse is
+  }, []);
+  // Real microphone activity, not caption presence: the shell's green pulse is
   // lit while the candidate actually speaks.
   const [isUserSpeaking, setIsUserSpeaking] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -584,7 +633,8 @@ export function useComposedPlanner(): VoiceRoomShellProps {
     audioUrlRef.current = null;
   }, []);
 
-  const stopMic = useCallback((preservePending = false) => {
+  const stopMic = useCallback((mode: "discard" | "preserve" = "discard") => {
+    const preservePending = mode === "preserve";
     // Muting is not a submit gesture. If the automatic finalization has not
     // completed yet, keep the pending words in an empty typed field instead of
     // deleting them; the candidate can edit and send explicitly.
@@ -619,18 +669,26 @@ export function useComposedPlanner(): VoiceRoomShellProps {
   const speak = useCallback(async (id: string, text: string) => {
     const token = ++playbackTokenRef.current;
     stopStreamingAudio();
+    stopUnaryPlayback();
+    // Claim the speaker before the request starts. The reply is already visible
+    // and its voice is about to play, so any PCM captured from here on is the
+    // interviewer's own output. Claiming before the fetch also closes the gap
+    // where echo could reach the provider. Every exit below releases the claim,
+    // so a failed or superseded request can never mute capture for good.
+    markSpeaking(true);
     // The fetch may resolve after unmount or after a newer turn replaced this
     // one; never start audio or flip the speaking state for a superseded reply.
     const isCurrent = () => mountedRef.current && token === playbackTokenRef.current;
     try {
       const speech = await requestComposedSpeech(id, text, isCurrent);
-      if (!speech || !isCurrent()) return;
+      if (!speech || !isCurrent()) {
+        // This reply still owns the token but has no audio: release the speaker
+        // or the relay would stay off for the rest of the interview. A
+        // superseded reply leaves the state to the newer token that replaced it.
+        if (isCurrent()) markSpeaking(false);
+        return;
+      }
       if (speech.mode === "stream") {
-        // A previous reply may still be playing through a unary element; stop
-        // it before PCM takes over so its `onended` cannot clear this
-        // utterance's speaking indicator. (A rejected stream request already
-        // fell back to a unary response inside requestComposedSpeech.)
-        stopUnaryPlayback();
         // `playPcmStream` rejects a current-generation transport failure; the
         // helper clears the speaking indicator in both the success and failure
         // paths without touching a newer token's state.
@@ -645,9 +703,6 @@ export function useComposedPlanner(): VoiceRoomShellProps {
 
       const blob = await speech.response.blob();
       if (!isCurrent()) return;
-      // Stop the previous turn before replacing it: an old `onended` must not
-      // later mark a newer utterance as finished.
-      stopUnaryPlayback();
       const url = URL.createObjectURL(blob);
       audioUrlRef.current = url;
       const audio = new Audio(url);
@@ -667,6 +722,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
       });
     } catch {
       // The planner text remains visible; only the voice is lost.
+      if (isCurrent()) markSpeaking(false);
     }
   }, [markSpeaking, playPcmStream, stopStreamingAudio, stopUnaryPlayback]);
 
@@ -867,11 +923,19 @@ export function useComposedPlanner(): VoiceRoomShellProps {
       const finished = finalConfigRef.current !== null;
       if (shouldReloadRestoredPlanner({ persisted: event.persisted, finished })) {
         window.location.reload();
+        return;
       }
+      if (!event.persisted) return;
+      // bfcache freezes timers and playback without running cleanup. A speaking
+      // flag captured before the freeze would otherwise keep the relay muted
+      // after the page is restored, silently ending transcription.
+      stopStreamingAudio();
+      stopUnaryPlayback();
+      markSpeaking(false);
     };
     window.addEventListener("pageshow", onPageShow);
     return () => window.removeEventListener("pageshow", onPageShow);
-  }, []);
+  }, [markSpeaking, stopStreamingAudio, stopUnaryPlayback]);
 
   useEffect(() => {
     let active = true;
@@ -933,9 +997,13 @@ export function useComposedPlanner(): VoiceRoomShellProps {
       teardownRef.current = null;
       stopMicLevel();
       setIsUserSpeaking(false);
+      stopStreamingAudio();
       stopUnaryPlayback();
+      // A remount (Strict Mode) reuses these refs; never restore them with the
+      // interviewer still marked as speaking, or capture would stay muted.
+      markSpeaking(false);
     };
-  }, [stopMicLevel, stopUnaryPlayback]);
+  }, [markSpeaking, stopMicLevel, stopStreamingAudio, stopUnaryPlayback]);
 
   async function startMic() {
     const id = idRef.current;
@@ -1219,7 +1287,7 @@ export function useComposedPlanner(): VoiceRoomShellProps {
                   ? "Live audio upload took too long, so the microphone was turned off. Turn it on again to continue."
                   : "Live audio could not be sent, so the microphone was turned off. Turn it on again to continue.",
             );
-            stopMic(true);
+            stopMic("preserve");
           },
           // Upload round-trip can be longer than a 256 ms capture window on a
           // slow link (measured ~345 ms); merge windows that queue behind the
@@ -1316,15 +1384,16 @@ export function useComposedPlanner(): VoiceRoomShellProps {
           timer = null;
         }
         if (
-          shouldSubmitBatchWindow({
+          shouldSubmitCaptureWindow({
             stopped,
             hasAudio: pending.length > 0,
+            speaking: speakingRef.current,
           })
         ) {
           void submitWindow();
-        } else if (stopped) {
-          // Mic-off/unmount stopped this window early: discard its partial
-          // audio instead of submitting a shortened planner answer.
+        } else {
+          // Mic-off/unmount or interviewer playback: discard this window's
+          // audio instead of submitting a shortened planner answer or echo.
           pending = [];
         }
         if (stopped) {
@@ -1410,9 +1479,23 @@ export function useComposedPlanner(): VoiceRoomShellProps {
   function toggleMic() {
     unlockAudio();
     if (micOn) {
-      // Muting only stops capture; the ASR final owns turn submission.
-      // Uncommitted words are preserved in the input, never silently deleted.
-      stopMic(true);
+      // Muting is a submit gesture for speech the provider has already heard.
+      // Parking those words in the typed field (or clearing the caption) would
+      // retract an answer the interviewer already heard; instead commit the
+      // buffered draft exactly like a quiet-grace commit.
+      const mute = planMicMute({
+        armedText: quietRef.current?.armedText() ?? "",
+        draftText: captionRef.current || partialRef.current,
+        committed: false,
+      });
+      if (mute.submit) {
+        // Treat the buffer as final so the committer's onCommit guard accepts
+        // it. submitSpoken also marks an in-flight semantic revision submitted,
+        // so its later decisive event cannot post the same answer twice.
+        draftFinalRef.current = true;
+        submitSpoken(mute.submit);
+      }
+      stopMic();
       return;
     }
     void startMic();

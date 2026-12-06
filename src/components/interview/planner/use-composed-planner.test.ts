@@ -16,9 +16,11 @@ import {
   latestFailedSpokenAnswer,
   mergeOpenTurnPartial,
   micRelayActive,
+  planMicMute,
   type QueuedTurnSnapshot,
   removeFailedSpokenAnswer,
   shouldPreserveNewerDraft,
+  shouldSubmitCaptureWindow,
   splitDecisiveDraft,
 } from "./use-composed-planner";
 
@@ -361,6 +363,76 @@ describe("microphone speaking detection", () => {
     gate.reset();
     expect(gate.push(0, 100)).toBe(false);
     expect(gate.push(0.3, 200)).toBe(true);
+  });
+});
+
+describe("mute commits what the interviewer already heard", () => {
+  it("commits the buffered transcript instead of parking it in the typed field", () => {
+    // The provider already transcribed this answer; closing the microphone must
+    // not move it to the input or drop it. One submit, no typed draft.
+    expect(
+      planMicMute({
+        armedText: "I led the migration.",
+        draftText: "I led the migration",
+        committed: false,
+      }),
+    ).toEqual({ submit: "I led the migration.", typedDraft: null, keepCaption: true });
+  });
+
+  it("uses the live caption when the quiet committer has not armed yet", () => {
+    expect(
+      planMicMute({
+        armedText: "",
+        draftText: "  I cut p95 by 40%.  ",
+        committed: false,
+      }),
+    ).toEqual({ submit: "I cut p95 by 40%.", typedDraft: null, keepCaption: true });
+  });
+
+  it("posts nothing when the microphone heard nothing", () => {
+    expect(planMicMute({ armedText: "", draftText: "   ", committed: false })).toEqual({
+      submit: null,
+      typedDraft: null,
+      keepCaption: false,
+    });
+  });
+
+  it("does not resubmit a caption that was already turned into a conversation line", () => {
+    // submitSpoken consumed the draft, so the caption mirror is empty and mute
+    // has nothing to retract or send again.
+    const caption = clearConsumedCaption("I led the migration.", "I led the migration");
+    expect(caption).toBe("");
+    expect(planMicMute({ armedText: "", draftText: caption, committed: true })).toEqual({
+      submit: null,
+      typedDraft: null,
+      keepCaption: true,
+    });
+  });
+});
+
+describe("batch capture window submission", () => {
+  it("submits a silent-interviewer speech window", () => {
+    expect(shouldSubmitCaptureWindow({ stopped: false, hasAudio: true, speaking: false })).toBe(
+      true,
+    );
+  });
+
+  it("drops a window recorded while the interviewer's voice was playing", () => {
+    // Batch capture cannot trim a window second by second, so this window is
+    // the interviewer's TTS returning through the microphone: echo, not an
+    // answer.
+    expect(shouldSubmitCaptureWindow({ stopped: false, hasAudio: true, speaking: true })).toBe(
+      false,
+    );
+  });
+
+  it("drops the window that was cut short by mute or unmount", () => {
+    expect(shouldSubmitCaptureWindow({ stopped: true, hasAudio: true, speaking: false })).toBe(
+      false,
+    );
+    expect(shouldSubmitCaptureWindow({ stopped: false, hasAudio: false, speaking: false })).toBe(
+      false,
+    );
   });
 });
 

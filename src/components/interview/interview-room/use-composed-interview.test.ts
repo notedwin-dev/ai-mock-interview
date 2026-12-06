@@ -64,6 +64,20 @@ describe("drain terminal answer", () => {
     expect(terminal.offerText(slot, "late tail")).toBe("ignored");
   });
 
+  it("posts the answer the interviewer already heard when mute starts the drain", () => {
+    const queue = createCapturePostGateQueue();
+    const terminal = createTerminalAnswerSlots({
+      issueSequence: () => 1,
+      reserveGate: () => queue.reserve(),
+    });
+    // Mute reserves the drain's terminal slot and hands it the buffered speech
+    // instead of clearing the caption: the answer is posted, not retracted.
+    const slot = terminal.reserve(1);
+    expect(terminal.claim(1)).toBe(slot);
+    expect(terminal.offerText(slot, "I led the migration.")).toBe("owner");
+    expect(terminal.beginPost(slot)).toBe("I led the migration.");
+  });
+
   it("keeps a later completed answer out of an earlier unposted slot", () => {
     const queue = createCapturePostGateQueue();
     let sequence = 0;

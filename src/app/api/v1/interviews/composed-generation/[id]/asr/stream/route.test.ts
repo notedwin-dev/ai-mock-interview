@@ -707,6 +707,78 @@ describe("composed ASR live-stream route", () => {
       expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: "Ted." });
     });
 
+    it("does not rewind the committed boundary when a stale shorter final arrives", async () => {
+      consent(true);
+      mocks.decideTurnCompletion.mockResolvedValue({
+        complete: true,
+        scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
+        decidedAt: 1,
+      });
+      const { streamId, reader, decoder } = await startGate();
+      const first = "I used Vue for the frontend.";
+      const second = "I used Vue for the frontend. I wrote component tests.";
+      const next = "I used Vue for the frontend. I wrote component tests. I deployed it.";
+
+      await postGate(streamId, A);
+      mocks.opened.at(-1)!.callbacks.onTranscript?.(first);
+      expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: first });
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "final",
+        decisive: true,
+        revision: 1,
+      });
+
+      await postGate(streamId, B);
+      mocks.opened.at(-1)!.callbacks.onTranscript?.(second);
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "transcript",
+        text: "I wrote component tests.",
+      });
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 2 });
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "final",
+        decisive: true,
+        revision: 2,
+      });
+
+      // A provider final re-sending the older, shorter cumulative must not move
+      // the committed boundary backwards. It contains no new speech, so it
+      // emits no transcript.
+      await postGate(streamId, B);
+      mocks.opened.at(-1)!.callbacks.onTranscript?.(first);
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 3 });
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "final",
+        decisive: true,
+        revision: 3,
+      });
+
+      // The next genuine snapshot carries only its own new sentence, not the
+      // already-committed tail replayed as this answer's opening.
+      await postGate(streamId, A);
+      mocks.opened.at(-1)!.callbacks.onTranscript?.(next);
+      expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: "I deployed it." });
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 4 });
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "final",
+        decisive: true,
+        revision: 4,
+      });
+      const lastDecision = mocks.decideTurnCompletion.mock.calls.at(-1)![0] as {
+        transcript: string;
+      };
+      expect(lastDecision.transcript).toBe("I deployed it.");
+    });
+
     it("reduces cumulative SMART finals to one delta per answer", async () => {
       consent(true);
       mocks.decideTurnCompletion.mockResolvedValue({
