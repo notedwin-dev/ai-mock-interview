@@ -66,6 +66,12 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const MAX_ERROR_MESSAGE_LENGTH = 300;
 /** How often the recorder hands over a chunk the relay gate may keep. */
 const BATCH_CHUNK_MS = 1_000;
+/**
+ * How often the batch relay gate is sampled between chunks. Two active samples
+ * at the ends of a window do not prove the whole window was eligible, so a
+ * playback span inside one window needs an interior observation.
+ */
+const BATCH_ELIGIBILITY_SAMPLE_MS = 250;
 /** How long finalize waits for the recorder's last chunk before releasing. */
 const BATCH_STOP_TIMEOUT_MS = 2_500;
 const BATCH_UPLOAD_FAILED_MESSAGE = "Voice input could not be transcribed. Try again.";
@@ -332,6 +338,14 @@ interface BatchRuntime {
    * gate at recording time, not only by the gate now.
    */
   activeAtWindowStart: boolean | null;
+  /**
+   * True when any interior sample of the window in progress saw the gate
+   * closed. Playback can start and end between two chunk boundaries, so the
+   * state at both ends alone is not proof the window was fully eligible.
+   */
+  windowSawInactive: boolean;
+  /** Samples the gate between chunk boundaries. */
+  sampleTimer: ReturnType<typeof setTimeout> | null;
   finalizeConsumed: boolean;
   finalizePromise: Promise<CaptureTail | null> | null;
   /** The finalized transcript was already handed to one finalize caller. */
@@ -979,6 +993,7 @@ export function createPlannerComposedTransport({
         } catch {
           // A delivery failure was already surfaced through onFailure.
         }
+        runtime.uploader = null;
       }
 
       if (linked.signal.aborted) throw abortedError();
@@ -996,6 +1011,10 @@ export function createPlannerComposedTransport({
 
       const text = runtime.draft.trim();
       runtime.finalizeConsumed = true;
+      // The transcript is the only copy the caller needs. Release the source,
+      // tracks and relay now so a finalize-then-restart cycle (the adapter's
+      // discardSpoken) is not rejected as capture_busy and leaks nothing.
+      await stopRuntime(runtime, true);
       return text ? { text, itemId: runtime.itemId } : null;
     })().finally(() => {
       runtime.finalizePromise = null;
@@ -1065,6 +1084,7 @@ export function createPlannerComposedTransport({
       return;
     }
     runtime.stopped = true;
+    stopBatchGateSample(runtime);
     if (batch === runtime) batch = null;
     // Let an in-flight finalize finish before the recording is released: a
     // stop that races the mute's flush must not cut the upload short.
@@ -1089,6 +1109,9 @@ export function createPlannerComposedTransport({
         // even though muting has already invalidated the relay gate. Accept
         // that final chunk so the last words are not lost.
         runtime.finalizing = true;
+        // Muting closes the gate; a late sample must not mark the trailing
+        // window as contaminated after the answer has ended.
+        stopBatchGateSample(runtime);
         // Batch mode has no partials: the one complete window is transcribed
         // here, and the server's text is the single final result.
         await stopBatchRecorder(runtime);
@@ -1149,7 +1172,12 @@ export function createPlannerComposedTransport({
       } finally {
         // Only a consumed recording stops this runtime; a failed upload keeps
         // it open for another finalize().
-        if (runtime.finalizeConsumed) runtime.stopped = true;
+        if (runtime.finalizeConsumed) {
+          runtime.stopped = true;
+          // A consumed recording must not keep the transport busy: the next
+          // startCapture() after finalize has to succeed.
+          if (batch === runtime) batch = null;
+        }
         // Reaching this point may have skipped the early release (abort), so
         // the microphone is always released exactly once.
         await removeTrackedStream(runtime.stream);
@@ -1160,6 +1188,39 @@ export function createPlannerComposedTransport({
     });
 
     return claimTail(runtime, runtime.finalizePromise);
+  }
+
+  /** Record one gate observation for the window in progress. */
+  function observeBatchGate(runtime: BatchRuntime, active: boolean): void {
+    if (runtime.activeAtWindowStart === null) {
+      runtime.activeAtWindowStart = active;
+      return;
+    }
+    if (!active) runtime.windowSawInactive = true;
+  }
+
+  /**
+   * Sample the gate between chunk boundaries. Without this, a window whose
+   * ends are both active but whose middle overlaps interviewer playback would
+   * be kept and the interviewer's voice uploaded as the candidate's answer.
+   */
+  function scheduleBatchGateSample(runtime: BatchRuntime): void {
+    if (runtime.stopped || runtime.finalizing || runtime.sampleTimer) return;
+    const timer = setTimeout(() => {
+      timers.delete(timer);
+      runtime.sampleTimer = null;
+      if (runtime.stopped || runtime.finalizing) return;
+      observeBatchGate(runtime, runtime.handlers.isRelayActive());
+      scheduleBatchGateSample(runtime);
+    }, BATCH_ELIGIBILITY_SAMPLE_MS);
+    runtime.sampleTimer = timer;
+    timers.add(timer);
+  }
+
+  function stopBatchGateSample(runtime: BatchRuntime): void {
+    if (runtime.sampleTimer === null) return;
+    clearTimer(runtime.sampleTimer);
+    runtime.sampleTimer = null;
   }
 
   async function startBatchCapture(
@@ -1193,6 +1254,8 @@ export function createPlannerComposedTransport({
       stopped: false,
       finalizing: false,
       activeAtWindowStart: null,
+      windowSawInactive: false,
+      sampleTimer: null,
       finalizeConsumed: false,
       finalizePromise: null,
       tailDelivered: false,
@@ -1201,15 +1264,15 @@ export function createPlannerComposedTransport({
 
     // Chunks are kept only while the adapter says audio belongs to this
     // answer; an interviewer-speaking or stale window is dropped as recorded.
-    // The gate is sampled again at each window boundary: a chunk whose window
-    // overlapped playback can arrive after `speaking` has cleared, and only
-    // the state at recording time proves the whole window was the candidate's.
+    // The gate is sampled again at each window boundary and between boundaries:
+    // a chunk whose window overlapped playback can arrive after `speaking` has
+    // cleared, and two active samples at the ends alone do not prove the whole
+    // window was the candidate's.
     recorder.ondataavailable = (event: BlobEvent) => {
       if (runtime.stopped && !runtime.finalizing) return;
       if (!event.data || event.data.size === 0) return;
       const activeNow = runtime.handlers.isRelayActive();
       const previous = runtime.activeAtWindowStart;
-      runtime.activeAtWindowStart = activeNow;
       // The first window begins before the adapter activates this generation,
       // so it has no trustworthy start sample: keep it when it ends active, and
       // keep it at finalize because unmuting then muting before the first
@@ -1217,9 +1280,16 @@ export function createPlannerComposedTransport({
       const startedActive = previous ?? (runtime.finalizing ? true : activeNow);
       // On mute the gate is already false when the trailing flush arrives, but
       // the window it covers started while the candidate was still speaking.
-      if (runtime.finalizing ? !startedActive : !activeNow || !startedActive) return;
-      runtime.chunks.push(event.data);
-      runtime.sawActiveAudio = true;
+      const eligible = runtime.finalizing
+        ? startedActive
+        : activeNow && startedActive;
+      if (eligible && !runtime.windowSawInactive) {
+        runtime.chunks.push(event.data);
+        runtime.sawActiveAudio = true;
+      }
+      // The chunk closes this window and opens the next one.
+      runtime.activeAtWindowStart = activeNow;
+      runtime.windowSawInactive = false;
     };
     runtime.recordingDone = new Promise<void>((resolve) => {
       runtime.settleRecording = resolve;
@@ -1247,10 +1317,11 @@ export function createPlannerComposedTransport({
       timers.delete(probe);
       if (runtime.stopped || disposed) return;
       if (runtime.activeAtWindowStart === null) {
-        runtime.activeAtWindowStart = handlers.isRelayActive();
+        observeBatchGate(runtime, handlers.isRelayActive());
       }
     }, 0);
     timers.add(probe);
+    scheduleBatchGateSample(runtime);
 
     return {
       finalize: ({ signal: finalizeSignal }) => finalizeBatch(runtime, finalizeSignal),

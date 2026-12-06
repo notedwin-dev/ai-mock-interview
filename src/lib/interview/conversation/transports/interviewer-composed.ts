@@ -1217,6 +1217,12 @@ export function createInterviewerComposedTransport(
     let retainedTail: BatchWindow | null = null;
     /** Earlier window text that arrived after mute, in capture order. */
     const retainedLines: BatchLine[] = [];
+    /**
+     * Windows whose transcription failed, in capture order. Their deliverer
+     * slots stay unsettled so later text cannot overtake them, and finalize
+     * retries them instead of saving a truncated answer.
+     */
+    const pendingWindows: { sequence: number; blob: Blob }[] = [];
 
     let timer: ReturnType<typeof setTimeout> | null = null;
     let sampleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1365,22 +1371,32 @@ export function createInterviewerComposedTransport(
 
     const submitWindow = (blob: Blob): Promise<BatchLine | null> => {
       const sequence = deliverer.issue();
-      let line: BatchLine | null = null;
-      const run = (async () => {
+      const run = (async (): Promise<BatchLine | null> => {
         try {
-          line = await transcribeWindow(blob);
+          const line = await transcribeWindow(blob);
+          // Only a delivered caption or an explicit silence settles the slot.
+          // A failure keeps it open so later windows cannot overtake it.
+          deliverer.settle(sequence, line);
           return line;
         } catch (cause) {
+          if (discarded || uploadController.signal.aborted) {
+            // A cancelled answer cannot be retried; let the order advance.
+            deliverer.settle(sequence, null);
+            return null;
+          }
+          // Keep the recording so finalize can retry it. A window that already
+          // produced a caption never reaches this branch, so it is never
+          // uploaded twice.
+          pendingWindows.push({ sequence, blob });
           // While capture is live the failure is visible to the adapter. After
-          // mute this generation's listener is gone, so it cannot be reported.
-          if (!stopped && !discarded && !uploadController.signal.aborted) {
+          // mute this generation's listener is gone, so the retry surfaces
+          // through finalize instead.
+          if (!stopped) {
             handlers.onError(
               cause instanceof ComposedTransportError ? cause : networkError(),
             );
           }
           return null;
-        } finally {
-          deliverer.settle(sequence, line);
         }
       })().finally(() => {
         inflight.delete(run);
@@ -1389,14 +1405,24 @@ export function createInterviewerComposedTransport(
       return run;
     };
 
-    function scheduleWindowSample(): void {
+    /**
+     * A gate that is open now proves this window holds candidate audio. This is
+     * sampled immediately after capture starts (not only on the periodic tick)
+     * because a one-word answer can be muted before the first 250 ms sample.
+     */
+    function markWindowEligible(): void {
+      if (stopped) return;
+      if (handlers.isRelayActive()) windowEligible = true;
+    }
+
+    function scheduleWindowSample(delayMs = BATCH_ELIGIBILITY_SAMPLE_MS): void {
       if (stopped || sampleTimer) return;
       sampleTimer = schedule(() => {
         sampleTimer = null;
         if (stopped) return;
-        if (handlers.isRelayActive()) windowEligible = true;
+        markWindowEligible();
         scheduleWindowSample();
-      }, BATCH_ELIGIBILITY_SAMPLE_MS);
+      }, delayMs);
     }
 
     function stopWindowSample(): void {
@@ -1416,7 +1442,7 @@ export function createInterviewerComposedTransport(
         chunks.push(event.data);
         // A chunk that arrives while the gate is open proves this window holds
         // candidate audio even if the gate closes before the window stops.
-        if (!stopped && handlers.isRelayActive()) windowEligible = true;
+        markWindowEligible();
       };
       next.onstop = () => {
         if (timer) {
@@ -1448,7 +1474,9 @@ export function createInterviewerComposedTransport(
         if (!stopped) startRecorder();
       };
       next.start();
-      scheduleWindowSample();
+      // The first sample runs once the adapter has had a chance to activate
+      // this capture generation. Periodic samples follow.
+      scheduleWindowSample(0);
       timer = schedule(() => {
         timer = null;
         try {
@@ -1468,6 +1496,9 @@ export function createInterviewerComposedTransport(
     /** Stop the recorder and return its eligible trailing window. */
     function releaseCapture(): Promise<BatchWindow | null> {
       if (released) return released;
+      // Sample before `stopped` closes the gate for good: a short answer may be
+      // muted before any periodic sample observed the relay as active.
+      markWindowEligible();
       stopped = true;
       released = (async () => {
         try {
@@ -1528,7 +1559,24 @@ export function createInterviewerComposedTransport(
       return { text, itemId: createItemId() };
     }
 
+    /**
+     * Upload the recordings whose transcription failed, in capture order. Each
+     * success settles its original slot, so later text keeps its place; a
+     * failure leaves the window pending and rejects finalization.
+     */
+    async function retryPendingWindows(): Promise<void> {
+      while (pendingWindows.length > 0) {
+        const next = pendingWindows[0]!;
+        const line = await transcribeWindow(next.blob);
+        pendingWindows.shift();
+        deliverer.settle(next.sequence, line);
+      }
+    }
+
     async function uploadRetained(): Promise<BatchLine | null> {
+      // A truncated answer must never be saved, so every failed earlier window
+      // is retried before the trailing recording is combined.
+      await retryPendingWindows();
       const tail = retainedTail;
       // A throw leaves `retainedTail` and `retainedLines` in place, so a
       // retried finalize can upload the same recording instead of declaring
@@ -1681,6 +1729,18 @@ export function createInterviewerComposedTransport(
     ): Promise<ComposedCaptureSession> {
       if (disposed) throw disposedError();
       if (captureOptions.signal.aborted) throw abortedError();
+      // Finalize leaves its session owning provider resources until stop(). A
+      // restart (the adapter's discardSpoken cycle) must not inherit them, so
+      // release the previous session first. stop() stays idempotent.
+      const previous = activeCapture;
+      if (previous) {
+        activeCapture = null;
+        try {
+          await previous.stop();
+        } catch {
+          // Already torn down; the restart still proceeds.
+        }
+      }
       const controller = newController(captureOptions.signal);
       let mediaStream: MediaStream | null = null;
       try {

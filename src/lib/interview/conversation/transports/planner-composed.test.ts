@@ -1391,4 +1391,107 @@ describe("planner composed transport", () => {
 
     await transport.dispose();
   });
+
+  it("drops a batch window whose ends are active but whose middle overlaps playback", async () => {
+    const uploads: string[] = [];
+    route(isBatch, (_url, init) => {
+      uploads.push(String(bodyOf(init).audioBase64));
+      return json({ text: "" });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    let active = true;
+    const handlers = captureHandlers({ isRelayActive: () => active });
+    const session = await beginBatchCapture(transport, handlers, controller.signal, () => {
+      active = true;
+    });
+    const recorder = FakeMediaRecorder.instances[0]!;
+    recorder.stopBlob = null;
+    const emit = (byte: number): void => {
+      recorder.emit(new Blob([new Uint8Array([byte])], { type: "audio/webm" }));
+    };
+
+    emit(1); // a fully eligible window
+    active = false; // playback starts after the window opened
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    active = true; // and ends before the next chunk boundary
+    emit(2); // both ends active, but this window overlapped playback
+
+    const result = await session.finalize({ signal: controller.signal });
+
+    expect(result).toBeNull();
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0]).toBe(toBase64(new Uint8Array([1]).buffer));
+
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("restarts stream capture after finalize and after stop without capture_busy", async () => {
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const handlers = captureHandlers();
+    const first = await beginCapture(transport, handlers, controller.signal);
+    first.source.emit({ type: "partial", text: "I led a team" });
+
+    const line = await first.session.finalize({ signal: controller.signal });
+    expect(line).toEqual({ text: "I led a team", itemId: expect.any(String) });
+    expect(first.source.closed).toBe(true);
+    expect(fakeTrack.stop).toHaveBeenCalled();
+
+    const pending = transport.startCapture(handlers, { signal: controller.signal });
+    await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(2));
+    const secondSource = FakeEventSource.instances[1]!;
+    secondSource.emit({ type: "ready", streamId: "stream-2" });
+    const second = await pending;
+    expect(secondSource).not.toBe(first.source);
+
+    secondSource.emit({ type: "partial", text: "We shipped it" });
+    await second.stop();
+    expect(secondSource.closed).toBe(true);
+
+    const pendingThird = transport.startCapture(handlers, { signal: controller.signal });
+    await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(3));
+    const thirdSource = FakeEventSource.instances[2]!;
+    thirdSource.emit({ type: "ready", streamId: "stream-3" });
+    const third = await pendingThird;
+    await third.stop();
+    await third.stop();
+
+    expect(thirdSource.closed).toBe(true);
+    await transport.dispose();
+  });
+
+  it("restarts batch capture after finalize and after stop without capture_busy", async () => {
+    let uploads = 0;
+    route(isBatch, () => {
+      uploads += 1;
+      return json({ text: "Recorded answer." });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const handlers = captureHandlers();
+    const first = await beginBatchCapture(transport, handlers, controller.signal);
+    const firstRecorder = FakeMediaRecorder.instances[0]!;
+    firstRecorder.emit(new Blob([new Uint8Array([1])], { type: "audio/webm" }));
+
+    const firstLine = await first.finalize({ signal: controller.signal });
+    expect(firstLine).toEqual({ text: "Recorded answer.", itemId: expect.any(String) });
+    expect(firstRecorder.stop).toHaveBeenCalled();
+    expect(firstRecorder.state).toBe("inactive");
+    expect(fakeTrack.stop).toHaveBeenCalled();
+
+    const second = await beginBatchCapture(transport, handlers, controller.signal);
+    expect(FakeMediaRecorder.instances).toHaveLength(2);
+    const secondRecorder = FakeMediaRecorder.instances[1]!;
+    secondRecorder.emit(new Blob([new Uint8Array([2])], { type: "audio/webm" }));
+
+    const secondLine = await second.finalize({ signal: controller.signal });
+    expect(secondLine).toEqual({ text: "Recorded answer.", itemId: expect.any(String) });
+    expect(uploads).toBe(2);
+
+    await second.stop();
+    await second.stop();
+    await transport.dispose();
+  });
 });
