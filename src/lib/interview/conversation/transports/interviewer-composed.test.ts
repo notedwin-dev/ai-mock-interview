@@ -129,6 +129,12 @@ interface HarnessOptions {
   deleteHangs?: boolean;
   deleteEmitsError?: boolean;
   finalizeTimeoutMs?: number;
+  transcribeTimeoutMs?: number;
+  /** Per-call `/transcribe` responder; defaults to one trailing sentence. */
+  transcribe?: (call: {
+    index: number;
+    signal: AbortSignal | null | undefined;
+  }) => Promise<Response> | Response;
 }
 
 function createHarness(options: HarnessOptions = {}) {
@@ -190,6 +196,10 @@ function createHarness(options: HarnessOptions = {}) {
     }
 
     if (url.endsWith("/transcribe")) {
+      const index = calls.filter((call) => call.url.endsWith("/transcribe")).length - 1;
+      if (options.transcribe) {
+        return await options.transcribe({ index, signal: init?.signal });
+      }
       return json({ text: "Trailing words." });
     }
 
@@ -269,6 +279,9 @@ function createHarness(options: HarnessOptions = {}) {
     createItemId: () => `item-${(item += 1)}`,
     ...(options.finalizeTimeoutMs !== undefined
       ? { finalizeTimeoutMs: options.finalizeTimeoutMs }
+      : {}),
+    ...(options.transcribeTimeoutMs !== undefined
+      ? { transcribeTimeoutMs: options.transcribeTimeoutMs }
       : {}),
   });
 
@@ -404,14 +417,17 @@ describe("createInterviewerComposedTransport", () => {
           {
             ...transcriptMessage(3, "follow_up", "What did you build?"),
             captionItemId: "cap-3",
+            assessmentUnitId: "unit-2",
           },
           {
             ...transcriptMessage(1, "primary_question", "Welcome. Tell me about yourself."),
             captionItemId: "cap-1",
+            assessmentUnitId: "unit-1",
           },
           {
             ...transcriptMessage(2, "answer", "I built a service.", "candidate"),
             captionItemId: "cap-2",
+            assessmentUnitId: "unit-1",
           },
         ],
       },
@@ -424,9 +440,19 @@ describe("createInterviewerComposedTransport", () => {
 
     expect(opening.utterances).toEqual([]);
     expect(opening.history).toEqual([
-      { speaker: "interviewer", text: "Welcome. Tell me about yourself.", itemId: "cap-1" },
+      {
+        speaker: "interviewer",
+        text: "Welcome. Tell me about yourself.",
+        itemId: "cap-1",
+        unitId: "unit-1",
+      },
       { speaker: "candidate", text: "I built a service.", itemId: "cap-2" },
-      { speaker: "interviewer", text: "What did you build?", itemId: "cap-3" },
+      {
+        speaker: "interviewer",
+        text: "What did you build?",
+        itemId: "cap-3",
+        unitId: "unit-2",
+      },
     ]);
     expect(
       harness.calls.filter(
@@ -691,19 +717,203 @@ describe("createInterviewerComposedTransport", () => {
     await session.stop();
   });
 
-  it("returns the last batch transcript when muting stops capture", async () => {
+  it("keeps a window that was eligible while recording when the gate closes before finalize", async () => {
     vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
     const harness = createHarness({ asrMode: "batch" });
+    let active = true;
+    const session = await harness.openBatchCapture({ isRelayActive: () => active });
+    const recorder = FakeMediaRecorder.instances[0]!;
+
+    // The candidate speaks while the gate is open, then mutes just before
+    // finalize (the adapter closes the gate before flushing the tail).
+    recorder.emit(new Blob([new Uint8Array([1, 2, 3])], { type: "audio/webm" }));
+    active = false;
+
+    const line = await session.finalize({ signal: harness.signal });
+
+    expect(line).toEqual({ text: "Trailing words.", itemId: expect.any(String) });
+    expect(
+      harness.calls.filter((call) => call.url.endsWith("/transcribe")),
+    ).toHaveLength(1);
+    expect(harness.tracks[0]!.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("discards a trailing window that was never active", async () => {
+    vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+    const harness = createHarness({ asrMode: "batch" });
+    const session = await harness.openBatchCapture({ isRelayActive: () => false });
+    const recorder = FakeMediaRecorder.instances[0]!;
+
+    recorder.emit(new Blob([new Uint8Array([1, 2, 3])], { type: "audio/webm" }));
+    const line = await session.finalize({ signal: harness.signal });
+
+    expect(line).toBeNull();
+    expect(
+      harness.calls.filter((call) => call.url.endsWith("/transcribe")),
+    ).toHaveLength(0);
+    expect(harness.tracks[0]!.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns earlier window text that finishes after mute", async () => {
+    vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+    let releaseFirst: () => void = () => undefined;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const harness = createHarness({
+      asrMode: "batch",
+      transcribe: async ({ index }) => {
+        if (index === 0) {
+          await firstGate;
+          return json({ text: "I led a team." });
+        }
+        return json({ text: "We shipped it." });
+      },
+    });
+    let active = true;
     const captions = vi.fn();
     const session = await harness.openBatchCapture({
-      isRelayActive: () => false,
+      isRelayActive: () => active,
       onCaption: captions,
     });
 
+    const first = FakeMediaRecorder.instances[0]!;
+    first.emit(new Blob([new Uint8Array([1])], { type: "audio/webm" }));
+    first.stop(); // closes window 1; its upload is now in flight
+    await vi.waitFor(() =>
+      expect(
+        harness.calls.filter((call) => call.url.endsWith("/transcribe")),
+      ).toHaveLength(1),
+    );
+
+    // The next window holds the candidate's last words; then the mute lands
+    // while the first upload is still running.
+    const second = FakeMediaRecorder.instances[1]!;
+    second.emit(new Blob([new Uint8Array([2])], { type: "audio/webm" }));
+    active = false;
+
+    const finalize = session.finalize({ signal: harness.signal });
+    releaseFirst();
+    const line = await finalize;
+
+    expect(line).toEqual({
+      text: "I led a team. We shipped it.",
+      itemId: expect.any(String),
+    });
+    expect(captions).not.toHaveBeenCalled();
+    expect(
+      harness.calls.filter((call) => call.url.endsWith("/transcribe")),
+    ).toHaveLength(2);
+  });
+
+  it("releases the microphone before awaiting a bounded transcription upload", async () => {
+    vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+    let observed = false;
+    const harness = createHarness({
+      asrMode: "batch",
+      transcribeTimeoutMs: 100,
+      transcribe: ({ signal }) =>
+        new Promise<Response>((_resolve, reject) => {
+          observed = true;
+          const fail = () =>
+            reject(new DOMException("The request was aborted.", "AbortError"));
+          if (signal?.aborted) fail();
+          else signal?.addEventListener("abort", fail, { once: true });
+        }),
+    });
+    const session = await harness.openBatchCapture();
+    const recorder = FakeMediaRecorder.instances[0]!;
+    recorder.emit(new Blob([new Uint8Array([1])], { type: "audio/webm" }));
+
+    const finalize = session.finalize({ signal: harness.signal });
+    await vi.waitFor(() => expect(observed).toBe(true));
+    // The recorder flush released the microphone before the upload started.
+    expect(harness.tracks[0]!.stop).toHaveBeenCalledTimes(1);
+
+    await expect(finalize).rejects.toMatchObject({
+      code: "timeout",
+      retryable: true,
+    });
+    await session.stop();
+    expect(harness.tracks[0]!.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("surfaces a failed trailing upload and re-uploads it on retry", async () => {
+    vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+    let attempts = 0;
+    const harness = createHarness({
+      asrMode: "batch",
+      transcribe: () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return json(
+            {
+              error: {
+                code: "provider_failed",
+                message:
+                  "The configured speech provider could not transcribe this recording.",
+              },
+            },
+            502,
+          );
+        }
+        return json({ text: "Rescued answer." });
+      },
+    });
+    const session = await harness.openBatchCapture();
+    const recorder = FakeMediaRecorder.instances[0]!;
+    recorder.emit(new Blob([new Uint8Array([1])], { type: "audio/webm" }));
+
+    const failure = await session
+      .finalize({ signal: harness.signal })
+      .catch((cause: unknown) => cause);
+
+    expect(failure).toBeInstanceOf(ComposedTransportError);
+    expect(failure).toMatchObject({ code: "server_error", retryable: true });
+    expect(harness.tracks[0]!.stop).toHaveBeenCalledTimes(1);
+
+    // The recording was kept, so the retry uploads the same audio again.
+    const retried = await session.finalize({ signal: harness.signal });
+
+    expect(retried).toEqual({ text: "Rescued answer.", itemId: expect.any(String) });
+    expect(
+      harness.calls.filter((call) => call.url.endsWith("/transcribe")),
+    ).toHaveLength(2);
+  });
+
+  it("treats a no_speech response as silence, not a failure", async () => {
+    vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+    const harness = createHarness({
+      asrMode: "batch",
+      transcribe: () =>
+        json({ error: { code: "no_speech", message: "No speech was detected." } }, 422),
+    });
+    const session = await harness.openBatchCapture();
+    const recorder = FakeMediaRecorder.instances[0]!;
+    recorder.emit(new Blob([new Uint8Array([1])], { type: "audio/webm" }));
+
     const first = await session.finalize({ signal: harness.signal });
+    const second = await session.finalize({ signal: harness.signal });
+
+    expect(first).toBeNull();
+    expect(second).toBeNull();
+    expect(
+      harness.calls.filter((call) => call.url.endsWith("/transcribe")),
+    ).toHaveLength(1);
+  });
+
+  it("returns the batch tail only once", async () => {
+    vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+    const harness = createHarness({ asrMode: "batch" });
+    const session = await harness.openBatchCapture();
+    const recorder = FakeMediaRecorder.instances[0]!;
+    recorder.emit(new Blob([new Uint8Array([1])], { type: "audio/webm" }));
+
+    const first = await session.finalize({ signal: harness.signal });
+    const second = await session.finalize({ signal: harness.signal });
 
     expect(first).toEqual({ text: "Trailing words.", itemId: expect.any(String) });
-    expect(captions).not.toHaveBeenCalled();
+    expect(second).toBeNull();
     expect(
       harness.calls.filter((call) => call.url.endsWith("/transcribe")),
     ).toHaveLength(1);

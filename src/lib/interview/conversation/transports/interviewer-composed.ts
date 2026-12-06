@@ -112,12 +112,20 @@ export interface InterviewerComposedTransportOptions {
   readyTimeoutMs?: number;
   /** Bound for draining uploads and waiting for the server's final transcript. */
   finalizeTimeoutMs?: number;
+  /**
+   * Deadline for one batch `/transcribe` request, including its response
+   * body. A provider that stops answering must not leave mute unresolved.
+   */
+  transcribeTimeoutMs?: number;
 }
 
 const DEFAULT_READY_TIMEOUT_MS = 12_000;
 const DEFAULT_FINALIZE_TIMEOUT_MS = 5_000;
+const DEFAULT_TRANSCRIBE_TIMEOUT_MS = 20_000;
 const SPEAKING_REPORT_TIMEOUT_MS = 1_500;
 const BATCH_WINDOW_MS = 5_000;
+/** How often a live batch window asks whether its audio is the candidate's. */
+const BATCH_ELIGIBILITY_SAMPLE_MS = 250;
 const PCM_SAMPLE_RATE = 24_000;
 
 const LONG_TOKEN = /[A-Za-z0-9_-]{32,}/g;
@@ -168,6 +176,14 @@ function networkError(): ComposedTransportError {
   return new ComposedTransportError(
     "network_error",
     "The interviewer service could not be reached. Check your connection.",
+    true,
+  );
+}
+
+function transcriptionTimeoutError(): ComposedTransportError {
+  return new ComposedTransportError(
+    "timeout",
+    "The last words took too long to transcribe. Try again.",
     true,
   );
 }
@@ -311,19 +327,32 @@ function utteranceFor(
  * The reload path returns the transcript the candidate already saw. Speaker
  * labels and ids come from the persisted rows; the caller renders these turns
  * without speaking them or posting them again.
+ *
+ * Interviewer rows also carry the assessment unit of the question on screen
+ * (`unitId`), so the adapter can pin the first answer after a reload instead of
+ * omitting `expectedUnitId` and letting the server attach it to whatever unit
+ * is current when the answer arrives.
  */
-function historyOf(body: TurnBody): ComposedHistoryTurn[] {
+type InterviewerHistoryTurn = ComposedHistoryTurn & { unitId?: string };
+
+function historyOf(body: TurnBody): InterviewerHistoryTurn[] {
   return messagesOf(body)
     .filter(
       (message) =>
         message.speakerType === "candidate" || message.speakerType === "interviewer",
     )
     .sort((left, right) => left.sequenceNumber - right.sequenceNumber)
-    .map((message) => ({
-      speaker: message.speakerType === "candidate" ? "candidate" : "interviewer",
-      text: message.contentText,
-      ...(message.captionItemId ? { itemId: message.captionItemId } : {}),
-    }));
+    .map((message) => {
+      const interviewer = message.speakerType === "interviewer";
+      return {
+        speaker: interviewer ? "interviewer" : "candidate",
+        text: message.contentText,
+        ...(message.captionItemId ? { itemId: message.captionItemId } : {}),
+        ...(interviewer && message.assessmentUnitId
+          ? { unitId: message.assessmentUnitId }
+          : {}),
+      };
+    });
 }
 
 /**
@@ -454,6 +483,8 @@ export function createInterviewerComposedTransport(
   const createItemId = options.createItemId ?? (() => globalThis.crypto.randomUUID());
   const readyTimeoutMs = options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
   const finalizeTimeoutMs = options.finalizeTimeoutMs ?? DEFAULT_FINALIZE_TIMEOUT_MS;
+  const transcribeTimeoutMs =
+    options.transcribeTimeoutMs ?? DEFAULT_TRANSCRIBE_TIMEOUT_MS;
   const baseUrl = `/api/v1/interviews/invitations/${encodeURIComponent(options.token)}`;
 
   const controllers = new Set<AbortController>();
@@ -1147,63 +1178,209 @@ export function createInterviewerComposedTransport(
     return session;
   }
 
+  /**
+   * Batch-recognition capture. Each recorder window is a complete recording;
+   * the last, partial window is only flushed when finalize stops the recorder.
+   *
+   * Ownership rules:
+   * - A window is transcribed only when at least one eligibility sample said
+   *   its audio belongs to the candidate. A window that stayed inactive for its
+   *   whole life (for example the interviewer spoke throughout) is discarded.
+   * - Text from an earlier window that settles after mute is not delivered as
+   *   a caption, because the adapter has invalidated that generation. It is
+   *   kept in capture order and returned with the trailing transcript.
+   * - The microphone is released as soon as the recorder flush is over, before
+   *   any `/transcribe` upload is awaited, and every upload has a deadline.
+   * - A provider failure is thrown as a retryable error and the trailing
+   *   recording is retained, so a later finalize re-uploads it instead of
+   *   reporting silence.
+   * - Only the first finalize attempt that succeeds may take the transcript; a
+   *   later call resolves null so one answer cannot be posted twice.
+   */
   async function startBatchCapture(
     handlers: ComposedCaptureHandlers,
     signal: AbortSignal,
     mediaStream: MediaStream,
   ): Promise<ComposedCaptureSession> {
     type BatchLine = { text: string; itemId: string };
+    type BatchWindow = { blob: Blob; mimeType: string };
 
     let stopped = false;
-    let shutdownPromise: Promise<BatchLine | null> | null = null;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    let recorder: MediaRecorder | null = null;
-    let pending: Blob[] = [];
-    let settleFinalWindow: ((blob: Blob | null) => void) | null = null;
-    // Startup owns a separate abort signal. Uploads must outlive the successful
-    // startup; they are cancelled only when this capture is discarded.
-    const uploadController = new AbortController();
-    const deliverer = createOrderedWindowDeliverer<BatchLine | null>((line) => {
-      if (line) commitCaption(handlers, line.text, line.itemId);
-    });
-    const inflight = new Set<Promise<unknown>>();
+    let discarded = false;
+    /** Resolves with the recorder's trailing window; one flush per capture. */
+    let released: Promise<BatchWindow | null> | null = null;
+    let firstFinalize: Promise<BatchLine | null> | null = null;
+    let retryFinalize: Promise<BatchLine | null> | null = null;
+    /** True once a finalize attempt succeeded, with text or with silence. */
+    let finalized = false;
+    /** The trailing recording kept for a retried finalize after a failure. */
+    let retainedTail: BatchWindow | null = null;
+    /** Earlier window text that arrived after mute, in capture order. */
+    const retainedLines: BatchLine[] = [];
 
-    const submitWindow = (
-      blob: Blob,
-      mimeType: string,
-      deliver: boolean,
-    ): Promise<BatchLine | null> => {
-      const sequence = deliver ? deliverer.issue() : null;
-      let line: BatchLine | null = null;
-      const run = (async () => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let sampleTimer: ReturnType<typeof setTimeout> | null = null;
+    let recorder: MediaRecorder | null = null;
+    let chunks: Blob[] = [];
+    let windowEligible = false;
+    let settleFinalWindow: ((blob: Blob | null) => void) | null = null;
+
+    // Uploads must outlive the successful startup signal, which the adapter
+    // aborts as soon as startCapture resolves. They are cancelled only when
+    // this capture is discarded.
+    const uploadController = new AbortController();
+    const inflight = new Set<Promise<unknown>>();
+    const deliverer = createOrderedWindowDeliverer<BatchLine | null>((line) => {
+      if (!line) return;
+      if (stopped) {
+        // A caption from this generation would be dropped by the adapter, so
+        // keep the words for the finalized tail instead.
+        retainedLines.push(line);
+        return;
+      }
+      commitCaption(handlers, line.text, line.itemId);
+    });
+
+    function parseTranscribeFailure(raw: string): {
+      code: string | null;
+      message: string | null;
+    } {
+      if (!raw) return { code: null, message: null };
+      try {
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        const error = parsed.error;
+        let code: string | null = null;
+        let message = safeMessage(parsed.message);
+        if (error && typeof error === "object") {
+          const row = error as Record<string, unknown>;
+          if (typeof row.code === "string") code = row.code;
+          message = message ?? safeMessage(row.message);
+        }
+        return { code, message };
+      } catch {
+        return { code: null, message: null };
+      }
+    }
+
+    async function responseText(response: Response): Promise<string> {
+      try {
+        return await response.text();
+      } catch {
+        return "";
+      }
+    }
+
+    /** Reject with the timeout error even when `fetch` ignores its signal. */
+    function withDeadline<T>(
+      task: Promise<T>,
+      ms: number,
+      onTimeout: () => void,
+    ): Promise<T> {
+      return new Promise<T>((resolve, reject) => {
+        let settled = false;
+        const deadline = schedule(() => {
+          if (settled) return;
+          settled = true;
+          onTimeout();
+          reject(transcriptionTimeoutError());
+        }, ms);
+        task.then(
+          (value) => {
+            if (settled) return;
+            settled = true;
+            clearScheduled(deadline);
+            resolve(value);
+          },
+          (cause) => {
+            if (settled) return;
+            settled = true;
+            clearScheduled(deadline);
+            reject(cause);
+          },
+        );
+      });
+    }
+
+    /**
+     * Transcribe one recording. A 200 with empty text and 422/`no_speech` are
+     * silence; every other refusal, a timeout and a network failure are thrown
+     * so the caller can surface them instead of mistaking them for silence.
+     */
+    async function transcribeWindow(blob: Blob): Promise<BatchLine | null> {
+      const mimeType = recorderWindowMime(blob.type, undefined);
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      if (uploadController.signal.aborted) controller.abort();
+      else uploadController.signal.addEventListener("abort", abort, { once: true });
+      let timedOut = false;
+      const request = (async (): Promise<BatchLine | null> => {
+        const audioBase64 = await blobToBase64(blob);
+        if (audioBase64.length === 0) return null;
+        let response: Response;
         try {
-          const audioBase64 = await blobToBase64(blob);
-          if (audioBase64.length === 0) return null;
-          const response = await fetchImpl(`${baseUrl}/transcribe`, {
+          response = await fetchImpl(`${baseUrl}/transcribe`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ audioBase64, mimeType }),
-            signal: uploadController.signal,
+            signal: controller.signal,
           });
-          if (!response.ok) {
-            if (!stopped) {
-              handlers.onError(await httpFailure(response));
-            }
+        } catch {
+          if (timedOut) throw transcriptionTimeoutError();
+          if (uploadController.signal.aborted || controller.signal.aborted) {
+            throw abortedError();
+          }
+          throw networkError();
+        }
+        if (!response.ok) {
+          const failure = parseTranscribeFailure(await responseText(response));
+          // The route reports an empty recording as 422/no_speech. That is an
+          // empty answer, not a provider failure.
+          if (response.status === 422 && failure.code === "no_speech") {
             return null;
           }
-          const body = (await response.json()) as { text?: unknown };
-          const text = typeof body.text === "string" ? body.text.trim() : "";
-          line = text ? { text, itemId: createItemId() } : null;
+          throw httpError(response.status, failure.message);
+        }
+        let body: { text?: unknown };
+        try {
+          body = (await response.json()) as { text?: unknown };
+        } catch {
+          throw new ComposedTransportError(
+            "bad_response",
+            "The interviewer service returned an unreadable reply.",
+            true,
+          );
+        }
+        const text = typeof body.text === "string" ? body.text.trim() : "";
+        return text ? { text, itemId: createItemId() } : null;
+      })();
+      try {
+        return await withDeadline(request, transcribeTimeoutMs, () => {
+          timedOut = true;
+          controller.abort();
+        });
+      } finally {
+        uploadController.signal.removeEventListener("abort", abort);
+      }
+    }
+
+    const submitWindow = (blob: Blob): Promise<BatchLine | null> => {
+      const sequence = deliverer.issue();
+      let line: BatchLine | null = null;
+      const run = (async () => {
+        try {
+          line = await transcribeWindow(blob);
           return line;
         } catch (cause) {
-          if (!stopped && !uploadController.signal.aborted) {
+          // While capture is live the failure is visible to the adapter. After
+          // mute this generation's listener is gone, so it cannot be reported.
+          if (!stopped && !discarded && !uploadController.signal.aborted) {
             handlers.onError(
               cause instanceof ComposedTransportError ? cause : networkError(),
             );
           }
           return null;
         } finally {
-          if (sequence !== null) deliverer.settle(sequence, line);
+          deliverer.settle(sequence, line);
         }
       })().finally(() => {
         inflight.delete(run);
@@ -1212,44 +1389,66 @@ export function createInterviewerComposedTransport(
       return run;
     };
 
+    function scheduleWindowSample(): void {
+      if (stopped || sampleTimer) return;
+      sampleTimer = schedule(() => {
+        sampleTimer = null;
+        if (stopped) return;
+        if (handlers.isRelayActive()) windowEligible = true;
+        scheduleWindowSample();
+      }, BATCH_ELIGIBILITY_SAMPLE_MS);
+    }
+
+    function stopWindowSample(): void {
+      if (!sampleTimer) return;
+      clearScheduled(sampleTimer);
+      sampleTimer = null;
+    }
+
     const startRecorder = (): void => {
       if (stopped) return;
       const next = new MediaRecorder(mediaStream);
       recorder = next;
-      pending = [];
+      chunks = [];
+      windowEligible = false;
       next.ondataavailable = (event) => {
-        if (event.data.size > 0) pending.push(event.data);
+        if (event.data.size === 0) return;
+        chunks.push(event.data);
+        // A chunk that arrives while the gate is open proves this window holds
+        // candidate audio even if the gate closes before the window stops.
+        if (!stopped && handlers.isRelayActive()) windowEligible = true;
       };
       next.onstop = () => {
         if (timer) {
           clearScheduled(timer);
           timer = null;
         }
+        stopWindowSample();
         if (recorder === next) recorder = null;
-        const chunks = pending;
-        pending = [];
+        const windowChunks = chunks;
+        const eligible = windowEligible;
+        chunks = [];
+        windowEligible = false;
         const settleFinal = settleFinalWindow;
         settleFinalWindow = null;
+        const blob =
+          eligible && windowChunks.length > 0
+            ? new Blob(windowChunks, {
+                type: recorderWindowMime(next.mimeType, windowChunks[0]?.type),
+              })
+            : null;
         if (settleFinal) {
           // The trailing window is returned from finalize() instead of being
           // emitted as a caption: muting has already invalidated the adapter's
           // caption callbacks for this capture generation.
-          settleFinal(
-            chunks.length > 0
-              ? new Blob(chunks, {
-                  type: recorderWindowMime(next.mimeType, chunks[0]?.type),
-                })
-              : null,
-          );
+          settleFinal(blob);
           return;
         }
-        if (chunks.length > 0 && !stopped) {
-          const mimeType = recorderWindowMime(next.mimeType, chunks[0]?.type);
-          void submitWindow(new Blob(chunks, { type: mimeType }), mimeType, true);
-        }
+        if (blob && !stopped) void submitWindow(blob);
         if (!stopped) startRecorder();
       };
       next.start();
+      scheduleWindowSample();
       timer = schedule(() => {
         timer = null;
         try {
@@ -1266,73 +1465,148 @@ export function createInterviewerComposedTransport(
     }
     startRecorder();
 
-    async function shutdownBatch(discard: boolean): Promise<BatchLine | null> {
-      if (shutdownPromise) return shutdownPromise;
+    /** Stop the recorder and return its eligible trailing window. */
+    function releaseCapture(): Promise<BatchWindow | null> {
+      if (released) return released;
       stopped = true;
-      shutdownPromise = (async () => {
+      released = (async () => {
         try {
           if (timer) {
             clearScheduled(timer);
             timer = null;
           }
+          stopWindowSample();
           const current = recorder;
           recorder = null;
-          if (current) {
-            if (discard) {
-              // Discarding never needs the trailing audio; release the
-              // recorder and let its stop event settle without blocking.
-              try {
-                current.stop();
-              } catch {
-                // Already stopped.
-              }
-              uploadController.abort();
-              await Promise.allSettled([...inflight]);
-              return null;
+          if (!current) return null;
+          // Wait for the recorder's own final `dataavailable`/`stop` pair so
+          // the audio recorded since the last window is not dropped.
+          const window = new Promise<Blob | null>((resolve) => {
+            settleFinalWindow = resolve;
+            try {
+              current.stop();
+            } catch {
+              settleFinalWindow = null;
+              resolve(null);
             }
-            // Wait for the recorder's own final `dataavailable`/`stop` pair so
-            // the audio recorded since the last 5 s window is not dropped.
-            const window = new Promise<Blob | null>((resolve) => {
-              settleFinalWindow = resolve;
-              try {
-                current.stop();
-              } catch {
-                settleFinalWindow = null;
-                resolve(null);
-              }
-            });
-            const outcome = await trackedTimeout(window, finalizeTimeoutMs);
-            if (outcome.timedOut) settleFinalWindow = null;
-            const finalBlob = outcome.timedOut ? null : (outcome.value ?? null);
-            // Earlier windows deliver their captions in capture order before
-            // the trailing audio becomes this finalize result.
-            await Promise.allSettled([...inflight]);
-            if (!finalBlob || finalBlob.size === 0) return null;
-            const mimeType = recorderWindowMime(finalBlob.type, undefined);
-            return await submitWindow(finalBlob, mimeType, false);
-          }
-          if (discard) uploadController.abort();
-          await Promise.allSettled([...inflight]);
-          return null;
+          });
+          const outcome = await trackedTimeout(window, finalizeTimeoutMs);
+          if (outcome.timedOut) settleFinalWindow = null;
+          const blob = outcome.timedOut ? null : (outcome.value ?? null);
+          if (!blob || blob.size === 0) return null;
+          return {
+            blob,
+            mimeType: recorderWindowMime(blob.type, undefined),
+          };
         } finally {
-          // Release the microphone even if the final upload failed or the
-          // wait timed out.
-          uploadController.abort();
+          // Release the microphone as soon as the recorder flush is over,
+          // before any transcription upload is awaited.
           stopTracks(mediaStream);
         }
       })();
-      return shutdownPromise;
+      return released;
+    }
+
+    async function waitForInflight(): Promise<void> {
+      if (inflight.size === 0) return;
+      // Every request has its own deadline; this bound only stops a fetch
+      // implementation that ignores its signal from holding mute open.
+      await trackedTimeout(
+        Promise.allSettled([...inflight]),
+        transcribeTimeoutMs,
+      );
+    }
+
+    function combineRetained(tail: BatchLine | null): BatchLine | null {
+      const text = [
+        ...retainedLines.map((line) => line.text),
+        ...(tail ? [tail.text] : []),
+      ]
+        .join(" ")
+        .trim();
+      if (!text) return null;
+      return { text, itemId: createItemId() };
+    }
+
+    async function uploadRetained(): Promise<BatchLine | null> {
+      const tail = retainedTail;
+      // A throw leaves `retainedTail` and `retainedLines` in place, so a
+      // retried finalize can upload the same recording instead of declaring
+      // the answer empty.
+      const line = tail ? await transcribeWindow(tail.blob) : null;
+      retainedTail = null;
+      finalized = true;
+      const combined = combineRetained(line);
+      retainedLines.length = 0;
+      return combined;
+    }
+
+    async function attemptFinalize(): Promise<BatchLine | null> {
+      const tail = await releaseCapture();
+      if (tail) retainedTail = tail;
+      // Earlier windows may still be uploading when mute arrives. Waiting for
+      // them puts their text in `retainedLines` before the tail is combined.
+      await waitForInflight();
+      if (discarded) return null;
+      try {
+        return await uploadRetained();
+      } catch (cause) {
+        // A discard during finalize is a cancelled answer, not a failure.
+        if (discarded) return null;
+        throw cause;
+      }
+    }
+
+    /** Retry the retained trailing recording after an earlier failure. */
+    function startRetry(): Promise<BatchLine | null> {
+      if (discarded || finalized) return Promise.resolve(null);
+      if (retryFinalize) return Promise.resolve(null);
+      const run = attemptFinalize().finally(() => {
+        retryFinalize = null;
+      });
+      retryFinalize = run;
+      return run;
+    }
+
+    function takeTail(): Promise<BatchLine | null> {
+      if (discarded || finalized) return Promise.resolve(null);
+      if (firstFinalize) {
+        // Only the first call may take the transcript. A later call retries a
+        // failed upload, but never receives text that was already returned.
+        return firstFinalize.then(
+          () => (discarded || finalized ? null : startRetry()),
+          () => (discarded || finalized ? null : startRetry()),
+        );
+      }
+      firstFinalize = attemptFinalize();
+      return firstFinalize;
+    }
+
+    async function discardCapture(): Promise<void> {
+      discarded = true;
+      uploadController.abort();
+      await releaseCapture();
     }
 
     return {
-      async finalize() {
-        // Batch windows are complete recordings, but the last, partial window
-        // is only flushed when the recorder stops. Return its transcript here:
-        // the adapter invalidates caption callbacks before finalizing.
-        return shutdownBatch(false);
+      async finalize(finalizeOptions) {
+        if (discarded || finalizeOptions.signal.aborted) return null;
+        const abortUploads = () => uploadController.abort();
+        finalizeOptions.signal.addEventListener("abort", abortUploads, {
+          once: true,
+        });
+        try {
+          // Batch windows are complete recordings, but the last, partial
+          // window is only flushed when the recorder stops. Return its
+          // transcript here: the adapter invalidates caption callbacks before
+          // finalizing.
+          return await takeTail();
+        } finally {
+          finalizeOptions.signal.removeEventListener("abort", abortUploads);
+        }
       },
       async stop() {
-        await shutdownBatch(true);
+        await discardCapture();
       },
     };
   }

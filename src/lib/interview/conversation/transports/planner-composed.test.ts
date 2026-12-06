@@ -257,13 +257,24 @@ async function beginCapture(
   return { session, source, context };
 }
 
+function nextTask(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 async function beginBatchCapture(
   transport: ReturnType<typeof createPlannerComposedTransport>,
   handlers: ReturnType<typeof captureHandlers>,
   signal: AbortSignal,
+  activate?: () => void,
 ) {
   route(isConfig, () => json({ mode: "batch", providerName: "test" }));
-  return transport.startCapture(handlers, { signal });
+  const session = await transport.startCapture(handlers, { signal });
+  // The adapter marks the capture generation active only after startCapture
+  // resolves, so the transport samples the relay gate on the next task. Model
+  // that ordering instead of sampling while the generation is still pending.
+  activate?.();
+  await nextTask();
+  return session;
 }
 
 function emitWindow(context: FakeAudioContext, sample: number): void {
@@ -938,6 +949,236 @@ describe("planner composed transport", () => {
     expect(uploads).toHaveLength(2);
 
     await session.stop();
+    await transport.dispose();
+  });
+
+  it("keeps the answer spoken and muted before the first recorder tick", async () => {
+    const uploads: Array<Record<string, unknown>> = [];
+    route(isBatch, (_url, init) => {
+      uploads.push(bodyOf(init));
+      return json({ text: "  First words.  " });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    // The adapter's relay gate reads inactive until it activates the capture
+    // generation, which happens only after startCapture() resolves.
+    let activated = false;
+    let speaking = false;
+    const handlers = captureHandlers({
+      isRelayActive: () => activated && !speaking,
+    });
+    const session = await beginBatchCapture(
+      transport,
+      handlers,
+      controller.signal,
+      () => {
+        activated = true;
+      },
+    );
+
+    // The candidate speaks and mutes before the recorder's first window ends,
+    // so no dataavailable callback ever sampled an active window boundary.
+    speaking = true;
+    const result = await session.finalize({ signal: controller.signal });
+
+    expect(result).toEqual({ text: "First words.", itemId: expect.any(String) });
+    expect(uploads).toHaveLength(1);
+
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("drops a first batch window that was never active", async () => {
+    let uploads = 0;
+    route(isBatch, () => {
+      uploads += 1;
+      return json({ text: "interviewer echo" });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    let activated = false;
+    // Activation alone does not make the relay eligible: the interviewer holds
+    // the gate closed for this window's whole life.
+    let speaking = true;
+    const handlers = captureHandlers({
+      isRelayActive: () => activated && !speaking,
+    });
+    const session = await beginBatchCapture(
+      transport,
+      handlers,
+      controller.signal,
+      () => {
+        activated = true;
+      },
+    );
+
+    speaking = false; // playback ends, then the candidate mutes
+    const result = await session.finalize({ signal: controller.signal });
+
+    expect(result).toBeNull();
+    expect(uploads).toBe(0);
+
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("returns a shared batch transcript to only one finalize caller", async () => {
+    const gate = deferred<Response>();
+    const uploads: Array<Record<string, unknown>> = [];
+    route(isBatch, (_url, init) => {
+      uploads.push(bodyOf(init));
+      return gate.promise;
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const session = await beginBatchCapture(
+      transport,
+      captureHandlers(),
+      controller.signal,
+    );
+    FakeMediaRecorder.instances[0]!.emit(
+      new Blob([new Uint8Array([1, 2, 3])], { type: "audio/webm" }),
+    );
+
+    // The hook can flush the buffered voice and mute while that flush is still
+    // waiting on the upload; both calls finalize the same session.
+    const flush = session.finalize({ signal: controller.signal });
+    const mute = session.finalize({ signal: controller.signal });
+    gate.resolve(json({ text: "  Only once.  " }));
+
+    const results = await Promise.all([flush, mute]);
+    expect(results.filter((line) => line !== null)).toHaveLength(1);
+    expect(results.find((line) => line !== null)).toEqual({
+      text: "Only once.",
+      itemId: expect.any(String),
+    });
+    expect(uploads).toHaveLength(1);
+
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("releases capture when the recorder never reports its final chunk", async () => {
+    route(isBatch, () => json({ text: "The words before the stall." }));
+    const transport = createPlannerComposedTransport({
+      generationId: "gen-1",
+      batchStopTimeoutMs: 20,
+    });
+    const controller = new AbortController();
+    const session = await beginBatchCapture(
+      transport,
+      captureHandlers(),
+      controller.signal,
+    );
+    const recorder = FakeMediaRecorder.instances[0]!;
+    recorder.emit(new Blob([new Uint8Array([4, 5, 6])], { type: "audio/webm" }));
+    // A recorder whose stop event never fires (a suspended tab, a detached
+    // device) must not hold finalize or the microphone forever.
+    recorder.stop = vi.fn(() => {
+      recorder.state = "inactive";
+    });
+
+    const result = await session.finalize({ signal: controller.signal });
+
+    expect(result).toEqual({
+      text: "The words before the stall.",
+      itemId: expect.any(String),
+    });
+    expect(fakeTrack.stop).toHaveBeenCalled();
+
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("keeps an in-flight upload when stop races the finalize", async () => {
+    const uploads: Array<Record<string, unknown>> = [];
+    route(isBatch, (_url, init) => {
+      uploads.push(bodyOf(init));
+      return json({ text: "  The answer survives.  " });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const session = await beginBatchCapture(
+      transport,
+      captureHandlers(),
+      controller.signal,
+    );
+    FakeMediaRecorder.instances[0]!.emit(
+      new Blob([new Uint8Array([7, 8, 9])], { type: "audio/webm" }),
+    );
+
+    // Completion stops capture while the mute's flush is still finalizing.
+    const finalize = session.finalize({ signal: controller.signal });
+    const stop = session.stop();
+
+    await expect(finalize).resolves.toEqual({
+      text: "The answer survives.",
+      itemId: expect.any(String),
+    });
+    await stop;
+    expect(uploads).toHaveLength(1);
+
+    await transport.dispose();
+  });
+
+  it("posts nothing when capture is stopped before finalize", async () => {
+    let deletes = 0;
+    route(isDelete, () => {
+      deletes += 1;
+      return json({ ok: true });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const started = await beginCapture(
+      transport,
+      captureHandlers(),
+      controller.signal,
+    );
+    started.source.emit({ type: "partial", text: "Not an answer." });
+
+    // stopCapture() releases provider capture and posts nothing; a discard or
+    // finalize that follows must not upload the buffered words either.
+    await started.session.stop();
+    await expect(
+      started.session.finalize({ signal: controller.signal }),
+    ).resolves.toBeNull();
+    expect(deletes).toBe(0);
+
+    await transport.dispose();
+  });
+
+  it("returns a shared stream transcript to only one finalize caller", async () => {
+    const gate = deferred<void>();
+    let source: FakeEventSource | null = null;
+    route(isDelete, async () => {
+      source?.emit({ type: "transcript", text: "The streamed answer." });
+      source?.emit({ type: "final", decisive: true });
+      await gate.promise;
+      return json({ ok: true });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const started = await beginCapture(
+      transport,
+      captureHandlers(),
+      controller.signal,
+    );
+    source = started.source;
+    source.emit({ type: "partial", text: "The streamed" });
+
+    // A flushSpoken() and the mute that follows it can overlap.
+    const flush = started.session.finalize({ signal: controller.signal });
+    const mute = started.session.finalize({ signal: controller.signal });
+    gate.resolve();
+
+    const results = await Promise.all([flush, mute]);
+    expect(results.filter((line) => line !== null)).toHaveLength(1);
+    expect(results.find((line) => line !== null)).toEqual({
+      text: "The streamed answer.",
+      itemId: expect.any(String),
+    });
+
+    await started.session.stop();
     await transport.dispose();
   });
 
