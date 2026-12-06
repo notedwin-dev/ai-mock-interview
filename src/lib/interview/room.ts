@@ -277,7 +277,12 @@ export type RoomErrorCode =
   | "invalid_input"
   | "turn_pending"
   | "tts_unavailable"
-  | "opening_unavailable";
+  | "opening_unavailable"
+  // A distinct signal for an answer that belongs to a question the room has
+  // already left. Callers must not retry it, and the composed transport needs
+  // to tell it apart from recoverable `invalid_state` failures (a pending
+  // voice answer is released instead of blocking microphone restart).
+  | "stale_answer";
 
 export class RoomError extends Error {
   readonly code: RoomErrorCode;
@@ -1039,7 +1044,7 @@ export async function runRoomTurn(
       activeUnitId !== parsed.expectedUnitId
     ) {
       throw new RoomError(
-        "invalid_state",
+        "stale_answer",
         "That answer no longer belongs to the current question and was not saved.",
       );
     }
@@ -1114,7 +1119,7 @@ export async function runRoomTurn(
         mapWriteConflict(error);
       }
       throw new RoomError(
-        "invalid_state",
+        "stale_answer",
         "That answer no longer belongs to the current question and was not saved.",
       );
     }

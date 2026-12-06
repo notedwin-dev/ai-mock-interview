@@ -113,6 +113,24 @@ describe("token-scoped room turns API", () => {
     mocks.runRoomTurn.mockRejectedValueOnce(new RoomError("invalid_state", "This interview is not accepting turns."));
     const invalid = await POST(request({ contentText: "hi" }), ctx);
     expect(invalid.status).toBe(409);
+    expect(await invalid.json()).toMatchObject({ error: { code: "invalid_state" } });
+
+    // A stale answer is also a 409 but keeps its own code: the composed
+    // transport needs the distinction to release the owed voice answer.
+    mocks.runRoomTurn.mockRejectedValueOnce(
+      new RoomError(
+        "stale_answer",
+        "That answer no longer belongs to the current question and was not saved.",
+      ),
+    );
+    const stale = await POST(request({ contentText: "hi" }), ctx);
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({
+      error: {
+        code: "stale_answer",
+        message: "That answer no longer belongs to the current question and was not saved.",
+      },
+    });
 
     mocks.runRoomTurn.mockRejectedValueOnce(
       new LlmError("generation_failed", "provider refused sk-secret"),

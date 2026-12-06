@@ -21,7 +21,12 @@ function mapError(error: unknown): Response {
     const status =
       error.code === "invitation_not_found"
         ? 404
-        : error.code === "invalid_state" || error.code === "tts_unavailable"
+        : error.code === "invalid_state" ||
+            error.code === "tts_unavailable" ||
+            // A stale answer is a 409 like invalid_state but keeps its own
+            // code: the composed transport must tell it apart to release the
+            // owed voice answer instead of blocking microphone restart.
+            error.code === "stale_answer"
           ? 409
           : 400;
     return jsonError(status, error.code, error.message);

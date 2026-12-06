@@ -2392,7 +2392,7 @@ describe("runRoomTurn", () => {
         },
       ),
     ).rejects.toMatchObject({
-      code: "invalid_state",
+      code: "stale_answer",
       message: "That answer no longer belongs to the current question and was not saved.",
     });
     expect(messages).toHaveLength(0);
@@ -2473,7 +2473,7 @@ describe("runRoomTurn", () => {
         { contentText: "stale answer", expectedUnitId: capturedUnitId },
         { store, resolveRoute: async () => llmRoute, generate },
       ),
-    ).rejects.toMatchObject({ code: "invalid_state" });
+    ).rejects.toMatchObject({ code: "stale_answer" });
 
     expect(generate).not.toHaveBeenCalled();
     expect(base.messages.filter((m) => m.speakerType === "candidate")).toHaveLength(0);
