@@ -1,5 +1,14 @@
 "use client";
 
+/**
+ * @deprecated Superseded by the shared conversation core: `useConversationRoom`
+ * with the realtime adapter, rendered through `ConversationShell`. Kept
+ * temporarily as a reference implementation for the behaviour it encoded
+ * (caption retraction, transcript reconciliation, worker completion). Nothing in
+ * the app imports it any more; its own tests still exercise it. Do not add
+ * features here - fix the core instead.
+ */
+
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Loader2, PhoneOff, RotateCcw } from "lucide-react";
