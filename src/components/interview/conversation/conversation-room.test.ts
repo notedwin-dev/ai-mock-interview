@@ -476,6 +476,54 @@ describe("typed answer superseding buffered voice", () => {
       "start",
     );
   });
+
+  it("passes the visible utterance id, not whatever the adapter calls latest", async () => {
+    // The hook holds a newer partial on screen while an older final settles. The
+    // adapter must drop the line the candidate can see, so the id travels with
+    // the discard instead of letting the adapter pick its own latest caption.
+    const calls: Array<[string?]> = [];
+    const outcome = await discardSupersededAnswer({
+      superseded: { text: "newer partial", itemId: "item-b" },
+      discardSpoken: async (...args: [string?]) => {
+        calls.push(args);
+        return { resumed: true };
+      },
+    });
+    expect(outcome).toEqual({ error: null, resumed: true });
+    expect(calls).toEqual([["item-b"]]);
+  });
+
+  it("calls the adapter with no id when the replaced line has none", async () => {
+    // Without an id the adapter's own fallback must decide, so the hook passes
+    // no argument at all rather than an empty or guessed identity.
+    const calls: Array<[string?]> = [];
+    const outcome = await discardSupersededAnswer({
+      superseded: { text: "newer partial" },
+      discardSpoken: async (...args: [string?]) => {
+        calls.push(args);
+        return { resumed: true };
+      },
+    });
+    expect(outcome).toEqual({ error: null, resumed: true });
+    expect(calls).toEqual([[]]);
+  });
+
+  it("ends a discarded line without an id the same way as an identified one", async () => {
+    const identified = await discardSupersededAnswer({
+      superseded: { text: "spoken", itemId: "item-1" },
+      discardSpoken: async () => ({ resumed: false }),
+    });
+    const anonymous = await discardSupersededAnswer({
+      superseded: { text: "spoken" },
+      discardSpoken: async () => ({ resumed: false }),
+    });
+    expect(anonymous).toEqual(identified);
+    // The transport lost capture while restarting; the next tap starts it
+    // instead of muting, exactly as for an identified discard.
+    expect(micTapAction({ micOn: false, voiceRetryPending: false })).toBe(
+      "start",
+    );
+  });
 });
 
 describe("completeThenClose", () => {
@@ -1327,31 +1375,50 @@ describe("lastActionAfterCommit", () => {
 });
 
 describe("retryActionAfterAdapterError", () => {
-  it("offers capture recovery for a capture failure, not the accepted answer", () => {
-    expect(
-      retryActionAfterAdapterError({
-        retryable: true,
-        startupFailed: false,
-        captureFailed: true,
-        lastAction: {
-          type: "commit",
-          text: "already accepted",
-          source: "typed",
-        },
-      }),
-    ).toEqual({ type: "setMic", on: true });
-  });
+  const acceptedAnswer = {
+    type: "commit" as const,
+    text: "already accepted",
+    source: "typed" as const,
+  };
+
+  it.each(["capture_failed", "mic_failed", "bridge_failed"])(
+    "opens the microphone again after %s instead of resending the answer",
+    (errorCode) => {
+      expect(
+        retryActionAfterAdapterError({
+          retryable: true,
+          startupFailed: false,
+          errorCode,
+          lastAction: acceptedAnswer,
+        }),
+      ).toEqual({ type: "setMic", on: true });
+    },
+  );
 
   it("still restarts a failed startup", () => {
     expect(
       retryActionAfterAdapterError({
         retryable: true,
         startupFailed: true,
-        captureFailed: false,
-        lastAction: { type: "commit", text: "answer", source: "typed" },
+        errorCode: "open_failed",
+        lastAction: acceptedAnswer,
       }),
     ).toEqual({ type: "start" });
   });
+
+  it.each(["turn_failed", "provider_rejected", "invalid_state"])(
+    "resends the answer for an ordinary turn failure like %s",
+    (errorCode) => {
+      expect(
+        retryActionAfterAdapterError({
+          retryable: true,
+          startupFailed: false,
+          errorCode,
+          lastAction: acceptedAnswer,
+        }),
+      ).toBe(acceptedAnswer);
+    },
+  );
 
   it("replays only the action still in flight for an ordinary retryable error", () => {
     const flush = { type: "flush" as const };
@@ -1359,16 +1426,19 @@ describe("retryActionAfterAdapterError", () => {
       retryActionAfterAdapterError({
         retryable: true,
         startupFailed: false,
-        captureFailed: false,
+        errorCode: "flush_failed",
         lastAction: flush,
       }),
     ).toBe(flush);
+  });
+
+  it("offers no retry for a non-retryable stale answer", () => {
     expect(
       retryActionAfterAdapterError({
         retryable: false,
         startupFailed: false,
-        captureFailed: true,
-        lastAction: flush,
+        errorCode: "stale_answer",
+        lastAction: acceptedAnswer,
       }),
     ).toBeNull();
   });

@@ -35,6 +35,24 @@ import {
   micRelayActive,
 } from "./mic-level";
 
+/**
+ * Retryable adapter codes that mean the room itself is gone. A fresh adapter is
+ * the only recovery (the realtime adapter's `start()` is once-only), so a retry
+ * that replays the last action cannot bring the candidate back. These are the
+ * codes the realtime adapter reports for a dropped connection, a refused room,
+ * an opening that never arrives and a finish the worker never confirms.
+ */
+const REJOIN_ERROR_CODES: ReadonlySet<string> = new Set([
+  "room_disconnected",
+  "room_connect_failed",
+  "worker_silent",
+  "worker_done_timeout",
+]);
+
+function requiresRejoin(error: { code: string; retryable: boolean }): boolean {
+  return error.retryable && REJOIN_ERROR_CODES.has(error.code);
+}
+
 export interface ConversationTranscriptLine {
   speaker: "You" | "AI Interviewer";
   text: string;
@@ -67,6 +85,16 @@ export interface ConversationRoomView {
   submitTyped: (text: string) => void;
   /** Re-attempts the last failed action once; null when there is nothing to retry. */
   retry: (() => void) | null;
+  /**
+   * A retryable room/disconnect failure needs a fresh connection, which a retry
+   * cannot provide: the realtime adapter's `start()` is once-only. It is set
+   * when the adapter reports one of `REJOIN_ERROR_CODES`, and it deliberately
+   * does not depend on `retry`: a successful typed answer clears its retry
+   * record so it cannot be replayed, and the room can still drop afterwards.
+   * Cleared when a new start attempt begins or the room reaches `done`; a page
+   * renders its rejoin affordance from this flag, not from `retry`.
+   */
+  rejoinRequired: boolean;
   finish: () => void;
 }
 
@@ -524,6 +552,11 @@ export async function releaseCaptureForCompletion(
  * (or a new one) while re-opening capture. The failure is returned rather than
  * thrown so the caller can surface it without losing the typed answer, and the
  * typed submission never waits on the restart result.
+ *
+ * The hook decides which caption is on screen (a held final can be replaced by
+ * a newer partial), so it passes that utterance's item id. The adapter must
+ * discard what the candidate is looking at, not its own notion of "latest". A
+ * line without an id is discarded through the adapter's fallback.
  */
 export interface DiscardSupersededOutcome {
   error: unknown | null;
@@ -532,11 +565,15 @@ export interface DiscardSupersededOutcome {
 
 export async function discardSupersededAnswer(input: {
   superseded: VoiceAnswer | null;
-  discardSpoken: () => Promise<DiscardResult>;
+  discardSpoken: (itemId?: string) => Promise<DiscardResult>;
 }): Promise<DiscardSupersededOutcome> {
   if (!input.superseded) return { error: null, resumed: false };
   try {
-    const result = await input.discardSpoken();
+    const { itemId } = input.superseded;
+    const result =
+      itemId === undefined
+        ? await input.discardSpoken()
+        : await input.discardSpoken(itemId);
     return { error: null, resumed: result.resumed };
   } catch (cause) {
     return { error: cause, resumed: false };
@@ -1085,20 +1122,37 @@ export function lastActionAfterCommit(input: {
 }
 
 /**
- * Which action a retryable adapter error may replay. A capture failure is
+ * Codes a composed transport reports when its capture pipeline is gone, so the
+ * adapter discards the handle and only a fresh capture can record again:
+ * `capture_failed` is the interviewer PCM uploader, `bridge_failed` its SSE
+ * bridge, and `mic_failed` the planner capture runtime. A window that merely
+ * failed to transcribe keeps a live handle and reports a provider or network
+ * code instead, so it must still resend the answer.
+ */
+const CAPTURE_DEAD_CODES = new Set([
+  "capture_failed",
+  "bridge_failed",
+  "mic_failed",
+]);
+
+/**
+ * Which action a retryable adapter error may replay. A capture death is
  * recovered by opening capture again, never by resubmitting the last committed
- * answer. Startup failures restart the call; anything else replays the action
- * that is still in flight.
+ * answer: the answer never reached the provider, so there is nothing to resend.
+ * Startup failures restart the call; anything else replays the action that is
+ * still in flight.
  */
 export function retryActionAfterAdapterError(input: {
   retryable: boolean;
   startupFailed: boolean;
-  captureFailed: boolean;
+  errorCode: string;
   lastAction: RetryAction | null;
 }): RetryAction | null {
   if (!input.retryable) return null;
   if (input.startupFailed) return { type: "start" };
-  if (input.captureFailed) return { type: "setMic", on: true };
+  if (CAPTURE_DEAD_CODES.has(input.errorCode)) {
+    return { type: "setMic", on: true };
+  }
   return input.lastAction;
 }
 
@@ -1149,6 +1203,7 @@ interface RoomState {
   adapterDone: boolean;
   error: string | null;
   retryable: boolean;
+  rejoinRequired: boolean;
   lines: ConversationLine[];
   candidateCaption: string;
   isAgentSpeaking: boolean;
@@ -1166,6 +1221,7 @@ const INITIAL_STATE: RoomState = {
   adapterDone: false,
   error: null,
   retryable: false,
+  rejoinRequired: false,
   lines: [],
   candidateCaption: "",
   isAgentSpeaking: false,
@@ -1305,6 +1361,7 @@ export function useConversationRoom({
       micBusyRef.current = false;
       update({
         completion: "complete",
+        rejoinRequired: false,
         micOn: false,
         micBusy: false,
         micLevel: 0,
@@ -1430,7 +1487,7 @@ export function useConversationRoom({
     persistedRef.current = true;
     closedRef.current = true;
     completionFailedRef.current = false;
-    update({ completion: "complete" });
+    update({ completion: "complete", rejoinRequired: false });
   }, [adapter, script, stopMicLevel, update]);
 
   const enqueueCommit = useCallback(
@@ -1526,7 +1583,7 @@ export function useConversationRoom({
         case "status": {
           update({ adapterStatus: event.status });
           if (event.status === "done") {
-            update({ adapterDone: true });
+            update({ adapterDone: true, rejoinRequired: false });
             void beginCompletion();
           }
           break;
@@ -1678,14 +1735,14 @@ export function useConversationRoom({
           break;
         }
         case "done": {
-          update({ adapterDone: true });
+          update({ adapterDone: true, rejoinRequired: false });
           void beginCompletion();
           break;
         }
         case "error": {
           // An adapter error is never swallowed. A connection failure while the
           // room is still starting must retry startup, even when the start call
-          // itself already resolved; a capture failure recovers capture; other
+          // itself already resolved; a capture death recovers capture; other
           // retryable errors replay the action that is still in flight. A failed
           // relay restart is reported by discardSpoken()'s result, not inferred
           // from an error code.
@@ -1695,12 +1752,20 @@ export function useConversationRoom({
           const action = retryActionAfterAdapterError({
             retryable: event.error.retryable,
             startupFailed,
-            captureFailed: event.error.code === "capture_failed",
+            errorCode: event.error.code,
             lastAction: lastActionRef.current,
           });
           failedActionRef.current = action;
           update({
             retryable: action !== null,
+            // Sticky until a start attempt or `done`: once the room is gone,
+            // later errors from teardown must not hide the rejoin affordance.
+            // A done/closed room never asks to rejoin.
+            rejoinRequired:
+              !viewRef.current.adapterDone &&
+              !closedRef.current &&
+              (requiresRejoin(event.error) ||
+                viewRef.current.rejoinRequired),
             error: event.error.message.trim() || "The conversation failed.",
           });
           break;
@@ -1718,6 +1783,9 @@ export function useConversationRoom({
       adapter,
       start: () => {
         lastActionRef.current = { type: "start" };
+        // A new connection attempt supersedes the old room, so any previous
+        // rejoin requirement no longer describes what is on screen.
+        update({ rejoinRequired: false });
         return adapter.start({
           candidateName,
           greeting: script.greeting(candidateName),
@@ -2096,7 +2164,7 @@ export function useConversationRoom({
         }
         const settled = discardSupersededAnswer({
           superseded: decision.superseded,
-          discardSpoken: () => adapter.discardSpoken(),
+          discardSpoken: (itemId) => adapter.discardSpoken(itemId),
         }).then((outcome) => {
           if (!mountedRef.current || activeAdapterRef.current !== adapter) return;
           const restart = discardRestartDecision({
@@ -2307,6 +2375,21 @@ export function useConversationRoom({
             retryable: false,
             error: null,
           });
+          // A voice retry that flushed the answer but could not stop capture was
+          // downgraded to this release-only action. If that retry was resuming
+          // an interrupted completion, the save is still owed: the adapter
+          // latched `readyToFinish` once and will not ask again. Resume it
+          // without flushing or resending; an ordinary release (a mute whose
+          // stop failed) has no interrupted completion and changes nothing.
+          if (
+            shouldResumeInterruptedCompletion({
+              interrupted: completionInterruptedRef.current,
+              retry: null,
+            })
+          ) {
+            completionInterruptedRef.current = false;
+            void beginCompletion();
+          }
         })();
         break;
       }
@@ -2465,6 +2548,7 @@ export function useConversationRoom({
     onToggleMute,
     submitTyped,
     retry: view.error !== null && view.retryable ? retryAction : null,
+    rejoinRequired: view.rejoinRequired,
     finish,
   };
 }
