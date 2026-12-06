@@ -25,6 +25,7 @@ import type {
   ConversationScript,
   ConversationStart,
   ConversationStatus,
+  DiscardResult,
   TurnSource,
 } from "../contract";
 import {
@@ -275,14 +276,16 @@ export function createScriptedAdapter(
       }
     },
 
-    async discardSpoken(): Promise<void> {
+    async discardSpoken(): Promise<DiscardResult> {
       calls.push({ step: "discardSpoken" });
       if (failures.has("discardSpoken")) {
         throw new Error(failureMessage("discardSpoken"));
       }
       // The current utterance is thrown away; any answer already committed is
-      // unaffected, so only the flush buffer is cleared.
+      // unaffected, so only the flush buffer is cleared. The scripted adapter
+      // never restarts a provider, so capture is listening afterwards.
       buffer = null;
+      return { resumed: true };
     },
 
     async finish(closing: string): Promise<void> {
