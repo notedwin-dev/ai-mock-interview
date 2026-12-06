@@ -26,6 +26,25 @@ type Helpers = {
     mark: (itemId: unknown) => void;
     drops: (itemId: unknown) => boolean;
   };
+  CANDIDATE_FINAL_HOLD_MS: number;
+  createCandidateFinalGate: (options: {
+    holdMs?: number;
+    isSuppressed: (itemId: string) => boolean;
+    publishFinal: (itemId: string, text: string) => void;
+    persistFinal: (itemId: string, text: string) => void;
+    setTimer?: (fn: () => void, ms: number) => unknown;
+    clearTimer?: (timer: unknown) => void;
+  }) => {
+    schedule: (itemId: string, text: string) => void;
+    cancel: (itemId: string) => void;
+  };
+  classifyTypedTopicPacket: (input: {
+    payload: unknown;
+    participant: { identity?: string } | undefined;
+    room?: { localParticipant?: { identity?: string }; remoteParticipants?: Map<string, unknown> } | null;
+    complete?: boolean;
+    saving?: boolean;
+  }) => { kind: "discard"; itemId: string | null } | { kind: "typed"; text: string } | null;
   roleForMetadata: (meta: unknown) => string;
   TYPED_TURN_MAX_CHARS: number;
   REALTIME_INPUT_CONFIG: {
@@ -407,3 +426,164 @@ describe("typed planner turns", () => {
   });
 });
 
+
+describe("candidate final hold", () => {
+  function makeGate() {
+    const timers = new Map<number, { fn: () => void; ms: number }>();
+    let nextId = 0;
+    const published: Array<[string, string]> = [];
+    const persisted: Array<[string, string]> = [];
+    const superseded = helpers.createSupersededCandidates();
+    const gate = helpers.createCandidateFinalGate({
+      isSuppressed: (itemId) => superseded.drops(itemId),
+      publishFinal: (itemId, text) => published.push([itemId, text]),
+      persistFinal: (itemId, text) => persisted.push([itemId, text]),
+      setTimer: (fn, ms) => {
+        const timer = ++nextId;
+        timers.set(timer, { fn, ms });
+        return timer;
+      },
+      clearTimer: (timer) => {
+        timers.delete(timer as number);
+      },
+    });
+    const run = () => {
+      for (const [timer, entry] of [...timers]) {
+        timers.delete(timer);
+        entry.fn();
+      }
+    };
+    return { gate, superseded, published, persisted, timers, run };
+  }
+
+  it("publishes and persists only after the bounded hold", () => {
+    const h = makeGate();
+    h.gate.schedule("candidate-7", "my spoken answer");
+
+    expect(h.published).toEqual([]);
+    expect(h.persisted).toEqual([]);
+    expect([...h.timers.values()].map((timer) => timer.ms)).toEqual([
+      helpers.CANDIDATE_FINAL_HOLD_MS,
+    ]);
+    // Quantified cost: candidate finals only, small enough to stay live.
+    expect(helpers.CANDIDATE_FINAL_HOLD_MS).toBeGreaterThan(0);
+    expect(helpers.CANDIDATE_FINAL_HOLD_MS).toBeLessThanOrEqual(300);
+
+    h.run();
+    expect(h.published).toEqual([["candidate-7", "my spoken answer"]]);
+    expect(h.persisted).toEqual([["candidate-7", "my spoken answer"]]);
+  });
+
+  it("publishes nothing when the discard arrives after the final", () => {
+    const h = makeGate();
+    h.gate.schedule("candidate-7", "my spoken answer");
+    // Final first, discard second: cancel the held timer and mark the id.
+    h.gate.cancel("candidate-7");
+    h.superseded.mark("candidate-7");
+
+    h.run();
+    expect(h.published).toEqual([]);
+    expect(h.persisted).toEqual([]);
+  });
+
+  it("re-checks suppression when the hold expires", () => {
+    const h = makeGate();
+    h.gate.schedule("candidate-7", "my spoken answer");
+    // Even if the cancel path were missed, the mark alone must still win.
+    h.superseded.mark("candidate-7");
+
+    h.run();
+    expect(h.published).toEqual([]);
+    expect(h.persisted).toEqual([]);
+  });
+
+  it("never schedules a final that arrives after its discard", () => {
+    const h = makeGate();
+    h.superseded.mark("candidate-7");
+    h.gate.schedule("candidate-7", "my spoken answer");
+
+    expect(h.timers.size).toBe(0);
+    h.run();
+    expect(h.published).toEqual([]);
+    expect(h.persisted).toEqual([]);
+
+    // The next utterance has a new id and is still published.
+    h.gate.schedule("candidate-8", "next answer");
+    h.run();
+    expect(h.published).toEqual([["candidate-8", "next answer"]]);
+  });
+});
+
+describe("typed topic routing under a save", () => {
+  const participant = { identity: "candidate-1" };
+  const packet = (value: unknown) =>
+    new TextEncoder().encode(JSON.stringify(value));
+
+  it("drops a typed answer while a save is in flight", () => {
+    expect(
+      helpers.classifyTypedTopicPacket({
+        payload: packet({ text: "my typed answer" }),
+        participant,
+        saving: true,
+      }),
+    ).toBeNull();
+  });
+
+  it("retains a discard that arrives during a save so the retry cannot store the replaced answer", () => {
+    const superseded = helpers.createSupersededCandidates();
+    const discard = helpers.classifyTypedTopicPacket({
+      payload: packet({ type: "discard-spoken", itemId: "candidate-7" }),
+      participant,
+      saving: true,
+    });
+    expect(discard).toEqual({ kind: "discard", itemId: "candidate-7" });
+    // What the worker handler does with the decision, even mid-save.
+    superseded.mark(discard?.kind === "discard" ? discard.itemId : null);
+
+    // The save failed and inFlight cleared; the hook retries the typed answer.
+    const typed = helpers.classifyTypedTopicPacket({
+      payload: packet({ text: "my typed answer" }),
+      participant,
+      saving: false,
+    });
+    expect(typed).toEqual({ kind: "typed", text: "my typed answer" });
+    // The paired replacement is accepted and the replaced voice is marked.
+    expect(superseded.drops("candidate-7")).toBe(true);
+  });
+
+  it("still treats a discard during a save as a discard when it names no id", () => {
+    expect(
+      helpers.classifyTypedTopicPacket({
+        payload: packet({ type: "discard-spoken" }),
+        participant,
+        saving: true,
+      }),
+    ).toEqual({ kind: "discard", itemId: null });
+  });
+
+  it("applies nothing once the save has completed", () => {
+    expect(
+      helpers.classifyTypedTopicPacket({
+        payload: packet({ type: "discard-spoken", itemId: "candidate-7" }),
+        participant,
+        complete: true,
+      }),
+    ).toBeNull();
+    expect(
+      helpers.classifyTypedTopicPacket({
+        payload: packet({ text: "late typed answer" }),
+        participant,
+        complete: true,
+      }),
+    ).toBeNull();
+  });
+
+  it("ignores a typed packet that is not from the candidate participant", () => {
+    expect(
+      helpers.classifyTypedTopicPacket({
+        payload: packet({ text: "my typed answer" }),
+        participant: { identity: "agent-1" },
+      }),
+    ).toBeNull();
+  });
+});

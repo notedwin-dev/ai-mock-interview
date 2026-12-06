@@ -33,6 +33,7 @@ import type {
   ConversationKind,
   ConversationStart,
   ConversationStatus,
+  DiscardResult,
   TurnSource,
 } from "../contract";
 import {
@@ -579,11 +580,6 @@ export function createRealtimeAdapter(
 
     if (itemId !== undefined) {
       if (!acceptFrame(itemId, text, final, input.revision)) return;
-      if (speaker === "candidate" && source === "data") {
-        // The accepted caption the candidate is seeing. A discard packet names
-        // this id so the worker drops exactly the buffered utterance.
-        lastCandidateCaptionItemId = itemId;
-      }
       // The opening was already rendered from this item; its later non-empty
       // frames must not add a second interviewer line.
       if (itemId === openingItemId && !blankFinal) return;
@@ -593,6 +589,11 @@ export function createRealtimeAdapter(
 
     if (blankFinal) {
       if (itemId === undefined) return;
+      // The line the candidate was looking at is gone, so a later discard has
+      // no buffered utterance to name.
+      if (itemId === lastCandidateCaptionItemId) {
+        lastCandidateCaptionItemId = null;
+      }
       emit({ type: "retract", speaker, itemId });
       return;
     }
@@ -652,6 +653,12 @@ export function createRealtimeAdapter(
       return;
     }
 
+    // Record only a caption that was actually rendered as the candidate's
+    // speech. The typed echo above returns before this point, so its
+    // `candidate-typed-*` id can never become the discard target.
+    if (speaker === "candidate" && source === "data" && itemId !== undefined) {
+      lastCandidateCaptionItemId = itemId;
+    }
     emit(
       itemId === undefined
         ? { type: "caption", speaker, text, final }
@@ -1102,15 +1109,20 @@ export function createRealtimeAdapter(
         // final transcript could still be persisted as a second answer. A
         // failed discard is reported by `discardSpoken` and must not hold the
         // typed answer the candidate actually submitted.
-        if (discardPublish !== null) {
-          try {
-            await discardPublish;
-          } catch {
-            // Deliberately ignored here; see above.
-          }
-        }
         let sent = false;
         try {
+          if (discardPublish !== null) {
+            try {
+              await discardPublish;
+            } catch {
+              // Deliberately ignored here; see above.
+            }
+          }
+          // New in v6: waiting for the discard can outlive the adapter. A
+          // dispose() during that wait must not publish a typed packet into a
+          // room that is already gone, so re-check before sending. Returning
+          // inside try still releases the echo claim and pending entry below.
+          if (disposed || closed) return;
           // The worker reads typed input from this reliable data channel and
           // validates the sender identity itself. Publishing is the entire
           // browser-side commit for a realtime typed turn.
@@ -1182,11 +1194,13 @@ export function createRealtimeAdapter(
       }
     },
 
-    async discardSpoken(): Promise<void> {
-      if (disposed || closed) return;
+    async discardSpoken(): Promise<DiscardResult> {
+      if (disposed || closed) return { resumed: true };
       // Realtime voice is buffered and committed by the worker, so the browser
       // cannot drop an utterance locally. It only says which displayed caption
-      // a typed answer replaced; the worker decides what is dropped.
+      // a typed answer replaced; the worker decides what is dropped. The
+      // microphone was never touched, so the contract's "resume after discard"
+      // is already true: there is no local capture to restart.
       //
       // Packet shape, shared with `scripts/livekit-agent.mjs`:
       //   { "type": "discard-spoken", "itemId": "candidate-..." }
@@ -1214,6 +1228,7 @@ export function createRealtimeAdapter(
       } finally {
         if (discardPublish === pending) discardPublish = null;
       }
+      return { resumed: true };
     },
 
     async finish(closing: string): Promise<void> {

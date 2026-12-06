@@ -1312,6 +1312,94 @@ describe("createRealtimeAdapter capture lifecycle", () => {
     await adapter.dispose();
   });
 
+  it("names the spoken draft, not the worker's typed echo, when a discard follows a typed commit", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+
+    // The candidate is still speaking: this draft is what a typed answer
+    // replaces, so it is the caption a discard must name.
+    room.emitData({
+      speaker: "candidate",
+      itemId: "candidate-7",
+      text: "Half an ans",
+      isFinal: false,
+      revision: 0,
+    });
+    await adapter.commitTurn("Typed answer", "typed");
+    // The worker confirms the typed answer with its own caption id. That frame
+    // is suppressed, and its id must not become the discard target.
+    room.emitData({
+      speaker: "candidate",
+      itemId: "candidate-typed-1",
+      text: "Typed answer",
+      isFinal: true,
+      revision: 0,
+    });
+
+    room.publishDataMock.mockClear();
+    await adapter.discardSpoken();
+
+    expect(room.publishDataMock).toHaveBeenCalledTimes(1);
+    const [data] = room.publishDataMock.mock.calls[0]!;
+    expect(JSON.parse(new TextDecoder().decode(data))).toEqual({
+      type: "discard-spoken",
+      itemId: "candidate-7",
+    });
+    // The typed echo was not rendered as a second answer either.
+    expect(
+      events.some(
+        (event) =>
+          event.type === "caption" && event.itemId === "candidate-typed-1",
+      ),
+    ).toBe(false);
+
+    await adapter.dispose();
+  });
+
+  it("sends no discard id after the worker retracts the recorded caption", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    await adapter.start(startInput());
+    room.emitData({
+      speaker: "candidate",
+      itemId: "candidate-7",
+      text: "Half an ans",
+      isFinal: false,
+      revision: 0,
+    });
+    // The worker abandons the draft it streamed: the line is removed, so there
+    // is no buffered utterance left for a later discard to name.
+    room.emitData({
+      speaker: "candidate",
+      itemId: "candidate-7",
+      text: "",
+      isFinal: true,
+      revision: 1,
+    });
+
+    room.publishDataMock.mockClear();
+    await adapter.discardSpoken();
+
+    expect(room.publishDataMock).toHaveBeenCalledTimes(1);
+    const [data] = room.publishDataMock.mock.calls[0]!;
+    expect(JSON.parse(new TextDecoder().decode(data))).toEqual({
+      type: "discard-spoken",
+    });
+
+    await adapter.dispose();
+  });
+
   it("publishes a discard without an id when no candidate caption was seen", async () => {
     const room = new FakeRoom();
     const adapter = createRealtimeAdapter({
@@ -1384,6 +1472,47 @@ describe("createRealtimeAdapter capture lifecycle", () => {
     await adapter.dispose();
   });
 
+  it("does not publish a typed answer when the discard it awaited outlives dispose", async () => {
+    const room = new FakeRoom();
+    let release: () => void = () => undefined;
+    room.publishDataMock.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return undefined;
+    });
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+    room.emitData({
+      speaker: "candidate",
+      itemId: "candidate-7",
+      text: "Half an ans",
+      isFinal: false,
+      revision: 0,
+    });
+    room.publishDataMock.mockClear();
+
+    const discard = adapter.discardSpoken();
+    const typed = adapter.commitTurn("Typed answer", "typed");
+    // The discard publication is held open, so the commit is waiting on it.
+    expect(room.publishDataMock).toHaveBeenCalledTimes(1);
+
+    await adapter.dispose();
+    release();
+    await Promise.all([discard, typed]);
+
+    // The adapter died while the commit was waiting: the typed packet must not
+    // reach the worker, and no commit may be reported.
+    expect(room.publishDataMock).toHaveBeenCalledTimes(1);
+    expect(events.filter((event) => event.type === "turnCommitted")).toEqual([]);
+  });
+
   it("keeps both operations safe after dispose", async () => {
     const room = new FakeRoom();
     const adapter = createRealtimeAdapter({
@@ -1399,7 +1528,7 @@ describe("createRealtimeAdapter capture lifecycle", () => {
     const disconnects = room.disconnectMock.mock.calls.length;
 
     await expect(adapter.stopCapture()).resolves.toBeUndefined();
-    await expect(adapter.discardSpoken()).resolves.toBeUndefined();
+    await expect(adapter.discardSpoken()).resolves.toEqual({ resumed: true });
 
     expect(room.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalled();
     expect(room.publishDataMock).not.toHaveBeenCalled();
