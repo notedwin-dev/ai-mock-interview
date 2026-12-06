@@ -343,6 +343,15 @@ export function createRealtimeAdapter(
   let speaking = false;
 
   /**
+   * Whether the local microphone track is published, as far as this adapter
+   * knows. `start` publishes no track, so the initial state is muted; only
+   * `setMic` and `stopCapture` change it after a successful provider call. The
+   * discard result reports capture only when this is true, because speech
+   * captured by a muted track never reaches the worker.
+   */
+  let microphoneOn = false;
+
+  /**
    * Caption id the worker published for the latest candidate utterance. It
    * lets `discardSpoken` tell the worker which utterance a typed answer
    * replaced, instead of the browser deciding what is stored.
@@ -1041,6 +1050,32 @@ export function createRealtimeAdapter(
     detachListeners();
   }
 
+  /**
+   * Describe the discard target for `discardSpoken`.
+   *
+   * Precedence, highest first:
+   * 1. A non-blank `itemId` supplied by the hook. The hook owns the transcript
+   *    the candidate is looking at, and the adapter's own record can lag it
+   *    (for example when a frame is held back), so the hook's id wins. A blank
+   *    or whitespace-only id counts as absent rather than being published; a
+   *    supplied id is published verbatim, untrimmed, because the worker keys
+   *    captions by the exact id it issued.
+   * 2. With no usable argument, this adapter's latest visible candidate
+   *    caption. That is the only local record of an utterance on screen.
+   * 3. With neither, publish no id and let the worker drop its own buffered
+   *    utterance.
+   */
+  function discardTarget(
+    itemId: string | undefined,
+  ): { type: "discard-spoken"; itemId?: string } {
+    const supplied =
+      itemId !== undefined && itemId.trim().length > 0 ? itemId : null;
+    const target = supplied ?? lastCandidateCaptionItemId;
+    return target === null
+      ? { type: "discard-spoken" }
+      : { type: "discard-spoken", itemId: target };
+  }
+
   const adapter: ConversationAdapter = {
     kind,
 
@@ -1207,6 +1242,7 @@ export function createRealtimeAdapter(
       // is NOT applied here.
       try {
         await room.localParticipant.setMicrophoneEnabled(on);
+        microphoneOn = on;
       } catch {
         const message =
           "Microphone unavailable - you can listen to the interviewer.";
@@ -1214,6 +1250,9 @@ export function createRealtimeAdapter(
         // The surface flips its mic state only after this resolves, so enabling
         // must reject when the track never started. Disabling can stay a
         // best-effort teardown because the surface is moving to the safe state.
+        // The tracked state is left unchanged when the provider call fails: an
+        // enable that never started is still muted, and a failed disable may
+        // still be publishing.
         if (on) throw new Error(message);
       }
     },
@@ -1227,22 +1266,27 @@ export function createRealtimeAdapter(
       // exists to prevent.
       try {
         await room.localParticipant.setMicrophoneEnabled(false);
+        microphoneOn = false;
       } catch {
         // Best-effort, like a mute: the surface is moving to the safe state and
         // must not receive a second failure during completion.
       }
     },
 
-    async discardSpoken(): Promise<DiscardResult> {
+    async discardSpoken(itemId?: string): Promise<DiscardResult> {
       // No usable room remains, so speech captured after this point cannot
       // reach the provider: `resumed` must be false, not true. Nothing is
       // published and the microphone is never touched.
       if (disposed || closed) return { resumed: false };
       // Realtime voice is buffered and committed by the worker, so the browser
       // cannot drop an utterance locally. It only says which displayed caption
-      // a typed answer replaced; the worker decides what is dropped. The
-      // microphone was never touched, so the contract's "resume after discard"
-      // is already true: there is no local capture to restart.
+      // a typed answer replaced; the worker decides what is dropped. The local
+      // microphone is not restarted either: it keeps publishing (or stays
+      // muted) exactly as it was, so `resumed` mirrors the tracked microphone
+      // state instead of assuming capture is live in a connected room.
+      //
+      // The target comes from `discardTarget`: the hook's `itemId` wins, then
+      // this adapter's latest visible candidate caption, then no id.
       //
       // Packet shape, shared with `scripts/livekit-agent.mjs`:
       //   { "type": "discard-spoken", "itemId": "candidate-..." }
@@ -1254,10 +1298,7 @@ export function createRealtimeAdapter(
       // typed-turn parser requires a string `text`, so the packet is safe
       // during a rolling deploy; such an agent keeps the old double-save
       // behaviour until it is redeployed.
-      const packet =
-        lastCandidateCaptionItemId === null
-          ? { type: "discard-spoken" }
-          : { type: "discard-spoken", itemId: lastCandidateCaptionItemId };
+      const packet = discardTarget(itemId);
       const pending = (async () => {
         await room.localParticipant.publishData(
           new TextEncoder().encode(JSON.stringify(packet)),
@@ -1270,10 +1311,13 @@ export function createRealtimeAdapter(
       } finally {
         if (discardPublish === pending) discardPublish = null;
       }
-      // The publication can settle after the room dropped. Later speech would
-      // not reach the provider, so a discard into a room that is no longer
-      // connected must not claim capture resumed.
-      if (disposed || closed || !connected) return { resumed: false };
+      // The publication can settle after the room dropped, and a discard can
+      // run while the microphone is muted. Neither carries later speech to the
+      // provider, so only a connected room with a publishing microphone
+      // reports capture resumed.
+      if (disposed || closed || !connected || !microphoneOn) {
+        return { resumed: false };
+      }
       return { resumed: true };
     },
 

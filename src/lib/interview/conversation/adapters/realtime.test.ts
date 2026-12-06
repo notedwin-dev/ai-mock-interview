@@ -1422,7 +1422,7 @@ describe("createRealtimeAdapter capture lifecycle", () => {
     await adapter.dispose();
   });
 
-  it("reports capture resumed when the room stays connected after a discard", async () => {
+  it("reports capture resumed when the microphone is on and the room stays connected", async () => {
     const room = new FakeRoom();
     const adapter = createRealtimeAdapter({
       kind: "interviewer",
@@ -1430,13 +1430,136 @@ describe("createRealtimeAdapter capture lifecycle", () => {
       room,
     });
     await adapter.start(startInput());
+    // `resumed` promises that speech captured after the discard reaches the
+    // provider, so this test must actually start capture first. A connected
+    // room alone is not capture: the adapter starts muted.
+    await adapter.setMic(true);
     room.publishDataMock.mockClear();
 
     await expect(adapter.discardSpoken()).resolves.toEqual({ resumed: true });
 
-    // The packet reached a live room, so speech that follows is capturable.
+    // The packet reached a live room with the microphone publishing, so speech
+    // that follows is capturable.
     expect(room.publishDataMock).toHaveBeenCalledTimes(1);
     expect(room.connected).toBe(true);
+    expect(room.localParticipant.setMicrophoneEnabled).toHaveBeenLastCalledWith(
+      true,
+    );
+
+    await adapter.dispose();
+  });
+
+  it("publishes the discard but reports capture not resumed when the microphone is off", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    await adapter.start(startInput());
+    // Nothing enabled capture: the adapter starts muted and this test never
+    // turns the microphone on. The room stays connected, so `resumed` must
+    // still be false because speech captured now would not reach the worker.
+    room.publishDataMock.mockClear();
+
+    await expect(adapter.discardSpoken()).resolves.toEqual({ resumed: false });
+
+    // Dropping the utterance is independent of capture: the worker still
+    // receives the packet, only the resume report changes.
+    expect(room.publishDataMock).toHaveBeenCalledTimes(1);
+    expect(room.connected).toBe(true);
+    expect(room.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalled();
+
+    await adapter.dispose();
+  });
+
+  it("reports capture not resumed once the microphone is muted or capture stopped", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    await adapter.start(startInput());
+
+    // `setMic(false)` really disables the published track, so a discard after
+    // a mute must not claim the next words are capturable.
+    await adapter.setMic(true);
+    await adapter.setMic(false);
+    await expect(adapter.discardSpoken()).resolves.toEqual({ resumed: false });
+
+    // `stopCapture` is the other path that releases the microphone.
+    await adapter.setMic(true);
+    await adapter.stopCapture();
+    await expect(adapter.discardSpoken()).resolves.toEqual({ resumed: false });
+
+    await adapter.dispose();
+  });
+
+  it("names the utterance the hook supplies over the adapter's own latest caption", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    await adapter.start(startInput());
+    // The adapter's own fallback would name this newer caption, but the hook
+    // knows the candidate is still looking at the earlier line, so its id wins.
+    room.emitData({
+      speaker: "candidate",
+      itemId: "candidate-9",
+      text: "A newer held line",
+      isFinal: false,
+      revision: 0,
+    });
+    room.publishDataMock.mockClear();
+
+    await adapter.discardSpoken("candidate-7");
+
+    expect(room.publishDataMock).toHaveBeenCalledTimes(1);
+    const [data] = room.publishDataMock.mock.calls[0]!;
+    expect(JSON.parse(new TextDecoder().decode(data))).toEqual({
+      type: "discard-spoken",
+      itemId: "candidate-7",
+    });
+
+    await adapter.dispose();
+  });
+
+  it("falls back to the adapter's latest caption for an absent or blank id", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    await adapter.start(startInput());
+    room.emitData({
+      speaker: "candidate",
+      itemId: "candidate-9",
+      text: "Half an ans",
+      isFinal: false,
+      revision: 0,
+    });
+
+    room.publishDataMock.mockClear();
+    await adapter.discardSpoken();
+    let [data] = room.publishDataMock.mock.calls[0]!;
+    expect(JSON.parse(new TextDecoder().decode(data))).toEqual({
+      type: "discard-spoken",
+      itemId: "candidate-9",
+    });
+
+    // A blank argument names no utterance, so it is treated as absent rather
+    // than published as an empty id.
+    room.publishDataMock.mockClear();
+    await adapter.discardSpoken("   ");
+    [data] = room.publishDataMock.mock.calls[0]!;
+    expect(JSON.parse(new TextDecoder().decode(data))).toEqual({
+      type: "discard-spoken",
+      itemId: "candidate-9",
+    });
 
     await adapter.dispose();
   });
