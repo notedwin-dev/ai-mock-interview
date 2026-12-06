@@ -98,10 +98,16 @@ Do not rebuild existing functionality without first inspecting it.
   verify the build log, worker registration and `APP_URL` secret after every deploy.
 - **Prisma migrations are append-only.** Change `prisma/schema.prisma` first, then let
   `prisma migrate dev` generate the SQL. Never hand-edit a migration file that is
-  committed or has been applied — Prisma records a checksum per applied migration, so
+  committed or has been applied - Prisma records a checksum per applied migration, so
   editing it makes `migrate dev`/`migrate status` report it as modified and forces a
   reset. If a database already diverged, add a new forward migration instead of
   rewriting history.
+- **Schema freeze (6 Dec 2026).** No new `prisma/schema.prisma` edits and no new
+  migrations on any branch until the project owner lifts the freeze in writing.
+  Behaviour work must fit the current 15 tables. Work that would need a column,
+  status value or table is deferred, not worked around with a parallel store. Two
+  migrations were applied before the freeze and stay as they are:
+  `conversation_message_caption_item_id` and `user_account_purge_claim`.
 
 Refer to Notion for complete implementation requirements.
 
