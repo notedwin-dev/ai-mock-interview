@@ -89,6 +89,14 @@ const FINALIZE_TIMEOUT_MS = 2000;
  * generation).
  */
 const MAX_FINALIZING_PER_GENERATION = 2;
+/**
+ * A discard/restart cycle can arrive while both finalizing sessions are still
+ * finishing. Waiting briefly is better than refusing a handshake the server is
+ * about to have room for: `FINALIZE_TIMEOUT_MS` is the longest a finalizing
+ * session may live, so this budget outlasts cleanup plus one poll interval.
+ */
+const CAPACITY_WAIT_MS = FINALIZE_TIMEOUT_MS + 500;
+const CAPACITY_POLL_MS = 100;
 const CLIENT_CLOSE_GRACE_MS = 5000;
 const MAX_AUDIO_BASE64_CHARS = 128 * 1024;
 /** 8 s of 16 kHz mono 16-bit PCM (32,000 bytes/s). Older windows are dropped. */
@@ -347,6 +355,45 @@ function reap() {
   }
 }
 
+function capacityFor(generationId: string): { live: number; finalizing: number } {
+  const entries = [...streams.values()].filter(
+    (entry) => entry.generationId === generationId,
+  );
+  return {
+    live: entries.filter((entry) => !entry.endRequested).length,
+    finalizing: entries.filter((entry) => entry.endRequested).length,
+  };
+}
+
+function withinCapacity(counts: { live: number; finalizing: number }): boolean {
+  return (
+    counts.live < MAX_STREAMS_PER_GENERATION &&
+    counts.finalizing < MAX_FINALIZING_PER_GENERATION
+  );
+}
+
+/**
+ * Wait, bounded, for a finalizing provider session to release its slot. The
+ * caller still re-checks synchronously before `streams.set`, so a concurrent
+ * GET can never slip through on a stale count.
+ */
+async function waitForCapacity(
+  generationId: string,
+  request: Request,
+  deadline: number,
+): Promise<void> {
+  for (;;) {
+    const counts = capacityFor(generationId);
+    if (withinCapacity(counts)) return;
+    // Live streams are a real concurrency limit; waiting cannot create a slot.
+    if (counts.live >= MAX_STREAMS_PER_GENERATION) return;
+    const remaining = deadline - Date.now();
+    if (request.signal.aborted || remaining <= 0) return;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(CAPACITY_POLL_MS, remaining)));
+    reap();
+  }
+}
+
 /** Relay queued PCM in capture order, even across overlapping POSTs. */
 function drain(entry: StreamEntry): Promise<void> {
   if (entry.drainInFlight) return entry.drainInFlight;
@@ -434,14 +481,11 @@ export async function GET(
     }
     // Finalizing streams do not occupy a live slot, but each one still holds a
     // provider socket, so they are capped separately. A discard/restart loop is
-    // admitted only while both budgets are available.
-    const live = [...streams.values()].filter(
-      (entry) => entry.generationId === id && !entry.endRequested,
-    ).length;
-    const finalizing = [...streams.values()].filter(
-      (entry) => entry.generationId === id && entry.endRequested,
-    ).length;
-    if (live >= MAX_STREAMS_PER_GENERATION || finalizing >= MAX_FINALIZING_PER_GENERATION) {
+    // admitted only while both budgets are available; when they are not, wait
+    // out the cleanup instead of refusing a handshake that is about to fit.
+    const capacityDeadline = Date.now() + CAPACITY_WAIT_MS;
+    await waitForCapacity(id, request, capacityDeadline);
+    if (!withinCapacity(capacityFor(id))) {
       return jsonError(429, "stream_limit", "Too many live transcription streams are open.");
     }
     // Authoritative consent from the signed-in account, never a client flag.
@@ -455,16 +499,8 @@ export async function GET(
     // Recheck after the awaits. Concurrent GETs can all pass the first count
     // before either registers its stream; nothing may await between this check
     // and the synchronous `streams.set` in the ReadableStream `start` below.
-    const liveAfterAwait = [...streams.values()].filter(
-      (entry) => entry.generationId === id && !entry.endRequested,
-    ).length;
-    const finalizingAfterAwait = [...streams.values()].filter(
-      (entry) => entry.generationId === id && entry.endRequested,
-    ).length;
-    if (
-      liveAfterAwait >= MAX_STREAMS_PER_GENERATION ||
-      finalizingAfterAwait >= MAX_FINALIZING_PER_GENERATION
-    ) {
+    await waitForCapacity(id, request, capacityDeadline);
+    if (!withinCapacity(capacityFor(id))) {
       return jsonError(429, "stream_limit", "Too many live transcription streams are open.");
     }
 

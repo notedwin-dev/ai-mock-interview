@@ -448,7 +448,7 @@ describe("composed ASR live-stream route", () => {
     reopened.body?.cancel().catch(() => undefined);
   });
 
-  it("bounds provider sessions across repeated discard and restart cycles", async () => {
+  it("waits for a finalizing session instead of refusing a restart", async () => {
     mocks.assertComposedOwner.mockImplementation(async (_userId: string, id: string) => ({
       id,
       userId: USER,
@@ -457,21 +457,33 @@ describe("composed ASR live-stream route", () => {
     const url = "http://localhost/api/v1/interviews/composed-generation/bounded/asr/stream";
     const ctxBounded = { params: Promise.resolve({ id: "bounded" }) } as never;
 
-    const first = await startBridge(url, ctxBounded);
-    const second = await startBridge(url, ctxBounded);
-    expect((await GET(new Request(url), ctxBounded)).status).toBe(429);
+    vi.useFakeTimers();
+    try {
+      const first = await startBridge(url, ctxBounded);
+      const second = await startBridge(url, ctxBounded);
+      // Live slots are a real concurrency limit: waiting cannot create one.
+      expect((await GET(new Request(url), ctxBounded)).status).toBe(429);
 
-    // Two restarts are admitted while the two closed sessions are still
-    // finalizing, and the third is refused: live slots are freed at once but
-    // finalizing provider sockets are capped, so a restart loop cannot hold
-    // unbounded sessions.
-    expect((await DELETE(deleteRequest(first.streamId, url), ctxBounded)).status).toBe(200);
-    const third = await startBridge(url, ctxBounded);
-    expect((await DELETE(deleteRequest(third.streamId, url), ctxBounded)).status).toBe(200);
-    expect((await GET(new Request(url), ctxBounded)).status).toBe(429);
-    expect(mocks.opened).toHaveLength(3);
+      // Two discards leave both provider sockets finalizing. A restart must not
+      // be refused while those sockets are about to close, so the handshake
+      // waits instead of returning 429.
+      expect((await DELETE(deleteRequest(first.streamId, url), ctxBounded)).status).toBe(200);
+      expect((await DELETE(deleteRequest(second.streamId, url), ctxBounded)).status).toBe(200);
 
-    second.reader.cancel().catch(() => undefined);
+      let settled = false;
+      const pending = GET(new Request(url), ctxBounded).then((response) => {
+        settled = true;
+        return response;
+      });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(settled).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(2500);
+      expect((await pending).status).toBe(200);
+      expect(mocks.opened).toHaveLength(3);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   describe("semantic turn-completion gate", () => {
