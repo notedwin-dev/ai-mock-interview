@@ -786,6 +786,58 @@ export function micViewAfterRestartFailure(): {
 }
 
 /**
+ * The microphone while the release-only Retry waits for `adapter.stopCapture()`.
+ * A failed mute flush left the provider session retained, and completion may be
+ * waiting to resume on the same release. The retry therefore owns the
+ * microphone for its whole wait: it reports busy (the shell disables the control
+ * and renders "starting") so a tap cannot enter `startMic()` and queue
+ * `setMic(true)` behind the stop. Reporting it on would claim capture is
+ * listening while the stop is still in flight, and reporting it idle would let
+ * that tap turn the microphone on behind completion's back.
+ *
+ * Ownership is released on both outcomes: a resolved stop leaves the microphone
+ * off and idle, and a rejected stop leaves it off with the release retry
+ * visible. Neither outcome reports capture as listening, because a rejected stop
+ * does not prove the relay was released.
+ */
+export type CaptureReleasePhase = "pending" | "released" | "failed";
+
+export function micDuringCaptureRelease(phase: CaptureReleasePhase): {
+  micOn: false;
+  micBusy: boolean;
+} {
+  return { micOn: false, micBusy: phase === "pending" };
+}
+
+/**
+ * Whether a microphone tap may act. Every operation that owns the microphone (a
+ * mute, a discard restart, a completion release and the release-only Retry)
+ * holds the busy flag for as long as it owns it, so the control stays inert
+ * until that operation settles. A finishing or closed room is inert as well.
+ *
+ * The release retry depends on this: without the busy flag a tap would run
+ * `startMic()` while the adapter is still stopping capture. A capture that tap
+ * opens can outlive the release, so completion reads the microphone as off and
+ * skips its own stop, and the stale `setMic(false)` cleanup can upload speech
+ * captured after the save began.
+ */
+export function micTapAllowed(input: {
+  micBusy: boolean;
+  roomClosed: boolean;
+  persisted: boolean;
+  completionRunning: boolean;
+  completionFailed: boolean;
+}): boolean {
+  return (
+    !input.micBusy &&
+    !input.roomClosed &&
+    !input.persisted &&
+    !input.completionRunning &&
+    !input.completionFailed
+  );
+}
+
+/**
  * What tapping the microphone control means. A microphone that is off while a
  * voice answer is still owed (a refused finalize keeps the recording, a refused
  * submission keeps the finalized text) must not call setMic(true) first: the
@@ -2094,11 +2146,13 @@ export function useConversationRoom({
 
   const onToggleMute = useCallback(() => {
     if (
-      micBusyRef.current ||
-      closedRef.current ||
-      persistedRef.current ||
-      completionRunningRef.current ||
-      completionFailedRef.current
+      !micTapAllowed({
+        micBusy: micBusyRef.current,
+        roomClosed: closedRef.current,
+        persisted: persistedRef.current,
+        completionRunning: completionRunningRef.current,
+        completionFailed: completionFailedRef.current,
+      })
     ) {
       return;
     }
@@ -2339,6 +2393,15 @@ export function useConversationRoom({
           const generation = adapterGenerationRef.current;
           const retry: RetryAction = { type: "releaseCapture" };
           lastActionRef.current = retry;
+          // The retry owns the microphone until the stop settles. A tap during
+          // the wait would enter startMic() and queue setMic(true) behind this
+          // stop; the capture it opens can outlive the release, so completion
+          // then reads the microphone as off, skips its own stop, and saves
+          // while audio is forwarded.
+          const pending = micDuringCaptureRelease("pending");
+          micOnRef.current = pending.micOn;
+          micBusyRef.current = pending.micBusy;
+          update(pending);
           try {
             await adapter.stopCapture();
           } catch (cause) {
@@ -2348,11 +2411,16 @@ export function useConversationRoom({
             ) {
               return;
             }
+            // Ownership is released on failure too: the control works again and
+            // the release retry stays visible. A rejected stop is not proof that
+            // capture is listening, so the microphone is still reported off.
+            const failed = micDuringCaptureRelease("failed");
+            micOnRef.current = failed.micOn;
+            micBusyRef.current = failed.micBusy;
             failedActionRef.current = retry;
             update({
+              ...failed,
               retryable: true,
-              micOn: false,
-              micBusy: false,
               error: messageFrom(cause, "The microphone could not be stopped."),
             });
             return;
@@ -2364,12 +2432,12 @@ export function useConversationRoom({
             return;
           }
           stopMicLevel();
-          micOnRef.current = false;
-          micBusyRef.current = false;
+          const released = micDuringCaptureRelease("released");
+          micOnRef.current = released.micOn;
+          micBusyRef.current = released.micBusy;
           failedActionRef.current = null;
           update({
-            micOn: false,
-            micBusy: false,
+            ...released,
             isUserSpeaking: false,
             micLevel: 0,
             retryable: false,

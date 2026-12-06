@@ -20,8 +20,10 @@ import {
   isSupersededVoice,
   isTurnCancelled,
   lastActionAfterCommit,
+  micDuringCaptureRelease,
   micStateAfterRestart,
   micTapAction,
+  micTapAllowed,
   micViewAfterRestartFailure,
   muteAfterSettle,
   nextCommitAction,
@@ -1600,6 +1602,65 @@ describe("micTapAction", () => {
     // fresh capture opens.
     expect(micTapAction({ micOn: false, voiceRetryPending: true })).toBe(
       "resumeVoice",
+    );
+  });
+});
+
+describe("release-only retry microphone ownership", () => {
+  const roomActive = {
+    roomClosed: false,
+    persisted: false,
+    completionRunning: false,
+    completionFailed: false,
+  };
+
+  it("holds the microphone for the whole stop wait", () => {
+    const pending = micDuringCaptureRelease("pending");
+    expect(pending).toEqual({ micOn: false, micBusy: true });
+
+    // A tap would ask for capture here. The busy flag is what makes
+    // onToggleMute inert, so that intent never reaches startMic() and cannot
+    // queue setMic(true) behind the stop.
+    expect(micTapAction({ micOn: pending.micOn, voiceRetryPending: false })).toBe(
+      "start",
+    );
+    expect(micTapAllowed({ ...roomActive, micBusy: pending.micBusy })).toBe(false);
+
+    // The release never claims capture is listening while it is stopping.
+    expect(pending.micOn).toBe(false);
+  });
+
+  it("releases ownership when the stop resolves", () => {
+    const released = micDuringCaptureRelease("released");
+    expect(released).toEqual({ micOn: false, micBusy: false });
+    // Completion's release may be skipped only because this stop already
+    // stopped capture; the control works again for a later tap.
+    expect(micTapAllowed({ ...roomActive, micBusy: released.micBusy })).toBe(true);
+  });
+
+  it("releases ownership when the stop rejects and keeps the retry usable", () => {
+    const failed = micDuringCaptureRelease("failed");
+    expect(failed).toEqual({ micOn: false, micBusy: false });
+    // The microphone is off because a rejected stop is no proof that the relay
+    // was released, and the release-only Retry is offered again.
+    expect(failed.micOn).toBe(false);
+    expect(micTapAllowed({ ...roomActive, micBusy: failed.micBusy })).toBe(true);
+  });
+
+  it("keeps a settled release inert once the room is finishing or closed", () => {
+    const released = micDuringCaptureRelease("released");
+    const allowed = { micBusy: released.micBusy };
+    expect(
+      micTapAllowed({ ...roomActive, ...allowed, completionRunning: true }),
+    ).toBe(false);
+    expect(
+      micTapAllowed({ ...roomActive, ...allowed, completionFailed: true }),
+    ).toBe(false);
+    expect(micTapAllowed({ ...roomActive, ...allowed, persisted: true })).toBe(
+      false,
+    );
+    expect(micTapAllowed({ ...roomActive, ...allowed, roomClosed: true })).toBe(
+      false,
     );
   });
 });
