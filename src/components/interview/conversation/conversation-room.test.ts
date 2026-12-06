@@ -5,24 +5,33 @@ import {
   EMPTY_COMMIT_ORDER,
   allowsFencedEvent,
   applyRetract,
+  captionAfterDroppedFinal,
+  captionAfterFinal,
+  commitRejectionEffect,
   committedCandidateLine,
   completeThenClose,
   completionAfterFlushWait,
   createStartGate,
   discardFailureState,
   discardOwnsRestart,
+  discardRestartDecision,
   discardSupersededAnswer,
   flushThenReleaseCapture,
   isSupersededVoice,
+  isTurnCancelled,
+  lastActionAfterCommit,
   micStateAfterRestart,
   micTapAction,
   micViewAfterRestartFailure,
+  muteAfterSettle,
   nextCommitAction,
   nextMicAction,
   nextVoiceRetry,
   releaseCaptureForCompletion,
+  retryActionAfterAdapterError,
   settleInFlightFlush,
   shouldDispatchCommit,
+  shouldResumeInterruptedCompletion,
   statusAfterCompletion,
   stopCaptureAndResend,
   upsertConversationLine,
@@ -626,6 +635,52 @@ describe("releaseCaptureForCompletion", () => {
     expect(calls).toEqual([]);
   });
 
+  it("queues the stop behind a discard restart even while the view says off", async () => {
+    // Typing over a partial restarts capture with micOn already false. A save
+    // that starts before that restart settles must still stop capture, after
+    // the restart, or provider capture keeps forwarding audio.
+    const calls: string[] = [];
+    const restart = deferred();
+    const stop = deferred();
+    const releasing = releaseCaptureForCompletion(
+      {
+        stopCapture: async () => {
+          calls.push("stopCapture");
+          await stop.promise;
+        },
+      },
+      false,
+      { pendingRestart: restart.promise },
+    );
+
+    await Promise.resolve();
+    expect(calls).toEqual([]);
+    restart.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(calls).toEqual(["stopCapture"]);
+    stop.resolve();
+    await releasing;
+  });
+
+  it("stops capture after a discard restart that rejected", async () => {
+    const calls: string[] = [];
+    const restart = deferred();
+    const releasing = releaseCaptureForCompletion(
+      {
+        stopCapture: async () => {
+          calls.push("stopCapture");
+        },
+      },
+      false,
+      { pendingRestart: restart.promise },
+    );
+
+    restart.reject(new Error("discard restart failed"));
+    await expect(releasing).resolves.toBeUndefined();
+    expect(calls).toEqual(["stopCapture"]);
+  });
+
   it("still lets completion run when stopping capture fails", async () => {
     await expect(
       releaseCaptureForCompletion(
@@ -850,6 +905,84 @@ describe("applyRetract", () => {
   });
 });
 
+describe("held candidate final", () => {
+  it("keeps the newer partial when the held final is released and dropped", () => {
+    // Final A was spoken first and is held by the worker. Partial B belongs to
+    // the next utterance and is already on screen when A's hold expires.
+    const afterB = { text: "a newer answer", itemId: "item-b" };
+    const releasedA = captionAfterFinal({
+      active: afterB,
+      final: { text: "the held answer", itemId: "item-a" },
+    });
+    expect(releasedA).toEqual({
+      text: "a newer answer",
+      itemId: "item-b",
+      active: false,
+    });
+
+    const dropped = captionAfterDroppedFinal(releasedA);
+    expect(dropped).toEqual({
+      text: "a newer answer",
+      itemId: "item-b",
+      clear: false,
+    });
+  });
+
+  it("still displays and clears a final that owns the active caption", () => {
+    const shown = captionAfterFinal({
+      active: { text: "I built", itemId: "item-1" },
+      final: { text: "I built an API", itemId: "item-1" },
+    });
+    expect(shown).toEqual({
+      text: "I built an API",
+      itemId: "item-1",
+      active: true,
+    });
+    expect(captionAfterDroppedFinal(shown)).toEqual({
+      text: "",
+      itemId: null,
+      clear: true,
+    });
+  });
+
+  it("only lets an empty final clear the caption it owns", () => {
+    // An older held turn settling with no text must not wipe a newer partial.
+    const newer = captionAfterFinal({
+      active: { text: "a newer answer", itemId: "item-b" },
+      final: { text: "", itemId: "item-a" },
+    });
+    expect(newer).toEqual({
+      text: "a newer answer",
+      itemId: "item-b",
+      active: false,
+    });
+
+    expect(
+      captionAfterFinal({
+        active: { text: "the held answer", itemId: "item-a" },
+        final: { text: "", itemId: "item-a" },
+      }).active,
+    ).toBe(true);
+  });
+
+  it("recognises a no-id final that extends the visible partial", () => {
+    expect(
+      captionAfterFinal({
+        active: { text: "I built", itemId: null },
+        final: { text: "I built an API" },
+      }),
+    ).toEqual({ text: "I built an API", itemId: null, active: true });
+
+    // A partial that the final does not extend belongs to a newer utterance.
+    expect(
+      captionAfterFinal({
+        active: { text: "yesterday I built it", itemId: null },
+        final: { text: "yes" },
+      }),
+    ).toEqual({ text: "yesterday I built it", itemId: null, active: false });
+  });
+});
+
 describe("flushThenReleaseCapture (failed voice answer recovery)", () => {
   it("retries the adapter's retained finalized answer with its original identity", async () => {
     // The caption said "I built"; the provider finalized "I built an API" and
@@ -1033,6 +1166,102 @@ describe("discardOwnsRestart", () => {
   });
 });
 
+describe("discardRestartDecision (submitTyped's settle path)", () => {
+  const active = {
+    micWasOn: true,
+    muteOwnedAtSubmit: false,
+    mutePending: false,
+    roomActive: true,
+  };
+
+  it("keeps the microphone off when a mute is still pending", () => {
+    expect(
+      discardRestartDecision({
+        ...active,
+        mutePending: true,
+        outcome: "resumed",
+      }),
+    ).toEqual({ kind: "none" });
+  });
+
+  it("keeps the microphone off when the mute was pending at submit and settled since", () => {
+    // The mute marker may be gone by the time the discard resolves; the mute
+    // that overlapped the submit still owns the microphone.
+    expect(
+      discardRestartDecision({
+        ...active,
+        muteOwnedAtSubmit: true,
+        outcome: "resumed",
+      }),
+    ).toEqual({ kind: "none" });
+  });
+
+  it("restores mic-on when the discard owns a successful restart", () => {
+    expect(
+      discardRestartDecision({ ...active, outcome: "resumed" }),
+    ).toEqual({ kind: "restore", micOn: true, micBusy: false });
+  });
+
+  it("does not clean up a failed discard while a mute owns the microphone", () => {
+    expect(
+      discardRestartDecision({
+        ...active,
+        mutePending: true,
+        outcome: "failed",
+      }),
+    ).toEqual({ kind: "none" });
+  });
+
+  it("cleans up a failed discard that owns the restart", () => {
+    expect(
+      discardRestartDecision({ ...active, outcome: "failed" }),
+    ).toEqual({ kind: "terminal" });
+  });
+
+  it("does not restore mic-on after completion owns the room", () => {
+    expect(
+      discardRestartDecision({
+        ...active,
+        roomActive: false,
+        outcome: "resumed",
+      }),
+    ).toEqual({ kind: "none" });
+  });
+
+  it("has nothing to decide when the microphone was already off", () => {
+    expect(
+      discardRestartDecision({
+        ...active,
+        micWasOn: false,
+        outcome: "resumed",
+      }),
+    ).toEqual({ kind: "none" });
+  });
+});
+
+describe("muteAfterSettle", () => {
+  it("lets the mute that set the marker clear it", () => {
+    expect(muteAfterSettle({ ownerEpoch: 3, settlingEpoch: 3 })).toEqual({
+      ownerEpoch: null,
+      pending: false,
+    });
+  });
+
+  it("does not let a superseded mute clear a newer marker", () => {
+    expect(muteAfterSettle({ ownerEpoch: 4, settlingEpoch: 3 })).toEqual({
+      ownerEpoch: 4,
+      pending: true,
+    });
+  });
+
+  it("reports no pending mute when no marker is owned", () => {
+    expect(muteAfterSettle({ ownerEpoch: null, settlingEpoch: 3 })).toEqual({
+      ownerEpoch: null,
+      pending: false,
+    });
+  });
+});
+
 describe("micViewAfterRestartFailure", () => {
   it("clears the microphone samples when the restart is terminal", () => {
     expect(micViewAfterRestartFailure()).toEqual({
@@ -1055,6 +1284,180 @@ describe("voiceRetrySettled", () => {
       clearFailure: false,
       clearError: false,
     });
+  });
+});
+
+describe("lastActionAfterCommit", () => {
+  const commit = {
+    type: "commit" as const,
+    text: "my answer",
+    source: "typed" as const,
+  };
+
+  it("clears the commit record once the adapter accepted it", () => {
+    expect(
+      lastActionAfterCommit({
+        lastAction: commit,
+        committed: commit,
+        succeeded: true,
+      }),
+    ).toBeNull();
+  });
+
+  it("keeps the commit record when it failed", () => {
+    expect(
+      lastActionAfterCommit({
+        lastAction: commit,
+        committed: commit,
+        succeeded: false,
+      }),
+    ).toBe(commit);
+  });
+
+  it("keeps a newer action recorded while the commit was in flight", () => {
+    const newer: typeof commit = { ...commit, text: "later answer" };
+    expect(
+      lastActionAfterCommit({
+        lastAction: newer,
+        committed: commit,
+        succeeded: true,
+      }),
+    ).toBe(newer);
+  });
+});
+
+describe("retryActionAfterAdapterError", () => {
+  it("offers capture recovery for a capture failure, not the accepted answer", () => {
+    expect(
+      retryActionAfterAdapterError({
+        retryable: true,
+        startupFailed: false,
+        captureFailed: true,
+        lastAction: {
+          type: "commit",
+          text: "already accepted",
+          source: "typed",
+        },
+      }),
+    ).toEqual({ type: "setMic", on: true });
+  });
+
+  it("still restarts a failed startup", () => {
+    expect(
+      retryActionAfterAdapterError({
+        retryable: true,
+        startupFailed: true,
+        captureFailed: false,
+        lastAction: { type: "commit", text: "answer", source: "typed" },
+      }),
+    ).toEqual({ type: "start" });
+  });
+
+  it("replays only the action still in flight for an ordinary retryable error", () => {
+    const flush = { type: "flush" as const };
+    expect(
+      retryActionAfterAdapterError({
+        retryable: true,
+        startupFailed: false,
+        captureFailed: false,
+        lastAction: flush,
+      }),
+    ).toBe(flush);
+    expect(
+      retryActionAfterAdapterError({
+        retryable: false,
+        startupFailed: false,
+        captureFailed: true,
+        lastAction: flush,
+      }),
+    ).toBeNull();
+  });
+});
+
+describe("commit rejection", () => {
+  it("recognises a cancelled turn by its code, not its class", () => {
+    const cause = {
+      code: "turn_cancelled",
+      message: "Your answer was not sent because the interview connection closed.",
+      retryable: false,
+    };
+    expect(isTurnCancelled(cause)).toBe(true);
+    expect(isTurnCancelled(new Error("network failed"))).toBe(false);
+    expect(isTurnCancelled({ code: "other" })).toBe(false);
+  });
+
+  it("restores the draft without retry or an overwritten disconnect error", () => {
+    const effect = commitRejectionEffect({ source: "typed", cancelled: true });
+    expect(effect).toEqual({
+      restoreTypedDraft: true,
+      restoreCaption: false,
+      installRetry: false,
+    });
+
+    // The room already reported the disconnect; the cancellation must not
+    // replace its message or its retryable flag.
+    const before = {
+      typedDraft: "",
+      error: "The interview connection closed.",
+      retryable: true,
+    };
+    const after = {
+      typedDraft: effect.restoreTypedDraft ? "my typed answer" : before.typedDraft,
+      retryAction: effect.installRetry
+        ? { type: "commit" as const, text: "my typed answer", source: "typed" as const }
+        : null,
+      error: effect.installRetry
+        ? "Your typed answer could not be sent."
+        : before.error,
+      retryable: effect.installRetry ? true : before.retryable,
+    };
+    expect(after).toEqual({
+      typedDraft: "my typed answer",
+      retryAction: null,
+      error: "The interview connection closed.",
+      retryable: true,
+    });
+  });
+
+  it("still installs the retry for an ordinary rejection", () => {
+    expect(commitRejectionEffect({ source: "typed", cancelled: false })).toEqual({
+      restoreTypedDraft: true,
+      restoreCaption: false,
+      installRetry: true,
+    });
+    expect(commitRejectionEffect({ source: "voice", cancelled: false })).toEqual({
+      restoreTypedDraft: false,
+      restoreCaption: true,
+      installRetry: true,
+    });
+  });
+
+  it("does not restore a voice caption for a cancelled turn", () => {
+    expect(commitRejectionEffect({ source: "voice", cancelled: true })).toEqual({
+      restoreTypedDraft: false,
+      restoreCaption: false,
+      installRetry: false,
+    });
+  });
+});
+
+describe("shouldResumeInterruptedCompletion", () => {
+  it("resumes the save only after the interrupted retry succeeds", () => {
+    expect(
+      shouldResumeInterruptedCompletion({ interrupted: true, retry: null }),
+    ).toBe(true);
+    expect(
+      shouldResumeInterruptedCompletion({ interrupted: true, retry: "flush" }),
+    ).toBe(false);
+    expect(
+      shouldResumeInterruptedCompletion({ interrupted: true, retry: "release" }),
+    ).toBe(false);
+  });
+
+  it("leaves an ordinary retry alone", () => {
+    expect(
+      shouldResumeInterruptedCompletion({ interrupted: false, retry: null }),
+    ).toBe(false);
   });
 });
 
