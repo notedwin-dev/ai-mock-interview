@@ -129,6 +129,10 @@ export interface ConversationAdapter {
    * back to its own most recent caption, which is only correct when no later
    * frame was held back.
    *
+   * An adapter may ignore `itemId`: the composed adapter buffers one provider
+   * stream, so a discard drops that whole buffer rather than a single
+   * utterance. Callers must not assume per-utterance discard is shared.
+   *
    * The result says whether capture is listening again afterwards. The hook
    * must not infer that from an error code: a provider that fails silently, or
    * one whose microphone never stopped, would both look the same otherwise.
