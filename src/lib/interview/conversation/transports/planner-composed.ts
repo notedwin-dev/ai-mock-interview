@@ -311,7 +311,17 @@ const UPLOAD_FAILURE_MESSAGES: Record<PcmUploadFailure, string> = {
 };
 
 export interface PlannerComposedTransportOptions {
-  generationId: string;
+  /**
+   * The generation this transport talks to. The page mints it on the first
+   * `open`, so it may hand over the resolver instead of waiting for the id.
+   */
+  generationId: string | (() => Promise<string>);
+  /**
+   * Observe the validated result of every server turn. The confirmation step
+   * needs the structured config, which the composed reply shape deliberately
+   * drops. Observers are page-side notifications, never part of the turn.
+   */
+  onResult?: (result: AgentResult) => void;
 }
 
 /**
@@ -320,8 +330,14 @@ export interface PlannerComposedTransportOptions {
  */
 export function createPlannerComposedTransport({
   generationId,
+  onResult,
 }: PlannerComposedTransportOptions): ComposedTransport {
-  const baseUrl = `/api/v1/interviews/composed-generation/${encodeURIComponent(generationId)}`;
+  let boundGenerationId: string | null =
+    typeof generationId === "string" ? generationId : null;
+  let binding: Promise<string> | null = null;
+  let baseUrl = boundGenerationId
+    ? `/api/v1/interviews/composed-generation/${encodeURIComponent(boundGenerationId)}`
+    : "";
   const lifecycle = new AbortController();
   const timers = new Set<ReturnType<typeof setTimeout>>();
 
@@ -340,6 +356,33 @@ export function createPlannerComposedTransport({
 
   function ensureUsable(): void {
     if (disposed) throw disposedError();
+  }
+
+  /**
+   * Resolve the generation exactly once. A rejected resolver is cleared so the
+   * page's retry can mint a fresh generation, matching its retry contract.
+   */
+  function bindGeneration(): Promise<string> {
+    if (boundGenerationId) return Promise.resolve(boundGenerationId);
+    if (typeof generationId === "string") {
+      boundGenerationId = generationId;
+      baseUrl = `/api/v1/interviews/composed-generation/${encodeURIComponent(generationId)}`;
+      return Promise.resolve(generationId);
+    }
+    if (!binding) {
+      binding = generationId().then(
+        (id) => {
+          boundGenerationId = id;
+          baseUrl = `/api/v1/interviews/composed-generation/${encodeURIComponent(id)}`;
+          return id;
+        },
+        (cause: unknown) => {
+          binding = null;
+          throw cause;
+        },
+      );
+    }
+    return binding;
   }
 
   function trackTimer(timer: ReturnType<typeof setTimeout>): void {
@@ -1123,6 +1166,8 @@ export function createPlannerComposedTransport({
     }
     if (options.signal.aborted) throw abortedError();
 
+    await bindGeneration();
+
     const mediaDevices = typeof navigator === "undefined" ? undefined : navigator.mediaDevices;
     if (!mediaDevices || typeof mediaDevices.getUserMedia !== "function") {
       throw new ComposedTransportError(
@@ -1299,6 +1344,7 @@ export function createPlannerComposedTransport({
     // question, so the caller's greeting/name/ready flag are unused.
     void input;
     ensureUsable();
+    await bindGeneration();
     const body = await requestJson(
       `${baseUrl}/turn`,
       {
@@ -1334,6 +1380,7 @@ export function createPlannerComposedTransport({
     }
 
     const messages: ChatMessage[] = [...history, { role: "candidate", content: text }];
+    await bindGeneration();
     const body = await requestJson(
       `${baseUrl}/turn`,
       {
@@ -1353,6 +1400,14 @@ export function createPlannerComposedTransport({
       endCall: result.ready,
     };
     lastTurn = { key: input.idempotencyKey, reply };
+    try {
+      // The page observes this to keep the structured config (reply shape
+      // drops it). It is a notification only: a throwing observer must never
+      // fail the turn or stop the reply from being spoken.
+      onResult?.(result);
+    } catch {
+      // Ignore observer failures.
+    }
     return {
       utterances: reply.utterances.map((utterance) => ({ ...utterance })),
       endCall: reply.endCall,
@@ -1367,6 +1422,7 @@ export function createPlannerComposedTransport({
     const text = utterance.text.trim();
     if (!text) return;
 
+    const speechGenerationId = await bindGeneration();
     const linked = linkSignals(signal, lifecycle.signal);
     const token = ++playbackToken;
     const isCurrent = () =>
@@ -1375,7 +1431,7 @@ export function createPlannerComposedTransport({
     try {
       if (linked.signal.aborted) throw abortedError();
       const speech = await raceAbort(
-        requestComposedSpeech(generationId, text, isCurrent),
+        requestComposedSpeech(speechGenerationId, text, isCurrent),
         linked.signal,
       );
       if (!speech) {
@@ -1408,6 +1464,7 @@ export function createPlannerComposedTransport({
     ensureUsable();
     const text = closing.trim();
     if (!text) return;
+    await bindGeneration();
     const response = await withFetch(
       `${baseUrl}/tts`,
       {

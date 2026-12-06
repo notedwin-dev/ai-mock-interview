@@ -6,11 +6,8 @@ import { Loader2, PhoneOff } from "lucide-react";
 import type { RuntimeMode } from "@/lib/providers/config";
 import type { ConversationAdapter } from "@/lib/interview/conversation/contract";
 import {
-  COMPOSED_ERROR_FALLBACKS,
   ComposedTransportError,
   createComposedAdapter,
-  type ComposedReply,
-  type ComposedTransport,
 } from "@/lib/interview/conversation/adapters/composed";
 import { createRealtimeAdapter } from "@/lib/interview/conversation/adapters/realtime";
 import { createPlannerComposedTransport } from "@/lib/interview/conversation/transports/planner-composed";
@@ -21,10 +18,8 @@ import { useConversationRoom } from "@/components/interview/conversation/use-con
 import type { ConfirmableConfig } from "@/components/interview/GenerationConfirmation";
 import {
   completeComposedGeneration,
-  postComposedTurn,
   startComposedGeneration,
   type AgentResult,
-  type ChatMessage,
 } from "@/lib/interview/planner/composed-turn";
 
 export interface PlannerRoomProps {
@@ -44,132 +39,16 @@ interface PlannerBoot {
   complete: () => Promise<void>;
 }
 
-/**
- * The composed transport needs a generation id at construction, but the id is
- * minted by an async request. This bridge starts that request on the first
- * `open` (so it is still mount-time, not render-time) and then delegates every
- * operation to the real `createPlannerComposedTransport`.
- *
- * It also keeps the last validated turn result: the composed transport maps
- * that result to utterances and drops the structured config, but completion
- * still needs the config. Owning `submitTurn` here is the only way to keep the
- * existing save-ahead-of-confirmation flow without changing the shared
- * transport or contract.
- */
-function createPlannerComposedBridge(
-  ensureGenerationId: () => Promise<string>,
-  onResult: (result: AgentResult) => void,
-): ComposedTransport {
-  let inner: ComposedTransport | null = null;
-  let disposed = false;
-  let history: ChatMessage[] = [];
-  const replies = new Map<string, ComposedReply>();
-  const pending = new Map<string, Promise<ComposedReply>>();
-
-  function disposedError(): ComposedTransportError {
-    const info = COMPOSED_ERROR_FALLBACKS.disposed;
-    return new ComposedTransportError(info.code, info.message, info.retryable);
-  }
-
-  async function bind(): Promise<{ generationId: string; transport: ComposedTransport }> {
-    if (disposed) throw disposedError();
-    const generationId = await ensureGenerationId();
-    if (disposed) throw disposedError();
-    if (!inner) inner = createPlannerComposedTransport({ generationId });
-    return { generationId, transport: inner };
-  }
-
-  return {
-    async open(input, options) {
-      const { transport } = await bind();
-      const opening = await transport.open(input, options);
-      history = opening.utterances
-        .filter((utterance) => utterance.text.trim().length > 0)
-        .map((utterance) => ({ role: "agent", content: utterance.text }));
-      return opening;
-    },
-
-    async submitTurn(input) {
-      // The adapter may replay the same commit after a failure. A cached reply
-      // keeps the contract's "post exactly once per key" rule.
-      const cached = replies.get(input.idempotencyKey);
-      if (cached) return cached;
-      const inFlight = pending.get(input.idempotencyKey);
-      if (inFlight) return inFlight;
-
-      const run = (async (): Promise<ComposedReply> => {
-        const { generationId } = await bind();
-        const next: ChatMessage[] = [
-          ...history,
-          { role: "candidate", content: input.text },
-        ];
-        const response = await postComposedTurn(generationId, next);
-        if (!response.ok) {
-          throw new ComposedTransportError(
-            response.code ?? "turn_failed",
-            response.message,
-            true,
-          );
-        }
-        const result = response.data.result;
-        const reply = result.reply.trim();
-        if (!reply) {
-          throw new ComposedTransportError(
-            "provider_invalid_output",
-            "The interviewer did not return a reply.",
-            true,
-          );
-        }
-        history = [...next, { role: "agent", content: reply }];
-        onResult(result);
-        const accepted: ComposedReply = {
-          utterances: [{ text: reply }],
-          // Match the shared adapter's completion signal: a ready turn with no
-          // validated config is not something the page can save.
-          endCall: result.ready && result.config !== null,
-        };
-        replies.set(input.idempotencyKey, accepted);
-        return accepted;
-      })();
-
-      pending.set(input.idempotencyKey, run);
-      try {
-        return await run;
-      } finally {
-        pending.delete(input.idempotencyKey);
-      }
-    },
-
-    async speak(utterance, options) {
-      const { transport } = await bind();
-      await transport.speak(utterance, options);
-    },
-
-    async startCapture(handlers, options) {
-      const { transport } = await bind();
-      return transport.startCapture(handlers, options);
-    },
-
-    async speakClosing(closing) {
-      const { transport } = await bind();
-      await transport.speakClosing?.(closing);
-    },
-
-    async dispose() {
-      disposed = true;
-      if (inner) await inner.dispose();
-    },
-  };
-}
-
 function createPlannerBoot(
   mode: RuntimeMode,
   candidateName: string | null,
 ): PlannerBoot {
   if (mode === "custom") {
+    // The transport reports each turn's structured result here. It is a
+    // mutable holder, not page state: completion only needs the latest one.
+    const lastResult: { current: AgentResult | null } = { current: null };
     let generationId: string | null = null;
     let generation: Promise<string> | null = null;
-    let lastResult: AgentResult | null = null;
 
     // Started by the adapter's first open, never during render. A failed start
     // clears the promise so the hook's retry can mint a new generation.
@@ -199,8 +78,11 @@ function createPlannerBoot(
       return generation;
     };
 
-    const transport = createPlannerComposedBridge(ensureGenerationId, (result) => {
-      lastResult = result;
+    const transport = createPlannerComposedTransport({
+      generationId: ensureGenerationId,
+      onResult: (result) => {
+        lastResult.current = result;
+      },
     });
 
     return {
@@ -211,7 +93,7 @@ function createPlannerBoot(
       }),
       generationId: () => generationId,
       complete: async () => {
-        const result = lastResult;
+        const result = lastResult.current;
         if (!generationId || !result || !result.ready || !result.config) {
           throw new Error("The interview plan is not ready to save yet.");
         }
