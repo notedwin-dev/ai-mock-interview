@@ -299,6 +299,13 @@ interface BatchRuntime {
   chunks: Blob[];
   sawActiveAudio: boolean;
   stopped: boolean;
+  finalizing: boolean;
+  /**
+   * The relay gate sampled when the current chunk's audio window began. A
+   * chunk that arrives after interviewer playback cleared must still be judged
+   * by the gate at recording time, not only by the gate now.
+   */
+  activeAtWindowStart: boolean;
   finalizeConsumed: boolean;
   finalizePromise: Promise<CaptureTail | null> | null;
   itemId: string;
@@ -748,7 +755,8 @@ export function createPlannerComposedTransport({
         // A provider final segment is not necessarily a decided turn; the
         // adapter commits only the decisive final caption.
         emitCaption(runtime, runtime.draft, false);
-        if (runtime.finalizing) noteTail(runtime);
+        // A transcript can still be superseded by the final provider segment
+        // that DELETE triggers. Only a `final` frame ends the finalize wait.
         return;
       }
       case "final": {
@@ -1024,11 +1032,14 @@ export function createPlannerComposedTransport({
     if (runtime.finalizeConsumed) return null;
     if (runtime.finalizePromise) return runtime.finalizePromise;
     if (runtime.stopped) return null;
-    runtime.finalizeConsumed = true;
 
     const linked = linkSignals(signal, lifecycle.signal);
     runtime.finalizePromise = (async () => {
       try {
+        // The trailing audio was recorded while the candidate was speaking,
+        // even though muting has already invalidated the relay gate. Accept
+        // that final chunk so the last words are not lost.
+        runtime.finalizing = true;
         // Batch mode has no partials: the one complete window is transcribed
         // here, and the server's text is the single final result.
         await stopBatchRecorder(runtime);
@@ -1037,7 +1048,11 @@ export function createPlannerComposedTransport({
         await removeTrackedStream(runtime.stream);
         if (batch === runtime) batch = null;
 
-        if (!runtime.sawActiveAudio || runtime.chunks.length === 0) return null;
+        if (!runtime.sawActiveAudio || runtime.chunks.length === 0) {
+          // Nothing was recorded, so there is nothing a retry could send.
+          runtime.finalizeConsumed = true;
+          return null;
+        }
 
         const mimeType = recorderWindowMime(runtime.mimeType, runtime.chunks[0]?.type);
         const audioBase64 = toBase64(
@@ -1064,15 +1079,28 @@ export function createPlannerComposedTransport({
         if (linked.signal.aborted) throw abortedError();
 
         const text = typeof body.text === "string" ? body.text.trim() : "";
+        // Consume only after the provider accepted the recording: a failed
+        // upload must leave the audio in place so a retried finalize re-sends
+        // the same windows instead of losing the candidate's answer.
+        runtime.finalizeConsumed = true;
+        runtime.chunks = [];
         return text ? { text, itemId: runtime.itemId } : null;
       } catch (cause) {
-        if (cause instanceof ComposedTransportError && cause.code === "aborted") throw cause;
-        if (linked.signal.aborted) throw abortedError();
+        const aborted =
+          cause instanceof ComposedTransportError && cause.code === "aborted";
+        if (aborted || linked.signal.aborted) {
+          // A cancelled capture cannot be retried; release its audio.
+          runtime.finalizeConsumed = true;
+          runtime.chunks = [];
+          throw aborted ? cause : abortedError();
+        }
+        // Keep the recorded windows for the caller's retry. The error stays
+        // retryable and the microphone has already been released.
         throw batchUploadError();
       } finally {
-        runtime.chunks = [];
-        runtime.stopped = true;
-        if (batch === runtime) batch = null;
+        // Only a consumed recording stops this runtime; a failed upload keeps
+        // it open for another finalize().
+        if (runtime.finalizeConsumed) runtime.stopped = true;
         // Reaching this point may have skipped the early release (abort), so
         // the microphone is always released exactly once.
         await removeTrackedStream(runtime.stream);
@@ -1114,6 +1142,8 @@ export function createPlannerComposedTransport({
       chunks: [],
       sawActiveAudio: false,
       stopped: false,
+      finalizing: false,
+      activeAtWindowStart: handlers.isRelayActive(),
       finalizeConsumed: false,
       finalizePromise: null,
       itemId: `${newCaptureId()}-0`,
@@ -1121,10 +1151,18 @@ export function createPlannerComposedTransport({
 
     // Chunks are kept only while the adapter says audio belongs to this
     // answer; an interviewer-speaking or stale window is dropped as recorded.
+    // The gate is sampled again at each window boundary: a chunk whose window
+    // overlapped playback can arrive after `speaking` has cleared, and only
+    // the state at recording time proves the whole window was the candidate's.
     recorder.ondataavailable = (event: BlobEvent) => {
-      if (runtime.stopped) return;
+      if (runtime.stopped && !runtime.finalizing) return;
       if (!event.data || event.data.size === 0) return;
-      if (!runtime.handlers.isRelayActive()) return;
+      const activeNow = runtime.handlers.isRelayActive();
+      const cleanWindow = runtime.activeAtWindowStart;
+      runtime.activeAtWindowStart = activeNow;
+      // On mute the gate is already false when the trailing flush arrives, but
+      // the window it covers started while the candidate was still speaking.
+      if (runtime.finalizing ? !cleanWindow : !activeNow || !cleanWindow) return;
       runtime.chunks.push(event.data);
       runtime.sawActiveAudio = true;
     };
@@ -1269,15 +1307,29 @@ export function createPlannerComposedTransport({
       trackTimer(runtime.readyTimer);
     });
 
+    // A caller that aborts while the handshake is pending must not be handed
+    // a capture session when `ready` arrives later.
+    const abortHandshake = () => {
+      const settle = runtime.settleReady;
+      if (!settle) return;
+      runtime.settleReady = null;
+      clearTimer(runtime.readyTimer);
+      runtime.readyTimer = null;
+      settle(false);
+    };
+    if (options.signal.aborted) abortHandshake();
+    else options.signal.addEventListener("abort", abortHandshake, { once: true });
+
     source.onmessage = (event: MessageEvent) => {
       if (typeof event.data === "string") handleBridgeEvent(runtime, event.data);
     };
     source.onerror = () => handleSourceError(runtime);
 
     const ready = await readyPromise;
-    if (disposed) {
+    options.signal.removeEventListener("abort", abortHandshake);
+    if (disposed || options.signal.aborted) {
       await stopRuntime(runtime, true);
-      throw disposedError();
+      throw disposed ? disposedError() : abortedError();
     }
     if (runtime.stopped) {
       throw new ComposedTransportError(
@@ -1313,22 +1365,34 @@ export function createPlannerComposedTransport({
       merge: mergePcmBase64,
     });
     runtime.uploader = uploader;
-    runtime.stopRelay = startPcmRelay(
-      stream,
-      (base64) => {
-        if (runtime.stopped || runtime.relayStopped || disposed) return;
-        if (!runtime.handlers.isRelayActive()) return;
-        runtime.pushedAny = true;
-        uploader.push(base64);
-      },
-      {
-        isActive: () =>
-          !runtime.stopped &&
-          !runtime.relayStopped &&
-          !disposed &&
-          runtime.handlers.isRelayActive(),
-      },
-    );
+    try {
+      runtime.stopRelay = startPcmRelay(
+        stream,
+        (base64) => {
+          if (runtime.stopped || runtime.relayStopped || disposed) return;
+          if (!runtime.handlers.isRelayActive()) return;
+          runtime.pushedAny = true;
+          uploader.push(base64);
+        },
+        {
+          isActive: () =>
+            !runtime.stopped &&
+            !runtime.relayStopped &&
+            !disposed &&
+            runtime.handlers.isRelayActive(),
+        },
+      );
+    } catch {
+      // A relay that cannot open (for example Web Audio setup failed) must not
+      // hold the microphone or the registered runtime: the caller has no
+      // session to stop and the next attempt would fail as capture_busy.
+      await stopRuntime(runtime, true);
+      throw new ComposedTransportError(
+        "mic_failed",
+        "The microphone could not be started. Allow microphone access and try again.",
+        true,
+      );
+    }
 
     return {
       finalize: ({ signal }) => finalizeCapture(runtime, signal),
@@ -1356,6 +1420,16 @@ export function createPlannerComposedTransport({
     );
     const result = readAgentResult(body);
     history = [{ role: "agent", content: result.reply }];
+    if (result.ready) {
+      try {
+        // The opening is a server turn too: a model that fills every plan
+        // field on the greeting must report its ready result exactly like
+        // submitTurn, so the room can start completion immediately.
+        onResult?.(result);
+      } catch {
+        // Ignore observer failures.
+      }
+    }
     return { utterances: [{ text: result.reply }] };
   }
 

@@ -221,6 +221,98 @@ export function publishDataOptions(
   return { topic, reliable };
 }
 
+/* ----------------------------- remote audio ------------------------------- */
+
+/**
+ * Structural subset of a LiveKit remote track needed to host its audio. The
+ * port deliberately does not expose tracks, so the transport binds the room's
+ * own track events and forwards each audio track to an `<audio>` element.
+ */
+export interface RemoteAudioTrack {
+  readonly kind?: string;
+  attach(element: HTMLAudioElement): unknown;
+  detach(element?: HTMLAudioElement): unknown;
+}
+
+/** The document operations the transport needs; tests supply a fake sink. */
+export interface RemoteAudioSink {
+  createElement(): HTMLAudioElement;
+  append(element: HTMLAudioElement): void;
+  remove(element: HTMLAudioElement): void;
+}
+
+/**
+ * Host remote audio in the document. A subscribed remote track reaches the
+ * speakers only after `track.attach(element)` and the element is in the
+ * document; the element stays hidden so it never affects layout.
+ */
+export function createDocumentAudioSink(): RemoteAudioSink | null {
+  if (typeof document === "undefined") return null;
+  return {
+    createElement: () => document.createElement("audio"),
+    append: (element) => {
+      element.autoplay = true;
+      element.setAttribute("playsinline", "");
+      element.hidden = true;
+      document.body.appendChild(element);
+    },
+    remove: (element) => {
+      element.remove();
+    },
+  };
+}
+
+function isRemoteAudioTrack(value: unknown): value is RemoteAudioTrack {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    candidate.kind === "audio" &&
+    typeof candidate.attach === "function" &&
+    typeof candidate.detach === "function"
+  );
+}
+
+/**
+ * Attach one subscribed remote track. Returns the disposer that detaches the
+ * track and removes its element, or null for a non-audio or already-gone track.
+ * The caller owns the returned disposer.
+ */
+export function attachRemoteAudio(
+  track: RemoteAudioTrack,
+  sink: RemoteAudioSink,
+): (() => void) | null {
+  if (track.kind !== "audio") return null;
+
+  const element = sink.createElement();
+  sink.append(element);
+  try {
+    track.attach(element);
+  } catch {
+    // A track that unpublishes between the event and this call has nothing to
+    // attach; do not leave a stray element behind.
+    sink.remove(element);
+    return null;
+  }
+
+  let attached = true;
+  return () => {
+    if (!attached) return;
+    attached = false;
+    try {
+      track.detach(element);
+    } catch {
+      // The SDK may already have detached a torn-down track.
+    }
+    try {
+      element.pause();
+    } catch {
+      // A detached element may already be inert.
+    }
+    element.srcObject = null;
+    sink.remove(element);
+  };
+}
+
 /* ------------------------------- lifecycle -------------------------------- */
 
 /**
@@ -258,16 +350,19 @@ export function createLiveKitRoom(
   return createLiveKitRoomWith(
     options,
     (roomOptions) => new Room(roomOptions),
+    createDocumentAudioSink(),
   );
 }
 
 /**
  * Internal seam: the public factory above always constructs a real Room. Tests
  * use this variant to observe orchestration without WebRTC or a live server.
+ * The audio sink is injected so track hosting is tested without a DOM.
  */
 export function createLiveKitRoomWith(
   options: CreateLiveKitRoomOptions,
   createRoom: (roomOptions: RoomOptions) => Room,
+  audioSink: RemoteAudioSink | null = createDocumentAudioSink(),
 ): LiveKitRoom {
   const surface = options.surface ?? "interview";
   // Contract parity only: the participant identity and display name come from
@@ -286,6 +381,49 @@ export function createLiveKitRoomWith(
   let closed = false;
   let connectPromise: Promise<void> | null = null;
   let generationId: string | undefined;
+
+  /**
+   * Remote audio tracks currently hosted in the document, keyed by the track
+   * object. The map keeps the matching disposer so an unsubscribe or a terminal
+   * teardown removes exactly its element.
+   */
+  const remoteAudio = new Map<RemoteAudioTrack, () => void>();
+
+  const detachRemoteAudio = (track: RemoteAudioTrack): void => {
+    const detach = remoteAudio.get(track);
+    if (detach === undefined) return;
+    remoteAudio.delete(track);
+    detach();
+  };
+
+  const detachAllRemoteAudio = (): void => {
+    for (const detach of [...remoteAudio.values()]) detach();
+    remoteAudio.clear();
+  };
+
+  const handleTrackSubscribed: RealtimeRoomListener = (...args) => {
+    if (audioSink === null) return;
+    const track = args[0];
+    if (!isRemoteAudioTrack(track) || remoteAudio.has(track)) return;
+    const detach = attachRemoteAudio(track, audioSink);
+    if (detach !== null) remoteAudio.set(track, detach);
+  };
+
+  const handleTrackUnsubscribed: RealtimeRoomListener = (...args) => {
+    const track = args[0];
+    if (!isRemoteAudioTrack(track)) return;
+    detachRemoteAudio(track);
+  };
+
+  const handleTrackRoomDisconnected: RealtimeRoomListener = () => {
+    detachAllRemoteAudio();
+  };
+
+  // Bound at construction, before connect(), so a track that arrives with the
+  // join response is never missed.
+  emitter.on(RoomEvent.TrackSubscribed, handleTrackSubscribed);
+  emitter.on(RoomEvent.TrackUnsubscribed, handleTrackUnsubscribed);
+  emitter.on(RoomEvent.Disconnected, handleTrackRoomDisconnected);
 
   const disconnectOnce = createIdempotentAsyncAction(async () => {
     // Set before the first await so no new binding can be added while teardown
@@ -311,6 +449,11 @@ export function createLiveKitRoomWith(
       }
     }
     listeners.clear();
+
+    emitter.off(RoomEvent.TrackSubscribed, handleTrackSubscribed);
+    emitter.off(RoomEvent.TrackUnsubscribed, handleTrackUnsubscribed);
+    emitter.off(RoomEvent.Disconnected, handleTrackRoomDisconnected);
+    detachAllRemoteAudio();
 
     await room.disconnect();
   });
