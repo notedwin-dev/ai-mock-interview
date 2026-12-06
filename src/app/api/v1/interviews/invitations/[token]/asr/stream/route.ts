@@ -130,6 +130,14 @@ const streams = new Map<string, StreamSession>();
 /** Per-process bound; a stale stream may overlap one reconnect. */
 const MAX_STREAMS_PER_INTERVIEW = 2;
 const FINALIZE_TIMEOUT_MS = 2000;
+/**
+ * A stream that received DELETE is finalizing, not live, but its provider
+ * socket stays open until the final audio arrives or `FINALIZE_TIMEOUT_MS`
+ * elapses. Counting finalizing streams as live would refuse a legitimate
+ * restart, and ignoring them entirely would let a discard/restart loop hold
+ * unbounded provider sessions (bound: 2 live + 2 finalizing = 4 per interview).
+ */
+const MAX_FINALIZING_PER_INTERVIEW = 2;
 const CLIENT_CLOSE_GRACE_MS = 5000;
 /** How often a deferred teardown rechecks for an in-flight final/decision. */
 const CLEANUP_RECHECK_MS = 100;
@@ -778,13 +786,15 @@ export async function GET(
       Boolean(decisionsApiKey) && (await hasAudioProcessingConsent(interview.userId));
     // Admission and insertion run without an intervening await, so concurrent
     // requests in this process cannot both pass the check.
-    // A stream that received DELETE is finishing, not live: its provider session
-    // is already closed, so it must not hold one of the two slots while the route
-    // waits for its final audio, or a discard-restart cycle would be refused.
-    const active = [...streams.values()].filter(
+    // A finalizing stream (DELETE received) does not hold a live slot, but it
+    // still holds a provider socket, so the two budgets are capped separately.
+    const live = [...streams.values()].filter(
       (entry) => entry.sessionId === interview.sessionId && !entry.endRequested,
     ).length;
-    if (active >= MAX_STREAMS_PER_INTERVIEW) {
+    const finalizing = [...streams.values()].filter(
+      (entry) => entry.sessionId === interview.sessionId && entry.endRequested,
+    ).length;
+    if (live >= MAX_STREAMS_PER_INTERVIEW || finalizing >= MAX_FINALIZING_PER_INTERVIEW) {
       return jsonError(429, "stream_limit", "Too many live transcription streams are open.");
     }
 

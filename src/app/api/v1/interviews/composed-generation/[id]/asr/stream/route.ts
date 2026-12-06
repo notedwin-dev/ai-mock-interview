@@ -80,6 +80,15 @@ interface StreamEntry {
 const streams = new Map<string, StreamEntry>();
 const MAX_STREAMS_PER_GENERATION = 2;
 const FINALIZE_TIMEOUT_MS = 2000;
+/**
+ * A stream that received DELETE is finalizing, not live, but its provider
+ * socket stays open until the final audio arrives or `FINALIZE_TIMEOUT_MS`
+ * elapses. Counting finalizing streams as live would refuse a legitimate
+ * restart, and ignoring them entirely would let a discard/restart loop hold
+ * unbounded provider sessions (bound: 2 live + 2 finalizing = 4 per
+ * generation).
+ */
+const MAX_FINALIZING_PER_GENERATION = 2;
 const CLIENT_CLOSE_GRACE_MS = 5000;
 const MAX_AUDIO_BASE64_CHARS = 128 * 1024;
 /** 8 s of 16 kHz mono 16-bit PCM (32,000 bytes/s). Older windows are dropped. */
@@ -423,14 +432,16 @@ export async function GET(
         "The configured speech-recognition provider does not support live transcription.",
       );
     }
-    // A stream that received DELETE is finishing, not live: its provider session
-    // is already closed, so it must not occupy one of the two slots while the
-    // route waits for its final audio. Otherwise a discard-restart cycle answers
-    // 429 even though nothing is transcribing.
-    const active = [...streams.values()].filter(
+    // Finalizing streams do not occupy a live slot, but each one still holds a
+    // provider socket, so they are capped separately. A discard/restart loop is
+    // admitted only while both budgets are available.
+    const live = [...streams.values()].filter(
       (entry) => entry.generationId === id && !entry.endRequested,
     ).length;
-    if (active >= MAX_STREAMS_PER_GENERATION) {
+    const finalizing = [...streams.values()].filter(
+      (entry) => entry.generationId === id && entry.endRequested,
+    ).length;
+    if (live >= MAX_STREAMS_PER_GENERATION || finalizing >= MAX_FINALIZING_PER_GENERATION) {
       return jsonError(429, "stream_limit", "Too many live transcription streams are open.");
     }
     // Authoritative consent from the signed-in account, never a client flag.
@@ -444,10 +455,16 @@ export async function GET(
     // Recheck after the awaits. Concurrent GETs can all pass the first count
     // before either registers its stream; nothing may await between this check
     // and the synchronous `streams.set` in the ReadableStream `start` below.
-    const activeAfterAwait = [...streams.values()].filter(
+    const liveAfterAwait = [...streams.values()].filter(
       (entry) => entry.generationId === id && !entry.endRequested,
     ).length;
-    if (activeAfterAwait >= MAX_STREAMS_PER_GENERATION) {
+    const finalizingAfterAwait = [...streams.values()].filter(
+      (entry) => entry.generationId === id && entry.endRequested,
+    ).length;
+    if (
+      liveAfterAwait >= MAX_STREAMS_PER_GENERATION ||
+      finalizingAfterAwait >= MAX_FINALIZING_PER_GENERATION
+    ) {
       return jsonError(429, "stream_limit", "Too many live transcription streams are open.");
     }
 

@@ -448,6 +448,32 @@ describe("composed ASR live-stream route", () => {
     reopened.body?.cancel().catch(() => undefined);
   });
 
+  it("bounds provider sessions across repeated discard and restart cycles", async () => {
+    mocks.assertComposedOwner.mockImplementation(async (_userId: string, id: string) => ({
+      id,
+      userId: USER,
+    }));
+    consent(true);
+    const url = "http://localhost/api/v1/interviews/composed-generation/bounded/asr/stream";
+    const ctxBounded = { params: Promise.resolve({ id: "bounded" }) } as never;
+
+    const first = await startBridge(url, ctxBounded);
+    const second = await startBridge(url, ctxBounded);
+    expect((await GET(new Request(url), ctxBounded)).status).toBe(429);
+
+    // Two restarts are admitted while the two closed sessions are still
+    // finalizing, and the third is refused: live slots are freed at once but
+    // finalizing provider sockets are capped, so a restart loop cannot hold
+    // unbounded sessions.
+    expect((await DELETE(deleteRequest(first.streamId, url), ctxBounded)).status).toBe(200);
+    const third = await startBridge(url, ctxBounded);
+    expect((await DELETE(deleteRequest(third.streamId, url), ctxBounded)).status).toBe(200);
+    expect((await GET(new Request(url), ctxBounded)).status).toBe(429);
+    expect(mocks.opened).toHaveLength(3);
+
+    second.reader.cancel().catch(() => undefined);
+  });
+
   describe("semantic turn-completion gate", () => {
     const startGate = () => startBridge(STREAM_URL_GATE, ctxGate);
     const postGate = (streamId: string, audio: string) =>
