@@ -112,6 +112,34 @@ class FakeEventSource {
   }
 }
 
+class FakeMediaRecorder {
+  static instances: FakeMediaRecorder[] = [];
+  mimeType = "audio/webm";
+  state: "inactive" | "recording" = "inactive";
+  ondataavailable: ((event: { data: Blob }) => void) | null = null;
+  onstop: (() => void) | null = null;
+  start = vi.fn((timeslice?: number) => {
+    void timeslice;
+    this.state = "recording";
+  });
+  stop = vi.fn(() => {
+    if (this.state === "inactive") return;
+    this.state = "inactive";
+    this.emit(new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/webm" }));
+    this.onstop?.();
+  });
+  stream: unknown;
+
+  constructor(stream: unknown) {
+    this.stream = stream;
+    FakeMediaRecorder.instances.push(this);
+  }
+
+  emit(data: Blob): void {
+    this.ondataavailable?.({ data });
+  }
+}
+
 interface FetchRoute {
   match: (url: string, init: RequestInit) => boolean;
   handle: (url: string, init: RequestInit) => Response | Promise<Response>;
@@ -185,6 +213,14 @@ function isTurn(url: string, init: RequestInit): boolean {
   return url.endsWith("/turn") && init.method === "POST";
 }
 
+function isConfig(url: string, init: RequestInit): boolean {
+  return url.endsWith("/asr/config") && (init.method ?? "GET") === "GET";
+}
+
+function isBatch(url: string, init: RequestInit): boolean {
+  return url.endsWith("/asr/batch") && init.method === "POST";
+}
+
 function isUpload(url: string, init: RequestInit): boolean {
   return url.includes("/asr/stream?") && init.method === "POST";
 }
@@ -210,6 +246,7 @@ async function beginCapture(
   handlers: ReturnType<typeof captureHandlers>,
   signal: AbortSignal,
 ) {
+  route(isConfig, () => json({ mode: "stream", providerName: "test" }));
   const pending = transport.startCapture(handlers, { signal });
   await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
   const source = FakeEventSource.instances[0]!;
@@ -217,6 +254,15 @@ async function beginCapture(
   const session = await pending;
   const context = FakeAudioContext.instances[FakeAudioContext.instances.length - 1]!;
   return { session, source, context };
+}
+
+async function beginBatchCapture(
+  transport: ReturnType<typeof createPlannerComposedTransport>,
+  handlers: ReturnType<typeof captureHandlers>,
+  signal: AbortSignal,
+) {
+  route(isConfig, () => json({ mode: "batch", providerName: "test" }));
+  return transport.startCapture(handlers, { signal });
 }
 
 function emitWindow(context: FakeAudioContext, sample: number): void {
@@ -231,6 +277,7 @@ beforeEach(() => {
   FakeAudioContext.instances = [];
   FakeAudio.instances = [];
   FakeEventSource.instances = [];
+  FakeMediaRecorder.instances = [];
   fakeTrack = { stop: vi.fn() };
 
   fetchMock.mockReset();
@@ -251,6 +298,7 @@ beforeEach(() => {
   vi.stubGlobal("AudioContext", FakeAudioContext);
   vi.stubGlobal("Audio", FakeAudio);
   vi.stubGlobal("EventSource", FakeEventSource);
+  vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
   vi.stubGlobal("navigator", {
     mediaDevices: {
       getUserMedia: vi.fn(async () => ({
@@ -527,6 +575,134 @@ describe("planner composed transport", () => {
     expect(failure.message).toMatch(/^[\x20-\x7e]*$/);
     expect(failure.message.length).toBeLessThanOrEqual(300);
 
+    await transport.dispose();
+  });
+
+  it("keeps the SSE bridge when the server says stream and never records", async () => {
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const { session, source } = await beginCapture(
+      transport,
+      captureHandlers(),
+      controller.signal,
+    );
+
+    expect(source.url).toBe("/api/v1/interviews/composed-generation/gen-1/asr/stream");
+    expect(FakeMediaRecorder.instances).toHaveLength(0);
+
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("records one batch window and uploads it on finalize without opening the bridge", async () => {
+    const uploaded: Array<Record<string, unknown>> = [];
+    route(isBatch, (_url, init) => {
+      uploaded.push(bodyOf(init));
+      return json({ text: "  The project shipped on time.  " });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const captions = vi.fn();
+    const handlers = captureHandlers({ onCaption: captions });
+    const session = await beginBatchCapture(transport, handlers, controller.signal);
+
+    expect(FakeEventSource.instances).toHaveLength(0);
+    expect(FakeMediaRecorder.instances).toHaveLength(1);
+    const recorder = FakeMediaRecorder.instances[0]!;
+    expect(recorder.start).toHaveBeenCalledTimes(1);
+
+    recorder.emit(new Blob([new Uint8Array([1, 2, 3])], { type: "audio/webm" }));
+    const first = await session.finalize({ signal: controller.signal });
+
+    expect(first).toEqual({
+      text: "The project shipped on time.",
+      itemId: expect.any(String),
+    });
+    expect(captions).not.toHaveBeenCalled();
+    expect(uploaded).toHaveLength(1);
+    expect(uploaded[0]!.mimeType).toBe("audio/webm");
+    expect(typeof uploaded[0]!.audioBase64).toBe("string");
+
+    const second = await session.finalize({ signal: controller.signal });
+    expect(second).toBeNull();
+    expect(uploaded).toHaveLength(1);
+
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("discards the batch window on stop without uploading", async () => {
+    let batches = 0;
+    route(isBatch, () => {
+      batches += 1;
+      return json({ text: "late words" });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const handlers = captureHandlers();
+    const session = await beginBatchCapture(transport, handlers, controller.signal);
+
+    FakeMediaRecorder.instances[0]!.emit(
+      new Blob([new Uint8Array([9, 9, 9])], { type: "audio/webm" }),
+    );
+    await session.stop();
+
+    expect(batches).toBe(0);
+    await expect(session.finalize({ signal: controller.signal })).resolves.toBeNull();
+    expect(batches).toBe(0);
+    expect(handlers.onCaption).not.toHaveBeenCalled();
+    expect(handlers.onError).not.toHaveBeenCalled();
+
+    await transport.dispose();
+  });
+
+  it("drops a batch window recorded while the relay is inactive", async () => {
+    let batches = 0;
+    route(isBatch, () => {
+      batches += 1;
+      return json({ text: "interviewer echo" });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    let active = false;
+    const handlers = captureHandlers({ isRelayActive: () => active });
+    const session = await beginBatchCapture(transport, handlers, controller.signal);
+
+    FakeMediaRecorder.instances[0]!.emit(
+      new Blob([new Uint8Array([5, 5, 5])], { type: "audio/webm" }),
+    );
+    const idle = await session.finalize({ signal: controller.signal });
+
+    expect(idle).toBeNull();
+    expect(batches).toBe(0);
+
+    active = true;
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("fails a refused batch upload explicitly with a retryable microphone error", async () => {
+    route(isBatch, () =>
+      json({ error: { code: "provider_failed", message: "The upstream ASR broke." } }, 502),
+    );
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const handlers = captureHandlers();
+    const session = await beginBatchCapture(transport, handlers, controller.signal);
+
+    FakeMediaRecorder.instances[0]!.emit(
+      new Blob([new Uint8Array([7, 7, 7])], { type: "audio/webm" }),
+    );
+
+    await expect(session.finalize({ signal: controller.signal })).rejects.toMatchObject({
+      name: "ComposedTransportError",
+      code: "mic_failed",
+      message: "Voice input could not be transcribed. Try again.",
+      retryable: true,
+    });
+    expect(handlers.onCaption).not.toHaveBeenCalled();
+
+    await session.stop();
     await transport.dispose();
   });
 
