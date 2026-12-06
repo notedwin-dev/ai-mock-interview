@@ -1,0 +1,101 @@
+/**
+ * Conversation contract: the single description of what a voice conversation
+ * does, independent of who provides speech, language or audio.
+ *
+ * Both surfaces (the interview planner and the mock interview room) and both
+ * transports (composed ASR+LLM+TTS and realtime speech-to-speech) implement
+ * this contract. A provider difference must never appear here: if a provider
+ * cannot express an event, that is an adapter bug, not a UI branch.
+ */
+
+export type ConversationKind = "planner" | "interviewer";
+
+/** Where a committed answer came from. Muting submits buffered voice text. */
+export type TurnSource = "voice" | "typed";
+
+export type ConversationStatus =
+  | "idle"
+  | "connecting"
+  | "ready"
+  | "listening"
+  | "thinking"
+  | "speaking"
+  | "finishing"
+  | "done"
+  | "error";
+
+/** One rendered line of the conversation. Realtime and composed both emit these. */
+export interface ConversationLine {
+  speaker: "candidate" | "interviewer";
+  text: string;
+  /** Stable identity from the transport (caption item id, message id). */
+  itemId?: string;
+  /** A partial line may still be revised; a final one may not. */
+  final: boolean;
+}
+
+export interface ConversationErrorInfo {
+  code: string;
+  message: string;
+  retryable: boolean;
+}
+
+/**
+ * Everything a surface can observe. Ordered as it happens; adapters must emit
+ * the same sequence for the same scripted conversation whichever provider is
+ * underneath.
+ */
+export type ConversationEvent =
+  | { type: "status"; status: ConversationStatus }
+  | { type: "opening"; text: string }
+  | { type: "caption"; speaker: ConversationLine["speaker"]; text: string; itemId?: string; final: boolean }
+  | { type: "reply"; text: string; itemId?: string }
+  | { type: "speaking"; speaking: boolean }
+  | { type: "turnCommitted"; text: string; source: TurnSource }
+  | { type: "readyToFinish" }
+  | { type: "done" }
+  | { type: "error"; error: ConversationErrorInfo };
+
+/**
+ * Transport port. The only place that knows about providers, sockets, LiveKit
+ * rooms, SSE or HTTP routes.
+ *
+ * Rules every adapter must honour:
+ * - `commitTurn` posts exactly once per committed answer; a repeated call with
+ *   the same text must not produce a second answer.
+ * - `flushSpoken` commits the words already delivered by the provider and
+ *   resolves when they are posted; it must not clear or park them.
+ * - `setMic(false)` stops capture only. Committing is the hook's decision,
+ *   because muting submits what was said.
+ * - Events are delivered in order; `subscribe` is additive and returns an
+ *   unsubscribe function.
+ */
+export interface ConversationAdapter {
+  readonly kind: ConversationKind;
+  start(): Promise<void>;
+  commitTurn(text: string, source: TurnSource): Promise<void>;
+  flushSpoken(): Promise<void>;
+  setMic(on: boolean): Promise<void>;
+  finish(): Promise<void>;
+  subscribe(listener: (event: ConversationEvent) => void): () => void;
+  dispose(): Promise<void>;
+}
+
+/**
+ * What distinguishes a planner from an interviewer. Everything here is
+ * content and the completion action; nothing here changes how the
+ * conversation behaves.
+ */
+export interface ConversationScript {
+  readonly kind: ConversationKind;
+  /** Spoken once, before the first question, by whoever opens the call. */
+  greeting(candidateName: string | null): string;
+  /** True when the transport asks the candidate whether they are ready first. */
+  readonly asksReady: boolean;
+  /** Spoken after the conversation is committed. */
+  readonly closing: string;
+  /** Called once when the conversation is complete; owns persistence. */
+  complete(): Promise<void>;
+}
+
+export const CONVERSATION_CONTRACT_VERSION = 1;
