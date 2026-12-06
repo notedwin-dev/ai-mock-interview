@@ -28,6 +28,8 @@ export const GENERATION_FIELDS: ReadonlyArray<{
 
 export const TOOL_PARAMETERS: Record<string, unknown>;
 
+export const COMPOSED_READY_LINE: string;
+
 export function greeting(userName?: string): string;
 export function closingLine(): string;
 export function buildInstructions(userName?: string): string;

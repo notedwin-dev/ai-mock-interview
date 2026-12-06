@@ -101,12 +101,12 @@ export function buildInstructions(userName) {
 }
 
 /**
- * The composed planner's final conversational turn. `agent.ts` repeats this
- * exact sentence as COMPOSED_READY_REPLY and a test keeps the two in sync.
- * The realtime planner's closing line is spoken by the worker only AFTER the
- * save succeeds, so this line stays truthful until the client saves the plan.
+ * The composed planner's final conversational turn. Spoken before the client
+ * saves the plan, so it says "ready to review" instead of claiming the interview
+ * already exists. Exported so the agent and the shared conversation script read
+ * one string instead of repeating it.
  */
-const COMPOSED_READY_LINE =
+export const COMPOSED_READY_LINE =
   "Your interview plan is ready to review. Thank you for the call.";
 
 /**
