@@ -30,7 +30,6 @@ import {
   computeMicRms,
   createMicSpeakingGate,
   micRelayActive,
-  planMicToggle,
 } from "./mic-level";
 
 export interface ConversationTranscriptLine {
@@ -84,12 +83,18 @@ export interface CommitOrderState {
   pendingVoice: VoiceAnswer | null;
   /** Buffered voice that a typed answer replaced for the same turn. */
   supersededVoice: VoiceAnswer | null;
+  /**
+   * Transport item ids a typed answer replaced. Retained for the room lifetime:
+   * a late final or a replay of that item must never commit.
+   */
+  supersededItemIds: readonly string[];
 }
 
 export const EMPTY_COMMIT_ORDER: CommitOrderState = {
   submittedItemIds: [],
   pendingVoice: null,
   supersededVoice: null,
+  supersededItemIds: [],
 };
 
 export type CommitOrderEvent =
@@ -113,9 +118,28 @@ function sameBufferedVoice(a: VoiceAnswer, b: VoiceAnswer): boolean {
   if (a.itemId && b.itemId) return a.itemId === b.itemId;
   const left = a.text.trim();
   const right = b.text.trim();
-  // A partial buffered caption is a prefix of the final transcript. Without an
-  // item id, a prefix is the only safe identity for the same utterance.
-  return left === right || left.startsWith(right) || right.startsWith(left);
+  // A buffered partial is a prefix of its own final. A final that is shorter
+  // than the buffered text (or merely shares a prefix) is a different answer:
+  // dropping it would hide speech the candidate really said.
+  return left === right || (left.length > 0 && right.startsWith(left));
+}
+
+/**
+ * Has a typed answer already replaced this voice submission? The queue checks
+ * this again before dispatch, because a replacement can arrive while the voice
+ * answer is still waiting behind an earlier turn.
+ */
+export function isSupersededVoice(
+  state: CommitOrderState,
+  voice: VoiceAnswer,
+): boolean {
+  if (voice.itemId && state.supersededItemIds.includes(voice.itemId)) {
+    return true;
+  }
+  return (
+    state.supersededVoice !== null &&
+    sameBufferedVoice(state.supersededVoice, voice)
+  );
 }
 
 /**
@@ -134,9 +158,36 @@ export function nextCommitAction(
     if (!text) {
       return { state, submit: null, superseded: null, dropped: null };
     }
-    if (state.supersededVoice && sameBufferedVoice(state.supersededVoice, { text, itemId: event.itemId })) {
+    if (event.itemId && state.supersededItemIds.includes(event.itemId)) {
+      // The item id alone keeps this utterance suppressed now, so the text-only
+      // identity is no longer needed and must not drop a future no-id answer.
+      const supersededVoice =
+        state.supersededVoice?.itemId === event.itemId
+          ? null
+          : state.supersededVoice;
       return {
-        state: { ...state, supersededVoice: null },
+        state:
+          supersededVoice === state.supersededVoice
+            ? state
+            : { ...state, supersededVoice },
+        submit: null,
+        superseded: null,
+        dropped: "superseded",
+      };
+    }
+    if (
+      state.supersededVoice &&
+      sameBufferedVoice(state.supersededVoice, { text, itemId: event.itemId })
+    ) {
+      // The one late final for the replaced utterance. Its item id (when the
+      // transport supplies one) is retained so replays never commit; the
+      // text-only identity is one-shot so a later real repeat can submit.
+      const supersededItemIds =
+        event.itemId && !state.supersededItemIds.includes(event.itemId)
+          ? [...state.supersededItemIds, event.itemId]
+          : state.supersededItemIds;
+      return {
+        state: { ...state, supersededVoice: null, supersededItemIds },
         submit: null,
         superseded: null,
         dropped: "superseded",
@@ -173,10 +224,15 @@ export function nextCommitAction(
       buffered && buffered.text.trim()
         ? { text: buffered.text.trim(), itemId: buffered.itemId }
         : null;
+    const supersededItemIds =
+      superseded?.itemId && !state.supersededItemIds.includes(superseded.itemId)
+        ? [...state.supersededItemIds, superseded.itemId]
+        : state.supersededItemIds;
     return {
       state: {
         ...state,
         supersededVoice: superseded ?? state.supersededVoice,
+        supersededItemIds,
       },
       submit: { text, source: "typed" },
       superseded,
@@ -184,16 +240,80 @@ export function nextCommitAction(
     };
   }
 
-  const text = event.text.trim();
-  const supersededVoice =
-    state.supersededVoice?.text === text ? null : state.supersededVoice;
   // The adapter emits turnCommitted in order, so any older pending voice is no
-  // longer awaiting this event once a turn commits.
+  // longer awaiting this event once a turn commits. Supersession is retained: a
+  // matching text can be the typed answer itself, and a superseded item id must
+  // stay suppressed for the room lifetime.
   return {
-    state: { ...state, pendingVoice: null, supersededVoice },
+    state: { ...state, pendingVoice: null },
     submit: null,
     superseded: null,
     dropped: null,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Pure transcript helpers                                                     */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * A committed answer is a final candidate line. The submission id (when known)
+ * is the line identity: a replay updates the same line instead of appending a
+ * second unkeyed copy, while a genuine repeat with a new id stays distinct.
+ */
+export function committedCandidateLine(event: {
+  text: string;
+  id?: string;
+}): ConversationLine | null {
+  const text = event.text.trim();
+  if (!text) return null;
+  return event.id === undefined
+    ? { speaker: "candidate", text, final: true }
+    : { speaker: "candidate", text, final: true, itemId: event.id };
+}
+
+export function upsertConversationLine(
+  lines: readonly ConversationLine[],
+  line: ConversationLine,
+): ConversationLine[] {
+  if (line.itemId) {
+    const index = lines.findIndex((entry) => entry.itemId === line.itemId);
+    if (index >= 0) {
+      const next = lines.slice();
+      next[index] = line;
+      return next;
+    }
+  }
+  return [...lines, line];
+}
+
+/**
+ * A provider retraction removes one line by identity and never restores an
+ * older caption in its place. The active candidate caption is cleared only when
+ * the retracted item is the caption currently on screen.
+ */
+export function applyRetract(
+  state: {
+    lines: readonly ConversationLine[];
+    activeCandidateItemId: string | null;
+  },
+  event: { speaker: ConversationLine["speaker"]; itemId: string },
+): {
+  lines: ConversationLine[];
+  activeCandidateItemId: string | null;
+  clearedActiveCaption: boolean;
+} {
+  const clearedActiveCaption =
+    event.speaker === "candidate" &&
+    state.activeCandidateItemId === event.itemId;
+  return {
+    lines: state.lines.filter(
+      (line) => line.itemId !== event.itemId || line.speaker !== event.speaker,
+    ),
+    activeCandidateItemId: clearedActiveCaption
+      ? null
+      : state.activeCandidateItemId,
+    clearedActiveCaption,
   };
 }
 
@@ -243,6 +363,141 @@ export function statusAfterCompletion(input: {
   if (input.completion === "running") return "finishing";
   if (input.adapterDone) return "finishing";
   return input.adapterStatus;
+}
+
+/**
+ * Completion ends the call, so provider capture must stop before the save
+ * starts. `setMic(false)` only stops capture (contract); this path never submits
+ * an answer. A capture-stop failure must not block the save, and capture stays
+ * stopped if the save later fails and the user retries.
+ */
+export async function releaseCaptureForCompletion(
+  adapter: Pick<ConversationAdapter, "setMic">,
+  micOn: boolean,
+  options?: { discardSpoken: true },
+): Promise<void> {
+  if (!micOn) return;
+  try {
+    if (options) await adapter.setMic(false, options);
+    else await adapter.setMic(false);
+  } catch {
+    /* A best-effort capture stop must never block saving the interview. */
+  }
+}
+
+/**
+ * Decide the next microphone action. A typed answer that replaced buffered
+ * voice sets `discardSpoken`, so the next mute tells the adapter to drop that
+ * answer instead of committing it. The flag is consumed by the action that uses
+ * it; a normal mute keeps the flush/submit behavior and starts a fresh capture
+ * with no discard intent.
+ */
+export function nextMicAction(input: {
+  micOn: boolean;
+  discardSpoken: boolean;
+  bufferedCaption: string;
+}): {
+  kind: "start" | "stop";
+  flush: boolean;
+  options?: { discardSpoken: true };
+  discardSpoken: boolean;
+} {
+  if (!input.micOn) {
+    return { kind: "start", flush: false, discardSpoken: false };
+  }
+  if (input.discardSpoken) {
+    return {
+      kind: "stop",
+      flush: false,
+      options: { discardSpoken: true },
+      discardSpoken: false,
+    };
+  }
+  return {
+    kind: "stop",
+    flush: input.bufferedCaption.trim().length > 0,
+    discardSpoken: false,
+  };
+}
+
+export interface StartGate<Adapter> {
+  readonly adapter: Adapter;
+  /** Start once and reuse the in-flight or settled attempt. */
+  ensure: () => Promise<void>;
+  /**
+   * Start a fresh attempt after a settled (successful or failed) one, but reuse
+   * an in-flight attempt so two retries can never race two adapter.start calls.
+   */
+  retry: () => Promise<void>;
+}
+
+/**
+ * Single-flight startup with an explicit retry. A successful connect that later
+ * drops must be retried with a real call to `adapter.start()`, while a retry
+ * clicked during the first attempt must join that attempt instead of opening a
+ * second connection.
+ */
+export function createStartGate<Adapter>(input: {
+  adapter: Adapter;
+  start: () => Promise<void>;
+  onFailure: (cause: unknown) => void;
+}): StartGate<Adapter> {
+  interface Attempt {
+    promise: Promise<void>;
+    settled: boolean;
+  }
+
+  let current: Attempt | null = null;
+
+  const begin = (): Promise<void> => {
+    if (current) return current.promise;
+    const attempt: Attempt = { promise: Promise.resolve(), settled: false };
+    current = attempt;
+    attempt.promise = (async () => {
+      try {
+        await input.start();
+      } catch (cause) {
+        // A failed attempt is not a usable cache entry; the next call retries.
+        if (current === attempt) current = null;
+        input.onFailure(cause);
+      } finally {
+        attempt.settled = true;
+      }
+    })();
+    return attempt.promise;
+  };
+
+  return {
+    adapter: input.adapter,
+    ensure: begin,
+    retry: () => {
+      if (current && !current.settled) return current.promise;
+      current = null;
+      return begin();
+    },
+  };
+}
+
+/**
+ * A queued answer is dispatched only while the room still owns it: the same
+ * adapter generation, no completion in progress, and not superseded by a later
+ * typed answer. Every input can change while an earlier turn is in flight, so
+ * the queue re-checks this immediately before calling the adapter.
+ */
+export function shouldDispatchCommit(input: {
+  mounted: boolean;
+  generation: number;
+  currentGeneration: number;
+  adapterOwned: boolean;
+  completing: boolean;
+  closed: boolean;
+  persisted: boolean;
+  voiceSuperseded: boolean;
+}): boolean {
+  if (!input.mounted || !input.adapterOwned) return false;
+  if (input.generation !== input.currentGeneration) return false;
+  if (input.completing || input.closed || input.persisted) return false;
+  return !input.voiceSuperseded;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -348,9 +603,9 @@ function messageFrom(cause: unknown, fallback: string): string {
 
 type RetryAction =
   | { type: "start" }
-  | { type: "commit"; text: string; source: TurnSource }
+  | { type: "commit"; text: string; source: TurnSource; identity?: VoiceAnswer }
   | { type: "flush" }
-  | { type: "setMic"; on: boolean }
+  | { type: "setMic"; on: boolean; discardSpoken?: boolean }
   | { type: "complete" }
   | { type: "finish" };
 
@@ -409,17 +664,16 @@ export function useConversationRoom({
   const speakingRef = useRef(false);
   const micOnRef = useRef(false);
   const micBusyRef = useRef(false);
+  const discardSpokenRef = useRef(false);
   const micEpochRef = useRef(0);
   const levelStopRef = useRef<(() => void) | null>(null);
   const levelCtxRef = useRef<AudioContext | null>(null);
   const pendingDisposesRef = useRef<
     Array<{ adapter: ConversationAdapter; token: object }>
   >([]);
-  const startStateRef = useRef<{
-    adapter: ConversationAdapter;
-    promise: Promise<void>;
-  } | null>(null);
+  const startGateRef = useRef<StartGate<ConversationAdapter> | null>(null);
   const activeAdapterRef = useRef<ConversationAdapter | null>(null);
+  const adapterGenerationRef = useRef(0);
   const commitQueueRef = useRef<Promise<void>>(Promise.resolve());
   const commitOrderRef = useRef<CommitOrderState>(EMPTY_COMMIT_ORDER);
   const captionItemIdRef = useRef<string | null>(null);
@@ -446,20 +700,7 @@ export function useConversationRoom({
 
   const appendLine = useCallback(
     (line: ConversationLine) => {
-      const current = viewRef.current.lines;
-      let next: ConversationLine[];
-      if (line.itemId) {
-        const index = current.findIndex((entry) => entry.itemId === line.itemId);
-        if (index >= 0) {
-          next = current.slice();
-          next[index] = line;
-        } else {
-          next = [...current, line];
-        }
-      } else {
-        next = [...current, line];
-      }
-      update({ lines: next });
+      update({ lines: upsertConversationLine(viewRef.current.lines, line) });
     },
     [update],
   );
@@ -473,24 +714,56 @@ export function useConversationRoom({
   }, []);
 
   const beginCompletion = useCallback(async (force = false) => {
-    // Completion ends the call. Release the level tap before saving or closing
-    // so a pending getUserMedia cannot re-arm it after finish.
+    // Completion ends the call. Release the level tap and the provider capture
+    // before saving or closing: showing the microphone as off must mean audio is
+    // no longer forwarded, even when the save later fails. setMic(false) only
+    // stops capture (contract), so this path never submits another answer.
+    const wasMicOn = micOnRef.current;
+    const discardSpoken = discardSpokenRef.current;
+    const generation = adapterGenerationRef.current;
+    discardSpokenRef.current = false;
     stopMicLevel();
     micEpochRef.current += 1;
     micOnRef.current = false;
-    micBusyRef.current = false;
-    update({ micOn: false, micBusy: false, micLevel: 0, isUserSpeaking: false });
 
     if (closedRef.current) {
-      update({ completion: "complete" });
+      micBusyRef.current = false;
+      update({
+        completion: "complete",
+        micOn: false,
+        micBusy: false,
+        micLevel: 0,
+        isUserSpeaking: false,
+      });
       return;
     }
     if (completionRunningRef.current) return;
     // A failed save waits for the caller's explicit retry; a late adapter
     // done event must not silently run script.complete() a second time.
-    if (completionFailedRef.current && !force) return;
+    if (completionFailedRef.current && !force) {
+      micBusyRef.current = false;
+      update({ micOn: false, micBusy: false, micLevel: 0, isUserSpeaking: false });
+      return;
+    }
+
     completionRunningRef.current = true;
-    update({ completion: "running" });
+    micBusyRef.current = wasMicOn;
+    await releaseCaptureForCompletion(
+      adapter,
+      wasMicOn,
+      discardSpoken ? { discardSpoken: true } : undefined,
+    );
+    if (!mountedRef.current || generation !== adapterGenerationRef.current) {
+      return;
+    }
+    micBusyRef.current = false;
+    update({
+      completion: "running",
+      micOn: false,
+      micBusy: false,
+      micLevel: 0,
+      isUserSpeaking: false,
+    });
 
     const completeAction: RetryAction = { type: "complete" };
     const closeAction: RetryAction = { type: "finish" };
@@ -516,7 +789,9 @@ export function useConversationRoom({
     }
 
     completionRunningRef.current = false;
-    if (!mountedRef.current) return;
+    if (!mountedRef.current || generation !== adapterGenerationRef.current) {
+      return;
+    }
 
     if (!outcome.ok) {
       // A failed close still means the save succeeded; a retry resumes at the
@@ -545,15 +820,46 @@ export function useConversationRoom({
   }, [adapter, script, stopMicLevel, update]);
 
   const enqueueCommit = useCallback(
-    (text: string, source: TurnSource): Promise<void> => {
+    (
+      text: string,
+      source: TurnSource,
+      identity?: VoiceAnswer,
+    ): Promise<void> => {
+      // A callback left over from a replaced adapter must not reach the new one.
+      if (adapter !== activeAdapterRef.current) return Promise.resolve();
+      const generation = adapterGenerationRef.current;
       const run = commitQueueRef.current.then(async () => {
-        if (!mountedRef.current) return;
-        const action: RetryAction = { type: "commit", text, source };
+        const voiceSuperseded =
+          source === "voice" &&
+          identity !== undefined &&
+          isSupersededVoice(commitOrderRef.current, identity);
+        if (
+          !shouldDispatchCommit({
+            mounted: mountedRef.current,
+            generation,
+            currentGeneration: adapterGenerationRef.current,
+            adapterOwned: activeAdapterRef.current === adapter,
+            completing:
+              completionRunningRef.current || completionFailedRef.current,
+            closed: closedRef.current,
+            persisted: persistedRef.current,
+            voiceSuperseded,
+          })
+        ) {
+          return;
+        }
+        const action: RetryAction = { type: "commit", text, source, identity };
         lastActionRef.current = action;
         try {
           await adapter.commitTurn(text, source);
         } catch (cause) {
-          if (!mountedRef.current) return;
+          if (
+            !mountedRef.current ||
+            generation !== adapterGenerationRef.current ||
+            activeAdapterRef.current !== adapter
+          ) {
+            return;
+          }
           failedActionRef.current = action;
           update({
             retryable: true,
@@ -639,7 +945,13 @@ export function useConversationRoom({
           });
           commitOrderRef.current = decision.state;
           if (decision.submit) {
-            void enqueueCommit(decision.submit.text, decision.submit.source);
+            void enqueueCommit(
+              decision.submit.text,
+              decision.submit.source,
+              decision.submit.source === "voice"
+                ? { text: decision.submit.text, itemId: event.itemId }
+                : undefined,
+            );
           } else if (decision.dropped) {
             captionItemIdRef.current = null;
             update({ candidateCaption: "" });
@@ -658,19 +970,43 @@ export function useConversationRoom({
           break;
         }
         case "turnCommitted": {
-          const text = event.text.trim();
-          if (text) {
-            appendLine({ speaker: "candidate", text, final: true });
-          }
+          const line = committedCandidateLine({
+            text: event.text,
+            id: event.id,
+          });
+          if (line) appendLine(line);
           const decision = nextCommitAction(commitOrderRef.current, {
             type: "turnCommitted",
-            text,
+            text: event.text,
           });
           commitOrderRef.current = decision.state;
-          if (viewRef.current.candidateCaption.trim() === text) {
+          if (line && viewRef.current.candidateCaption.trim() === line.text) {
             captionItemIdRef.current = null;
             update({ candidateCaption: "" });
           }
+          break;
+        }
+        case "retract": {
+          // A retracted line is removed by identity; it is never replaced by an
+          // older caption, and the live caption is cleared only when it is the
+          // item the provider retracted.
+          const result = applyRetract(
+            {
+              lines: viewRef.current.lines,
+              activeCandidateItemId: captionItemIdRef.current,
+            },
+            event,
+          );
+          captionItemIdRef.current = result.activeCandidateItemId;
+          const lines =
+            result.lines.length === viewRef.current.lines.length
+              ? viewRef.current.lines
+              : result.lines;
+          update(
+            result.clearedActiveCaption
+              ? { candidateCaption: "", lines }
+              : { lines },
+          );
           break;
         }
         case "readyToFinish": {
@@ -683,9 +1019,18 @@ export function useConversationRoom({
           break;
         }
         case "error": {
-          // An adapter error is never swallowed. If the adapter says it is
-          // retryable, the retry control replays the last action we started.
-          const action = event.error.retryable ? lastActionRef.current : null;
+          // An adapter error is never swallowed. A connection failure while the
+          // room is still starting must retry startup, even when the start call
+          // itself already resolved; other retryable errors replay the last
+          // action we started.
+          const startupFailed =
+            viewRef.current.adapterStatus === "connecting" ||
+            viewRef.current.adapterStatus === "idle";
+          const action = event.error.retryable
+            ? startupFailed
+              ? ({ type: "start" } as const)
+              : lastActionRef.current
+            : null;
           failedActionRef.current = action;
           update({
             retryable: action !== null,
@@ -699,35 +1044,37 @@ export function useConversationRoom({
   );
 
   const ensureStarted = useCallback((): Promise<void> => {
-    const existing = startStateRef.current;
-    if (existing && existing.adapter === adapter) return existing.promise;
+    const existing = startGateRef.current;
+    if (existing && existing.adapter === adapter) return existing.ensure();
 
-    const action: RetryAction = { type: "start" };
-    lastActionRef.current = action;
-    const state: { adapter: ConversationAdapter; promise: Promise<void> } = {
+    const gate = createStartGate({
       adapter,
-      promise: Promise.resolve(),
-    };
-    state.promise = (async () => {
-      try {
-        await adapter.start({
+      start: () => {
+        lastActionRef.current = { type: "start" };
+        return adapter.start({
           candidateName,
           greeting: script.greeting(candidateName),
           asksReady: script.asksReady,
         });
-      } catch (cause) {
-        if (!mountedRef.current) return;
-        if (startStateRef.current === state) startStateRef.current = null;
-        failedActionRef.current = action;
+      },
+      onFailure: (cause) => {
+        if (!mountedRef.current || activeAdapterRef.current !== adapter) return;
+        failedActionRef.current = { type: "start" };
         update({
           retryable: true,
           error: messageFrom(cause, "The conversation could not start."),
         });
-      }
-    })();
-    startStateRef.current = state;
-    return state.promise;
+      },
+    });
+    startGateRef.current = gate;
+    return gate.ensure();
   }, [adapter, candidateName, script, update]);
+
+  const retryStart = useCallback((): Promise<void> => {
+    const gate = startGateRef.current;
+    if (gate && gate.adapter === adapter) return gate.retry();
+    return ensureStarted();
+  }, [adapter, ensureStarted]);
 
   const startMicLevel = useCallback(
     (epoch: number, ctx: AudioContext, stream: Promise<MediaStream>) => {
@@ -775,6 +1122,8 @@ export function useConversationRoom({
 
   const startMic = useCallback(async () => {
     if (micBusyRef.current) return;
+    // A fresh capture never inherits a superseded-answer discard intent.
+    discardSpokenRef.current = false;
     const epoch = micEpochRef.current + 1;
     micEpochRef.current = epoch;
     const action: RetryAction = { type: "setMic", on: true };
@@ -851,12 +1200,16 @@ export function useConversationRoom({
     }
   }, [adapter, update]);
 
-  const stopMic = useCallback(async () => {
+  const stopMic = useCallback(async (forceDiscard = false) => {
     if (micBusyRef.current) return;
-    const plan = planMicToggle({
+    const plan = nextMicAction({
       micOn: true,
+      discardSpoken: forceDiscard || discardSpokenRef.current,
       bufferedCaption: viewRef.current.candidateCaption,
     });
+    // Consume the intent before any await; a failed stop keeps it on the retry
+    // action instead of letting a later turn inherit it.
+    discardSpokenRef.current = plan.discardSpoken;
     const epoch = micEpochRef.current + 1;
     micEpochRef.current = epoch;
     micBusyRef.current = true;
@@ -876,10 +1229,15 @@ export function useConversationRoom({
       }
     }
 
-    const stopAction: RetryAction = { type: "setMic", on: false };
+    const stopAction: RetryAction = {
+      type: "setMic",
+      on: false,
+      ...(plan.options ? { discardSpoken: true } : {}),
+    };
     lastActionRef.current = stopAction;
     try {
-      await adapter.setMic(false);
+      if (plan.options) await adapter.setMic(false, plan.options);
+      else await adapter.setMic(false);
     } catch (cause) {
       if (!failure) failure = { action: stopAction, cause };
     }
@@ -951,7 +1309,10 @@ export function useConversationRoom({
       commitOrderRef.current = decision.state;
       if (decision.superseded) {
         // The typed answer owns this turn: the buffered voice must not post
-        // after it. Its caption is cleared so muting cannot flush it later.
+        // after it. Its caption is cleared so muting cannot flush it later, and
+        // the next microphone stop must discard the adapter's held capture
+        // instead of committing it.
+        discardSpokenRef.current = true;
         captionItemIdRef.current = null;
         update({ candidateCaption: "" });
       }
@@ -972,17 +1333,17 @@ export function useConversationRoom({
     update({ error: null, retryable: false });
     switch (action.type) {
       case "start":
-        void ensureStarted();
+        void retryStart();
         break;
       case "commit":
-        void enqueueCommit(action.text, action.source);
+        void enqueueCommit(action.text, action.source, action.identity);
         break;
       case "flush":
         void flushOnly();
         break;
       case "setMic":
         if (action.on) void startMic();
-        else void stopMic();
+        else void stopMic(action.discardSpoken === true);
         break;
       case "complete":
       case "finish":
@@ -992,16 +1353,32 @@ export function useConversationRoom({
   }, [
     beginCompletion,
     enqueueCommit,
-    ensureStarted,
     flushOnly,
+    retryStart,
     startMic,
     stopMic,
     update,
   ]);
 
+  // The adapter lifecycle must not re-run for presentation-only changes such as
+  // a new candidateName: a re-subscribe that clears the mic refs without
+  // stopping adapter capture leaves the toggle out of sync. These refs always
+  // hold the latest callbacks so the subscription can be renewed independently.
+  const handleEventRef = useRef(handleEvent);
+  const ensureStartedRef = useRef(ensureStarted);
+
+  useEffect(() => {
+    handleEventRef.current = handleEvent;
+    ensureStartedRef.current = ensureStarted;
+  });
+
   useEffect(() => {
     if (activeAdapterRef.current !== adapter) {
       activeAdapterRef.current = adapter;
+      adapterGenerationRef.current += 1;
+      // Work queued for the previous adapter never reaches the new one.
+      commitQueueRef.current = Promise.resolve();
+      startGateRef.current = null;
       viewRef.current = INITIAL_STATE;
       setView(INITIAL_STATE);
       commitOrderRef.current = EMPTY_COMMIT_ORDER;
@@ -1009,6 +1386,7 @@ export function useConversationRoom({
       speakingRef.current = false;
       micOnRef.current = false;
       micBusyRef.current = false;
+      discardSpokenRef.current = false;
       completionRunningRef.current = false;
       completionFailedRef.current = false;
       persistedRef.current = false;
@@ -1024,8 +1402,10 @@ export function useConversationRoom({
       (entry) => entry.adapter !== adapter,
     );
 
-    const unsubscribe = adapter.subscribe(handleEvent);
-    void ensureStarted();
+    const unsubscribe = adapter.subscribe((event) =>
+      handleEventRef.current(event),
+    );
+    void ensureStartedRef.current();
 
     return () => {
       mountedRef.current = false;
@@ -1038,6 +1418,7 @@ export function useConversationRoom({
       speakingRef.current = false;
       micOnRef.current = false;
       micBusyRef.current = false;
+      discardSpokenRef.current = false;
 
       const token = {};
       pendingDisposesRef.current.push({ adapter, token });
@@ -1046,13 +1427,13 @@ export function useConversationRoom({
         const index = list.findIndex((entry) => entry.token === token);
         if (index < 0) return; // a StrictMode re-setup cancelled this disposal
         list.splice(index, 1);
-        if (startStateRef.current?.adapter === adapter) {
-          startStateRef.current = null;
+        if (startGateRef.current?.adapter === adapter) {
+          startGateRef.current = null;
         }
         void adapter.dispose().catch(() => undefined);
       });
     };
-  }, [adapter, ensureStarted, handleEvent, stopMicLevel]);
+  }, [adapter, stopMicLevel]);
 
   const conversationLines = useMemo(() => {
     const lines: ConversationTranscriptLine[] = view.lines.map((line) => ({
