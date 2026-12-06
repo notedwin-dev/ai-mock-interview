@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { COMPOSED_READY_REPLY } from "../agent";
 import {
   buildComposedInstructions,
   closingLine,
+  COMPOSED_READY_LINE,
   greeting,
 } from "../generation-contract.mjs";
 import {
@@ -39,13 +39,13 @@ describe("planner script", () => {
     );
   });
 
-  it("closes with the exact composed ready line agent.ts uses", () => {
+  it("closes with the exact shared composed ready line", () => {
     const script = plannerScript({ candidateName: "Adrian", complete: noop });
-    expect(COMPOSED_READY_REPLY).toBe(
+    expect(COMPOSED_READY_LINE).toBe(
       "Your interview plan is ready to review. Thank you for the call.",
     );
-    expect(PLANNER_READY_LINE).toBe(COMPOSED_READY_REPLY);
-    expect(script.closing).toBe(COMPOSED_READY_REPLY);
+    expect(PLANNER_READY_LINE).toBe(COMPOSED_READY_LINE);
+    expect(script.closing).toBe(COMPOSED_READY_LINE);
   });
 
   it("does not gate on a separate ready cue yet", () => {
@@ -104,11 +104,19 @@ describe("interviewer script", () => {
     expect(INTERVIEWER_CLOSING).not.toBe(closingLine());
   });
 
-  it("waits for a ready cue before the separate first question", () => {
-    expect(
-      interviewerScript({ jobRole: "Developer", evaluationMode: "balanced", complete: noop })
-        .asksReady,
-    ).toBe(true);
+  it("does not claim a ready pause no transport waits for", () => {
+    const script = interviewerScript({
+      jobRole: "Developer",
+      evaluationMode: "balanced",
+      complete: noop,
+    });
+    expect(script.asksReady).toBe(false);
+    // The greeting is the shared opening wording and does not ask the
+    // candidate to confirm readiness, so `asksReady` cannot honestly be true.
+    expect(script.greeting()).toBe(
+      interviewGreeting({ jobRole: "Developer", evaluationMode: "balanced" }),
+    );
+    expect(script.greeting()).not.toMatch(/ready/i);
   });
 });
 

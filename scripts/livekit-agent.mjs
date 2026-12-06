@@ -22,6 +22,11 @@ import {
   TYPED_TURN_TOPIC,
 } from "../src/lib/utils/constants.mjs";
 
+// Re-exported so the agent tests exercise the real character guard instead of
+// reading `undefined` from this module. The constant stays owned by the shared
+// constants module; this is only a pass-through.
+export { TYPED_TURN_MAX_CHARS };
+
 /**
  * AIMIS single LiveKit agent. One deployment serves both roles:
  *  - role "generator": plans an interview, submits structured answers
