@@ -725,4 +725,182 @@ describe("planner composed transport", () => {
       ),
     ).rejects.toMatchObject({ code: "disposed" });
   });
+
+  it("reports the config from a successful turn to the result observer", async () => {
+    const config = {
+      purpose: "practice",
+      jobRole: "Engineer",
+      jobDescription: "Build",
+      strictness: "balanced",
+      category: "technical",
+    };
+    route(isTurn, () =>
+      json({
+        result: {
+          reply: "The plan is ready.",
+          missingFields: [],
+          config,
+          ready: true,
+        },
+      }),
+    );
+    const onResult = vi.fn();
+    const transport = createPlannerComposedTransport({
+      generationId: "gen-1",
+      onResult,
+    });
+    const signal = new AbortController().signal;
+
+    const opening = await transport.open(
+      { candidateName: null, greeting: "ignored", asksReady: false },
+      { signal },
+    );
+    expect(opening.utterances).toHaveLength(1);
+    expect(onResult).not.toHaveBeenCalled();
+
+    const reply = await transport.submitTurn(
+      { text: "I led a team.", source: "typed", idempotencyKey: "key-1" },
+      { signal },
+    );
+
+    expect(reply.endCall).toBe(true);
+    expect(onResult).toHaveBeenCalledTimes(1);
+    expect(onResult).toHaveBeenCalledWith(
+      expect.objectContaining({ config, ready: true }),
+    );
+
+    await transport.dispose();
+  });
+
+  it("reports once per server turn and not after a failed turn", async () => {
+    const replies = [
+      { reply: "Opening", missingFields: [], config: null, ready: false },
+      { reply: "First reply.", missingFields: [], config: null, ready: false },
+      { reply: "Second reply.", missingFields: [], config: null, ready: false },
+    ];
+    let calls = 0;
+    route(isTurn, () => {
+      calls += 1;
+      if (calls <= replies.length) return json({ result: replies[calls - 1] });
+      return json({ error: { code: "provider_failed", message: "No provider." } }, 502);
+    });
+    const onResult = vi.fn();
+    const transport = createPlannerComposedTransport({
+      generationId: "gen-1",
+      onResult,
+    });
+    const signal = new AbortController().signal;
+
+    await transport.open(
+      { candidateName: null, greeting: "ignored", asksReady: false },
+      { signal },
+    );
+    await transport.submitTurn(
+      { text: "First answer.", source: "typed", idempotencyKey: "key-1" },
+      { signal },
+    );
+    await transport.submitTurn(
+      { text: "Second answer.", source: "typed", idempotencyKey: "key-2" },
+      { signal },
+    );
+    expect(onResult).toHaveBeenCalledTimes(2);
+
+    await expect(
+      transport.submitTurn(
+        { text: "Failed answer.", source: "typed", idempotencyKey: "key-3" },
+        { signal },
+      ),
+    ).rejects.toBeInstanceOf(ComposedTransportError);
+    expect(onResult).toHaveBeenCalledTimes(2);
+
+    // A replayed key returns the cached reply; it is not a second turn.
+    await transport.submitTurn(
+      { text: "Second answer.", source: "typed", idempotencyKey: "key-2" },
+      { signal },
+    );
+    expect(onResult).toHaveBeenCalledTimes(2);
+    expect(calls).toBe(4);
+
+    await transport.dispose();
+  });
+
+  it("still speaks the reply when the result observer throws", async () => {
+    const order: string[] = [];
+    route(isTurn, () =>
+      json({
+        result: {
+          reply: "A real reply.",
+          missingFields: [],
+          config: null,
+          ready: false,
+        },
+      }),
+    );
+    route(
+      (url) => url.endsWith("/tts/stream"),
+      () => {
+        order.push("speak");
+        return json(
+          { error: { code: "stream_unsupported", message: "Streaming is unavailable." } },
+          409,
+        );
+      },
+    );
+    route((url) => url.endsWith("/tts"), () => unaryAudio());
+    const onResult = vi.fn(() => {
+      order.push("result");
+      throw new Error("observer failed");
+    });
+    const transport = createPlannerComposedTransport({
+      generationId: "gen-1",
+      onResult,
+    });
+    const signal = new AbortController().signal;
+
+    const reply = await transport.submitTurn(
+      { text: "I led a team.", source: "typed", idempotencyKey: "key-1" },
+      { signal },
+    );
+
+    expect(onResult).toHaveBeenCalledTimes(1);
+    await transport.speak(reply.utterances[0]!, { signal });
+
+    expect(order).toEqual(["result", "speak"]);
+    expect(FakeAudio.instances).toHaveLength(1);
+    expect(FakeAudio.instances[0]!.play).toHaveBeenCalledTimes(1);
+
+    await transport.dispose();
+  });
+
+  it("resolves a deferred generation id exactly once for the first open", async () => {
+    const urls: string[] = [];
+    route(isTurn, (url) => {
+      urls.push(url);
+      return json({
+        result: { reply: "Hello.", missingFields: [], config: null, ready: false },
+      });
+    });
+    const resolveGenerationId = vi.fn(async () => "gen-2");
+    const transport = createPlannerComposedTransport({
+      generationId: resolveGenerationId,
+    });
+    const signal = new AbortController().signal;
+
+    await transport.open(
+      { candidateName: null, greeting: "ignored", asksReady: false },
+      { signal },
+    );
+    await transport.submitTurn(
+      { text: "I led a team.", source: "typed", idempotencyKey: "key-1" },
+      { signal },
+    );
+
+    expect(resolveGenerationId).toHaveBeenCalledTimes(1);
+    expect(urls).toEqual([
+      "/api/v1/interviews/composed-generation/gen-2/turn",
+      "/api/v1/interviews/composed-generation/gen-2/turn",
+    ]);
+
+    await transport.dispose();
+  });
 });
