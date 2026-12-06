@@ -1,9 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
   EMPTY_COMMIT_ORDER,
+  applyRetract,
+  committedCandidateLine,
   completeThenClose,
+  createStartGate,
+  isSupersededVoice,
   nextCommitAction,
+  nextMicAction,
+  releaseCaptureForCompletion,
+  shouldDispatchCommit,
   statusAfterCompletion,
+  upsertConversationLine,
   type CommitOrderState,
 } from "./use-conversation-room";
 
@@ -142,6 +150,271 @@ describe("nextCommitAction", () => {
     expect(second.submit?.text).toBe("second answer");
     expect(second.state.pendingVoice).toEqual({ text: "second answer", itemId: "item-2" });
   });
+
+  it("keeps a superseded item id suppressed across a matching commit and replay", () => {
+    const typed = nextCommitAction(EMPTY_COMMIT_ORDER, {
+      type: "typed",
+      text: "typed answer",
+      buffered: { text: "spoken answer", itemId: "item-1" },
+    });
+    const committed = nextCommitAction(typed.state, {
+      type: "turnCommitted",
+      text: "spoken answer",
+    });
+    const late = nextCommitAction(committed.state, {
+      type: "voiceFinal",
+      text: "spoken answer",
+      itemId: "item-1",
+    });
+    expect(late.submit).toBeNull();
+    expect(late.dropped).toBe("superseded");
+
+    const replay = nextCommitAction(late.state, {
+      type: "voiceFinal",
+      text: "spoken answer",
+      itemId: "item-1",
+    });
+    expect(replay.submit).toBeNull();
+    expect(replay.dropped).toBe("superseded");
+  });
+
+  it("still submits the same words from a different item after a typed answer", () => {
+    const typed = nextCommitAction(EMPTY_COMMIT_ORDER, {
+      type: "typed",
+      text: "yes",
+      buffered: { text: "yes", itemId: "item-1" },
+    });
+    const distinct = nextCommitAction(typed.state, {
+      type: "voiceFinal",
+      text: "yes",
+      itemId: "item-2",
+    });
+    expect(distinct.submit).toEqual({ text: "yes", source: "voice" });
+  });
+
+  it("submits a later final that is shorter than the buffered partial", () => {
+    const typed = nextCommitAction(EMPTY_COMMIT_ORDER, {
+      type: "typed",
+      text: "typed version",
+      buffered: { text: "I think yes" },
+    });
+    const lateVoice = nextCommitAction(typed.state, {
+      type: "voiceFinal",
+      text: "I think",
+    });
+    expect(lateVoice.submit).toEqual({ text: "I think", source: "voice" });
+    expect(lateVoice.dropped).toBeNull();
+  });
+});
+
+describe("isSupersededVoice", () => {
+  it("keeps a queued voice answer suppressed after its typed replacement", () => {
+    const typed = nextCommitAction(EMPTY_COMMIT_ORDER, {
+      type: "typed",
+      text: "typed",
+      buffered: { text: "spoken", itemId: "item-1" },
+    });
+    expect(
+      isSupersededVoice(typed.state, { text: "spoken", itemId: "item-1" }),
+    ).toBe(true);
+    expect(
+      isSupersededVoice(typed.state, { text: "spoken", itemId: "item-2" }),
+    ).toBe(false);
+  });
+
+  it("does not suppress a genuinely different queued answer", () => {
+    const typed = nextCommitAction(EMPTY_COMMIT_ORDER, {
+      type: "typed",
+      text: "typed",
+      buffered: { text: "I think", itemId: "item-1" },
+    });
+    expect(
+      isSupersededVoice(typed.state, { text: "a new answer", itemId: "item-2" }),
+    ).toBe(false);
+  });
+});
+
+describe("shouldDispatchCommit", () => {
+  const ready = {
+    mounted: true,
+    generation: 2,
+    currentGeneration: 2,
+    adapterOwned: true,
+    completing: false,
+    closed: false,
+    persisted: false,
+    voiceSuperseded: false,
+  };
+
+  it("dispatches an owned, current, incomplete answer", () => {
+    expect(shouldDispatchCommit(ready)).toBe(true);
+  });
+
+  it("does not dispatch after completion starts or the room closes", () => {
+    expect(shouldDispatchCommit({ ...ready, completing: true })).toBe(false);
+    expect(shouldDispatchCommit({ ...ready, closed: true })).toBe(false);
+    expect(shouldDispatchCommit({ ...ready, persisted: true })).toBe(false);
+  });
+
+  it("does not dispatch an answer owned by a replaced adapter", () => {
+    expect(shouldDispatchCommit({ ...ready, generation: 1 })).toBe(false);
+    expect(shouldDispatchCommit({ ...ready, adapterOwned: false })).toBe(false);
+  });
+
+  it("does not dispatch a voice answer a typed answer replaced", () => {
+    expect(shouldDispatchCommit({ ...ready, voiceSuperseded: true })).toBe(false);
+  });
+
+  it("does not dispatch while unmounted", () => {
+    expect(shouldDispatchCommit({ ...ready, mounted: false })).toBe(false);
+  });
+});
+
+describe("createStartGate", () => {
+  it("reconnects on retry after the first start already resolved", async () => {
+    let starts = 0;
+    const gate = createStartGate({
+      adapter: {},
+      start: () => {
+        starts += 1;
+        return Promise.resolve();
+      },
+      onFailure: () => undefined,
+    });
+
+    await gate.ensure();
+    expect(starts).toBe(1);
+
+    // Ordinary calls keep reusing the settled attempt.
+    await gate.ensure();
+    expect(starts).toBe(1);
+
+    await gate.retry();
+    expect(starts).toBe(2);
+  });
+
+  it("does not double-start while the first attempt is in flight", async () => {
+    let starts = 0;
+    let resolveStart: () => void = () => undefined;
+    const gate = createStartGate({
+      adapter: {},
+      start: () => {
+        starts += 1;
+        return new Promise<void>((resolve) => {
+          resolveStart = resolve;
+        });
+      },
+      onFailure: () => undefined,
+    });
+
+    const first = gate.ensure();
+    const second = gate.ensure();
+    const retried = gate.retry();
+
+    expect(starts).toBe(1);
+    expect(second).toBe(first);
+    expect(retried).toBe(first);
+
+    resolveStart();
+    await first;
+    expect(starts).toBe(1);
+  });
+
+  it("reports a failed start and retries on the next call", async () => {
+    let starts = 0;
+    const failures: unknown[] = [];
+    const gate = createStartGate({
+      adapter: {},
+      start: () => {
+        starts += 1;
+        return starts === 1
+          ? Promise.reject(new Error("connect failed"))
+          : Promise.resolve();
+      },
+      onFailure: (cause) => {
+        failures.push(cause);
+      },
+    });
+
+    await gate.ensure();
+    expect(failures).toHaveLength(1);
+
+    await gate.ensure();
+    expect(starts).toBe(2);
+  });
+});
+
+describe("nextMicAction", () => {
+  it("discards the buffered voice after a typed answer supersedes it", () => {
+    const typed = nextCommitAction(EMPTY_COMMIT_ORDER, {
+      type: "typed",
+      text: "typed answer",
+      buffered: { text: "spoken answer", itemId: "item-1" },
+    });
+    expect(typed.superseded).not.toBeNull();
+
+    const plan = nextMicAction({
+      micOn: true,
+      discardSpoken: typed.superseded !== null,
+      bufferedCaption: "",
+    });
+    expect(plan).toEqual({
+      kind: "stop",
+      flush: false,
+      options: { discardSpoken: true },
+      discardSpoken: false,
+    });
+  });
+
+  it("keeps a plain mute submitting what was said", () => {
+    expect(
+      nextMicAction({
+        micOn: true,
+        discardSpoken: false,
+        bufferedCaption: "  my answer  ",
+      }),
+    ).toEqual({ kind: "stop", flush: true, discardSpoken: false });
+  });
+
+  it("does not flush an empty caption on a plain mute", () => {
+    expect(
+      nextMicAction({
+        micOn: true,
+        discardSpoken: false,
+        bufferedCaption: "   ",
+      }),
+    ).toEqual({ kind: "stop", flush: false, discardSpoken: false });
+  });
+
+  it("consumes the discard flag after the action that uses it", () => {
+    const discard = nextMicAction({
+      micOn: true,
+      discardSpoken: true,
+      bufferedCaption: "spoken answer",
+    });
+    expect(discard.discardSpoken).toBe(false);
+
+    const nextMute = nextMicAction({
+      micOn: true,
+      discardSpoken: discard.discardSpoken,
+      bufferedCaption: "spoken answer",
+    });
+    expect(nextMute).toEqual({
+      kind: "stop",
+      flush: true,
+      discardSpoken: false,
+    });
+  });
+
+  it("clears the flag when a fresh capture starts", () => {
+    expect(
+      nextMicAction({
+        micOn: false,
+        discardSpoken: true,
+        bufferedCaption: "spoken answer",
+      }),
+    ).toEqual({ kind: "start", flush: false, discardSpoken: false });
+  });
 });
 
 describe("completeThenClose", () => {
@@ -244,5 +517,153 @@ describe("statusAfterCompletion", () => {
         adapterDone: true,
       }),
     ).toBe("error");
+  });
+});
+
+describe("releaseCaptureForCompletion", () => {
+  it("stops provider capture before completion can proceed", async () => {
+    const calls: boolean[] = [];
+    const stop = deferred();
+    let settled = false;
+    const releasing = releaseCaptureForCompletion(
+      {
+        setMic: async (on: boolean) => {
+          calls.push(on);
+          await stop.promise;
+        },
+      },
+      true,
+    ).then(() => {
+      settled = true;
+    });
+
+    expect(calls).toEqual([false]);
+    await Promise.resolve();
+    expect(settled).toBe(false);
+
+    stop.resolve();
+    await releasing;
+    expect(settled).toBe(true);
+  });
+
+  it("does not touch an adapter whose microphone is already off", async () => {
+    const calls: boolean[] = [];
+    await releaseCaptureForCompletion(
+      {
+        setMic: async (on: boolean) => {
+          calls.push(on);
+        },
+      },
+      false,
+    );
+    expect(calls).toEqual([]);
+  });
+
+  it("still lets completion run when stopping capture fails", async () => {
+    await expect(
+      releaseCaptureForCompletion(
+        {
+          setMic: async () => {
+            throw new Error("capture stop failed");
+          },
+        },
+        true,
+      ),
+    ).resolves.toBeUndefined();
+  });
+
+  it("discards held speech when a typed answer superseded it", async () => {
+    const calls: Array<boolean | undefined> = [];
+    await releaseCaptureForCompletion(
+      {
+        setMic: async (_on, options) => {
+          calls.push(options?.discardSpoken);
+        },
+      },
+      true,
+      { discardSpoken: true },
+    );
+    expect(calls).toEqual([true]);
+  });
+});
+
+describe("committedCandidateLine", () => {
+  it("keys a committed answer by its submission id", () => {
+    expect(committedCandidateLine({ text: "  Yes  ", id: "T7" })).toEqual({
+      speaker: "candidate",
+      text: "Yes",
+      final: true,
+      itemId: "T7",
+    });
+  });
+
+  it("drops a blank committed answer", () => {
+    expect(committedCandidateLine({ text: "   ", id: "T7" })).toBeNull();
+  });
+});
+
+describe("upsertConversationLine", () => {
+  it("replaces a replayed commit instead of appending it", () => {
+    const line = committedCandidateLine({ text: "Yes", id: "T7" });
+    if (!line) throw new Error("expected a committed line");
+    const once = upsertConversationLine([], line);
+    const replay = upsertConversationLine(once, line);
+    expect(replay).toHaveLength(1);
+    expect(replay[0]).toEqual(line);
+  });
+
+  it("keeps a genuine repeat with a different submission id", () => {
+    const first = committedCandidateLine({ text: "Yes", id: "T7" });
+    const second = committedCandidateLine({ text: "Yes", id: "T8" });
+    if (!first || !second) throw new Error("expected committed lines");
+    const lines = upsertConversationLine(upsertConversationLine([], first), second);
+    expect(lines).toHaveLength(2);
+  });
+});
+
+describe("applyRetract", () => {
+  const lines = [
+    {
+      speaker: "candidate" as const,
+      text: "draft answer",
+      itemId: "c1",
+      final: true,
+    },
+    {
+      speaker: "interviewer" as const,
+      text: "question",
+      itemId: "q1",
+      final: true,
+    },
+  ];
+
+  it("clears the active candidate caption only when it is the retracted item", () => {
+    const result = applyRetract(
+      { lines, activeCandidateItemId: "c1" },
+      { speaker: "candidate", itemId: "c1" },
+    );
+    expect(result.clearedActiveCaption).toBe(true);
+    expect(result.activeCandidateItemId).toBeNull();
+    expect(result.lines).toEqual([lines[1]]);
+  });
+
+  it("removes the line without clearing an unrelated live caption", () => {
+    const result = applyRetract(
+      { lines, activeCandidateItemId: "c2" },
+      { speaker: "candidate", itemId: "c1" },
+    );
+    expect(result.clearedActiveCaption).toBe(false);
+    expect(result.activeCandidateItemId).toBe("c2");
+    expect(result.lines).toEqual([lines[1]]);
+  });
+
+  it("removes an interviewer line without touching the candidate caption", () => {
+    const result = applyRetract(
+      { lines, activeCandidateItemId: "c1" },
+      { speaker: "interviewer", itemId: "q1" },
+    );
+    expect(result.clearedActiveCaption).toBe(false);
+    expect(result.activeCandidateItemId).toBe("c1");
+    expect(result.lines).toEqual([lines[0]]);
   });
 });
