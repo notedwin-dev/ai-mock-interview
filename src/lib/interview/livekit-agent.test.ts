@@ -17,6 +17,15 @@ type Helpers = {
     participant: { identity?: string } | undefined,
     room?: { localParticipant?: { identity?: string }; remoteParticipants?: Map<string, unknown> } | null,
   ) => string | null;
+  parseDiscardSpoken: (
+    payload: unknown,
+    participant: { identity?: string } | undefined,
+    room?: { localParticipant?: { identity?: string }; remoteParticipants?: Map<string, unknown> } | null,
+  ) => { itemId: string | null } | null;
+  createSupersededCandidates: () => {
+    mark: (itemId: unknown) => void;
+    drops: (itemId: unknown) => boolean;
+  };
   roleForMetadata: (meta: unknown) => string;
   TYPED_TURN_MAX_CHARS: number;
   REALTIME_INPUT_CONFIG: {
@@ -341,6 +350,60 @@ describe("typed planner turns", () => {
     expect(helpers.parseTypedTurn(packet("   "), participant, room)).toBeNull();
     expect(helpers.parseTypedTurn(packet("x".repeat(helpers.TYPED_TURN_MAX_CHARS + 1)), participant, room)).toBeNull();
     expect(helpers.parseTypedTurn(new Uint8Array(9000), participant, room)).toBeNull();
+  });
+
+  it("accepts the discard packet on the typed topic only from a known candidate", () => {
+    const discard = (body: Record<string, unknown>) =>
+      new TextEncoder().encode(JSON.stringify(body));
+    expect(
+      helpers.parseDiscardSpoken(
+        discard({ type: "discard-spoken", itemId: "candidate-7" }),
+        participant,
+        room,
+      ),
+    ).toEqual({ itemId: "candidate-7" });
+    // The id is optional: the worker falls back to the caption it last sent.
+    expect(
+      helpers.parseDiscardSpoken(discard({ type: "discard-spoken" }), participant, room),
+    ).toEqual({ itemId: null });
+    // A typed answer is not a discard, and an unknown sender is never obeyed.
+    expect(helpers.parseDiscardSpoken(packet("An answer"), participant, room)).toBeNull();
+    expect(
+      helpers.parseDiscardSpoken(
+        discard({ type: "discard-spoken" }),
+        { identity: "candidate-other" },
+        room,
+      ),
+    ).toBeNull();
+    expect(
+      helpers.parseDiscardSpoken(
+        new TextEncoder().encode("{not json"),
+        participant,
+        room,
+      ),
+    ).toBeNull();
+  });
+
+  it("drops the superseded spoken utterance and keeps the next one", () => {
+    const tracker = helpers.createSupersededCandidates();
+    const discard = helpers.parseDiscardSpoken(
+      new TextEncoder().encode(
+        JSON.stringify({ type: "discard-spoken", itemId: "candidate-7" }),
+      ),
+      participant,
+      room,
+    );
+    tracker.mark(discard?.itemId ?? null);
+    // Replaying the packet is harmless.
+    tracker.mark(discard?.itemId ?? null);
+
+    // Partials and the late final of the replaced answer are all suppressed.
+    expect(tracker.drops("candidate-7")).toBe(true);
+    expect(tracker.drops("candidate-7")).toBe(true);
+    // The next spoken answer has a new caption id and commits normally.
+    expect(tracker.drops("candidate-8")).toBe(false);
+    tracker.mark(undefined);
+    expect(tracker.drops(undefined)).toBe(false);
   });
 });
 

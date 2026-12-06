@@ -4,23 +4,20 @@ import {
   useCallback,
   useEffect,
   useMemo,
-  useReducer,
   useState,
-  useSyncExternalStore,
 } from "react";
 import { EndInterviewButton } from "@/components/interview/EndInterviewButton";
+import {
+  AudioPlaybackNotice,
+  useAudioPlaybackControl,
+} from "@/components/interview/conversation/audio-playback";
 import { ConversationShell } from "@/components/interview/conversation/ConversationShell";
 import {
   useConversationRoom,
   type ConversationRoomView,
 } from "@/components/interview/conversation/use-conversation-room";
 import { createComposedAdapter } from "@/lib/interview/conversation/adapters/composed";
-import {
-  REALTIME_ROOM_EVENT,
-  createRealtimeAdapter,
-  type RealtimeRoom,
-  type RealtimeRoomListener,
-} from "@/lib/interview/conversation/adapters/realtime";
+import { createRealtimeAdapter } from "@/lib/interview/conversation/adapters/realtime";
 import type { RealtimeHistoryTurn } from "@/lib/interview/conversation/adapters/realtime";
 import type { ConversationAdapter } from "@/lib/interview/conversation/contract";
 import { interviewerScript } from "@/lib/interview/conversation/script";
@@ -205,56 +202,6 @@ async function loadPersistedTurns(
   } finally {
     clearTimeout(timer);
   }
-}
-
-/**
- * Mirror the room's blocked-playback state into page state.
- *
- * A browser may refuse to autoplay the interviewer's remote track. LiveKit
- * reports that through `AudioPlaybackStatusChanged` instead of failing the
- * attachment, so the only way to recover is a click that calls `startAudio()`.
- * The flag is read from the port after each event (and after the click) so the
- * notice disappears as soon as playback actually resumes.
- */
-function useAudioPlaybackControl(realtimeRoom: RealtimeRoom | null): {
-  blocked: boolean;
-  startAudio: () => Promise<void>;
-} {
-  // The room is the external store: subscribe to its playback event and read
-  // the flag directly instead of mirroring it into effect state.
-  const subscribe = useCallback(
-    (onStoreChange: () => void) => {
-      if (realtimeRoom === null) return () => undefined;
-      const listener: RealtimeRoomListener = () => {
-        onStoreChange();
-      };
-      realtimeRoom.on(REALTIME_ROOM_EVENT.audioPlaybackChanged, listener);
-      return () => {
-        realtimeRoom.off(REALTIME_ROOM_EVENT.audioPlaybackChanged, listener);
-      };
-    },
-    [realtimeRoom],
-  );
-  const blocked = useSyncExternalStore(
-    subscribe,
-    () => realtimeRoom?.audioPlaybackBlocked ?? false,
-    () => false,
-  );
-  // A resume normally emits the event, but re-rendering after the port call
-  // keeps the notice correct even if the provider reports asynchronously.
-  const [, bump] = useReducer((count: number) => count + 1, 0);
-
-  const startAudio = useCallback(async () => {
-    if (realtimeRoom === null) return;
-    try {
-      await realtimeRoom.startAudio();
-    } catch {
-      // A refused resume keeps the notice visible; the next click retries.
-    }
-    bump();
-  }, [realtimeRoom]);
-
-  return { blocked, startAudio };
 }
 
 /**
@@ -500,27 +447,14 @@ function InterviewRoomView({
         ),
         // A blocked autoplay is not an error: the room is connected and the
         // transcript continues, but the interviewer is inaudible until the
-        // browser receives a user gesture. The notice disappears when LiveKit
-        // reports playback resumed.
-        notices:
-          isPresetRealtime && audioPlaybackBlocked ? (
-            <div
-              role="status"
-              className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-400/40 bg-surface px-5 py-3 text-sm text-ink"
-            >
-              <span>
-                Your browser blocked the interviewer audio. Play it to hear the
-                interview.
-              </span>
-              <button
-                type="button"
-                onClick={() => void onStartAudio()}
-                className="btn-ghost"
-              >
-                Play interviewer audio
-              </button>
-            </div>
-          ) : undefined,
+        // browser receives a user gesture. The shared notice disappears when
+        // LiveKit reports playback resumed.
+        notices: isPresetRealtime ? (
+          <AudioPlaybackNotice
+            blocked={audioPlaybackBlocked}
+            onStartAudio={onStartAudio}
+          />
+        ) : undefined,
         // A disconnected realtime room needs a new adapter, not the hook's
         // last-action retry. Other retryable failures keep the generic retry.
         extraAfterError: rejoinAvailable ? (

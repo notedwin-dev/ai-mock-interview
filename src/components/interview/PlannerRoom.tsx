@@ -4,15 +4,25 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { PhoneOff } from "lucide-react";
 import type { RuntimeMode } from "@/lib/providers/config";
-import type { ConversationAdapter } from "@/lib/interview/conversation/contract";
+import type {
+  ConversationAdapter,
+  ConversationStatus,
+} from "@/lib/interview/conversation/contract";
 import {
   ComposedTransportError,
   createComposedAdapter,
 } from "@/lib/interview/conversation/adapters/composed";
-import { createRealtimeAdapter } from "@/lib/interview/conversation/adapters/realtime";
+import {
+  createRealtimeAdapter,
+  type RealtimeRoom,
+} from "@/lib/interview/conversation/adapters/realtime";
 import { createPlannerComposedTransport } from "@/lib/interview/conversation/transports/planner-composed";
 import { createLiveKitRoom } from "@/lib/interview/conversation/transports/livekit-room";
 import { plannerScript } from "@/lib/interview/conversation/script";
+import {
+  AudioPlaybackNotice,
+  useAudioPlaybackControl,
+} from "@/components/interview/conversation/audio-playback";
 import { ConversationShell } from "@/components/interview/conversation/ConversationShell";
 import { useConversationRoom } from "@/components/interview/conversation/use-conversation-room";
 import { GenerationConfirmation } from "@/components/interview/GenerationConfirmation";
@@ -35,6 +45,11 @@ export interface PlannerRoomProps {
 
 interface PlannerBoot {
   adapter: ConversationAdapter;
+  /**
+   * The realtime room behind the adapter, for page-level affordances that read
+   * the transport directly (blocked audio playback). Null for composed.
+   */
+  realtimeRoom: RealtimeRoom | null;
   /** The generation record this planner is bound to, once it exists. */
   generationId: () => string | null;
   /** Persist the finished plan; a no-op when the transport owns the save. */
@@ -76,6 +91,29 @@ export async function readPlanReviewResponse(
     return null;
   }
   return { generationId, config: data.config };
+}
+
+/**
+ * Whether the review poll must stop instead of waiting for a generation id.
+ *
+ * A realtime room only mints its generation id after the live-room token
+ * succeeds. If that request fails, the room becomes `error` with no id and no
+ * record can ever appear for this boot. Polling anyway would spend the whole
+ * tick budget and then claim the plan was saved, which is false. Stop and leave
+ * the connection error and its rejoin action on screen; a rejoin builds a new
+ * boot with a fresh attempt. While the room is still connecting, or once an id
+ * exists, the normal wait/poll path applies.
+ */
+export function shouldAbortPlanPoll(input: {
+  mode: RuntimeMode;
+  status: ConversationStatus;
+  generationId: string | null;
+}): boolean {
+  return (
+    input.mode === "realtime" &&
+    input.status === "error" &&
+    input.generationId === null
+  );
 }
 
 function createPlannerBoot(
@@ -130,6 +168,7 @@ function createPlannerBoot(
         candidateName,
         transport: () => transport,
       }),
+      realtimeRoom: null,
       generationId: () => generationId,
       complete: async () => {
         const result = lastResult.current;
@@ -145,6 +184,7 @@ function createPlannerBoot(
   const room = createLiveKitRoom({ surface: "planner", candidateName });
   return {
     adapter: createRealtimeAdapter({ kind: "planner", candidateName, room }),
+    realtimeRoom: room,
     generationId: () => room.generationId ?? null,
     complete: async () => {
       // The realtime worker owns the save and speaks its own terminal line.
@@ -184,6 +224,8 @@ export function PlannerRoom({ mode, candidateName = null }: PlannerRoomProps) {
     candidateName,
   });
 
+  const audioPlayback = useAudioPlaybackControl(boot.realtimeRoom);
+
   const [readyReview, setReadyReview] = useState<PlanReview | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
 
@@ -204,11 +246,20 @@ export function PlannerRoom({ mode, candidateName = null }: PlannerRoomProps) {
           ? "done"
           : "live";
 
+  // A failed token request leaves the room in `error` before any generation
+  // exists. There is nothing this boot could later load, so the poll must not
+  // start; the shell's connection error and rejoin action remain the path.
+  const stopPlanPoll = shouldAbortPlanPoll({
+    mode,
+    status: view.status,
+    generationId: boot.generationId(),
+  });
+
   // The worker owns the realtime save and the browser owns the composed save,
   // but both end in the same record. Read that record so the page can offer the
   // same plan review either way.
   useEffect(() => {
-    if (reviewPhase === "inactive" || readyReview) return;
+    if (reviewPhase === "inactive" || readyReview || stopPlanPoll) return;
 
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -263,7 +314,7 @@ export function PlannerRoom({ mode, candidateName = null }: PlannerRoomProps) {
       cancelled = true;
       if (timer !== null) clearTimeout(timer);
     };
-  }, [boot, readyReview, reviewPhase]);
+  }, [boot, readyReview, reviewPhase, stopPlanPoll]);
 
   const confirmPlan = useCallback(
     async (config: ConfirmableConfig) => {
@@ -354,11 +405,22 @@ export function PlannerRoom({ mode, candidateName = null }: PlannerRoomProps) {
           </button>
         ),
         confirmation,
-        notices: planError ? (
-          <p className="text-sm text-amber-300" role="status">
-            {planError}
-          </p>
-        ) : null,
+        notices:
+          planError || audioPlayback.blocked ? (
+            <>
+              {planError ? (
+                <p className="text-sm text-amber-300" role="status">
+                  {planError}
+                </p>
+              ) : null}
+              {/* The planner shares the interview transport, so a blocked
+                  autoplay needs the same gesture to become audible. */}
+              <AudioPlaybackNotice
+                blocked={audioPlayback.blocked}
+                onStartAudio={audioPlayback.startAudio}
+              />
+            </>
+          ) : null,
         extraAfterError: rejoinAvailable ? (
           <button
             type="button"

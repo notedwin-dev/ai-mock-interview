@@ -1267,7 +1267,7 @@ describe("createRealtimeAdapter capture lifecycle", () => {
     await adapter.dispose();
   });
 
-  it("discardSpoken is an honest no-op for worker-owned voice", async () => {
+  it("publishes a discard packet naming the buffered spoken answer", async () => {
     const room = new FakeRoom();
     const adapter = createRealtimeAdapter({
       kind: "interviewer",
@@ -1278,17 +1278,108 @@ describe("createRealtimeAdapter capture lifecycle", () => {
     adapter.subscribe((event) => events.push(event));
     await adapter.start(startInput());
     await adapter.setMic(true);
+
+    // The worker published this partial for the answer the candidate is still
+    // speaking; a typed answer is about to replace it.
+    room.emitData({
+      speaker: "candidate",
+      itemId: "candidate-7",
+      text: "Half an ans",
+      isFinal: false,
+      revision: 0,
+    });
+
     room.localParticipant.setMicrophoneEnabled.mockClear();
     room.publishDataMock.mockClear();
     events.length = 0;
 
     await adapter.discardSpoken();
 
-    expect(room.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalled();
-    expect(room.publishDataMock).not.toHaveBeenCalled();
+    expect(room.publishDataMock).toHaveBeenCalledTimes(1);
+    const [data, options] = room.publishDataMock.mock.calls[0]!;
+    expect(options).toEqual({ topic: TYPED_TURN_TOPIC, reliable: true });
+    expect(JSON.parse(new TextDecoder().decode(data))).toEqual({
+      type: "discard-spoken",
+      itemId: "candidate-7",
+    });
+    // The browser asks the worker to drop; it never commits voice itself and
+    // never stops capture.
     expect(events).toEqual([]);
+    expect(room.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalled();
     expect(room.disconnectMock).not.toHaveBeenCalled();
     expect(room.connected).toBe(true);
+
+    await adapter.dispose();
+  });
+
+  it("publishes a discard without an id when no candidate caption was seen", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    await adapter.start(startInput());
+    room.publishDataMock.mockClear();
+
+    await adapter.discardSpoken();
+
+    expect(room.publishDataMock).toHaveBeenCalledTimes(1);
+    const [data] = room.publishDataMock.mock.calls[0]!;
+    expect(JSON.parse(new TextDecoder().decode(data))).toEqual({
+      type: "discard-spoken",
+    });
+
+    await adapter.dispose();
+  });
+
+  it("orders the typed answer behind the discard that supersedes speech", async () => {
+    const room = new FakeRoom();
+    let release: () => void = () => undefined;
+    room.publishDataMock.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return undefined;
+    });
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+    room.emitData({
+      speaker: "candidate",
+      itemId: "candidate-7",
+      text: "Half an ans",
+      isFinal: false,
+      revision: 0,
+    });
+    room.publishDataMock.mockClear();
+    const discard = adapter.discardSpoken();
+    const typed = adapter.commitTurn("Typed answer", "typed");
+    // The typed packet must not overtake the discard; otherwise the worker
+    // could still persist the spoken final as a second answer.
+    expect(room.publishDataMock).toHaveBeenCalledTimes(1);
+
+    release();
+    await Promise.all([discard, typed]);
+
+    expect(room.publishDataMock).toHaveBeenCalledTimes(2);
+    const [discardData] = room.publishDataMock.mock.calls[0]!;
+    const [typedData] = room.publishDataMock.mock.calls[1]!;
+    expect(JSON.parse(new TextDecoder().decode(discardData))).toEqual({
+      type: "discard-spoken",
+      itemId: "candidate-7",
+    });
+    expect(JSON.parse(new TextDecoder().decode(typedData))).toEqual({
+      text: "Typed answer",
+    });
+    expect(events.filter((event) => event.type === "turnCommitted")).toEqual([
+      { type: "turnCommitted", text: "Typed answer", source: "typed", id: "typed-1" },
+    ]);
 
     await adapter.dispose();
   });

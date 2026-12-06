@@ -313,6 +313,15 @@ export function createRealtimeAdapter(
 
   let speaking = false;
 
+  /**
+   * Caption id the worker published for the latest candidate utterance. It
+   * lets `discardSpoken` tell the worker which utterance a typed answer
+   * replaced, instead of the browser deciding what is stored.
+   */
+  let lastCandidateCaptionItemId: string | null = null;
+  /** The in-flight discard publication typed commits must wait behind. */
+  let discardPublish: Promise<void> | null = null;
+
   /** Per-item acceptance store: partial regressions and replayed finals lose. */
   const tracked = new Map<string, TrackedItem>();
   /**
@@ -570,6 +579,11 @@ export function createRealtimeAdapter(
 
     if (itemId !== undefined) {
       if (!acceptFrame(itemId, text, final, input.revision)) return;
+      if (speaker === "candidate" && source === "data") {
+        // The accepted caption the candidate is seeing. A discard packet names
+        // this id so the worker drops exactly the buffered utterance.
+        lastCandidateCaptionItemId = itemId;
+      }
       // The opening was already rendered from this item; its later non-empty
       // frames must not add a second interviewer line.
       if (itemId === openingItemId && !blankFinal) return;
@@ -1083,6 +1097,18 @@ export function createRealtimeAdapter(
         // can arrive before publishData resolves, and it must be recognised as
         // this turn rather than a second voice answer.
         typedEchoes.set(trimmed, (typedEchoes.get(trimmed) ?? 0) + 1);
+        // A typed answer supersedes the spoken utterance it replaced. Its
+        // discard must reach the worker before this text, or the superseded
+        // final transcript could still be persisted as a second answer. A
+        // failed discard is reported by `discardSpoken` and must not hold the
+        // typed answer the candidate actually submitted.
+        if (discardPublish !== null) {
+          try {
+            await discardPublish;
+          } catch {
+            // Deliberately ignored here; see above.
+          }
+        }
         let sent = false;
         try {
           // The worker reads typed input from this reliable data channel and
@@ -1157,10 +1183,37 @@ export function createRealtimeAdapter(
     },
 
     async discardSpoken(): Promise<void> {
-      // Realtime voice is buffered and committed by the worker, not the
-      // browser, so there is no local utterance to drop. This is an honest
-      // no-op, not a missing implementation: it must not disconnect, publish,
-      // or emit, and capture stays listening for the next answer.
+      if (disposed || closed) return;
+      // Realtime voice is buffered and committed by the worker, so the browser
+      // cannot drop an utterance locally. It only says which displayed caption
+      // a typed answer replaced; the worker decides what is dropped.
+      //
+      // Packet shape, shared with `scripts/livekit-agent.mjs`:
+      //   { "type": "discard-spoken", "itemId": "candidate-..." }
+      // published on TYPED_TURN_TOPIC, reliable. `itemId` is omitted when no
+      // candidate caption was seen. The worker marks that utterance
+      // superseded, so its later partials and final are neither published nor
+      // persisted, while the next utterance (a new id) commits normally.
+      // Marking is idempotent. An older agent ignores the packet because its
+      // typed-turn parser requires a string `text`, so the packet is safe
+      // during a rolling deploy; such an agent keeps the old double-save
+      // behaviour until it is redeployed.
+      const packet =
+        lastCandidateCaptionItemId === null
+          ? { type: "discard-spoken" }
+          : { type: "discard-spoken", itemId: lastCandidateCaptionItemId };
+      const pending = (async () => {
+        await room.localParticipant.publishData(
+          new TextEncoder().encode(JSON.stringify(packet)),
+          { topic: TYPED_TURN_TOPIC, reliable: true },
+        );
+      })();
+      discardPublish = pending;
+      try {
+        await pending;
+      } finally {
+        if (discardPublish === pending) discardPublish = null;
+      }
     },
 
     async finish(closing: string): Promise<void> {

@@ -370,15 +370,16 @@ const TYPED_TURN_MAX_BYTES = 8192;
 const CANDIDATE_IDENTITY_PREFIX = "candidate-";
 
 /**
- * Validates one typed-turn data packet. A typed answer is only accepted from a
- * minted candidate participant already present in this room: the DataReceived
- * identity must carry the candidate prefix, must be a remote participant (not
- * this agent) and must be known to the room. The payload must be a small JSON
- * object with a non-empty string `text`. Every invalid packet returns null, so
- * a malformed frame can never turn into a planner reply or bypass the room's
- * participant authorisation.
+ * Decodes a candidate packet on the typed topic after the room-level
+ * authorisation checks shared by every packet type. A packet is only accepted
+ * from a minted candidate participant already present in this room: the
+ * DataReceived identity must carry the candidate prefix, must be a remote
+ * participant (not this agent) and must be known to the room. The payload must
+ * be a small JSON object. Every invalid packet returns null, so a malformed
+ * frame can never turn into a planner reply or bypass the room's participant
+ * authorisation.
  */
-export function parseTypedTurn(payload, participant, room = null) {
+function parseCandidatePacket(payload, participant, room = null) {
   const identity = participant?.identity;
   if (typeof identity !== "string" || !identity.startsWith(CANDIDATE_IDENTITY_PREFIX)) return null;
   if (room?.localParticipant?.identity === identity) return null;
@@ -386,17 +387,73 @@ export function parseTypedTurn(payload, participant, room = null) {
   if (!(payload instanceof Uint8Array) || payload.length === 0 || payload.length > TYPED_TURN_MAX_BYTES) {
     return null;
   }
-  let parsed;
   try {
-    parsed = JSON.parse(new TextDecoder().decode(payload));
+    const parsed = JSON.parse(new TextDecoder().decode(payload));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parsed;
   } catch {
     return null;
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  if (typeof parsed.text !== "string") return null;
+}
+
+/**
+ * Validates one typed-turn data packet. The payload must be a small JSON
+ * object with a non-empty string `text`; every other packet (including the
+ * discard packet below) returns null, which is what lets an older deployed
+ * agent keep running unchanged when the browser sends a discard.
+ */
+export function parseTypedTurn(payload, participant, room = null) {
+  const parsed = parseCandidatePacket(payload, participant, room);
+  if (!parsed || typeof parsed.text !== "string") return null;
   const text = parsed.text.trim();
   if (!text || text.length > TYPED_TURN_MAX_CHARS) return null;
   return text;
+}
+
+/**
+ * Validates one superseded-utterance packet. Packet shape, shared with the
+ * browser adapter (`adapters/realtime.ts`):
+ *
+ *   { "type": "discard-spoken", "itemId": "candidate-..." }
+ *
+ * `itemId` is the candidate caption item the browser displayed for the voice
+ * answer a typed answer replaced. It is optional; without it the worker falls
+ * back to the candidate caption it last published in this call. The worker,
+ * not the browser, decides what is dropped: it marks the utterance superseded
+ * so a later final transcript is neither published nor persisted. Returns
+ * `{ itemId }` (possibly null) for a valid packet and null otherwise. An older
+ * agent ignores this packet because `parseTypedTurn` requires `text`.
+ */
+export function parseDiscardSpoken(payload, participant, room = null) {
+  const parsed = parseCandidatePacket(payload, participant, room);
+  if (!parsed || parsed.type !== "discard-spoken") return null;
+  const itemId =
+    typeof parsed.itemId === "string" ? parsed.itemId.trim().slice(0, 120) : "";
+  return { itemId: itemId || null };
+}
+
+/**
+ * Remembers which candidate captions a typed answer superseded. Marking is
+ * idempotent, and the set is bounded because a discard packet can repeat. A
+ * dropped utterance never becomes a caption or a persisted row, while the next
+ * utterance keeps its own (different) caption id and commits normally.
+ */
+export function createSupersededCandidates() {
+  const ids = new Set();
+  return {
+    mark(itemId) {
+      if (typeof itemId !== "string" || !itemId) return;
+      if (ids.size >= 32) {
+        const oldest = ids.values().next().value;
+        ids.delete(oldest);
+      }
+      ids.add(itemId);
+    },
+    /** True while this caption id belongs to a superseded utterance. */
+    drops(itemId) {
+      return typeof itemId === "string" && ids.has(itemId);
+    },
+  };
 }
 
 /* ----------------------------- generator role ------------------------------- */
@@ -411,6 +468,11 @@ export async function runGeneratorJob(ctx, meta) {
   const headers = { "content-type": "application/json", [AIMIS_WORKER_TOKEN_HEADER]: workerToken };
   const publish = captionPublisher(ctx);
   const resolveCandidateId = candidateIdResolver();
+  // Candidate utterances a typed answer replaced. The caption id is captured on
+  // every transcript frame so a discard packet without an id can still name the
+  // utterance currently on screen.
+  const supersededCandidates = createSupersededCandidates();
+  let lastCandidateCaptionId = null;
   let speaking = false;
   // A draft whose final (ConversationItemAdded) has not arrived yet. There is
   // at most one in flight because say() awaits playout.
@@ -517,9 +579,15 @@ export async function runGeneratorJob(ctx, meta) {
   session.on(voice.AgentSessionEventTypes.UserInputTranscribed, (event) => {
     const text = String(event.transcript ?? "").trim();
     if (!text) return;
+    const captionItemId = resolveCandidateId(event);
+    lastCandidateCaptionId = captionItemId;
+    // A typed answer replaced this utterance. Suppress both its later partials
+    // (so cleared words cannot reappear) and its final (so nothing is stored).
+    // The resolver still advanced above, so the next utterance gets a new id.
+    if (supersededCandidates.drops(captionItemId)) return;
     // Publish partials (isFinal:false) as well as finals — both share one id
     // so the client replaces the draft text instead of stacking lines.
-    publish("candidate", text, Boolean(event.isFinal), resolveCandidateId(event));
+    publish("candidate", text, Boolean(event.isFinal), captionItemId);
     if (event.isFinal) {
       void fetch(
         `${apiBase}/api/v1/interviews/generation/${encodeURIComponent(generationId)}/worker/caption`,
@@ -556,6 +624,14 @@ export async function runGeneratorJob(ctx, meta) {
   // turn, so both cases ignore late typed packets.
   ctx.room.on(RoomEvent.DataReceived, (payload, participant, _kind, topic) => {
     if (topic !== TYPED_TURN_TOPIC || completion?.ok || inFlight) return;
+    // The browser announces that a typed answer replaced a buffered spoken one
+    // on the same topic; the worker alone decides what to drop. Mark and
+    // return, so the packet is never mistaken for typed answer text.
+    const discard = parseDiscardSpoken(payload, participant, ctx.room);
+    if (discard) {
+      supersededCandidates.mark(discard.itemId ?? lastCandidateCaptionId);
+      return;
+    }
     const text = parseTypedTurn(payload, participant, ctx.room);
     if (!text) return;
     const id = `candidate-typed-${++typedTurnCounter}`;

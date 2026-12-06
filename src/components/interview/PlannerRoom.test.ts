@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ConfirmableConfig } from "@/components/interview/GenerationConfirmation";
-import { readPlanReviewResponse } from "./PlannerRoom";
+import { readPlanReviewResponse, shouldAbortPlanPoll } from "./PlannerRoom";
 
 const config: ConfirmableConfig = {
   jobRole: "Backend Engineer",
@@ -67,5 +67,63 @@ describe("readPlanReviewResponse", () => {
         () => false,
       ),
     ).resolves.toBeNull();
+  });
+});
+
+describe("shouldAbortPlanPoll", () => {
+  it("stops a realtime poll when the room errored before minting an id", () => {
+    // A failed live-room token request leaves no generation record, so polling
+    // could only exhaust the tick budget and falsely claim a save.
+    expect(
+      shouldAbortPlanPoll({
+        mode: "realtime",
+        status: "error",
+        generationId: null,
+      }),
+    ).toBe(true);
+  });
+
+  it("keeps waiting while the realtime room is still connecting", () => {
+    expect(
+      shouldAbortPlanPoll({
+        mode: "realtime",
+        status: "connecting",
+        generationId: null,
+      }),
+    ).toBe(false);
+    expect(
+      shouldAbortPlanPoll({
+        mode: "realtime",
+        status: "ready",
+        generationId: null,
+      }),
+    ).toBe(false);
+  });
+
+  it("keeps polling once the generation id exists", () => {
+    expect(
+      shouldAbortPlanPoll({
+        mode: "realtime",
+        status: "error",
+        generationId: "generation-1",
+      }),
+    ).toBe(false);
+    expect(
+      shouldAbortPlanPoll({
+        mode: "realtime",
+        status: "ready",
+        generationId: "generation-1",
+      }),
+    ).toBe(false);
+  });
+
+  it("does not change composed planning, which never uses the live poll", () => {
+    expect(
+      shouldAbortPlanPoll({
+        mode: "custom",
+        status: "error",
+        generationId: null,
+      }),
+    ).toBe(false);
   });
 });
