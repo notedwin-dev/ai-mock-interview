@@ -1827,6 +1827,170 @@ describe("createRealtimeAdapter capture lifecycle", () => {
   });
 });
 
+describe("createRealtimeAdapter discard targets", () => {
+  it("never names a native fallback caption the worker did not issue", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+
+    // The worker's data channel never spoke for the candidate, so the only
+    // visible candidate line came from LiveKit's native transcription fallback.
+    await room.textHandlers.get(LK_TRANSCRIPTION_TOPIC)!(
+      textReader(["Half an ans"], { id: "stream-1" }),
+      { identity: "candidate-1" },
+    );
+    expect(events.filter((event) => event.type === "caption")).toEqual([
+      {
+        type: "caption",
+        speaker: "candidate",
+        text: "Half an ans",
+        itemId: "native:stream-1",
+        final: true,
+      },
+    ]);
+
+    room.publishDataMock.mockClear();
+    await adapter.discardSpoken();
+    // The adapter keeps no record of a native line, so the packet carries no id
+    // and the worker applies its own last-caption fallback to drop the answer.
+    expect(
+      JSON.parse(
+        new TextDecoder().decode(room.publishDataMock.mock.calls[0]![0]),
+      ),
+    ).toEqual({ type: "discard-spoken" });
+
+    // The hook can hand back the id of the line it displayed. That id is this
+    // adapter's synthetic one, so it must not be published either: the worker
+    // would match no buffered utterance and would skip its fallback, letting
+    // the replaced answer persist beside the typed one.
+    room.publishDataMock.mockClear();
+    await adapter.discardSpoken("native:stream-1");
+    expect(
+      JSON.parse(
+        new TextDecoder().decode(room.publishDataMock.mock.calls[0]![0]),
+      ),
+    ).toEqual({ type: "discard-spoken" });
+    for (const [data] of room.publishDataMock.mock.calls) {
+      expect(new TextDecoder().decode(data)).not.toContain("native:");
+    }
+
+    await adapter.dispose();
+  });
+
+  it("keeps publishing the hook's worker-issued id when the visible line is native", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    await adapter.start(startInput());
+    await room.textHandlers.get(LK_TRANSCRIPTION_TOPIC)!(
+      textReader(["Half an ans"], { id: "stream-1" }),
+      { identity: "candidate-1" },
+    );
+
+    room.publishDataMock.mockClear();
+    // The hook names an utterance the worker issued, so its id is published
+    // even though the last visible line was the native fallback.
+    await adapter.discardSpoken("candidate-7");
+
+    expect(room.publishDataMock).toHaveBeenCalledTimes(1);
+    const [data] = room.publishDataMock.mock.calls[0]!;
+    expect(JSON.parse(new TextDecoder().decode(data))).toEqual({
+      type: "discard-spoken",
+      itemId: "candidate-7",
+    });
+
+    await adapter.dispose();
+  });
+
+  it("sends the worker's own caption id once its data channel speaks for the candidate", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    await adapter.start(startInput());
+    // A native fallback line is visible first; it is never a discard target.
+    await room.textHandlers.get(LK_TRANSCRIPTION_TOPIC)!(
+      textReader(["Half an ans"], { id: "stream-1" }),
+      { identity: "candidate-1" },
+    );
+    // The worker's own caption stream then speaks for the same candidate. Its
+    // ids are the ones the worker keys and can drop.
+    room.emitData({
+      speaker: "candidate",
+      itemId: "candidate-7",
+      text: "Half an answe",
+      isFinal: false,
+      revision: 1,
+    });
+
+    room.publishDataMock.mockClear();
+    await adapter.discardSpoken();
+
+    expect(room.publishDataMock).toHaveBeenCalledTimes(1);
+    const [data] = room.publishDataMock.mock.calls[0]!;
+    expect(JSON.parse(new TextDecoder().decode(data))).toEqual({
+      type: "discard-spoken",
+      itemId: "candidate-7",
+    });
+
+    await adapter.dispose();
+  });
+
+  it("never names the worker's typed echo after a native-only line", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+    await room.textHandlers.get(LK_TRANSCRIPTION_TOPIC)!(
+      textReader(["Half an ans"], { id: "stream-1" }),
+      { identity: "candidate-1" },
+    );
+    await adapter.commitTurn("Typed answer", "typed");
+    // The worker confirms the typed answer with its own caption id. That is the
+    // typed commit, not a spoken utterance a later discard may name.
+    room.emitData({
+      speaker: "candidate",
+      itemId: "candidate-typed-1",
+      text: "Typed answer",
+      isFinal: true,
+      revision: 0,
+    });
+    expect(
+      events.some(
+        (event) =>
+          event.type === "caption" && event.itemId === "candidate-typed-1",
+      ),
+    ).toBe(false);
+
+    room.publishDataMock.mockClear();
+    await adapter.discardSpoken();
+
+    expect(room.publishDataMock).toHaveBeenCalledTimes(1);
+    const [data] = room.publishDataMock.mock.calls[0]!;
+    expect(JSON.parse(new TextDecoder().decode(data))).toEqual({
+      type: "discard-spoken",
+    });
+
+    await adapter.dispose();
+  });
+});
+
 describe("createRealtimeAdapter dispose", () => {
   it("removes every listener and is idempotent", async () => {
     const room = new FakeRoom();

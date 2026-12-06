@@ -224,6 +224,21 @@ const DEFAULT_FINISH_TIMEOUT_MS = 12_000;
 const DEFAULT_ECHO_WINDOW_MS = 3_000;
 const NATIVE_TEXT_MAX_CHARS = 4_000;
 /**
+ * Prefix of the caption ids this adapter invents for LiveKit's native
+ * transcription fallback. The worker never issues an id with this prefix: it
+ * keys its own candidate captions by the ids it publishes on CAPTION_TOPIC.
+ * Naming a synthetic id in a discard would therefore match no buffered
+ * utterance and, because the id is present, would also stop the worker from
+ * applying its own last-caption fallback, so the replaced answer could still be
+ * persisted beside the typed one.
+ */
+const NATIVE_CAPTION_ID_PREFIX = "native:";
+
+/** True when the worker issued this caption id, i.e. the adapter did not. */
+function isWorkerCaptionId(id: string): boolean {
+  return !id.startsWith(NATIVE_CAPTION_ID_PREFIX);
+}
+/**
  * The worker rejects a longer packet, and the existing hook caps the draft input
  * at the same shared value; the adapter trims defensively before it publishes.
  */
@@ -691,8 +706,10 @@ export function createRealtimeAdapter(
     }
 
     // Record only a caption that was actually rendered as the candidate's
-    // speech. The typed echo above returns before this point, so its
-    // `candidate-typed-*` id can never become the discard target.
+    // speech, and only from the worker's own data channel. The typed echo above
+    // returns before this point, so its `candidate-typed-*` id can never become
+    // the discard target, and a native fallback caption (whose id this adapter
+    // invented) is never recorded either.
     if (speaker === "candidate" && source === "data" && itemId !== undefined) {
       lastCandidateCaptionItemId = itemId;
     }
@@ -777,7 +794,7 @@ export function createRealtimeAdapter(
       handleCaption({
         speaker,
         text: segment.text,
-        itemId: `native:${id}`,
+        itemId: `${NATIVE_CAPTION_ID_PREFIX}${id}`,
         final: true,
         source: "native-segment",
       });
@@ -821,7 +838,7 @@ export function createRealtimeAdapter(
     handleCaption({
       speaker,
       text: buffer,
-      itemId: `native:${key}`,
+      itemId: `${NATIVE_CAPTION_ID_PREFIX}${key}`,
       final: true,
       source: "native-text",
     });
@@ -1054,22 +1071,34 @@ export function createRealtimeAdapter(
    * Describe the discard target for `discardSpoken`.
    *
    * Precedence, highest first:
-   * 1. A non-blank `itemId` supplied by the hook. The hook owns the transcript
-   *    the candidate is looking at, and the adapter's own record can lag it
-   *    (for example when a frame is held back), so the hook's id wins. A blank
-   *    or whitespace-only id counts as absent rather than being published; a
-   *    supplied id is published verbatim, untrimmed, because the worker keys
-   *    captions by the exact id it issued.
+   * 1. A non-blank `itemId` supplied by the hook, when the worker issued it.
+   *    The hook owns the transcript the candidate is looking at, and the
+   *    adapter's own record can lag it (for example when a frame is held back),
+   *    so the hook's id wins. A blank or whitespace-only id counts as absent
+   *    rather than being published; a supplied id is published verbatim,
+   *    untrimmed, because the worker keys captions by the exact id it issued.
    * 2. With no usable argument, this adapter's latest visible candidate
-   *    caption. That is the only local record of an utterance on screen.
+   *    caption. That is the only local record of an utterance on screen, and it
+   *    is recorded only from the worker's own CAPTION_TOPIC packets, so it
+   *    always names an utterance the worker issued.
    * 3. With neither, publish no id and let the worker drop its own buffered
    *    utterance.
+   *
+   * An id this adapter invented for the native transcription fallback is not
+   * usable in step 1: the worker never issued it, so naming it would drop
+   * nothing and would also skip the worker's last-caption fallback. Such a line
+   * falls through to steps 2-3, which keeps a worker-issued id working and
+   * otherwise lets the worker drop the utterance the candidate saw replaced.
    */
   function discardTarget(
     itemId: string | undefined,
   ): { type: "discard-spoken"; itemId?: string } {
     const supplied =
-      itemId !== undefined && itemId.trim().length > 0 ? itemId : null;
+      itemId !== undefined &&
+      itemId.trim().length > 0 &&
+      isWorkerCaptionId(itemId)
+        ? itemId
+        : null;
     const target = supplied ?? lastCandidateCaptionItemId;
     return target === null
       ? { type: "discard-spoken" }
@@ -1285,15 +1314,19 @@ export function createRealtimeAdapter(
       // muted) exactly as it was, so `resumed` mirrors the tracked microphone
       // state instead of assuming capture is live in a connected room.
       //
-      // The target comes from `discardTarget`: the hook's `itemId` wins, then
-      // this adapter's latest visible candidate caption, then no id.
+      // The target comes from `discardTarget`: the hook's worker-issued
+      // `itemId` wins, then this adapter's latest visible candidate caption,
+      // then no id. A native fallback caption is never named, because the
+      // worker did not issue that id; an id-less packet is what lets the worker
+      // drop the utterance through its own last-caption fallback.
       //
       // Packet shape, shared with `scripts/livekit-agent.mjs`:
       //   { "type": "discard-spoken", "itemId": "candidate-..." }
       // published on TYPED_TURN_TOPIC, reliable. `itemId` is omitted when no
-      // candidate caption was seen. The worker marks that utterance
-      // superseded, so its later partials and final are neither published nor
-      // persisted, while the next utterance (a new id) commits normally.
+      // worker-issued candidate caption was seen. The worker marks that
+      // utterance superseded, so its later partials and final are neither
+      // published nor persisted, while the next utterance (a new id) commits
+      // normally.
       // Marking is idempotent. An older agent ignores the packet because its
       // typed-turn parser requires a string `text`, so the packet is safe
       // during a rolling deploy; such an agent keeps the old double-save
