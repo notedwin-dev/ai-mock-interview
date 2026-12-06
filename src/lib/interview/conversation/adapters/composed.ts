@@ -229,6 +229,32 @@ function isStaleAnswer(cause: unknown): boolean {
   return false;
 }
 
+/**
+ * Codes a composed transport reports through the capture `onError` handler when
+ * the capture pipeline itself is gone, so the session it describes can never
+ * deliver another window or finalize again:
+ * - `capture_failed`: the interviewer PCM uploader failed (shutdownCapture) or
+ *   the interactive session could not be opened;
+ * - `bridge_failed`: the interviewer SSE bridge died (shutdownCapture);
+ * - `mic_failed`: the planner capture runtime failed (stopRuntime).
+ *
+ * A window that merely failed to transcribe is NOT in this set: the interviewer
+ * batch transport keeps the recording and retries it on finalize, reporting
+ * `network_error`, `timeout`, `bad_response` or an HTTP code instead. Only a
+ * capture death may invalidate the handle.
+ */
+const CAPTURE_DEAD_CODES = new Set([
+  "capture_failed",
+  "bridge_failed",
+  "mic_failed",
+]);
+
+function isCaptureDeath(cause: unknown): boolean {
+  return (
+    cause instanceof ComposedTransportError && CAPTURE_DEAD_CODES.has(cause.code)
+  );
+}
+
 export const COMPOSED_ERROR_FALLBACKS = {
   open: {
     code: "open_failed",
@@ -387,21 +413,24 @@ export function createComposedAdapter(
   let captureRetained = false;
   let captureGeneration = 0;
   /**
-   * Assessment unit the retained recording was spoken for. Captured when the
-   * mute (or flush) that keeps the session begins, because a typed answer can
-   * advance the conversation while the batch upload is still being retried. The
-   * recovered transcript must name the unit the candidate answered, not the one
-   * now on screen, or the server would accept an old answer for a new question.
+   * Pin of the assessment unit the current recording was spoken for, plus the
+   * identity of the submission that owns it. Captured when the mute (or flush)
+   * that keeps the session begins, because a typed answer can advance the
+   * conversation while the batch upload is still being retried. The recovered
+   * transcript must name the unit the candidate answered, not the one now on
+   * screen, or the server would accept an old answer for a new question.
+   *
+   * The owner is part of the pin because a rejection is not necessarily for the
+   * recording that holds it: an older owed answer (or a stale voice caption) can
+   * be rejected while a newer mute is still uploading. Only the rejection that
+   * belongs to the pin may release it, so the newer recording keeps the unit it
+   * was muted on. A non-null pin also means "already claimed": a second mute
+   * (or flush) while the first upload is still pending reuses the pin rather
+   * than rebinding the same recording to a unit that arrived in the meantime.
    */
-  let retainedUnitId: string | null = null;
-  /**
-   * True once the recording being uploaded has claimed its unit. The pin must
-   * survive until that recording is consumed, because a second mute (or flush)
-   * can start while the first upload is still pending; without the flag the
-   * later caller would rebind the same recording to a unit that arrived in the
-   * meantime.
-   */
-  let retainedUnitPinned = false;
+  let retainedUnit: { unitId: string | null; owner: number } | null = null;
+  /** Monotonic pin owner; separate from `createId` so it never names a turn. */
+  let retainedUnitOwnerSeq = 0;
   let pendingCommit: PendingCommit | null = null;
   /**
    * A finalized voice answer whose submission failed and that is still owed to
@@ -531,21 +560,32 @@ export function createComposedAdapter(
   /**
    * Pin the assessment unit of the recording the current mute is uploading.
    * The first caller claims it before its first `await`; a later caller that
-   * receives the same (retained) recording reuses the pinned unit and never
-   * overwrites it, so an upload that fails is retried for the question the
-   * candidate actually answered.
+   * receives the same (retained) recording reuses the pinned unit (and its
+   * owner) and never overwrites it, so an upload that fails is retried for the
+   * question the candidate actually answered.
    */
-  function claimRetainedUnit(): string | null {
-    if (!retainedUnitPinned) {
-      retainedUnitId = currentUnitId;
-      retainedUnitPinned = true;
+  function claimRetainedUnit(): { unitId: string | null; owner: number } {
+    if (!retainedUnit) {
+      retainedUnitOwnerSeq += 1;
+      retainedUnit = { unitId: currentUnitId, owner: retainedUnitOwnerSeq };
     }
-    return retainedUnitId;
+    return retainedUnit;
   }
 
   function clearRetainedUnit(): void {
-    retainedUnitId = null;
-    retainedUnitPinned = false;
+    retainedUnit = null;
+  }
+
+  /**
+   * Release the pin on a stale rejection only when the rejected submission owns
+   * it. A newer recording that is still uploading keeps the unit it was muted
+   * on, so a late refusal of an older answer can never make that recording post
+   * without `expectedUnitId` (or rebound to the question now on screen).
+   */
+  function releaseRetainedUnit(owner: number | null): void {
+    if (owner !== null && retainedUnit?.owner === owner) {
+      clearRetainedUnit();
+    }
   }
 
   /**
@@ -586,6 +626,7 @@ export function createComposedAdapter(
     source: TurnSource,
     signal: AbortSignal,
     retained: PendingCommit | null = null,
+    retainedOwner: number | null = null,
   ): Promise<void> {
     const text = rawText.trim();
     if (!text) return;
@@ -620,7 +661,7 @@ export function createComposedAdapter(
       if (source === "voice" && isStaleAnswer(cause)) {
         if (owedVoice?.id === identity.id) owedVoice = null;
         if (pendingCommit === identity) pendingCommit = null;
-        clearRetainedUnit();
+        releaseRetainedUnit(retainedOwner);
         throw fail(cause, COMPOSED_ERROR_FALLBACKS.turn);
       }
       // Keep the key: a hook retry with the same answer must be deduplicated by
@@ -702,6 +743,21 @@ export function createComposedAdapter(
       },
       onError: (cause) => {
         if (generation !== captureGeneration) return;
+        // A capture death is not a failed turn. The transport has already shut
+        // its own session down (and keeps retrying only what it can retry), so
+        // holding this handle would make a later `setMic(true)` return early
+        // and report the microphone as on while nothing is recording. Drop the
+        // dead handle and its unit pin so that retry opens a real new capture;
+        // the transport owns the teardown, so it is not stopped here again.
+        //
+        // A retained recording is the only copy of an answer, so it is kept for
+        // the next finalize, and a separately owed voice answer is never touched.
+        if (isCaptureDeath(cause) && !captureRetained) {
+          capture = null;
+          clearRetainedUnit();
+          // A late window or caption from the dead session must not commit.
+          captureGeneration += 1;
+        }
         emitError(mapComposedError(cause, COMPOSED_ERROR_FALLBACKS.mic));
       },
     };
@@ -755,6 +811,7 @@ export function createComposedAdapter(
     text: string,
     unitId: string | null,
     signal: AbortSignal,
+    owner: number | null,
   ): Promise<void> {
     return enqueueCommit(() => {
       const identity = nextCommitIdentity(
@@ -764,7 +821,7 @@ export function createComposedAdapter(
         createId,
         unitId,
       );
-      return postTurn(text, "voice", signal, identity);
+      return postTurn(text, "voice", signal, identity, owner);
     });
   }
 
@@ -779,9 +836,12 @@ export function createComposedAdapter(
   async function settleRetainedCapture(): Promise<void> {
     const session = capture;
     if (!session) return;
-    // Pin the unit before the await: a typed answer can advance the
-    // conversation while the retained recording is being uploaded.
-    const unitId = retainedUnitId;
+    // The pin was claimed when the refused mute began, before a typed answer
+    // could advance the conversation. Read it, not the current unit, and keep
+    // its owner with the submission so only its own rejection can release it.
+    const pin = retainedUnit;
+    const unitId = pin?.unitId ?? null;
+    const owner = pin?.owner ?? null;
     const controller = beginAbort();
     try {
       let text: string | null;
@@ -804,7 +864,15 @@ export function createComposedAdapter(
         // The capture is already closed; teardown still completes.
       }
       if (text && !disposed) {
-        await postCaptured(text, unitId, controller.signal);
+        try {
+          await postCaptured(text, unitId, controller.signal, owner);
+        } catch (cause) {
+          // A stale answer is definitive: postTurn has already reported it and
+          // dropped the record, so swallowing it here lets this same enable go
+          // on to startCapture (as retryPendingVoice does). A transient failure
+          // still rejects so Retry can resend the same key and unit.
+          if (!isStaleAnswer(cause)) throw cause;
+        }
       }
     } finally {
       endAbort(controller);
@@ -925,7 +993,7 @@ export function createComposedAdapter(
       // finishes or a retry recovers the retained recording. The first caller
       // pins it before its first await; a later caller reuses that pin instead
       // of rebinding the same recording to the new question.
-      const unitId = claimRetainedUnit();
+      const pin = claimRetainedUnit();
       const controller = beginAbort();
       try {
         let text: string | null;
@@ -945,7 +1013,7 @@ export function createComposedAdapter(
         if (text) {
           // Contract: muting is a submit, not a delete. Post the words that were
           // already delivered; a rejection reaches the hook so it can retry.
-          await postCaptured(text, unitId, controller.signal);
+          await postCaptured(text, pin.unitId, controller.signal, pin.owner);
           return;
         }
       } finally {
@@ -1014,7 +1082,7 @@ export function createComposedAdapter(
         // moment, even if a typed answer advances the unit before the upload
         // is retried. The first caller pins it before its first await; a later
         // caller reuses the pin rather than rebinding the same recording.
-        const unitId = claimRetainedUnit();
+        const pin = claimRetainedUnit();
         let text: string | null;
         try {
           text = await finalizeCapture(session, controller.signal);
@@ -1046,7 +1114,7 @@ export function createComposedAdapter(
 
           if (text && !disposed) {
             try {
-              await postCaptured(text, unitId, controller.signal);
+              await postCaptured(text, pin.unitId, controller.signal, pin.owner);
             } catch (cause) {
               // postTurn retained the text and its original key as the owed
               // voice answer, so the hook's Retry can resend it.
@@ -1085,7 +1153,13 @@ export function createComposedAdapter(
       });
     },
 
-    discardSpoken(): Promise<DiscardResult> {
+    discardSpoken(itemId?: string): Promise<DiscardResult> {
+      // Contract v7 names the utterance the hook has on screen, because a held
+      // final can be replaced by a newer partial. This adapter discards the
+      // whole capture buffer, which is one provider stream whatever caption is
+      // visible, so there is no per-utterance buffer to select: the argument is
+      // accepted and intentionally unused.
+      void itemId;
       return enqueueMic(async (): Promise<DiscardResult> => {
         if (disposed) return { resumed: false };
         const session = capture;

@@ -1420,6 +1420,271 @@ describe("createComposedAdapter mute flush", () => {
   });
 });
 
+describe("createComposedAdapter capture failure", () => {
+  it.each(["capture_failed", "mic_failed", "bridge_failed"])(
+    "opens a new capture after the transport reports %s",
+    async (code) => {
+      const h = harness();
+      await h.adapter.setMic(true);
+      const dead = h.handlers();
+      expect(dead).not.toBeNull();
+
+      // The transport reports that the capture pipeline died and tears its own
+      // session down. Keeping the handle would make the hook's setMic(true)
+      // retry a no-op that shows the microphone as on while nothing records.
+      dead?.onError(
+        new ComposedTransportError(code, "The recording failed.", true),
+      );
+      expect(h.calls.startCapture).toBe(1);
+
+      await h.adapter.setMic(true);
+      expect(h.calls.startCapture).toBe(2);
+      expect(h.handlers()).not.toBe(dead);
+      expect(h.handlers()?.isRelayActive()).toBe(true);
+
+      // The dead session cannot commit a late window or caption any more.
+      dead?.onCaption({ text: "Late words", final: true });
+      expect(h.events.filter((event) => event.type === "caption")).toEqual([]);
+      expect(
+        h.events.find(
+          (event): event is Extract<ConversationEvent, { type: "error" }> =>
+            event.type === "error",
+        )?.error,
+      ).toMatchObject({ code, retryable: true });
+    },
+  );
+
+  it("keeps a healthy capture when only one window failed to transcribe", async () => {
+    const h = harness();
+    await h.adapter.setMic(true);
+    const healthy = h.handlers();
+
+    // The interviewer batch transport keeps the recording and retries it on
+    // finalize; this error must not be mistaken for capture death.
+    healthy?.onError(
+      new ComposedTransportError(
+        "network_error",
+        "The interviewer service could not be reached.",
+        true,
+      ),
+    );
+
+    await h.adapter.setMic(true);
+    expect(h.calls.startCapture).toBe(1);
+    expect(h.handlers()).toBe(healthy);
+    expect(h.handlers()?.isRelayActive()).toBe(true);
+  });
+
+  it("keeps a retained recording when a capture failure is reported", async () => {
+    const h = harness({
+      finalizeQueue: [{ text: "I said this", itemId: "asr-1" }],
+      finalizeFailures: 1,
+    });
+    await h.adapter.setMic(true);
+    await expect(h.adapter.setMic(false)).rejects.toMatchObject({
+      info: { code: "asr_refused" },
+    });
+
+    // The retained recording is the only copy of the answer: a failure report
+    // must not release it, and the next enable must settle it before restarting.
+    h.handlers()?.onError(
+      new ComposedTransportError("mic_failed", "The recording failed.", true),
+    );
+
+    await h.adapter.setMic(true);
+    expect(h.calls.finalize).toBe(2);
+    expect(h.calls.submit).toHaveLength(1);
+    expect(h.calls.submit[0]).toMatchObject({
+      text: "I said this",
+      source: "voice",
+    });
+    expect(h.calls.startCapture).toBe(2);
+  });
+
+  it("keeps an owed answer when a capture failure drops the dead handle", async () => {
+    const h = harness({
+      finalizeQueue: [{ text: "Owed answer", itemId: "asr-1" }],
+      submitFailures: 1,
+    });
+    await h.adapter.setMic(true);
+
+    // The flush consumed the transcript but its submission failed: the words
+    // are owed while the capture session is still held.
+    await expect(h.adapter.flushSpoken()).rejects.toBeInstanceOf(
+      ComposedAdapterError,
+    );
+    h.handlers()?.onError(
+      new ComposedTransportError("capture_failed", "The recording failed.", true),
+    );
+
+    // The restart resends the owed answer with its key, then opens capture.
+    await h.adapter.setMic(true);
+    expect(h.calls.submit).toHaveLength(2);
+    expect(h.calls.submit[1]).toMatchObject({
+      text: "Owed answer",
+      idempotencyKey: h.calls.submit[0]?.idempotencyKey,
+    });
+    expect(h.calls.startCapture).toBe(2);
+  });
+
+  it("keeps a retained recording's unit when an older answer is rejected as stale", async () => {
+    const h = harness({
+      opening: [{ text: "First question?", itemId: "m1", unitId: "unit-1" }],
+      finalizeQueue: [{ text: "My spoken answer", itemId: "asr-1" }],
+      finalizeFailures: 1,
+      submitErrors: [
+        new ComposedTransportError(
+          "stale_answer",
+          "The conversation has moved on.",
+          false,
+        ),
+      ],
+    });
+    await h.adapter.start({
+      candidateName: "Sam",
+      greeting: "Hi",
+      asksReady: false,
+    });
+    await h.adapter.setMic(true);
+
+    // The mute is refused, so the recording is retained and its unit is pinned.
+    await expect(h.adapter.setMic(false)).rejects.toMatchObject({
+      info: { code: "asr_refused" },
+    });
+
+    // An older voice answer is rejected as stale while that recording waits.
+    // The rejection belongs to another answer, so it must not release the pin.
+    await expect(
+      h.adapter.commitTurn("Caption words", "voice"),
+    ).rejects.toMatchObject({ info: { code: "stale_answer" } });
+
+    // The recording still answers unit-1; posting it without a unit (or against
+    // the question now on screen) would store it against the wrong question.
+    await h.adapter.setMic(true);
+    expect(h.calls.submit).toHaveLength(2);
+    expect(h.calls.submit[1]).toMatchObject({
+      text: "My spoken answer",
+      source: "voice",
+      expectedUnitId: "unit-1",
+    });
+    expect(h.calls.startCapture).toBe(2);
+  });
+
+  it("opens capture in the same enable after a recovered recording is rejected as stale", async () => {
+    const h = harness({
+      opening: [{ text: "First question?", itemId: "m1", unitId: "unit-1" }],
+      reply: {
+        utterances: [
+          { text: "Second question?", itemId: "m2", unitId: "unit-2" },
+        ],
+        endCall: false,
+      },
+      finalizeQueue: [{ text: "My first answer", itemId: "asr-1" }],
+      finalizeFailures: 1,
+      submitErrors: [
+        undefined,
+        new ComposedTransportError(
+          "stale_answer",
+          "The conversation has moved on.",
+          false,
+        ),
+      ],
+    });
+    await h.adapter.start({
+      candidateName: "Sam",
+      greeting: "Hi",
+      asksReady: false,
+    });
+    await h.adapter.setMic(true);
+
+    // ASR refused the upload while the candidate answered unit-1.
+    await expect(h.adapter.setMic(false)).rejects.toMatchObject({
+      info: { code: "asr_refused" },
+    });
+    // A typed answer advances the conversation to unit-2.
+    await h.adapter.commitTurn("Typed answer", "typed");
+
+    // Recovering the unit-1 recording is rejected as stale. The rejection is
+    // definitive and already reported, so this same enable must still open
+    // capture instead of stopping one step short of it.
+    await h.adapter.setMic(true);
+    expect(h.calls.submit[1]).toMatchObject({
+      text: "My first answer",
+      expectedUnitId: "unit-1",
+    });
+    expect(
+      h.events
+        .filter(
+          (event): event is Extract<ConversationEvent, { type: "error" }> =>
+            event.type === "error",
+        )
+        .map((event) => event.error),
+    ).toContainEqual({
+      code: "stale_answer",
+      message: "The conversation has moved on.",
+      retryable: false,
+    });
+    expect(h.calls.startCapture).toBe(2);
+    expect(h.handlers()?.isRelayActive()).toBe(true);
+
+    // The dropped answer is not resent.
+    await h.adapter.setMic(false);
+    expect(h.calls.submit).toHaveLength(2);
+  });
+
+  it("keeps a transient recovery failure retryable on the same key and unit", async () => {
+    const h = harness({
+      opening: [{ text: "First question?", itemId: "m1", unitId: "unit-1" }],
+      reply: {
+        utterances: [
+          { text: "Second question?", itemId: "m2", unitId: "unit-2" },
+        ],
+        endCall: false,
+      },
+      finalizeQueue: [{ text: "My first answer", itemId: "asr-1" }],
+      finalizeFailures: 1,
+      submitErrors: [
+        undefined,
+        new ComposedTransportError(
+          "provider_rejected",
+          "The provider rejected that turn.",
+          true,
+        ),
+      ],
+    });
+    await h.adapter.start({
+      candidateName: "Sam",
+      greeting: "Hi",
+      asksReady: false,
+    });
+    await h.adapter.setMic(true);
+    await expect(h.adapter.setMic(false)).rejects.toMatchObject({
+      info: { code: "asr_refused" },
+    });
+    await h.adapter.commitTurn("Typed answer", "typed");
+
+    // A transient refusal is not definitive: the enable rejects so Retry keeps
+    // the gesture, and capture stays closed.
+    await expect(h.adapter.setMic(true)).rejects.toMatchObject({
+      info: { code: "provider_rejected" },
+    });
+    expect(h.calls.startCapture).toBe(1);
+
+    // Retry resends the same answer with its original key and unit, then opens
+    // capture.
+    await h.adapter.setMic(true);
+    expect(h.calls.submit).toHaveLength(3);
+    expect(h.calls.submit[2]).toMatchObject({
+      text: "My first answer",
+      source: "voice",
+      idempotencyKey: h.calls.submit[1]?.idempotencyKey,
+      expectedUnitId: "unit-1",
+    });
+    expect(h.calls.startCapture).toBe(2);
+    expect(h.handlers()?.isRelayActive()).toBe(true);
+  });
+});
+
 describe("createComposedAdapter lifecycle", () => {
   it("lets a planner-like transport speak the closing exactly once", async () => {
     const h = harness({ speakClosing: true });
