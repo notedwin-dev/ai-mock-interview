@@ -66,6 +66,8 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const MAX_ERROR_MESSAGE_LENGTH = 300;
 /** How often the recorder hands over a chunk the relay gate may keep. */
 const BATCH_CHUNK_MS = 1_000;
+/** How long finalize waits for the recorder's last chunk before releasing. */
+const BATCH_STOP_TIMEOUT_MS = 2_500;
 const BATCH_UPLOAD_FAILED_MESSAGE = "Voice input could not be transcribed. Try again.";
 
 const SAFE_CODE = /^[a-z0-9_]{1,64}$/;
@@ -280,11 +282,34 @@ interface CaptureRuntime {
   tailWaiter: (() => void) | null;
   finalizeConsumed: boolean;
   finalizePromise: Promise<{ text: string; itemId?: string } | null> | null;
+  /** The finalized transcript was already handed to one finalize caller. */
+  tailDelivered: boolean;
 }
 
 interface CaptureTail {
   text: string;
   itemId?: string;
+}
+
+/** A capture runtime that may hand its finalized transcript to one caller. */
+interface TailClaim {
+  tailDelivered: boolean;
+}
+
+/**
+ * Hand a finalized recording's transcript to exactly one caller. The hook can
+ * flush the buffered voice and then mute while that flush is still waiting on
+ * the provider; both calls join the same finalize work, but the words may be
+ * posted only once.
+ */
+async function claimTail(
+  runtime: TailClaim,
+  work: Promise<CaptureTail | null>,
+): Promise<CaptureTail | null> {
+  const tail = await work;
+  if (runtime.tailDelivered) return null;
+  runtime.tailDelivered = true;
+  return tail;
 }
 
 type AsrMode = "stream" | "batch";
@@ -301,13 +326,16 @@ interface BatchRuntime {
   stopped: boolean;
   finalizing: boolean;
   /**
-   * The relay gate sampled when the current chunk's audio window began. A
-   * chunk that arrives after interviewer playback cleared must still be judged
-   * by the gate at recording time, not only by the gate now.
+   * The relay gate at the start of the window the next chunk belongs to, or
+   * null while this capture generation is still being activated. A chunk that
+   * arrives after interviewer playback cleared must still be judged by the
+   * gate at recording time, not only by the gate now.
    */
-  activeAtWindowStart: boolean;
+  activeAtWindowStart: boolean | null;
   finalizeConsumed: boolean;
   finalizePromise: Promise<CaptureTail | null> | null;
+  /** The finalized transcript was already handed to one finalize caller. */
+  tailDelivered: boolean;
   itemId: string;
 }
 
@@ -329,6 +357,11 @@ export interface PlannerComposedTransportOptions {
    * drops. Observers are page-side notifications, never part of the turn.
    */
   onResult?: (result: AgentResult) => void;
+  /**
+   * How long finalize waits for the recorder's last chunk. A recorder that
+   * never reports it must not hold the microphone or the caller forever.
+   */
+  batchStopTimeoutMs?: number;
 }
 
 /**
@@ -338,6 +371,7 @@ export interface PlannerComposedTransportOptions {
 export function createPlannerComposedTransport({
   generationId,
   onResult,
+  batchStopTimeoutMs = BATCH_STOP_TIMEOUT_MS,
 }: PlannerComposedTransportOptions): ComposedTransport {
   let boundGenerationId: string | null =
     typeof generationId === "string" ? generationId : null;
@@ -921,8 +955,8 @@ export function createPlannerComposedTransport({
     runtime: CaptureRuntime,
     signal: AbortSignal,
   ): Promise<CaptureTail | null> {
-    if (runtime.finalizeConsumed) return null;
-    if (runtime.finalizePromise) return runtime.finalizePromise;
+    if (runtime.finalizeConsumed && !runtime.finalizePromise) return null;
+    if (runtime.finalizePromise) return claimTail(runtime, runtime.finalizePromise);
 
     const linked = linkSignals(signal, lifecycle.signal);
     runtime.finalizePromise = (async () => {
@@ -968,7 +1002,7 @@ export function createPlannerComposedTransport({
       linked.release();
     });
 
-    return runtime.finalizePromise;
+    return claimTail(runtime, runtime.finalizePromise);
   }
 
   async function removeTrackedStream(stream: MediaStream): Promise<void> {
@@ -1012,14 +1046,29 @@ export function createPlannerComposedTransport({
     } catch {
       settle();
     }
-    if (done) await done;
+    if (done) {
+      // A recorder that never reports its last chunk (a suspended tab, a
+      // detached device) must not hold the finalize or the mute forever.
+      const deadline = delay(batchStopTimeoutMs, lifecycle.signal).catch(
+        () => undefined,
+      );
+      await Promise.race([done, deadline]);
+    }
     runtime.recordingDone = null;
   }
 
   async function stopBatch(runtime: BatchRuntime): Promise<void> {
-    if (runtime.stopped) return;
+    if (runtime.stopped) {
+      // A stop that arrives while a finalize is in flight still waits for its
+      // teardown so the recorder and microphone cannot outlive this call.
+      await runtime.finalizePromise?.catch(() => undefined);
+      return;
+    }
     runtime.stopped = true;
     if (batch === runtime) batch = null;
+    // Let an in-flight finalize finish before the recording is released: a
+    // stop that races the mute's flush must not cut the upload short.
+    await runtime.finalizePromise?.catch(() => undefined);
     runtime.chunks = [];
     await stopBatchRecorder(runtime);
     await removeTrackedStream(runtime.stream);
@@ -1029,8 +1078,8 @@ export function createPlannerComposedTransport({
     runtime: BatchRuntime,
     signal: AbortSignal,
   ): Promise<CaptureTail | null> {
-    if (runtime.finalizeConsumed) return null;
-    if (runtime.finalizePromise) return runtime.finalizePromise;
+    if (runtime.finalizeConsumed && !runtime.finalizePromise) return null;
+    if (runtime.finalizePromise) return claimTail(runtime, runtime.finalizePromise);
     if (runtime.stopped) return null;
 
     const linked = linkSignals(signal, lifecycle.signal);
@@ -1110,7 +1159,7 @@ export function createPlannerComposedTransport({
       runtime.finalizePromise = null;
     });
 
-    return runtime.finalizePromise;
+    return claimTail(runtime, runtime.finalizePromise);
   }
 
   async function startBatchCapture(
@@ -1143,9 +1192,10 @@ export function createPlannerComposedTransport({
       sawActiveAudio: false,
       stopped: false,
       finalizing: false,
-      activeAtWindowStart: handlers.isRelayActive(),
+      activeAtWindowStart: null,
       finalizeConsumed: false,
       finalizePromise: null,
+      tailDelivered: false,
       itemId: `${newCaptureId()}-0`,
     };
 
@@ -1158,11 +1208,16 @@ export function createPlannerComposedTransport({
       if (runtime.stopped && !runtime.finalizing) return;
       if (!event.data || event.data.size === 0) return;
       const activeNow = runtime.handlers.isRelayActive();
-      const cleanWindow = runtime.activeAtWindowStart;
+      const previous = runtime.activeAtWindowStart;
       runtime.activeAtWindowStart = activeNow;
+      // The first window begins before the adapter activates this generation,
+      // so it has no trustworthy start sample: keep it when it ends active, and
+      // keep it at finalize because unmuting then muting before the first
+      // recorder tick is a real answer, not silence.
+      const startedActive = previous ?? (runtime.finalizing ? true : activeNow);
       // On mute the gate is already false when the trailing flush arrives, but
       // the window it covers started while the candidate was still speaking.
-      if (runtime.finalizing ? !cleanWindow : !activeNow || !cleanWindow) return;
+      if (runtime.finalizing ? !startedActive : !activeNow || !startedActive) return;
       runtime.chunks.push(event.data);
       runtime.sawActiveAudio = true;
     };
@@ -1183,6 +1238,19 @@ export function createPlannerComposedTransport({
     }
     runtime.mimeType = recorderWindowMime(recorder.mimeType, undefined);
     batch = runtime;
+
+    // The adapter activates this capture generation only after startCapture()
+    // resolves, so a sample taken now always reads inactive. Probe once the
+    // current task has run: that sample is the gate at the start of the first
+    // window and proves whether the candidate was eligible while it recorded.
+    const probe = setTimeout(() => {
+      timers.delete(probe);
+      if (runtime.stopped || disposed) return;
+      if (runtime.activeAtWindowStart === null) {
+        runtime.activeAtWindowStart = handlers.isRelayActive();
+      }
+    }, 0);
+    timers.add(probe);
 
     return {
       finalize: ({ signal: finalizeSignal }) => finalizeBatch(runtime, finalizeSignal),
@@ -1292,6 +1360,7 @@ export function createPlannerComposedTransport({
       tailWaiter: null,
       finalizeConsumed: false,
       finalizePromise: null,
+      tailDelivered: false,
     };
     capture = runtime;
 
