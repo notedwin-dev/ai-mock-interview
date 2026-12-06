@@ -114,18 +114,33 @@ class FakeEventSource {
 
 class FakeMediaRecorder {
   static instances: FakeMediaRecorder[] = [];
+  /**
+   * Opt in to the browser's timeslice behaviour: a chunk every `timeslice` ms
+   * while recording. Off by default so tests that emit windows by hand keep
+   * exact control over every chunk.
+   */
+  static flushOnTimeslice = false;
   mimeType = "audio/webm";
   state: "inactive" | "recording" = "inactive";
   stopBlob: Blob | null = new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/webm" });
   ondataavailable: ((event: { data: Blob }) => void) | null = null;
   onstop: (() => void) | null = null;
+  private sliceTimer: ReturnType<typeof setInterval> | null = null;
   start = vi.fn((timeslice?: number) => {
-    void timeslice;
     this.state = "recording";
+    if (!FakeMediaRecorder.flushOnTimeslice || !timeslice) return;
+    this.sliceTimer = setInterval(() => {
+      if (this.state !== "recording") return;
+      this.emit(new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/webm" }));
+    }, timeslice);
   });
   stop = vi.fn(() => {
     if (this.state === "inactive") return;
     this.state = "inactive";
+    if (this.sliceTimer) {
+      clearInterval(this.sliceTimer);
+      this.sliceTimer = null;
+    }
     if (this.stopBlob) this.emit(this.stopBlob);
     this.onstop?.();
   });
@@ -290,6 +305,7 @@ beforeEach(() => {
   FakeAudio.instances = [];
   FakeEventSource.instances = [];
   FakeMediaRecorder.instances = [];
+  FakeMediaRecorder.flushOnTimeslice = false;
   fakeTrack = { stop: vi.fn() };
 
   fetchMock.mockReset();
@@ -323,6 +339,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.clearAllMocks();
+  FakeMediaRecorder.flushOnTimeslice = false;
 });
 
 describe("planner composed transport", () => {
@@ -882,6 +899,53 @@ describe("planner composed transport", () => {
 
     await session.stop();
     await transport.dispose();
+  });
+
+  it("pins the timeslice: keeps an answer that starts after playback ends in a window that began during it", async () => {
+    // The reviewer's case. Playback covers the start of a recorder window and
+    // ends just after the boundary; the candidate answers and mutes before the
+    // next boundary. At a 1 s window the whole recording was flagged
+    // contaminated and dropped, and finalize reported silence. With short
+    // slices only the playback-contaminated slice is lost; the answer that
+    // follows is kept.
+    FakeMediaRecorder.flushOnTimeslice = true;
+    vi.useFakeTimers();
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    try {
+      const uploads: Array<Record<string, unknown>> = [];
+      route(isConfig, () => json({ mode: "batch", providerName: "test" }));
+      route(isBatch, (_url, init) => {
+        uploads.push(bodyOf(init));
+        return json({ text: "  Because we shipped the migration.  " });
+      });
+      let active = false;
+      const session = await transport.startCapture(
+        captureHandlers({ isRelayActive: () => active }),
+        { signal: controller.signal },
+      );
+      // The 0 ms probe observes the interviewer still holding the floor.
+      await vi.advanceTimersByTimeAsync(0);
+      const recorder = FakeMediaRecorder.instances[0]!;
+      expect(recorder.start).toHaveBeenCalledWith(100);
+
+      await vi.advanceTimersByTimeAsync(90); // playback owns the window start
+      active = true; // playback ends; the candidate starts answering
+      await vi.advanceTimersByTimeAsync(400); // short flushes arrive while live
+      active = false; // mute; the adapter closes the gate before finalize
+
+      const result = await session.finalize({ signal: controller.signal });
+
+      expect(result).toEqual({
+        text: "Because we shipped the migration.",
+        itemId: expect.any(String),
+      });
+      expect(uploads).toHaveLength(1);
+    } finally {
+      FakeMediaRecorder.flushOnTimeslice = false;
+      vi.useRealTimers();
+      await transport.dispose();
+    }
   });
 
   it("fails a refused batch upload explicitly with a retryable microphone error", async () => {

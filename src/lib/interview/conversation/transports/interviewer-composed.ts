@@ -126,6 +126,15 @@ const SPEAKING_REPORT_TIMEOUT_MS = 1_500;
 const BATCH_WINDOW_MS = 5_000;
 /** How often a live batch window asks whether its audio is the candidate's. */
 const BATCH_ELIGIBILITY_SAMPLE_MS = 250;
+/**
+ * How often a running batch recorder flushes the audio it already holds.
+ * Without a timeslice the browser delivers everything in one final chunk after
+ * `stop()`, by which point the window is closed for eligibility: speech spoken
+ * after the gate opened but muted before the next 250 ms sample would be judged
+ * by that late chunk and dropped. A short flush interval lets the gate observe
+ * that audio while the window is still recording.
+ */
+const BATCH_CHUNK_TIMESLICE_MS = 100;
 const PCM_SAMPLE_RATE = 24_000;
 
 const LONG_TOKEN = /[A-Za-z0-9_-]{32,}/g;
@@ -188,7 +197,11 @@ function transcriptionTimeoutError(): ComposedTransportError {
   );
 }
 
-function httpError(status: number, serverMessage: string | null): ComposedTransportError {
+function httpError(
+  status: number,
+  serverMessage: string | null,
+  serverCode: string | null = null,
+): ComposedTransportError {
   if (status === 401) {
     return new ComposedTransportError(
       "unauthorized",
@@ -211,6 +224,17 @@ function httpError(status: number, serverMessage: string | null): ComposedTransp
     );
   }
   if (status === 409) {
+    // Only the body code proves an answer is stale. A bare 409 or
+    // `invalid_state` may be recoverable and keeps the ordinary mapping: the
+    // surface must never infer staleness from the status alone.
+    if (serverCode === "stale_answer") {
+      return new ComposedTransportError(
+        "stale_answer",
+        serverMessage ??
+          "That answer no longer belongs to the current question and was not saved.",
+        false,
+      );
+    }
     return new ComposedTransportError(
       "conflict",
       serverMessage ?? "The interview is not ready for that action.",
@@ -565,20 +589,30 @@ export function createInterviewerComposedTransport(
     });
   }
 
-  async function readServerMessage(response: Response): Promise<string | null> {
+  /**
+   * Read one error body once: the stable code and the safe message come from
+   * the same parse because a `Response` body can only be consumed once. The
+   * code is returned verbatim (never inferred from the status) so the turn
+   * path can recognise `stale_answer` and release the answer it will never
+   * store, while every other failure keeps its existing mapping.
+   */
+  async function readServerError(
+    response: Response,
+  ): Promise<{ code: string | null; message: string | null }> {
     try {
       const raw = await response.text();
-      if (!raw) return null;
+      if (!raw) return { code: null, message: null };
       const parsed = JSON.parse(raw) as Record<string, unknown>;
-      const direct = safeMessage(parsed.message);
-      if (direct) return direct;
       const error = parsed.error;
-      if (error && typeof error === "object") {
-        return safeMessage((error as Record<string, unknown>).message);
-      }
-      return null;
+      const row =
+        error && typeof error === "object" ? (error as Record<string, unknown>) : null;
+      const code = typeof row?.code === "string" ? row.code : null;
+      return {
+        code,
+        message: safeMessage(parsed.message) ?? safeMessage(row?.message),
+      };
     } catch {
-      return null;
+      return { code: null, message: null };
     }
   }
 
@@ -596,7 +630,10 @@ export function createInterviewerComposedTransport(
       if (signal.aborted || disposed) throw abortedError();
       throw networkError();
     }
-    if (!response.ok) throw httpError(response.status, await readServerMessage(response));
+    if (!response.ok) {
+      const failure = await readServerError(response);
+      throw httpError(response.status, failure.message, failure.code);
+    }
     try {
       return (await response.json()) as T;
     } catch {
@@ -656,7 +693,8 @@ export function createInterviewerComposedTransport(
   }
 
   async function httpFailure(response: Response): Promise<ComposedTransportError> {
-    return httpError(response.status, await readServerMessage(response));
+    const failure = await readServerError(response);
+    return httpError(response.status, failure.message, failure.code);
   }
 
   function ensureAudioContext(): AudioContext | null {
@@ -1406,11 +1444,13 @@ export function createInterviewerComposedTransport(
     };
 
     /**
-     * Record that a sample or frame observed the gate open while this window
-     * was capturing. This is sampled immediately after capture starts (not only
-     * on the periodic tick) because a one-word answer can be muted before the
-     * first 250 ms sample. Once `stopped` is set, the mute-time flush can no
-     * longer make the window eligible.
+     * Record that a sample or flushed chunk observed the gate open while this
+     * window was capturing. This is sampled immediately after capture starts
+     * (not only on the periodic tick) because a one-word answer can be muted
+     * before the first 250 ms sample, and the recorder flushes a chunk every
+     * timeslice so audio recorded while the gate is open marks the window even
+     * when mute lands before the next sample. Once `stopped` is set, the
+     * mute-time flush can no longer make the window eligible.
      */
     function markWindowEligible(): void {
       if (stopped) return;
@@ -1475,7 +1515,9 @@ export function createInterviewerComposedTransport(
         if (blob && !stopped) void submitWindow(blob);
         if (!stopped) startRecorder();
       };
-      next.start();
+      // Flush while recording so the eligibility gate sees candidate audio as
+      // it arrives, not only in the chunk delivered after `stopped` is set.
+      next.start(BATCH_CHUNK_TIMESLICE_MS);
       // The first sample runs once the adapter has had a chance to activate
       // this capture generation. Periodic samples follow.
       scheduleWindowSample(0);

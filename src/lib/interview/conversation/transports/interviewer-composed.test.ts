@@ -87,11 +87,26 @@ class FakeMediaRecorder {
   state: "inactive" | "recording" = "inactive";
   ondataavailable: ((event: { data: Blob }) => void) | null = null;
   onstop: (() => void) | null = null;
-  start = vi.fn(() => {
+  private sliceTimer: ReturnType<typeof setInterval> | null = null;
+  start = vi.fn((timeslice?: number) => {
     this.state = "recording";
+    // A real MediaRecorder with a timeslice flushes a chunk every slice while
+    // it keeps recording. Modelling that is what lets an eligibility test show
+    // that audio arriving before mute is seen, instead of only the final chunk
+    // delivered after `stop()`.
+    if (timeslice !== undefined && timeslice > 0) {
+      this.sliceTimer = setInterval(() => {
+        if (this.state !== "recording") return;
+        this.emit(new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/webm" }));
+      }, timeslice);
+    }
   });
   stop = vi.fn(() => {
     if (this.state === "inactive") return;
+    if (this.sliceTimer) {
+      clearInterval(this.sliceTimer);
+      this.sliceTimer = null;
+    }
     this.state = "inactive";
     this.emit(new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/webm" }));
     this.onstop?.();
@@ -631,6 +646,71 @@ describe("createInterviewerComposedTransport", () => {
     expect(transportError.message).toMatch(/^[\x20-\x7e]*$/);
   });
 
+  it("maps a stale-answer rejection to its own non-retryable code", async () => {
+    const harness = createHarness({
+      turnOutcomes: [
+        {
+          status: 409,
+          body: {
+            error: {
+              code: "stale_answer",
+              message: "That answer no longer belongs to the current question and was not saved.",
+            },
+          },
+        },
+      ],
+    });
+
+    const error = await harness.transport
+      .submitTurn(
+        {
+          text: "Yes",
+          source: "voice",
+          idempotencyKey: "voice-1",
+          expectedUnitId: "unit-1",
+        },
+        { signal: harness.signal },
+      )
+      .catch((cause: unknown) => cause);
+
+    expect(error).toBeInstanceOf(ComposedTransportError);
+    const transportError = error as ComposedTransportError;
+    expect(transportError.code).toBe("stale_answer");
+    expect(transportError.retryable).toBe(false);
+    expect(transportError.message).toBe(
+      "That answer no longer belongs to the current question and was not saved.",
+    );
+  });
+
+  it("keeps an invalid_state 409 as a retryable conflict", async () => {
+    const harness = createHarness({
+      turnOutcomes: [
+        {
+          status: 409,
+          body: {
+            error: {
+              code: "invalid_state",
+              message: "This interview is not accepting turns.",
+            },
+          },
+        },
+      ],
+    });
+
+    const error = await harness.transport
+      .submitTurn(
+        { text: "Yes", source: "voice", idempotencyKey: "voice-2" },
+        { signal: harness.signal },
+      )
+      .catch((cause: unknown) => cause);
+
+    expect(error).toBeInstanceOf(ComposedTransportError);
+    const transportError = error as ComposedTransportError;
+    expect(transportError.code).toBe("conflict");
+    expect(transportError.retryable).toBe(true);
+    expect(transportError.message).toBe("This interview is not accepting turns.");
+  });
+
   it("deletes the bridge once and disposes idempotently", async () => {
     const harness = createHarness();
     const { session } = await harness.openCapture();
@@ -756,7 +836,7 @@ describe("createInterviewerComposedTransport", () => {
     expect(harness.tracks[0]!.stop).toHaveBeenCalledTimes(1);
   });
 
-  it("drops a window whose gate only opened at mute", async () => {
+  it("pins the round-4 rule: drops a window whose gate only opened at mute", async () => {
     vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
     const harness = createHarness({ asrMode: "batch" });
     let active = false;
@@ -1039,7 +1119,7 @@ describe("createInterviewerComposedTransport", () => {
     });
   });
 
-  it("keeps a short window muted before the first periodic eligibility sample", async () => {
+  it("pins the 0 ms sample: keeps a short answer muted before the first periodic eligibility sample", async () => {
     vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
     const harness = createHarness({ asrMode: "batch" });
     let active = false;
@@ -1059,6 +1139,42 @@ describe("createInterviewerComposedTransport", () => {
     expect(
       harness.calls.filter((call) => call.url.endsWith("/transcribe")),
     ).toHaveLength(1);
+  });
+
+  it("pins the timeslice: keeps speech captured after the gate opens when mute lands before the next sample", async () => {
+    // Fake timers make the recorder's flush interval deterministic. This is the
+    // regression the review found: playback ended just after a 250 ms sample,
+    // the candidate said "Yes" and muted, and the only chunk arrived after
+    // `stopped` was set, so the answer was reported as silence.
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+      const harness = createHarness({ asrMode: "batch" });
+      let active = false;
+      const session = await harness.openBatchCapture({ isRelayActive: () => active });
+      const recorder = FakeMediaRecorder.instances[0]!;
+
+      // The interviewer is still speaking at the 0 ms sample, so the window is
+      // not yet eligible. Playback then ends and the candidate answers.
+      await vi.advanceTimersByTimeAsync(0);
+      active = true;
+      // One flush interval elapses while the gate is open; the 250 ms sample
+      // has not run. Mute follows before the next sample.
+      await vi.advanceTimersByTimeAsync(100);
+      active = false;
+
+      const line = await session.finalize({ signal: harness.signal });
+
+      expect(line).toEqual({ text: "Trailing words.", itemId: expect.any(String) });
+      expect(
+        harness.calls.filter((call) => call.url.endsWith("/transcribe")),
+      ).toHaveLength(1);
+      // The audio that opened the window arrived while recording, not in the
+      // chunk delivered at stop.
+      expect(recorder.start).toHaveBeenCalledWith(100);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("restarts batch capture after finalize without leaking the old recorder or track", async () => {

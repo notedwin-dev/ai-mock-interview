@@ -64,8 +64,17 @@ const READY_TIMEOUT_MS = 12_000;
 const FINALIZE_TAIL_TIMEOUT_MS = 2_500;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const MAX_ERROR_MESSAGE_LENGTH = 300;
-/** How often the recorder hands over a chunk the relay gate may keep. */
-const BATCH_CHUNK_MS = 1_000;
+/**
+ * How often the recorder hands over a chunk the relay gate may keep.
+ *
+ * The window boundary is the eligibility decision, so this interval is also
+ * the largest span of audio that one contaminated window can take with it.
+ * At 1 s a window that began during interviewer playback but held the
+ * candidate's whole answer after playback ended was dropped outright. A short
+ * interval keeps the playback-contaminated slice to the first 100 ms and lets
+ * the answer that follows land in its own eligible windows.
+ */
+const BATCH_CHUNK_TIMESLICE_MS = 100;
 /**
  * How often the batch relay gate is sampled between chunks. Two active samples
  * at the ends of a window do not prove the whole window was eligible, so a
@@ -1308,7 +1317,9 @@ export function createPlannerComposedTransport({
     };
 
     try {
-      recorder.start(BATCH_CHUNK_MS);
+      // Flush while recording so a window contaminated by playback is only as
+      // long as one timeslice, not the whole answer.
+      recorder.start(BATCH_CHUNK_TIMESLICE_MS);
     } catch {
       await removeTrackedStream(stream);
       throw batchUnavailableError();
