@@ -106,6 +106,15 @@ class FakeMediaRecorder {
    */
   static autoFlush = true;
   /**
+   * When set, `stop()` marks the recorder inactive and remembers the stop
+   * event instead of delivering it. Tests drive `deliverStop()` to model the
+   * gap between `stop()` returning and the browser's `dataavailable`/`stop`
+   * pair arriving, which is exactly when mute can race the closing flush.
+   */
+  static deferStop = false;
+  /** When it matches a recorder's serial, that recorder's `start()` throws. */
+  static failStartForSerial: number | null = null;
+  /**
    * 1-based identity of this recorder. Its first flush carries
    * `WEBM-H<serial>`, so an upload can prove it is one complete recording and
    * not two recorders' streams concatenated.
@@ -117,7 +126,11 @@ class FakeMediaRecorder {
   ondataavailable: ((event: { data: Blob }) => void) | null = null;
   onstop: (() => void) | null = null;
   private sliceTimer: ReturnType<typeof setInterval> | null = null;
+  private pendingStop: (() => void) | null = null;
   start = vi.fn((timeslice?: number) => {
+    if (FakeMediaRecorder.failStartForSerial === this.serial) {
+      throw new Error(`recorder ${this.serial} refused to start`);
+    }
     this.state = "recording";
     // A real MediaRecorder with a timeslice flushes a chunk every slice while
     // it keeps recording. Modelling that is what lets an eligibility test show
@@ -137,9 +150,25 @@ class FakeMediaRecorder {
       this.sliceTimer = null;
     }
     this.state = "inactive";
-    this.emit(new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/webm" }));
-    this.onstop?.();
+    const deliver = () => {
+      this.emit(
+        new Blob([asciiBytes("CLOSING|")], { type: "audio/webm" }),
+      );
+      this.onstop?.();
+    };
+    if (FakeMediaRecorder.deferStop) {
+      this.pendingStop = deliver;
+      return;
+    }
+    deliver();
   });
+
+  /** Deliver a stop event whose `stop()` call was deferred. */
+  deliverStop(): void {
+    const deliver = this.pendingStop;
+    this.pendingStop = null;
+    deliver?.();
+  }
 
   constructor(readonly stream: unknown) {
     this.serial = FakeMediaRecorder.instances.length + 1;
@@ -398,6 +427,8 @@ function createHarness(options: HarnessOptions = {}) {
 afterEach(() => {
   FakeMediaRecorder.instances = [];
   FakeMediaRecorder.autoFlush = true;
+  FakeMediaRecorder.deferStop = false;
+  FakeMediaRecorder.failStartForSerial = null;
   vi.unstubAllGlobals();
 });
 
@@ -1400,5 +1431,125 @@ describe("createInterviewerComposedTransport", () => {
         (call) => call.method === "DELETE" && call.url.includes("/asr/stream"),
       ),
     ).toHaveLength(3);
+  });
+
+  it("pins the closing segment: mute during a deferred stop still finalizes its final blob", async () => {
+    // Regression 6213620259 finding 1: `stopRecorder` used to clear `segment`
+    // before the browser delivered the closing `dataavailable`/`stop` pair. A
+    // mute in that gap found no segment, returned null, and the later `onstop`
+    // found no finalizer: the candidate's last words were lost without error.
+    vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+    FakeMediaRecorder.autoFlush = false;
+    const harness = createHarness({ asrMode: "batch" });
+    let active = true;
+    const session = await harness.openBatchCapture({
+      isRelayActive: () => active,
+    });
+    const recorder = FakeMediaRecorder.instances[0]!;
+    recorder.flush("candidate");
+
+    // The gate closes and the 250 ms sample stops the recorder, but its stop
+    // event is still in flight.
+    FakeMediaRecorder.deferStop = true;
+    active = false;
+    await vi.waitFor(() => expect(recorder.stop).toHaveBeenCalledTimes(1));
+    expect(FakeMediaRecorder.instances).toHaveLength(1);
+
+    const finalize = session.finalize({ signal: harness.signal });
+    recorder.deliverStop();
+    const line = await finalize;
+
+    expect(line).toEqual({ text: "Trailing words.", itemId: expect.any(String) });
+    const uploads = transcribeBodies(harness);
+    expect(uploads).toHaveLength(1);
+    // The audio collected before the stop is the tail, not dropped because
+    // `segment` was already null when mute arrived.
+    expect(uploads[0]!.audio).toContain("candidate#1.1");
+  });
+
+  it("pins recorder ownership: a rotation stop cannot start a second recorder behind its replacement", async () => {
+    // Regression 6213620259 finding 2: after a rotation cleared `segment`, the
+    // gate sample started a recorder, then the old `onstop` started another
+    // without checking ownership. Two recorders owned the same speech and one
+    // was never rotated.
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+      FakeMediaRecorder.autoFlush = false;
+      const harness = createHarness({ asrMode: "batch" });
+      const session = await harness.openBatchCapture({
+        isRelayActive: () => true,
+      });
+      const first = FakeMediaRecorder.instances[0]!;
+      first.flush("candidate");
+
+      FakeMediaRecorder.deferStop = true;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(first.stop).toHaveBeenCalledTimes(1);
+      expect(FakeMediaRecorder.instances).toHaveLength(1);
+
+      // The gate sample lands while the closing recorder still owns capture.
+      await vi.advanceTimersByTimeAsync(250);
+      expect(FakeMediaRecorder.instances).toHaveLength(1);
+
+      // The stop event starts exactly one replacement.
+      FakeMediaRecorder.deferStop = false;
+      first.deliverStop();
+      expect(FakeMediaRecorder.instances).toHaveLength(2);
+      const second = FakeMediaRecorder.instances[1]!;
+      second.flush("candidate");
+
+      const line = await session.finalize({ signal: harness.signal });
+      expect(line?.text).toBe("Trailing words. Trailing words.");
+      const uploads = transcribeBodies(harness);
+      // One upload for the rotated episode, one for the replacement tail.
+      expect(uploads).toHaveLength(2);
+      expect(uploads[0]!.audio).toContain("candidate#1.1");
+      expect(uploads[1]!.audio).toContain("candidate#2.1");
+      // No recorder is left live and unrotated.
+      expect(
+        FakeMediaRecorder.instances.every((recorder) => recorder.state === "inactive"),
+      ).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("pins terminal capture errors: a replacement recorder that cannot start reports and releases", async () => {
+    // Regression 6213620259 finding 3: the replacement was stored before
+    // `start()`. A throw left a dead segment that the next gate sample saw as
+    // live, so the candidate spoke into silence with no error.
+    vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+    FakeMediaRecorder.autoFlush = false;
+    const onError = vi.fn();
+    const harness = createHarness({ asrMode: "batch" });
+    let active = false;
+    await harness.openBatchCapture({
+      isRelayActive: () => active,
+      onError,
+    });
+    const probe = FakeMediaRecorder.instances[0]!;
+    // Let the 0 ms sample mark the startup recorder as a probe.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    FakeMediaRecorder.failStartForSerial = 2;
+    active = true;
+    // The probe hears the gate open, is discarded, and its replacement cannot
+    // start. This must not throw out of the recorder event handler.
+    expect(() => probe.flush("candidate")).not.toThrow();
+
+    expect(onError).toHaveBeenCalledTimes(1);
+    const cause = onError.mock.calls[0]![0];
+    expect(cause).toBeInstanceOf(ComposedTransportError);
+    expect(cause).toMatchObject({ code: "capture_failed", retryable: true });
+    // Nothing is left recording against a dead capture, and the microphone is
+    // released so the adapter's Retry can open a fresh one.
+    expect(FakeMediaRecorder.instances).toHaveLength(2);
+    expect(FakeMediaRecorder.instances[1]!.state).toBe("inactive");
+    expect(harness.tracks[0]!.stop).toHaveBeenCalledTimes(1);
+
+    const retry = await harness.openBatchCapture();
+    expect(FakeMediaRecorder.instances).toHaveLength(3);
+    await retry.stop();
   });
 });

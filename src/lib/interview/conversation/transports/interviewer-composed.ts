@@ -1263,6 +1263,14 @@ export function createInterviewerComposedTransport(
       allowed: boolean | null;
       collecting: boolean;
       finalizer: ((blob: Blob | null) => void) | null;
+      /**
+       * This recorder's own rotation timer. Only this recorder's stop path
+       * clears it, so a late stop callback can never cancel the rotation of
+       * the recorder that replaced it.
+       */
+      rotateTimer: ReturnType<typeof setTimeout> | null;
+      /** True once this recorder's final blob has been delivered or dropped. */
+      finished: boolean;
     };
 
     let stopped = false;
@@ -1284,9 +1292,16 @@ export function createInterviewerComposedTransport(
      */
     const pendingWindows: { sequence: number; blob: Blob }[] = [];
 
-    let rotateTimer: ReturnType<typeof setTimeout> | null = null;
     let gateTimer: ReturnType<typeof setTimeout> | null = null;
+    /** The one recorder that currently owns the microphone. */
     let segment: BatchSegment | null = null;
+    /**
+     * Recorders whose `stop()` has been called but whose final blob has not
+     * been delivered yet. They stay reachable so mute landing in that gap
+     * cannot lose the closing segment. With the ownership guard in
+     * `beginRecorder` there is at most one live or closing recorder at a time.
+     */
+    const closing = new Set<BatchSegment>();
 
     // Uploads must outlive the successful startup signal, which the adapter
     // aborts as soon as startCapture resolves. They are cancelled only when
@@ -1475,46 +1490,84 @@ export function createInterviewerComposedTransport(
       });
     }
 
-    function clearRotateTimer(): void {
-      if (!rotateTimer) return;
-      clearScheduled(rotateTimer);
-      rotateTimer = null;
+    /** Clear the rotation timer this recorder owns, and nothing else. */
+    function clearRotation(target: BatchSegment): void {
+      if (!target.rotateTimer) return;
+      clearScheduled(target.rotateTimer);
+      target.rotateTimer = null;
     }
 
     /**
      * Stop one recorder. Its `stop` handler assembles and delivers the audio:
-     * an allowed segment is uploaded, a probe is thrown away.
+     * an allowed segment is uploaded, a probe is thrown away. The recorder
+     * stays reachable through `closing` until that handler runs, so a finalize
+     * in the gap still receives its final flush.
      */
     function stopRecorder(target: BatchSegment): void {
-      clearRotateTimer();
+      clearRotation(target);
+      if (closing.has(target)) return;
       if (segment === target) segment = null;
       if (target.recorder.state === "inactive") {
+        // No stop event will come for an already-inactive recorder.
         target.collecting = false;
-        const finalizer = target.finalizer;
-        target.finalizer = null;
-        finalizer?.(assembleSegment(target));
+        finishSegment(target);
         return;
       }
+      closing.add(target);
       try {
         target.recorder.stop();
       } catch {
         // Already stopped by a concurrent teardown; no `stop` event will come.
+        closing.delete(target);
         target.collecting = false;
-        const finalizer = target.finalizer;
-        target.finalizer = null;
-        finalizer?.(assembleSegment(target));
+        finishSegment(target);
       }
     }
 
-    /** Rotate a long episode so every upload stays a bounded, complete file. */
-    function scheduleRotation(): void {
-      if (stopped || rotateTimer) return;
-      rotateTimer = schedule(() => {
-        rotateTimer = null;
-        if (stopped || !segment) return;
+    /**
+     * Deliver one recorder's final blob exactly once. A claimed finalizer takes
+     * it; otherwise a trusted recording is uploaded and a probe is dropped.
+     * After that, only a recorder that finishes while no other recorder is live
+     * or closing may start its replacement.
+     */
+    function finishSegment(target: BatchSegment): void {
+      clearRotation(target);
+      closing.delete(target);
+      if (segment === target) segment = null;
+      if (target.finished) return;
+      target.finished = true;
+      const blob = assembleSegment(target);
+      const finalizer = target.finalizer;
+      target.finalizer = null;
+      if (finalizer) {
+        // The trailing recording is returned from finalize() instead of being
+        // emitted as a caption: muting has already invalidated the adapter's
+        // caption callbacks for this capture generation.
+        finalizer(blob);
+        return;
+      }
+      if (blob && !discarded) void submitWindow(blob);
+      if (stopped) return;
+      // Ownership: a replacement may start only when no other recorder owns
+      // the capture. `beginRecorder` re-checks this.
+      if (segment || closing.size > 0) return;
+      // A rotation leaves the gate open and starts the next episode; a close
+      // starts a probe. Re-reading is cheaper than tracking why we stopped.
+      beginRecorder(handlers.isRelayActive(), true);
+    }
+
+    /**
+     * Rotate a long episode so every upload stays a bounded, complete file.
+     * The timer belongs to `target`: only target's own stop path clears it.
+     */
+    function scheduleRotation(target: BatchSegment): void {
+      if (stopped || target.rotateTimer) return;
+      target.rotateTimer = schedule(() => {
+        target.rotateTimer = null;
+        if (stopped || segment !== target) return;
         // `collecting` stays true: the flush that `stop()` delivers holds the
         // candidate's audio since the previous flush and belongs to this file.
-        stopRecorder(segment);
+        stopRecorder(target);
       }, BATCH_WINDOW_MS);
     }
 
@@ -1524,11 +1577,18 @@ export function createInterviewerComposedTransport(
      * The recorder opened at capture start passes null because the adapter
      * publishes the capture generation after `startCapture` resolves, so the
      * earliest honest reading is the sample scheduled at 0 ms.
+     *
+     * Ownership: never displaces a live recorder or starts while another one is
+     * still delivering its stop, so two recorders cannot own the same speech.
+     * The segment is stored only after `start()` succeeds; a failed start
+     * releases the capture and is reported unless the caller is startup, which
+     * turns it into a rejected `startCapture` instead.
      */
-    function beginRecorder(allowed: boolean | null): void {
+    function beginRecorder(allowed: boolean | null, reportFailure: boolean): boolean {
       // The startup signal is aborted as soon as startCapture resolves, so it
       // cannot gate recorders that outlive startup; `stopped`/`disposed` do.
-      if (stopped || disposed) return;
+      if (stopped || disposed) return false;
+      if (segment || closing.size > 0) return false;
       const recorder = new MediaRecorder(mediaStream);
       const next: BatchSegment = {
         recorder,
@@ -1536,8 +1596,9 @@ export function createInterviewerComposedTransport(
         allowed,
         collecting: true,
         finalizer: null,
+        rotateTimer: null,
+        finished: false,
       };
-      segment = next;
       recorder.ondataavailable = (event) => {
         const data = event.data;
         if (!data || data.size === 0 || !next.collecting) return;
@@ -1575,7 +1636,6 @@ export function createInterviewerComposedTransport(
           // periodic sample.
           next.allowed = true;
           next.chunks.push(data);
-          scheduleRotation();
           return;
         }
         // A probe heard the gate open: its audio is playback. Throw it away and
@@ -1584,26 +1644,21 @@ export function createInterviewerComposedTransport(
         stopRecorder(next);
       };
       recorder.onstop = () => {
-        clearRotateTimer();
-        if (segment === next) segment = null;
-        const blob = assembleSegment(next);
-        const finalizer = next.finalizer;
-        next.finalizer = null;
-        if (finalizer) {
-          // The trailing recording is returned from finalize() instead of
-          // being emitted as a caption: muting has already invalidated the
-          // adapter's caption callbacks for this capture generation.
-          finalizer(blob);
-          return;
-        }
-        if (stopped) return;
-        if (blob) void submitWindow(blob);
-        // A rotation leaves the gate open and starts the next episode; a close
-        // starts a probe. Re-reading is cheaper than tracking why we stopped.
-        beginRecorder(handlers.isRelayActive() ? true : false);
+        finishSegment(next);
       };
-      recorder.start(BATCH_CHUNK_TIMESLICE_MS);
-      if (allowed === true) scheduleRotation();
+      try {
+        recorder.start(BATCH_CHUNK_TIMESLICE_MS);
+      } catch {
+        // The recorder never started, so it owns nothing. Release the capture
+        // instead of leaving a segment whose `start` failed looking live.
+        failCapture(reportFailure);
+        return false;
+      }
+      segment = next;
+      // Every live recorder has its own rotation timer, probes included, so a
+      // recording can never be left unrotated.
+      scheduleRotation(next);
+      return true;
     }
 
     /**
@@ -1616,14 +1671,14 @@ export function createInterviewerComposedTransport(
       const active = handlers.isRelayActive();
       const current = segment;
       if (!current) {
-        beginRecorder(active ? true : false);
+        beginRecorder(active, true);
         return;
       }
       if (active) {
         if (current.allowed === true) return;
         if (current.allowed === null && current.chunks.length === 0) {
+          // The startup recorder's own rotation timer already covers it.
           current.allowed = true;
-          scheduleRotation();
           return;
         }
         // A probe heard the gate open: discard its playback and start over.
@@ -1643,6 +1698,46 @@ export function createInterviewerComposedTransport(
         // started.
         current.collecting = false;
         stopRecorder(current);
+      }
+    }
+
+    /**
+     * A recorder that cannot be started or replaced is a terminal capture
+     * failure: no recorder owns the microphone any more. Release everything and
+     * tell the adapter, so its retry opens a genuinely new capture instead of
+     * speaking into silence. Startup passes `report = false` because its
+     * failure is thrown from `startCapture`, where the adapter is listening.
+     */
+    function failCapture(report: boolean): void {
+      if (stopped) return;
+      stopped = true;
+      stopGateSample();
+      const abandon = (target: BatchSegment) => {
+        clearRotation(target);
+        target.collecting = false;
+        target.finished = true;
+        target.finalizer = null;
+        try {
+          target.recorder.stop();
+        } catch {
+          // Already inactive; nothing was recording.
+        }
+      };
+      if (segment) {
+        abandon(segment);
+        segment = null;
+      }
+      for (const target of closing) abandon(target);
+      closing.clear();
+      stopTracks(mediaStream);
+      if (report) {
+        handlers.onError(
+          new ComposedTransportError(
+            "capture_failed",
+            "The microphone stopped recording. Turn it on again to continue.",
+            true,
+          ),
+        );
       }
     }
 
@@ -1666,13 +1761,71 @@ export function createInterviewerComposedTransport(
       stopTracks(mediaStream);
       throw disposed ? disposedError() : abortedError();
     }
-    beginRecorder(null);
+    if (!beginRecorder(null, false)) {
+      // The first recorder never started. Fail startCapture instead of
+      // returning a session that cannot record; the adapter offers Retry.
+      throw new ComposedTransportError(
+        "capture_failed",
+        "The microphone could not start recording. Turn it on again to continue.",
+        true,
+      );
+    }
     // The first sample runs once the adapter has had a chance to activate this
     // capture generation. Periodic samples follow.
     scheduleGateSample(0);
 
     /**
-     * Stop the recorder and return its candidate-only trailing recording.
+     * Take the final blob from one recorder. `alreadyStopping` means its
+     * `stop()` was already requested and only the stop event is outstanding.
+     */
+    function waitForFinalBlob(
+      target: BatchSegment,
+      alreadyStopping: boolean,
+    ): Promise<Blob | null> {
+      if (target.finished) return Promise.resolve(null);
+      return new Promise<Blob | null>((resolve) => {
+        target.finalizer = resolve;
+        if (alreadyStopping) return;
+        clearRotation(target);
+        if (segment === target) segment = null;
+        if (target.recorder.state === "inactive") {
+          // No stop event is coming for a recorder that never started.
+          target.finalizer = null;
+          target.finished = true;
+          resolve(assembleSegment(target));
+          return;
+        }
+        closing.add(target);
+        try {
+          target.recorder.stop();
+        } catch {
+          closing.delete(target);
+          target.finalizer = null;
+          target.finished = true;
+          resolve(assembleSegment(target));
+        }
+      });
+    }
+
+    async function finalWindow(
+      target: BatchSegment,
+      alreadyStopping: boolean,
+    ): Promise<BatchWindow | null> {
+      const outcome = await trackedTimeout(
+        waitForFinalBlob(target, alreadyStopping),
+        finalizeTimeoutMs,
+      );
+      if (outcome.timedOut) target.finalizer = null;
+      const blob = outcome.timedOut ? null : (outcome.value ?? null);
+      if (!blob || blob.size === 0) return null;
+      return {
+        blob,
+        mimeType: recorderWindowMime(blob.type, undefined),
+      };
+    }
+
+    /**
+     * Stop recording and return its candidate-only trailing recording.
      *
      * Mute itself closes the gate episode, it never opens one: a gate reading
      * taken here cannot make a probe eligible, so a window whose gate only
@@ -1684,37 +1837,24 @@ export function createInterviewerComposedTransport(
       stopped = true;
       released = (async () => {
         try {
-          clearRotateTimer();
           stopGateSample();
-          const current = segment;
+          // A recorder can be mid-stop when mute arrives. Its closing flush is
+          // candidate audio, so keep it reachable and deliver it exactly once:
+          // earlier closings become their own windows, the newest becomes the
+          // capture-wide tail. Waiting here also means the stop handler cannot
+          // start a second recorder behind this finalize's back.
+          const pending = [...closing];
+          const live = segment;
           segment = null;
-          if (!current) return null;
-          // Wait for the recorder's own final `dataavailable`/`stop` pair. The
-          // final flush holds the audio since the previous 100 ms chunk, which
-          // is the candidate's last words at mute; only an allowed segment may
-          // keep it.
-          const window = new Promise<Blob | null>((resolve) => {
-            current.finalizer = resolve;
-            if (current.recorder.state === "inactive") {
-              current.finalizer = null;
-              resolve(assembleSegment(current));
-              return;
-            }
-            try {
-              current.recorder.stop();
-            } catch {
-              current.finalizer = null;
-              resolve(assembleSegment(current));
-            }
-          });
-          const outcome = await trackedTimeout(window, finalizeTimeoutMs);
-          if (outcome.timedOut) current.finalizer = null;
-          const blob = outcome.timedOut ? null : (outcome.value ?? null);
-          if (!blob || blob.size === 0) return null;
-          return {
-            blob,
-            mimeType: recorderWindowMime(blob.type, undefined),
-          };
+          const tail = live ?? pending.pop() ?? null;
+          for (const target of pending) {
+            const window = await finalWindow(target, true);
+            if (window && !discarded) void submitWindow(window.blob);
+          }
+          if (!tail) return null;
+          // A live recorder is stopped here; an already-closing one only waits
+          // for its stop event.
+          return await finalWindow(tail, tail !== live);
         } finally {
           // Release the microphone as soon as the recorder flush is over,
           // before any transcription upload is awaited.
