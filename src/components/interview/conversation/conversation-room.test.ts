@@ -1,18 +1,22 @@
 import { describe, expect, it } from "vitest";
 import {
   COMPLETION_FLUSH_TIMEOUT_MS,
+  COMPLETION_RELEASE_TIMEOUT_MS,
   EMPTY_COMMIT_ORDER,
+  allowsFencedEvent,
   applyRetract,
   committedCandidateLine,
   completeThenClose,
+  completionAfterFlushWait,
   createStartGate,
   discardFailureState,
+  discardOwnsRestart,
   discardSupersededAnswer,
   flushThenReleaseCapture,
-  isMicRestartError,
   isSupersededVoice,
   micStateAfterRestart,
   micTapAction,
+  micViewAfterRestartFailure,
   nextCommitAction,
   nextMicAction,
   nextVoiceRetry,
@@ -22,6 +26,7 @@ import {
   statusAfterCompletion,
   stopCaptureAndResend,
   upsertConversationLine,
+  voiceRetrySettled,
   type CommitOrderState,
 } from "./use-conversation-room";
 
@@ -394,13 +399,14 @@ describe("typed answer superseding buffered voice", () => {
 
     // At the moment of typing the adapter is told to drop what it had buffered,
     // which leaves capture open. Nothing is deferred to the mute.
-    const failure = await discardSupersededAnswer({
+    const outcome = await discardSupersededAnswer({
       superseded: typed.superseded,
       discardSpoken: async () => {
         calls.push("discard");
+        return { resumed: true };
       },
     });
-    expect(failure).toBeNull();
+    expect(outcome).toEqual({ error: null, resumed: true });
     expect(calls).toEqual(["discard"]);
 
     // Speech the candidate starts after typing is a new answer: the mute plan
@@ -425,13 +431,14 @@ describe("typed answer superseding buffered voice", () => {
 
   it("does not call the adapter when nothing was replaced", async () => {
     let calls = 0;
-    const failure = await discardSupersededAnswer({
+    const outcome = await discardSupersededAnswer({
       superseded: null,
       discardSpoken: async () => {
         calls += 1;
+        return { resumed: true };
       },
     });
-    expect(failure).toBeNull();
+    expect(outcome).toEqual({ error: null, resumed: false });
     expect(calls).toBe(0);
   });
 
@@ -444,7 +451,21 @@ describe("typed answer superseding buffered voice", () => {
           throw failure;
         },
       }),
-    ).resolves.toBe(failure);
+    ).resolves.toEqual({ error: failure, resumed: false });
+  });
+
+  it("uses the adapter's restart result instead of an error-code allowlist", async () => {
+    // A transport that loses its connection while re-opening capture resolves
+    // discardSpoken with resumed:false. The microphone is off, so the next tap
+    // starts capture rather than muting.
+    const outcome = await discardSupersededAnswer({
+      superseded: { text: "spoken", itemId: "item-1" },
+      discardSpoken: async () => ({ resumed: false }),
+    });
+    expect(outcome).toEqual({ error: null, resumed: false });
+    expect(micTapAction({ micOn: false, voiceRetryPending: false })).toBe(
+      "start",
+    );
   });
 });
 
@@ -616,6 +637,35 @@ describe("releaseCaptureForCompletion", () => {
         true,
       ),
     ).resolves.toBeUndefined();
+  });
+
+  it("bounds the save when a capture stop never settles", async () => {
+    // The empty-caption mute path runs its upload inside setMic(false); the
+    // adapter's stopCapture queues behind it. Completion must not wait forever.
+    const stop = deferred();
+    let timedOut = false;
+    let requestedMs = 0;
+    const released = releaseCaptureForCompletion(
+      { stopCapture: () => stop.promise },
+      true,
+      {
+        scheduleTimeout: (ms) => {
+          requestedMs = ms;
+          timedOut = true;
+          return Promise.resolve();
+        },
+      },
+    );
+    const outcome = await Promise.race([
+      released.then(() => "released" as const),
+      new Promise<"blocked">((resolve) => {
+        setTimeout(() => resolve("blocked"), 100);
+      }),
+    ]);
+    expect(outcome).toBe("released");
+    expect(timedOut).toBe(true);
+    expect(requestedMs).toBe(COMPLETION_RELEASE_TIMEOUT_MS);
+    stop.resolve();
   });
 });
 
@@ -966,13 +1016,105 @@ describe("micStateAfterRestart", () => {
   });
 });
 
-describe("isMicRestartError", () => {
-  it("recognises a failed capture restart but not a typed turn failure", () => {
-    expect(isMicRestartError("mic_failed")).toBe(true);
-    expect(isMicRestartError("capture_busy")).toBe(true);
-    expect(isMicRestartError("capture_failed")).toBe(true);
-    expect(isMicRestartError("turn_failed")).toBe(false);
-    expect(isMicRestartError("flush_failed")).toBe(false);
+describe("discardOwnsRestart", () => {
+  it("lets a discard own the microphone only while no mute is settling", () => {
+    expect(discardOwnsRestart({ micOn: true, mutePending: false })).toBe(true);
+    // A mute tapped while the partial caption was visible still owns the
+    // microphone: resolving the discard must not report it on again.
+    expect(discardOwnsRestart({ micOn: true, mutePending: true })).toBe(false);
+    expect(discardOwnsRestart({ micOn: false, mutePending: false })).toBe(false);
+  });
+
+  it("still restores mic-on for a discard that owns the restart", () => {
+    const owns = discardOwnsRestart({ micOn: true, mutePending: false });
+    expect(
+      micStateAfterRestart({ micWasOn: owns, outcome: "resumed" }),
+    ).toEqual({ micOn: true, micBusy: false });
+  });
+});
+
+describe("micViewAfterRestartFailure", () => {
+  it("clears the microphone samples when the restart is terminal", () => {
+    expect(micViewAfterRestartFailure()).toEqual({
+      micOn: false,
+      micBusy: false,
+      micLevel: 0,
+      isUserSpeaking: false,
+    });
+  });
+});
+
+describe("voiceRetrySettled", () => {
+  it("clears the retry slot only when no newer failure owns it", () => {
+    expect(voiceRetrySettled({ failureRecorded: false })).toEqual({
+      clearFailure: true,
+      clearError: true,
+    });
+    // A save that failed while stopCapture was settling owns the retry slot.
+    expect(voiceRetrySettled({ failureRecorded: true })).toEqual({
+      clearFailure: false,
+      clearError: false,
+    });
+  });
+});
+
+describe("completionAfterFlushWait", () => {
+  it("keeps the room open with the retained-answer retry when the flush rejects", () => {
+    expect(completionAfterFlushWait("rejected")).toEqual({
+      save: false,
+      retainAnswer: true,
+      fence: false,
+    });
+  });
+
+  it("fences only a flush that genuinely timed out", () => {
+    expect(completionAfterFlushWait("timeout")).toEqual({
+      save: true,
+      retainAnswer: false,
+      fence: true,
+    });
+    expect(completionAfterFlushWait("settled")).toEqual({
+      save: true,
+      retainAnswer: false,
+      fence: false,
+    });
+    expect(completionAfterFlushWait("idle")).toEqual({
+      save: true,
+      retainAnswer: false,
+      fence: false,
+    });
+  });
+});
+
+describe("allowsFencedEvent", () => {
+  it("applies every event when no flush was abandoned", () => {
+    expect(allowsFencedEvent(false, { type: "turnCommitted" })).toBe(true);
+    expect(
+      allowsFencedEvent(false, { type: "caption", speaker: "candidate" }),
+    ).toBe(true);
+  });
+
+  it("drops a timed-out flush's late candidate turn, caption and retraction", () => {
+    expect(allowsFencedEvent(true, { type: "turnCommitted" })).toBe(false);
+    expect(
+      allowsFencedEvent(true, { type: "caption", speaker: "candidate" }),
+    ).toBe(false);
+    expect(
+      allowsFencedEvent(true, { type: "retract", speaker: "candidate" }),
+    ).toBe(false);
+  });
+
+  it("still lets interviewer output and lifecycle events through", () => {
+    expect(
+      allowsFencedEvent(true, { type: "caption", speaker: "interviewer" }),
+    ).toBe(true);
+    expect(
+      allowsFencedEvent(true, { type: "retract", speaker: "interviewer" }),
+    ).toBe(true);
+    expect(allowsFencedEvent(true, { type: "reply" })).toBe(true);
+    expect(allowsFencedEvent(true, { type: "status" })).toBe(true);
+    expect(allowsFencedEvent(true, { type: "done" })).toBe(true);
+    expect(allowsFencedEvent(true, { type: "error" })).toBe(true);
   });
 });
 
@@ -1030,5 +1172,20 @@ describe("settleInFlightFlush", () => {
     timeout.resolve();
     expect(await waiting).toBe("timeout");
     flush.resolve();
+  });
+
+  it("reports a flush that rejects before the deadline as rejected", async () => {
+    const flush = deferred();
+    const timeout = deferred();
+    const waiting = settleInFlightFlush({
+      inFlight: flush.promise,
+      timeoutMs: COMPLETION_FLUSH_TIMEOUT_MS,
+      scheduleTimeout: () => timeout.promise,
+    });
+    flush.reject(new Error("upload failed"));
+    expect(await waiting).toBe("rejected");
+    // Completion must not treat this as a flush that is safe to save over.
+    expect(completionAfterFlushWait("rejected").retainAnswer).toBe(true);
+    timeout.resolve();
   });
 });
