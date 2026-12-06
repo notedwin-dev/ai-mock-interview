@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Loader2, PhoneOff } from "lucide-react";
+import { PhoneOff } from "lucide-react";
 import type { RuntimeMode } from "@/lib/providers/config";
 import type { ConversationAdapter } from "@/lib/interview/conversation/contract";
 import {
@@ -15,7 +15,9 @@ import { createLiveKitRoom } from "@/lib/interview/conversation/transports/livek
 import { plannerScript } from "@/lib/interview/conversation/script";
 import { ConversationShell } from "@/components/interview/conversation/ConversationShell";
 import { useConversationRoom } from "@/components/interview/conversation/use-conversation-room";
+import { GenerationConfirmation } from "@/components/interview/GenerationConfirmation";
 import type { ConfirmableConfig } from "@/components/interview/GenerationConfirmation";
+import { REALTIME_RECONNECT_MESSAGES } from "@/components/interview/InterviewRoom";
 import {
   completeComposedGeneration,
   startComposedGeneration,
@@ -123,12 +125,16 @@ function createPlannerBoot(
 export function PlannerRoom({ mode, candidateName = null }: PlannerRoomProps) {
   const router = useRouter();
 
-  // Created once for this mount, deliberately. The shared hook treats a new
-  // adapter as a new conversation (it resets the view, re-subscribes and
-  // restarts), and each composed planner adapter owns one generation record.
-  // A candidateName re-render is presentation only, so it must not rebuild the
-  // call. The hook disposes this adapter when the component unmounts.
-  const [boot] = useState<PlannerBoot>(() => createPlannerBoot(mode, candidateName));
+  // Created once per connection attempt. The shared hook treats a new adapter
+  // as a new conversation (it resets the view, re-subscribes and restarts), and
+  // each composed planner adapter owns one generation record. A candidateName
+  // re-render is presentation only, so it must not rebuild the call. The
+  // realtime adapter's start is once-only, so a failed join replaces the boot
+  // with a fresh adapter and room instead of retrying the old one. The hook
+  // disposes the replaced adapter.
+  const [boot, setBoot] = useState<PlannerBoot>(() =>
+    createPlannerBoot(mode, candidateName),
+  );
 
   const script = useMemo(
     () => plannerScript({ candidateName, complete: boot.complete }),
@@ -143,23 +149,48 @@ export function PlannerRoom({ mode, candidateName = null }: PlannerRoomProps) {
 
   const [readyConfig, setReadyConfig] = useState<ConfirmableConfig | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
-  const [confirming, setConfirming] = useState(false);
-  const [confirmError, setConfirmError] = useState<string | null>(null);
+
+  /**
+   * When the saved plan can appear. A composed planner saves only once the call
+   * reaches done. A realtime worker may save the plan and stop without sending
+   * a done packet, so its poll starts as soon as the room is active rather than
+   * waiting for End, and the review appears without another user action.
+   */
+  const reviewPhase: "inactive" | "live" | "done" =
+    mode === "custom"
+      ? view.status === "done"
+        ? "done"
+        : "inactive"
+      : view.status === "idle" || view.status === "connecting"
+        ? "inactive"
+        : view.status === "done"
+          ? "done"
+          : "live";
 
   // The worker owns the realtime save and the browser owns the composed save,
-  // but both end in the same record. Once the call is done, read that record so
-  // the page can offer the same plan review either way.
+  // but both end in the same record. Read that record so the page can offer the
+  // same plan review either way.
   useEffect(() => {
-    if (view.status !== "done" || readyConfig) return;
-    const generationId = boot.generationId();
-    if (!generationId) return;
+    if (reviewPhase === "inactive" || readyConfig) return;
 
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let attempts = 0;
+    // Waiting for End gives the composed save a short window; a live realtime
+    // call may last minutes, so its interval is slower and its budget longer.
+    const intervalMs = reviewPhase === "done" ? 1000 : 4000;
+    const maxAttempts = reviewPhase === "done" ? 15 : 300;
 
     const poll = async () => {
       attempts += 1;
+      const generationId = boot.generationId();
+      if (!generationId) {
+        // The planner mints the generation during connect; the next tick will
+        // have it. Do not spend the whole budget before the room exists.
+        if (cancelled) return;
+        timer = setTimeout(() => void poll(), intervalMs);
+        return;
+      }
       try {
         const response = await fetch(
           `/api/v1/interviews/generation/${encodeURIComponent(generationId)}`,
@@ -184,13 +215,13 @@ export function PlannerRoom({ mode, candidateName = null }: PlannerRoomProps) {
         // A transient poll failure is retried below.
       }
       if (cancelled) return;
-      if (attempts >= 15) {
+      if (attempts >= maxAttempts) {
         setPlanError(
           "Your plan was saved, but it could not be loaded here. Open your dashboard to continue.",
         );
         return;
       }
-      timer = setTimeout(() => void poll(), 1000);
+      timer = setTimeout(() => void poll(), intervalMs);
     };
 
     void poll();
@@ -198,24 +229,22 @@ export function PlannerRoom({ mode, candidateName = null }: PlannerRoomProps) {
       cancelled = true;
       if (timer !== null) clearTimeout(timer);
     };
-  }, [boot, readyConfig, view.status]);
+  }, [boot, readyConfig, reviewPhase]);
 
-  const confirmPlan = useCallback(async () => {
-    if (!readyConfig) return;
-    const generationId = boot.generationId();
-    if (!generationId) {
-      setConfirmError("The interview could not be opened. Reload the page and try again.");
-      return;
-    }
-    setConfirming(true);
-    setConfirmError(null);
-    try {
+  const confirmPlan = useCallback(
+    async (config: ConfirmableConfig) => {
+      const generationId = boot.generationId();
+      if (!generationId) {
+        throw new Error(
+          "The interview could not be opened. Reload the page and try again.",
+        );
+      }
       const response = await fetch(
         `/api/v1/interviews/generation/${encodeURIComponent(generationId)}/confirm`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(readyConfig),
+          body: JSON.stringify(config),
         },
       );
       const body = (await response.json().catch(() => null)) as {
@@ -223,22 +252,34 @@ export function PlannerRoom({ mode, candidateName = null }: PlannerRoomProps) {
         error?: { message?: string };
       } | null;
       if (!response.ok || !body?.sessionId) {
-        throw new Error(body?.error?.message ?? "The interview could not be opened. Try again.");
+        throw new Error(
+          body?.error?.message ?? "The interview could not be opened. Try again.",
+        );
       }
       router.push(`/dashboard/interview/${body.sessionId}/ready`);
-    } catch (cause) {
-      setConfirmError(
-        cause instanceof Error && cause.message
-          ? cause.message
-          : "The interview could not be opened. Try again.",
-      );
-      setConfirming(false);
-    }
-  }, [boot, readyConfig, router]);
+    },
+    [boot, router],
+  );
 
   const leave = useCallback(() => {
     router.push("/dashboard");
   }, [router]);
+
+  // A terminal connection failure cannot be recovered by retrying the old
+  // adapter, whose start is once-only. Rebuild the planner with a fresh room.
+  const rejoin = useCallback(() => {
+    if (mode === "custom") return;
+    setReadyConfig(null);
+    setPlanError(null);
+    setBoot(createPlannerBoot(mode, candidateName));
+  }, [candidateName, mode]);
+
+  const rejoinAvailable =
+    mode === "realtime" &&
+    view.status !== "done" &&
+    view.retry !== null &&
+    view.error !== null &&
+    REALTIME_RECONNECT_MESSAGES.has(view.error);
 
   const subtitle = readyConfig
     ? "Review the plan before you continue."
@@ -249,28 +290,7 @@ export function PlannerRoom({ mode, candidateName = null }: PlannerRoomProps) {
         : "Talk with your AI interviewer to shape the interview.";
 
   const confirmation = readyConfig ? (
-    <section className="rounded-3xl border border-line bg-surface p-6">
-      <h2 className="font-display text-xl font-semibold text-ink">
-        Your interview plan is ready
-      </h2>
-      <p className="mt-2 text-sm text-ink-muted">{script.closing}</p>
-      <div className="mt-5 flex flex-wrap items-center gap-3">
-        <button
-          type="button"
-          onClick={() => void confirmPlan()}
-          disabled={confirming}
-          className="inline-flex h-11 items-center gap-2 rounded-full bg-emerald-400 px-6 text-sm font-semibold text-emerald-950 disabled:opacity-60"
-        >
-          {confirming ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : null}
-          Review the plan
-        </button>
-      </div>
-      {confirmError ? (
-        <p className="mt-3 text-sm text-red-400" role="alert">
-          {confirmError}
-        </p>
-      ) : null}
-    </section>
+    <GenerationConfirmation config={readyConfig} onConfirm={confirmPlan} />
   ) : undefined;
 
   return (
@@ -303,7 +323,15 @@ export function PlannerRoom({ mode, candidateName = null }: PlannerRoomProps) {
             {planError}
           </p>
         ) : null,
-        extraAfterError: view.retry ? (
+        extraAfterError: rejoinAvailable ? (
+          <button
+            type="button"
+            onClick={rejoin}
+            className="inline-flex h-10 items-center justify-center rounded-full border border-line px-5 text-sm text-ink-soft hover:bg-surface"
+          >
+            Rejoin the planning room
+          </button>
+        ) : view.retry ? (
           <button
             type="button"
             onClick={() => view.retry?.()}

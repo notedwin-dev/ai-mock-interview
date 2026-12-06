@@ -141,6 +141,20 @@ describe("reconcile", () => {
     ]);
   });
 
+  it("does not absorb a new-id answer into an older persisted turn with the same words", () => {
+    const persisted: PersistedTurn[] = [
+      { speaker: "candidate", text: "Yes", itemId: "cand-1" },
+    ];
+    // The candidate says the same word again; the new turn has its own id, so
+    // the text fallback must not attach it to the already-persisted row.
+    const live = [
+      line({ speaker: "candidate", text: "Yes", itemId: "cand-2", final: true }),
+    ];
+    const merged = reconcile(persisted, live);
+    expect(merged).toHaveLength(2);
+    expect(merged.map((entry) => entry.itemId)).toEqual(["cand-1", "cand-2"]);
+  });
+
   it("does not match identical text from a different speaker", () => {
     const persisted: PersistedTurn[] = [{ speaker: "candidate", text: "Yes" }];
     const live = [line({ speaker: "interviewer", text: "Yes", itemId: "agent-2" })];
