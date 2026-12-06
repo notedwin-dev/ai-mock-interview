@@ -1,5 +1,15 @@
 "use client";
 
+/**
+ * @deprecated Superseded by the shared conversation core: `useConversationRoom`
+ * with the realtime adapter, rendered through `ConversationShell`. Kept
+ * temporarily as a reference implementation for the behaviour it encoded
+ * (one-click join, caption ordering, worker-driven completion). Nothing in the
+ * app imports it any more; its own tests still exercise it. Rejoin after a
+ * disconnect now belongs to a fresh adapter instance in the page, not here. Do
+ * not add features to this file.
+ */
+
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { Room, RoomEvent, Track, type RemoteParticipant } from "livekit-client";

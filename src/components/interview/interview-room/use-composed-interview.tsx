@@ -1,5 +1,16 @@
 "use client";
 
+/**
+ * @deprecated Superseded by the shared conversation core: `useConversationRoom`
+ * with the composed adapter, rendered through `ConversationShell`. Kept
+ * temporarily as a reference implementation for the behaviour it encoded
+ * (assessment-unit turn binding, barge-in, drain ordering, answer retry).
+ * Nothing in the app imports it any more; its own tests still exercise it. Its
+ * known gaps - a generic retry instead of a unit-aware one, and no per-answer
+ * rebinding - are recorded in the core's deferred list rather than solved here.
+ * Do not add features to this file.
+ */
+
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EndInterviewButton } from "@/components/interview/EndInterviewButton";
 import type { VoiceRoomShellProps } from "@/components/interview/VoiceRoomShell";

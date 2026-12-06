@@ -1,0 +1,1394 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { encodePcm16Base64, toBase64 } from "@/lib/interview/planner/audio-capture";
+import { mergePcmBase64 } from "@/lib/interview/interview-room/pcm-upload";
+import { ComposedTransportError } from "../adapters/composed";
+import { createPlannerComposedTransport } from "./planner-composed";
+
+interface FakeProcessor {
+  onaudioprocess:
+    | ((event: { inputBuffer: { getChannelData: (channel: number) => Float32Array } }) => void)
+    | null;
+  connect: () => void;
+  disconnect: () => void;
+}
+
+interface FakeSource {
+  buffer: unknown;
+  onended: (() => void) | null;
+  connect: () => void;
+  disconnect: () => void;
+  start: (when?: number) => void;
+  stop: () => void;
+}
+
+class FakeAudioContext {
+  static instances: FakeAudioContext[] = [];
+  state = "running";
+  currentTime = 0;
+  destination = {};
+  processors: FakeProcessor[] = [];
+  sources: FakeSource[] = [];
+  resume = vi.fn(async () => {});
+  close = vi.fn(async () => {
+    this.state = "closed";
+  });
+
+  constructor(public options?: AudioContextOptions) {
+    FakeAudioContext.instances.push(this);
+  }
+
+  createMediaStreamSource() {
+    return { connect: vi.fn(), disconnect: vi.fn() };
+  }
+
+  createScriptProcessor() {
+    const processor: FakeProcessor = {
+      onaudioprocess: null,
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+    };
+    this.processors.push(processor);
+    return processor;
+  }
+
+  createBuffer(_channels: number, length: number, sampleRate: number) {
+    return {
+      duration: length / sampleRate,
+      getChannelData: () => new Float32Array(length),
+    };
+  }
+
+  createBufferSource() {
+    const source: FakeSource = {
+      buffer: null,
+      onended: null,
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      start: vi.fn(),
+      stop: vi.fn(),
+    };
+    this.sources.push(source);
+    return source;
+  }
+}
+
+class FakeAudio {
+  static instances: FakeAudio[] = [];
+  onended: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  play = vi.fn(async () => {
+    queueMicrotask(() => this.onended?.());
+  });
+  pause = vi.fn(() => {});
+  src: string;
+
+  constructor(src: string) {
+    this.src = src;
+    FakeAudio.instances.push(this);
+  }
+}
+
+class FakeEventSource {
+  static instances: FakeEventSource[] = [];
+  onmessage: ((event: { data: string }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  closed = false;
+  url: string;
+  close = vi.fn(() => {
+    this.closed = true;
+  });
+
+  constructor(url: string) {
+    this.url = url;
+    FakeEventSource.instances.push(this);
+  }
+
+  emit(payload: unknown): void {
+    this.onmessage?.({ data: JSON.stringify(payload) });
+  }
+
+  fail(): void {
+    this.onerror?.();
+  }
+}
+
+class FakeMediaRecorder {
+  static instances: FakeMediaRecorder[] = [];
+  mimeType = "audio/webm";
+  state: "inactive" | "recording" = "inactive";
+  stopBlob: Blob | null = new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/webm" });
+  ondataavailable: ((event: { data: Blob }) => void) | null = null;
+  onstop: (() => void) | null = null;
+  start = vi.fn((timeslice?: number) => {
+    void timeslice;
+    this.state = "recording";
+  });
+  stop = vi.fn(() => {
+    if (this.state === "inactive") return;
+    this.state = "inactive";
+    if (this.stopBlob) this.emit(this.stopBlob);
+    this.onstop?.();
+  });
+  stream: unknown;
+
+  constructor(stream: unknown) {
+    this.stream = stream;
+    FakeMediaRecorder.instances.push(this);
+  }
+
+  emit(data: Blob): void {
+    this.ondataavailable?.({ data });
+  }
+}
+
+interface FetchRoute {
+  match: (url: string, init: RequestInit) => boolean;
+  handle: (url: string, init: RequestInit) => Response | Promise<Response>;
+}
+
+const fetchMock = vi.fn();
+let routes: FetchRoute[] = [];
+let fakeTrack: { stop: ReturnType<typeof vi.fn> };
+
+function route(
+  match: FetchRoute["match"],
+  handle: FetchRoute["handle"],
+): void {
+  routes.push({ match, handle });
+}
+
+function json(body: unknown, status = 200): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: new Headers({ "content-type": "application/json" }),
+    json: async () => body,
+    blob: async () => new Blob([JSON.stringify(body)], { type: "application/json" }),
+    body: null,
+  } as unknown as Response;
+}
+
+function pcmStream(samples: readonly number[] = [0, 0]): Response {
+  const bytes = new Uint8Array(samples.length * 2);
+  const view = new DataView(bytes.buffer);
+  samples.forEach((sample, index) => {
+    view.setInt16(index * 2, Math.max(-1, Math.min(1, sample)) * 32767, true);
+  });
+  return {
+    ok: true,
+    status: 200,
+    headers: new Headers({ "content-type": "audio/L16; rate=24000; channels=1" }),
+    body: new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes);
+        controller.close();
+      },
+    }),
+    blob: async () => new Blob([bytes], { type: "audio/L16" }),
+  } as unknown as Response;
+}
+
+function unaryAudio(): Response {
+  return {
+    ok: true,
+    status: 200,
+    headers: new Headers({ "content-type": "audio/mpeg" }),
+    body: null,
+    blob: async () => new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/mpeg" }),
+  } as unknown as Response;
+}
+
+function bodyOf(init: RequestInit): Record<string, unknown> {
+  return JSON.parse(String(init.body)) as Record<string, unknown>;
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
+function isTurn(url: string, init: RequestInit): boolean {
+  return url.endsWith("/turn") && init.method === "POST";
+}
+
+function isConfig(url: string, init: RequestInit): boolean {
+  return url.endsWith("/asr/config") && (init.method ?? "GET") === "GET";
+}
+
+function isBatch(url: string, init: RequestInit): boolean {
+  return url.endsWith("/asr/batch") && init.method === "POST";
+}
+
+function isUpload(url: string, init: RequestInit): boolean {
+  return url.includes("/asr/stream?") && init.method === "POST";
+}
+
+function isDelete(url: string, init: RequestInit): boolean {
+  return url.includes("/asr/stream?") && init.method === "DELETE";
+}
+
+function captureHandlers(overrides: Partial<{
+  isRelayActive: () => boolean;
+  onCaption: (line: { text: string; itemId?: string; final: boolean }) => void;
+  onError: (cause: unknown) => void;
+}> = {}) {
+  return {
+    isRelayActive: overrides.isRelayActive ?? (() => true),
+    onCaption: overrides.onCaption ?? vi.fn(),
+    onError: overrides.onError ?? vi.fn(),
+  };
+}
+
+async function beginCapture(
+  transport: ReturnType<typeof createPlannerComposedTransport>,
+  handlers: ReturnType<typeof captureHandlers>,
+  signal: AbortSignal,
+) {
+  route(isConfig, () => json({ mode: "stream", providerName: "test" }));
+  const pending = transport.startCapture(handlers, { signal });
+  await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+  const source = FakeEventSource.instances[0]!;
+  source.emit({ type: "ready", streamId: "stream-1" });
+  const session = await pending;
+  const context = FakeAudioContext.instances[FakeAudioContext.instances.length - 1]!;
+  return { session, source, context };
+}
+
+function nextTask(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+async function beginBatchCapture(
+  transport: ReturnType<typeof createPlannerComposedTransport>,
+  handlers: ReturnType<typeof captureHandlers>,
+  signal: AbortSignal,
+  activate?: () => void,
+) {
+  route(isConfig, () => json({ mode: "batch", providerName: "test" }));
+  const session = await transport.startCapture(handlers, { signal });
+  // The adapter marks the capture generation active only after startCapture
+  // resolves, so the transport samples the relay gate on the next task. Model
+  // that ordering instead of sampling while the generation is still pending.
+  activate?.();
+  await nextTask();
+  return session;
+}
+
+function emitWindow(context: FakeAudioContext, sample: number): void {
+  const processor = context.processors[0];
+  processor?.onaudioprocess?.({
+    inputBuffer: { getChannelData: () => new Float32Array([sample]) },
+  });
+}
+
+beforeEach(() => {
+  routes = [];
+  FakeAudioContext.instances = [];
+  FakeAudio.instances = [];
+  FakeEventSource.instances = [];
+  FakeMediaRecorder.instances = [];
+  fakeTrack = { stop: vi.fn() };
+
+  fetchMock.mockReset();
+  fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+    const url =
+      typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const requestInit = init ?? {};
+    const selected = routes.find((candidate) => candidate.match(url, requestInit));
+    if (!selected) {
+      return Promise.reject(
+        new Error(`Unexpected request: ${requestInit.method ?? "GET"} ${url}`),
+      );
+    }
+    return Promise.resolve(selected.handle(url, requestInit));
+  });
+
+  vi.stubGlobal("fetch", fetchMock);
+  vi.stubGlobal("AudioContext", FakeAudioContext);
+  vi.stubGlobal("Audio", FakeAudio);
+  vi.stubGlobal("EventSource", FakeEventSource);
+  vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+  vi.stubGlobal("navigator", {
+    mediaDevices: {
+      getUserMedia: vi.fn(async () => ({
+        getTracks: () => [fakeTrack],
+      })),
+    },
+  });
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.clearAllMocks();
+});
+
+describe("planner composed transport", () => {
+  it("uses the server's composed reply for the opening", async () => {
+    route(isTurn, () =>
+      json({
+        result: {
+          reply: "Hello Ada. Tell me about the project you are most proud of.",
+          missingFields: [],
+          config: null,
+          ready: false,
+        },
+      }),
+    );
+    const transport = createPlannerComposedTransport({ generationId: "gen/1" });
+
+    const opening = await transport.open(
+      {
+        candidateName: "Ada",
+        greeting: "Welcome Ada, this is a mock interview.",
+        asksReady: true,
+      },
+      { signal: new AbortController().signal },
+    );
+
+    expect(opening.utterances).toEqual([
+      { text: "Hello Ada. Tell me about the project you are most proud of." },
+    ]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/v1/interviews/composed-generation/gen%2F1/turn");
+    expect(bodyOf(init)).toEqual({ messages: [] });
+
+    await transport.dispose();
+  });
+
+  it("posts the turn history and deduplicates a retried idempotency key", async () => {
+    let calls = 0;
+    route(isTurn, () => {
+      calls += 1;
+      return json({
+        result: {
+          reply: calls === 1 ? "Welcome. First question?" : `Reply ${calls}.`,
+          missingFields: [],
+          config: null,
+          ready: calls === 3,
+        },
+      });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const signal = new AbortController().signal;
+
+    await transport.open(
+      { candidateName: null, greeting: "ignored", asksReady: false },
+      { signal },
+    );
+    const first = await transport.submitTurn(
+      { text: "I built a thing.", source: "voice", idempotencyKey: "key-1" },
+      { signal },
+    );
+    expect(first).toEqual({
+      utterances: [{ text: "Reply 2." }],
+      endCall: false,
+    });
+
+    const retried = await transport.submitTurn(
+      { text: "different words", source: "voice", idempotencyKey: "key-1" },
+      { signal },
+    );
+    expect(retried).toEqual(first);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    const second = await transport.submitTurn(
+      { text: "A second answer.", source: "typed", idempotencyKey: "key-2" },
+      { signal },
+    );
+    expect(second.endCall).toBe(true);
+
+    const [url, init] = fetchMock.mock.calls[2] as [string, RequestInit];
+    expect(url).toBe("/api/v1/interviews/composed-generation/gen-1/turn");
+    expect(bodyOf(init)).toEqual({
+      messages: [
+        { role: "agent", content: "Welcome. First question?" },
+        { role: "candidate", content: "I built a thing." },
+        { role: "agent", content: "Reply 2." },
+        { role: "candidate", content: "A second answer." },
+      ],
+    });
+    expect(new Headers(init.headers).get("x-idempotency-key")).toBe("key-2");
+
+    await transport.dispose();
+  });
+
+  it("falls back from a refused speech stream to unary exactly once", async () => {
+    const streamCalls: string[] = [];
+    const unaryCalls: string[] = [];
+    route(
+      (url) => url.endsWith("/tts/stream"),
+      (url) => {
+        streamCalls.push(url);
+        return json(
+          { error: { code: "stream_unsupported", message: "Streaming is unavailable." } },
+          409,
+        );
+      },
+    );
+    route(
+      (url) => url.endsWith("/tts"),
+      (url) => {
+        unaryCalls.push(url);
+        return unaryAudio();
+      },
+    );
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+
+    await transport.speak(
+      { text: "One streamed reply." },
+      { signal: new AbortController().signal },
+    );
+
+    expect(streamCalls).toHaveLength(1);
+    expect(unaryCalls).toHaveLength(1);
+    expect(FakeAudio.instances).toHaveLength(1);
+    expect(FakeAudio.instances[0]!.play).toHaveBeenCalledTimes(1);
+
+    await transport.dispose();
+  });
+
+  it("speaks the closing line through the unary route only", async () => {
+    const streamCalls: string[] = [];
+    const unaryCalls: string[] = [];
+    route(
+      (url) => url.endsWith("/tts/stream"),
+      (url) => {
+        streamCalls.push(url);
+        return pcmStream();
+      },
+    );
+    route(
+      (url) => url.endsWith("/tts"),
+      (url) => {
+        unaryCalls.push(url);
+        return unaryAudio();
+      },
+    );
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+
+    await transport.speakClosing?.("Thanks for practising.");
+
+    expect(streamCalls).toHaveLength(0);
+    expect(unaryCalls).toHaveLength(1);
+    expect(FakeAudio.instances).toHaveLength(1);
+    expect(FakeAudio.instances[0]!.src).toBeTruthy();
+
+    await transport.dispose();
+  });
+
+  it("relays active windows in order and coalesces the queued ones", async () => {
+    const firstResponse = deferred<Response>();
+    const posted: string[] = [];
+    route(isUpload, (_url, init) => {
+      const audio = bodyOf(init).audioBase64;
+      posted.push(String(audio));
+      return posted.length === 1 ? firstResponse.promise : json({ ok: true });
+    });
+
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    let active = true;
+    const handlers = captureHandlers({ isRelayActive: () => active });
+    const { session, context } = await beginCapture(transport, handlers, controller.signal);
+
+    active = false;
+    emitWindow(context, 0.9);
+    await Promise.resolve();
+    expect(posted).toHaveLength(0);
+    active = true;
+
+    emitWindow(context, 0.1);
+    await vi.waitFor(() => expect(posted).toHaveLength(1));
+
+    emitWindow(context, 0.2);
+    emitWindow(context, -0.3);
+    firstResponse.resolve(json({ ok: true }));
+    await vi.waitFor(() => expect(posted).toHaveLength(2));
+
+    const windowA = encodePcm16Base64(new Float32Array([0.1]));
+    const windowB = encodePcm16Base64(new Float32Array([0.2]));
+    const windowC = encodePcm16Base64(new Float32Array([-0.3]));
+    expect(posted[0]).toBe(windowA);
+    expect(posted[1]).toBe(mergePcmBase64([windowB, windowC]));
+
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("finalizes the trailing transcript once and suppresses the late caption", async () => {
+    let source: FakeEventSource | null = null;
+    route(isDelete, () => {
+      source?.emit({ type: "transcript", text: "I led a team to launch it." });
+      source?.emit({ type: "final", decisive: true });
+      return json({ ok: true });
+    });
+
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const captions: Array<{ text: string; itemId?: string; final: boolean }> = [];
+    const handlers = captureHandlers({
+      onCaption: (line) => captions.push(line),
+    });
+    const started = await beginCapture(transport, handlers, controller.signal);
+    source = started.source;
+
+    source.emit({ type: "partial", text: "I led a team" });
+    expect(captions).toHaveLength(1);
+    expect(captions[0]).toMatchObject({ text: "I led a team", final: false });
+
+    const first = await started.session.finalize({ signal: controller.signal });
+    expect(first).toEqual({
+      text: "I led a team to launch it.",
+      itemId: expect.any(String),
+    });
+    expect(captions).toHaveLength(1);
+
+    const second = await started.session.finalize({ signal: controller.signal });
+    expect(second).toBeNull();
+
+    await started.session.stop();
+    await transport.dispose();
+  });
+
+  it("waits for the provider final before returning the trailing answer", async () => {
+    const gate = deferred<void>();
+    let deleteStarted = false;
+    let source: FakeEventSource | null = null;
+    route(isDelete, async () => {
+      deleteStarted = true;
+      source?.emit({ type: "transcript", text: "I led a team" });
+      await gate.promise;
+      return json({ ok: true });
+    });
+
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const handlers = captureHandlers();
+    const started = await beginCapture(transport, handlers, controller.signal);
+    source = started.source;
+
+    started.source.emit({ type: "partial", text: "I led" });
+    const finalize = started.session.finalize({ signal: controller.signal });
+    await vi.waitFor(() => expect(deleteStarted).toBe(true));
+
+    gate.resolve();
+    // Let DELETE settle and the tail wait start before the provider final.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    started.source.emit({ type: "transcript", text: "I led a team to launch it." });
+    started.source.emit({ type: "final", decisive: true });
+
+    await expect(finalize).resolves.toEqual({
+      text: "I led a team to launch it.",
+      itemId: expect.any(String),
+    });
+
+    await started.session.stop();
+    await transport.dispose();
+  });
+
+  it("releases the capture when the PCM relay cannot start", async () => {
+    route(isConfig, () => json({ mode: "stream", providerName: "test" }));
+    class BrokenAudioContext {
+      constructor() {
+        throw new Error("Audio is unavailable.");
+      }
+    }
+    vi.stubGlobal("AudioContext", BrokenAudioContext);
+
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const handlers = captureHandlers();
+    const controller = new AbortController();
+    const pending = transport.startCapture(handlers, { signal: controller.signal });
+    await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+    FakeEventSource.instances[0]!.emit({ type: "ready", streamId: "stream-1" });
+
+    await expect(pending).rejects.toMatchObject({
+      code: "mic_failed",
+      retryable: true,
+    });
+    expect(fakeTrack.stop).toHaveBeenCalledTimes(1);
+
+    // The failed runtime must not stay registered and block the next attempt.
+    vi.stubGlobal("AudioContext", FakeAudioContext);
+    const retry = transport.startCapture(handlers, { signal: controller.signal });
+    await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(2));
+    FakeEventSource.instances[1]!.emit({ type: "ready", streamId: "stream-2" });
+    const session = await retry;
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("cancels a stream handshake when the caller aborts", async () => {
+    route(isConfig, () => json({ mode: "stream", providerName: "test" }));
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const handlers = captureHandlers();
+    const pending = transport.startCapture(handlers, { signal: controller.signal });
+    await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+    const source = FakeEventSource.instances[0]!;
+
+    controller.abort();
+    source.emit({ type: "ready", streamId: "stream-1" });
+
+    await expect(pending).rejects.toMatchObject({ code: "aborted" });
+    expect(source.close).toHaveBeenCalledTimes(1);
+    expect(fakeTrack.stop).toHaveBeenCalledTimes(1);
+
+    await transport.dispose();
+  });
+
+  it("reports a ready opening to the result observer", async () => {
+    const config = {
+      purpose: "practice",
+      jobRole: "Engineer",
+      jobDescription: "Build",
+      strictness: "balanced",
+      category: "technical",
+    };
+    route(isTurn, () =>
+      json({
+        result: {
+          reply: "The plan is ready.",
+          missingFields: [],
+          config,
+          ready: true,
+        },
+      }),
+    );
+    const onResult = vi.fn();
+    const transport = createPlannerComposedTransport({
+      generationId: "gen-1",
+      onResult,
+    });
+
+    const opening = await transport.open(
+      { candidateName: null, greeting: "ignored", asksReady: false },
+      { signal: new AbortController().signal },
+    );
+
+    expect(opening.utterances).toEqual([{ text: "The plan is ready." }]);
+    expect(onResult).toHaveBeenCalledTimes(1);
+    expect(onResult).toHaveBeenCalledWith(
+      expect.objectContaining({ config, ready: true }),
+    );
+
+    await transport.dispose();
+  });
+
+  it("redacts URLs, credentials and control characters from failures", async () => {
+    route(isTurn, () =>
+      json(
+        {
+          error: {
+            code: "provider_failed",
+            message:
+              "Upstream https://api.example.test/v1?token=secret-token failed for key=abc123\nboom \u2028.",
+          },
+        },
+        502,
+      ),
+    );
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+
+    const error = await transport
+      .open(
+        { candidateName: null, greeting: "ignored", asksReady: false },
+        { signal: new AbortController().signal },
+      )
+      .catch((cause: unknown) => cause);
+
+    expect(error).toBeInstanceOf(ComposedTransportError);
+    const failure = error as ComposedTransportError;
+    expect(failure.code).toBe("provider_failed");
+    expect(failure.retryable).toBe(true);
+    expect(failure.message).toContain("[url]");
+    expect(failure.message).toContain("key=[redacted]");
+    expect(failure.message).not.toContain("secret-token");
+    expect(failure.message).not.toContain("abc123");
+    expect(failure.message).not.toContain("\n");
+    expect(failure.message).toMatch(/^[\x20-\x7e]*$/);
+    expect(failure.message.length).toBeLessThanOrEqual(300);
+
+    await transport.dispose();
+  });
+
+  it("keeps the SSE bridge when the server says stream and never records", async () => {
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const { session, source } = await beginCapture(
+      transport,
+      captureHandlers(),
+      controller.signal,
+    );
+
+    expect(source.url).toBe("/api/v1/interviews/composed-generation/gen-1/asr/stream");
+    expect(FakeMediaRecorder.instances).toHaveLength(0);
+
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("records one batch window and uploads it on finalize without opening the bridge", async () => {
+    const uploaded: Array<Record<string, unknown>> = [];
+    route(isBatch, (_url, init) => {
+      uploaded.push(bodyOf(init));
+      return json({ text: "  The project shipped on time.  " });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const captions = vi.fn();
+    const handlers = captureHandlers({ onCaption: captions });
+    const session = await beginBatchCapture(transport, handlers, controller.signal);
+
+    expect(FakeEventSource.instances).toHaveLength(0);
+    expect(FakeMediaRecorder.instances).toHaveLength(1);
+    const recorder = FakeMediaRecorder.instances[0]!;
+    expect(recorder.start).toHaveBeenCalledTimes(1);
+
+    recorder.emit(new Blob([new Uint8Array([1, 2, 3])], { type: "audio/webm" }));
+    const first = await session.finalize({ signal: controller.signal });
+
+    expect(first).toEqual({
+      text: "The project shipped on time.",
+      itemId: expect.any(String),
+    });
+    expect(captions).not.toHaveBeenCalled();
+    expect(uploaded).toHaveLength(1);
+    expect(uploaded[0]!.mimeType).toBe("audio/webm");
+    expect(typeof uploaded[0]!.audioBase64).toBe("string");
+
+    const second = await session.finalize({ signal: controller.signal });
+    expect(second).toBeNull();
+    expect(uploaded).toHaveLength(1);
+
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("discards the batch window on stop without uploading", async () => {
+    let batches = 0;
+    route(isBatch, () => {
+      batches += 1;
+      return json({ text: "late words" });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const handlers = captureHandlers();
+    const session = await beginBatchCapture(transport, handlers, controller.signal);
+
+    FakeMediaRecorder.instances[0]!.emit(
+      new Blob([new Uint8Array([9, 9, 9])], { type: "audio/webm" }),
+    );
+    await session.stop();
+
+    expect(batches).toBe(0);
+    await expect(session.finalize({ signal: controller.signal })).resolves.toBeNull();
+    expect(batches).toBe(0);
+    expect(handlers.onCaption).not.toHaveBeenCalled();
+    expect(handlers.onError).not.toHaveBeenCalled();
+
+    await transport.dispose();
+  });
+
+  it("drops a batch window recorded while the relay is inactive", async () => {
+    let batches = 0;
+    route(isBatch, () => {
+      batches += 1;
+      return json({ text: "interviewer echo" });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    let active = false;
+    const handlers = captureHandlers({ isRelayActive: () => active });
+    const session = await beginBatchCapture(transport, handlers, controller.signal);
+
+    FakeMediaRecorder.instances[0]!.emit(
+      new Blob([new Uint8Array([5, 5, 5])], { type: "audio/webm" }),
+    );
+    const idle = await session.finalize({ signal: controller.signal });
+
+    expect(idle).toBeNull();
+    expect(batches).toBe(0);
+
+    active = true;
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("keeps only batch windows that were active for the whole recording span", async () => {
+    const uploads: string[] = [];
+    route(isBatch, (_url, init) => {
+      uploads.push(String(bodyOf(init).audioBase64));
+      return json({ text: "" });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    let active = true;
+    const handlers = captureHandlers({ isRelayActive: () => active });
+    const session = await beginBatchCapture(transport, handlers, controller.signal);
+    const recorder = FakeMediaRecorder.instances[0]!;
+    recorder.stopBlob = null;
+    const emit = (byte: number): void => {
+      recorder.emit(new Blob([new Uint8Array([byte])], { type: "audio/webm" }));
+    };
+
+    emit(1); // window starts active
+    active = false; // interviewer audio begins
+    emit(2); // window ends inactive
+    active = true; // playback finishes before the next chunk arrives
+    emit(3); // this window overlapped playback
+    emit(4); // unaffected window
+
+    const result = await session.finalize({ signal: controller.signal });
+    expect(result).toBeNull();
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0]).toBe(toBase64(new Uint8Array([1, 4]).buffer));
+
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("returns the trailing batch recording when muting stops capture", async () => {
+    const uploads: Array<Record<string, unknown>> = [];
+    route(isBatch, (_url, init) => {
+      uploads.push(bodyOf(init));
+      return json({ text: "  Last words.  " });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    let active = true;
+    const captions = vi.fn();
+    const handlers = captureHandlers({
+      isRelayActive: () => active,
+      onCaption: captions,
+    });
+    const session = await beginBatchCapture(transport, handlers, controller.signal);
+
+    // The adapter invalidates the relay for this generation before calling
+    // finalize on mute. The audio was recorded while the mic was live.
+    active = false;
+    const result = await session.finalize({ signal: controller.signal });
+
+    expect(result).toEqual({
+      text: "Last words.",
+      itemId: expect.any(String),
+    });
+    expect(uploads).toHaveLength(1);
+    expect(captions).not.toHaveBeenCalled();
+
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("fails a refused batch upload explicitly with a retryable microphone error", async () => {
+    route(isBatch, () =>
+      json({ error: { code: "provider_failed", message: "The upstream ASR broke." } }, 502),
+    );
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const handlers = captureHandlers();
+    const session = await beginBatchCapture(transport, handlers, controller.signal);
+
+    FakeMediaRecorder.instances[0]!.emit(
+      new Blob([new Uint8Array([7, 7, 7])], { type: "audio/webm" }),
+    );
+
+    await expect(session.finalize({ signal: controller.signal })).rejects.toMatchObject({
+      name: "ComposedTransportError",
+      code: "mic_failed",
+      message: "Voice input could not be transcribed. Try again.",
+      retryable: true,
+    });
+    expect(handlers.onCaption).not.toHaveBeenCalled();
+
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("re-uploads the recorded batch window after a failed upload", async () => {
+    const uploads: Array<Record<string, unknown>> = [];
+    route(isBatch, (_url, init) => {
+      uploads.push(bodyOf(init));
+      if (uploads.length === 1) {
+        return json(
+          { error: { code: "provider_failed", message: "The upstream ASR broke." } },
+          502,
+        );
+      }
+      return json({ text: "  The words survived.  " });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const handlers = captureHandlers();
+    const session = await beginBatchCapture(transport, handlers, controller.signal);
+
+    FakeMediaRecorder.instances[0]!.emit(
+      new Blob([new Uint8Array([1, 2, 3])], { type: "audio/webm" }),
+    );
+
+    await expect(session.finalize({ signal: controller.signal })).rejects.toMatchObject({
+      name: "ComposedTransportError",
+      code: "mic_failed",
+      retryable: true,
+    });
+    expect(uploads).toHaveLength(1);
+
+    const retried = await session.finalize({ signal: controller.signal });
+    expect(retried).toEqual({
+      text: "The words survived.",
+      itemId: expect.any(String),
+    });
+    expect(uploads).toHaveLength(2);
+    expect(uploads[1]!.audioBase64).toBe(uploads[0]!.audioBase64);
+
+    await expect(session.finalize({ signal: controller.signal })).resolves.toBeNull();
+    expect(uploads).toHaveLength(2);
+
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("keeps the answer spoken and muted before the first recorder tick", async () => {
+    const uploads: Array<Record<string, unknown>> = [];
+    route(isBatch, (_url, init) => {
+      uploads.push(bodyOf(init));
+      return json({ text: "  First words.  " });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    // The adapter's relay gate reads inactive until it activates the capture
+    // generation, which happens only after startCapture() resolves.
+    let activated = false;
+    let speaking = false;
+    const handlers = captureHandlers({
+      isRelayActive: () => activated && !speaking,
+    });
+    const session = await beginBatchCapture(
+      transport,
+      handlers,
+      controller.signal,
+      () => {
+        activated = true;
+      },
+    );
+
+    // The candidate speaks and mutes before the recorder's first window ends,
+    // so no dataavailable callback ever sampled an active window boundary.
+    speaking = true;
+    const result = await session.finalize({ signal: controller.signal });
+
+    expect(result).toEqual({ text: "First words.", itemId: expect.any(String) });
+    expect(uploads).toHaveLength(1);
+
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("drops a first batch window that was never active", async () => {
+    let uploads = 0;
+    route(isBatch, () => {
+      uploads += 1;
+      return json({ text: "interviewer echo" });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    let activated = false;
+    // Activation alone does not make the relay eligible: the interviewer holds
+    // the gate closed for this window's whole life.
+    let speaking = true;
+    const handlers = captureHandlers({
+      isRelayActive: () => activated && !speaking,
+    });
+    const session = await beginBatchCapture(
+      transport,
+      handlers,
+      controller.signal,
+      () => {
+        activated = true;
+      },
+    );
+
+    speaking = false; // playback ends, then the candidate mutes
+    const result = await session.finalize({ signal: controller.signal });
+
+    expect(result).toBeNull();
+    expect(uploads).toBe(0);
+
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("returns a shared batch transcript to only one finalize caller", async () => {
+    const gate = deferred<Response>();
+    const uploads: Array<Record<string, unknown>> = [];
+    route(isBatch, (_url, init) => {
+      uploads.push(bodyOf(init));
+      return gate.promise;
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const session = await beginBatchCapture(
+      transport,
+      captureHandlers(),
+      controller.signal,
+    );
+    FakeMediaRecorder.instances[0]!.emit(
+      new Blob([new Uint8Array([1, 2, 3])], { type: "audio/webm" }),
+    );
+
+    // The hook can flush the buffered voice and mute while that flush is still
+    // waiting on the upload; both calls finalize the same session.
+    const flush = session.finalize({ signal: controller.signal });
+    const mute = session.finalize({ signal: controller.signal });
+    gate.resolve(json({ text: "  Only once.  " }));
+
+    const results = await Promise.all([flush, mute]);
+    expect(results.filter((line) => line !== null)).toHaveLength(1);
+    expect(results.find((line) => line !== null)).toEqual({
+      text: "Only once.",
+      itemId: expect.any(String),
+    });
+    expect(uploads).toHaveLength(1);
+
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("releases capture when the recorder never reports its final chunk", async () => {
+    route(isBatch, () => json({ text: "The words before the stall." }));
+    const transport = createPlannerComposedTransport({
+      generationId: "gen-1",
+      batchStopTimeoutMs: 20,
+    });
+    const controller = new AbortController();
+    const session = await beginBatchCapture(
+      transport,
+      captureHandlers(),
+      controller.signal,
+    );
+    const recorder = FakeMediaRecorder.instances[0]!;
+    recorder.emit(new Blob([new Uint8Array([4, 5, 6])], { type: "audio/webm" }));
+    // A recorder whose stop event never fires (a suspended tab, a detached
+    // device) must not hold finalize or the microphone forever.
+    recorder.stop = vi.fn(() => {
+      recorder.state = "inactive";
+    });
+
+    const result = await session.finalize({ signal: controller.signal });
+
+    expect(result).toEqual({
+      text: "The words before the stall.",
+      itemId: expect.any(String),
+    });
+    expect(fakeTrack.stop).toHaveBeenCalled();
+
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("keeps an in-flight upload when stop races the finalize", async () => {
+    const uploads: Array<Record<string, unknown>> = [];
+    route(isBatch, (_url, init) => {
+      uploads.push(bodyOf(init));
+      return json({ text: "  The answer survives.  " });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const session = await beginBatchCapture(
+      transport,
+      captureHandlers(),
+      controller.signal,
+    );
+    FakeMediaRecorder.instances[0]!.emit(
+      new Blob([new Uint8Array([7, 8, 9])], { type: "audio/webm" }),
+    );
+
+    // Completion stops capture while the mute's flush is still finalizing.
+    const finalize = session.finalize({ signal: controller.signal });
+    const stop = session.stop();
+
+    await expect(finalize).resolves.toEqual({
+      text: "The answer survives.",
+      itemId: expect.any(String),
+    });
+    await stop;
+    expect(uploads).toHaveLength(1);
+
+    await transport.dispose();
+  });
+
+  it("posts nothing when capture is stopped before finalize", async () => {
+    let deletes = 0;
+    route(isDelete, () => {
+      deletes += 1;
+      return json({ ok: true });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const started = await beginCapture(
+      transport,
+      captureHandlers(),
+      controller.signal,
+    );
+    started.source.emit({ type: "partial", text: "Not an answer." });
+
+    // stopCapture() releases provider capture and posts nothing; a discard or
+    // finalize that follows must not upload the buffered words either.
+    await started.session.stop();
+    await expect(
+      started.session.finalize({ signal: controller.signal }),
+    ).resolves.toBeNull();
+    expect(deletes).toBe(0);
+
+    await transport.dispose();
+  });
+
+  it("returns a shared stream transcript to only one finalize caller", async () => {
+    const gate = deferred<void>();
+    let source: FakeEventSource | null = null;
+    route(isDelete, async () => {
+      source?.emit({ type: "transcript", text: "The streamed answer." });
+      source?.emit({ type: "final", decisive: true });
+      await gate.promise;
+      return json({ ok: true });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const started = await beginCapture(
+      transport,
+      captureHandlers(),
+      controller.signal,
+    );
+    source = started.source;
+    source.emit({ type: "partial", text: "The streamed" });
+
+    // A flushSpoken() and the mute that follows it can overlap.
+    const flush = started.session.finalize({ signal: controller.signal });
+    const mute = started.session.finalize({ signal: controller.signal });
+    gate.resolve();
+
+    const results = await Promise.all([flush, mute]);
+    expect(results.filter((line) => line !== null)).toHaveLength(1);
+    expect(results.find((line) => line !== null)).toEqual({
+      text: "The streamed answer.",
+      itemId: expect.any(String),
+    });
+
+    await started.session.stop();
+    await transport.dispose();
+  });
+
+  it("disposes the capture and playback resources once, idempotently", async () => {
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const handlers = captureHandlers();
+    const { source, context } = await beginCapture(transport, handlers, controller.signal);
+
+    await Promise.all([transport.dispose(), transport.dispose()]);
+    await transport.dispose();
+
+    expect(source.close).toHaveBeenCalledTimes(1);
+    expect(fakeTrack.stop).toHaveBeenCalledTimes(1);
+    expect(context.close).toHaveBeenCalledTimes(1);
+    await expect(
+      transport.submitTurn(
+        { text: "too late", source: "typed", idempotencyKey: "key-1" },
+        { signal: new AbortController().signal },
+      ),
+    ).rejects.toMatchObject({ code: "disposed" });
+  });
+
+  it("reports the config from a successful turn to the result observer", async () => {
+    const config = {
+      purpose: "practice",
+      jobRole: "Engineer",
+      jobDescription: "Build",
+      strictness: "balanced",
+      category: "technical",
+    };
+    let turnCalls = 0;
+    route(isTurn, () => {
+      turnCalls += 1;
+      if (turnCalls === 1) {
+        return json({
+          result: {
+            reply: "Welcome. Tell me about yourself.",
+            missingFields: [],
+            config: null,
+            ready: false,
+          },
+        });
+      }
+      return json({
+        result: {
+          reply: "The plan is ready.",
+          missingFields: [],
+          config,
+          ready: true,
+        },
+      });
+    });
+    const onResult = vi.fn();
+    const transport = createPlannerComposedTransport({
+      generationId: "gen-1",
+      onResult,
+    });
+    const signal = new AbortController().signal;
+
+    const opening = await transport.open(
+      { candidateName: null, greeting: "ignored", asksReady: false },
+      { signal },
+    );
+    expect(opening.utterances).toHaveLength(1);
+    expect(onResult).not.toHaveBeenCalled();
+
+    const reply = await transport.submitTurn(
+      { text: "I led a team.", source: "typed", idempotencyKey: "key-1" },
+      { signal },
+    );
+
+    expect(reply.endCall).toBe(true);
+    expect(onResult).toHaveBeenCalledTimes(1);
+    expect(onResult).toHaveBeenCalledWith(
+      expect.objectContaining({ config, ready: true }),
+    );
+
+    await transport.dispose();
+  });
+
+  it("reports once per server turn and not after a failed turn", async () => {
+    const replies = [
+      { reply: "Opening", missingFields: [], config: null, ready: false },
+      { reply: "First reply.", missingFields: [], config: null, ready: false },
+      { reply: "Second reply.", missingFields: [], config: null, ready: false },
+    ];
+    let calls = 0;
+    route(isTurn, () => {
+      calls += 1;
+      if (calls <= replies.length) return json({ result: replies[calls - 1] });
+      return json({ error: { code: "provider_failed", message: "No provider." } }, 502);
+    });
+    const onResult = vi.fn();
+    const transport = createPlannerComposedTransport({
+      generationId: "gen-1",
+      onResult,
+    });
+    const signal = new AbortController().signal;
+
+    await transport.open(
+      { candidateName: null, greeting: "ignored", asksReady: false },
+      { signal },
+    );
+    await transport.submitTurn(
+      { text: "First answer.", source: "typed", idempotencyKey: "key-1" },
+      { signal },
+    );
+    await transport.submitTurn(
+      { text: "Second answer.", source: "typed", idempotencyKey: "key-2" },
+      { signal },
+    );
+    expect(onResult).toHaveBeenCalledTimes(2);
+
+    await expect(
+      transport.submitTurn(
+        { text: "Failed answer.", source: "typed", idempotencyKey: "key-3" },
+        { signal },
+      ),
+    ).rejects.toBeInstanceOf(ComposedTransportError);
+    expect(onResult).toHaveBeenCalledTimes(2);
+
+    // A replayed key returns the cached reply; it is not a second turn.
+    await transport.submitTurn(
+      { text: "Second answer.", source: "typed", idempotencyKey: "key-2" },
+      { signal },
+    );
+    expect(onResult).toHaveBeenCalledTimes(2);
+    expect(calls).toBe(4);
+
+    await transport.dispose();
+  });
+
+  it("still speaks the reply when the result observer throws", async () => {
+    const order: string[] = [];
+    route(isTurn, () =>
+      json({
+        result: {
+          reply: "A real reply.",
+          missingFields: [],
+          config: null,
+          ready: false,
+        },
+      }),
+    );
+    route(
+      (url) => url.endsWith("/tts/stream"),
+      () => {
+        order.push("speak");
+        return json(
+          { error: { code: "stream_unsupported", message: "Streaming is unavailable." } },
+          409,
+        );
+      },
+    );
+    route((url) => url.endsWith("/tts"), () => unaryAudio());
+    const onResult = vi.fn(() => {
+      order.push("result");
+      throw new Error("observer failed");
+    });
+    const transport = createPlannerComposedTransport({
+      generationId: "gen-1",
+      onResult,
+    });
+    const signal = new AbortController().signal;
+
+    const reply = await transport.submitTurn(
+      { text: "I led a team.", source: "typed", idempotencyKey: "key-1" },
+      { signal },
+    );
+
+    expect(onResult).toHaveBeenCalledTimes(1);
+    await transport.speak(reply.utterances[0]!, { signal });
+
+    expect(order).toEqual(["result", "speak"]);
+    expect(FakeAudio.instances).toHaveLength(1);
+    expect(FakeAudio.instances[0]!.play).toHaveBeenCalledTimes(1);
+
+    await transport.dispose();
+  });
+
+  it("resolves a deferred generation id exactly once for the first open", async () => {
+    const urls: string[] = [];
+    route(isTurn, (url) => {
+      urls.push(url);
+      return json({
+        result: { reply: "Hello.", missingFields: [], config: null, ready: false },
+      });
+    });
+    const resolveGenerationId = vi.fn(async () => "gen-2");
+    const transport = createPlannerComposedTransport({
+      generationId: resolveGenerationId,
+    });
+    const signal = new AbortController().signal;
+
+    await transport.open(
+      { candidateName: null, greeting: "ignored", asksReady: false },
+      { signal },
+    );
+    await transport.submitTurn(
+      { text: "I led a team.", source: "typed", idempotencyKey: "key-1" },
+      { signal },
+    );
+
+    expect(resolveGenerationId).toHaveBeenCalledTimes(1);
+    expect(urls).toEqual([
+      "/api/v1/interviews/composed-generation/gen-2/turn",
+      "/api/v1/interviews/composed-generation/gen-2/turn",
+    ]);
+
+    await transport.dispose();
+  });
+});

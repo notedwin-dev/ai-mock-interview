@@ -128,6 +128,31 @@ describe("composed generation routes", () => {
     expect(mocks.runAgentTurn).toHaveBeenCalledWith(USER, { messages });
   });
 
+  it("replays a retried turn instead of calling the provider twice", async () => {
+    const messages = [{ role: "candidate", content: "I want practice" }];
+    const send = () =>
+      turn(
+        new Request("http://localhost/api/v1/interviews/composed-generation/g1/turn", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-idempotency-key": "turn-replay-1",
+          },
+          body: JSON.stringify({ messages }),
+        }),
+        ctx,
+      );
+
+    const first = await send();
+    const second = await send();
+
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    // A lost response retried with the same key must not bill a second call.
+    expect(mocks.runAgentTurn).toHaveBeenCalledTimes(1);
+    expect(await second.json()).toEqual(await first.clone().json());
+  });
+
   it("maps provider failures to safe envelopes and malformed turns to 400", async () => {
     mocks.runAgentTurn.mockRejectedValueOnce(
       new LlmError("generation_failed", "provider refused sk-secret at https://secret.host"),

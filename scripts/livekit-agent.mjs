@@ -18,8 +18,14 @@ import {
   AIMIS_REALTIME_MODEL_ID,
   AIMIS_REALTIME_ROOM_PROVIDERS,
   AIMIS_WORKER_TOKEN_HEADER,
+  TYPED_TURN_MAX_CHARS,
   TYPED_TURN_TOPIC,
 } from "../src/lib/utils/constants.mjs";
+
+// Re-exported so the agent tests exercise the real character guard instead of
+// reading `undefined` from this module. The constant stays owned by the shared
+// constants module; this is only a pass-through.
+export { TYPED_TURN_MAX_CHARS };
 
 /**
  * AIMIS single LiveKit agent. One deployment serves both roles:
@@ -360,7 +366,6 @@ function relatedText(a, b) {
 /* --------------------------- typed turns (FR-SETUP-006) ---------------------- */
 
 /** Bounds a typed planner answer on both wires (browser input and worker parse). */
-export const TYPED_TURN_MAX_CHARS = 2000;
 const TYPED_TURN_MAX_BYTES = 8192;
 const CANDIDATE_IDENTITY_PREFIX = "candidate-";
 

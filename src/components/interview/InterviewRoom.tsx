@@ -1,14 +1,266 @@
 "use client";
 
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { EndInterviewButton } from "@/components/interview/EndInterviewButton";
+import { ConversationShell } from "@/components/interview/conversation/ConversationShell";
+import {
+  useConversationRoom,
+  type ConversationRoomView,
+} from "@/components/interview/conversation/use-conversation-room";
+import { createComposedAdapter } from "@/lib/interview/conversation/adapters/composed";
+import {
+  REALTIME_ROOM_EVENT,
+  createRealtimeAdapter,
+  type RealtimeRoom,
+  type RealtimeRoomListener,
+} from "@/lib/interview/conversation/adapters/realtime";
+import type { RealtimeHistoryTurn } from "@/lib/interview/conversation/adapters/realtime";
+import type { ConversationAdapter } from "@/lib/interview/conversation/contract";
+import { interviewerScript } from "@/lib/interview/conversation/script";
+import { createInterviewerComposedTransport } from "@/lib/interview/conversation/transports/interviewer-composed";
+import { createLiveKitRoom } from "@/lib/interview/conversation/transports/livekit-room";
+import { requestEndInterview } from "@/lib/interview/end-interview-client";
 import type { InvitationView } from "@/lib/interview/invitations";
-import { VoiceRoomShell } from "@/components/interview/VoiceRoomShell";
-import { useComposedInterview } from "@/components/interview/interview-room/use-composed-interview";
-import { useRealtimeInterview } from "@/components/interview/interview-room/use-realtime-interview";
+import { evaluationModeLabel } from "@/lib/interview/labels";
 
 /**
- * Live interview room. One shared shell, one runtime-specific adapter:
- * composed (custom ASR/LLM/TTS over the token API) or realtime (LiveKit).
- * Exactly one runtime UI is rendered per session.
+ * The realtime adapter's disconnect notice.
+ *
+ * The adapter emits this with code "room_disconnected", but exports neither
+ * the code nor the message, and useConversationRoom reduces the event to the
+ * message in `view.error`. Matching this exact text is therefore the only
+ * disconnect signal the page can use without changing the hook or adapter.
+ */
+const REALTIME_DISCONNECT_MESSAGE =
+  "The live room disconnected. Rejoin to continue the interview.";
+
+/**
+ * Realtime failures that mean the room or worker never reached a usable state.
+ * The adapter reports these with the verbatim messages below because it exports
+ * neither codes nor constants. A fresh adapter/attempt is the only recovery:
+ * the realtime `start()` is once-only, so retrying it cannot reconnect.
+ */
+export const REALTIME_RECONNECT_MESSAGES: ReadonlySet<string> = new Set([
+  REALTIME_DISCONNECT_MESSAGE,
+  "The live room could not be reached. Your room token may have been refused.",
+  "The AI interviewer did not start the conversation in time. Try again.",
+]);
+
+/**
+ * The realtime interviewer worker does not handle typed turns, so the page must
+ * not offer that action until worker support exists. The shared shell exposes
+ * the typed bar on every surface; a page-only view drops the draft changes and
+ * the submit, which keeps the control empty and its submit disabled. The
+ * adapter is guarded too, so no caller can publish a typed turn by another path.
+ */
+const TYPED_UNAVAILABLE_MESSAGE =
+  "Typed answers are not available in the live interview. Please speak your answer.";
+
+function lockTypedAnswers(view: ConversationRoomView): ConversationRoomView {
+  return {
+    ...view,
+    typedDraft: "",
+    setTypedDraft: () => undefined,
+    submitTyped: () => undefined,
+  };
+}
+
+/**
+ * The invitation view carries no candidate name. The approved interviewer
+ * greeting names the role and evaluation mode instead, so the contract's
+ * candidate value is genuinely absent rather than overlooked.
+ */
+const INTERVIEW_CANDIDATE_NAME: string | null = null;
+
+/**
+ * One-click join gate for the realtime room.
+ *
+ * The shared hook always calls `adapter.start` on mount, so the waiting room's
+ * `autoJoin` flag can only keep its old meaning (connect immediately vs wait
+ * for a Join click) by holding that start until the candidate asks to join.
+ * The gate is created once per adapter attempt, resolves at most once, and is
+ * not conversation state; it is carried in a mount-stable state value together
+ * with the adapter.
+ */
+interface StartGate {
+  wait(): Promise<void>;
+  release(): void;
+}
+
+function createStartGate(initiallyOpen: boolean): StartGate {
+  let open = initiallyOpen;
+  let resolveOpen: (() => void) | null = null;
+  const opened = initiallyOpen
+    ? Promise.resolve()
+    : new Promise<void>((resolve) => {
+        resolveOpen = resolve;
+      });
+
+  return {
+    wait: () => opened,
+    release: () => {
+      if (open) return;
+      open = true;
+      resolveOpen?.();
+      resolveOpen = null;
+    },
+  };
+}
+
+/**
+ * Hold the realtime start behind the join gate. Every other method forwards to
+ * the adapter unchanged, so this wrapper is a start-timing decorator, not a
+ * second adapter implementation. Disposing releases the gate so a pending
+ * start cannot outlive the component.
+ */
+function gateAdapterStart(
+  adapter: ConversationAdapter,
+  gate: StartGate,
+): ConversationAdapter {
+  return {
+    kind: adapter.kind,
+    async start(input) {
+      await gate.wait();
+      await adapter.start(input);
+    },
+    commitTurn: (text, source) => adapter.commitTurn(text, source),
+    flushSpoken: () => adapter.flushSpoken(),
+    setMic: (on) => adapter.setMic(on),
+    stopCapture: () => adapter.stopCapture(),
+    discardSpoken: () => adapter.discardSpoken(),
+    finish: (closing) => adapter.finish(closing),
+    subscribe: (listener) => adapter.subscribe(listener),
+    dispose: () => {
+      gate.release();
+      return adapter.dispose();
+    },
+  };
+}
+
+/**
+ * Refuse a typed turn before it reaches the realtime adapter. The worker has no
+ * typed-answer handler, so publishing one would show a saved answer the
+ * interview never used. A rejection keeps the hook's error path honest instead
+ * of silently pretending the turn was accepted.
+ */
+function rejectTypedAnswers(adapter: ConversationAdapter): ConversationAdapter {
+  return {
+    ...adapter,
+    commitTurn(text, source) {
+      if (source === "typed") {
+        return Promise.reject(new Error(TYPED_UNAVAILABLE_MESSAGE));
+      }
+      return adapter.commitTurn(text, source);
+    },
+  };
+}
+
+/**
+ * How long the room waits for the persisted transcript before starting
+ * anyway. The adapter has no hydration deadline of its own, so the page bounds
+ * it here; a timeout is treated as "no history", never as an error.
+ */
+const HISTORY_TIMEOUT_MS = 5_000;
+
+/**
+ * Load the turns the server already stored for this invitation, oldest first.
+ * The room needs them after a reload or a rejoin, where the adapter is rebuilt
+ * and holds no transcript of its own.
+ */
+async function loadPersistedTurns(
+  token: string,
+): Promise<readonly RealtimeHistoryTurn[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), HISTORY_TIMEOUT_MS);
+  try {
+    const response = await fetch(
+      `/api/v1/interviews/invitations/${encodeURIComponent(token)}/turns`,
+      { signal: controller.signal, headers: { accept: "application/json" } },
+    );
+    if (!response.ok) return [];
+    const body = (await response.json()) as {
+      messages?: readonly {
+        speakerType?: string;
+        contentText?: string;
+        captionItemId?: string | null;
+      }[];
+    };
+    return (body.messages ?? []).flatMap((message) => {
+      const speaker = message.speakerType;
+      const text = message.contentText;
+      if (!text) return [];
+      if (speaker !== "interviewer" && speaker !== "candidate") return [];
+      return [{ speaker, text, itemId: message.captionItemId ?? null }];
+    });
+  } catch {
+    // A slow or refused history load must not delay or break the room.
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Mirror the room's blocked-playback state into page state.
+ *
+ * A browser may refuse to autoplay the interviewer's remote track. LiveKit
+ * reports that through `AudioPlaybackStatusChanged` instead of failing the
+ * attachment, so the only way to recover is a click that calls `startAudio()`.
+ * The flag is read from the port after each event (and after the click) so the
+ * notice disappears as soon as playback actually resumes.
+ */
+function useAudioPlaybackControl(realtimeRoom: RealtimeRoom | null): {
+  blocked: boolean;
+  startAudio: () => Promise<void>;
+} {
+  // The room is the external store: subscribe to its playback event and read
+  // the flag directly instead of mirroring it into effect state.
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      if (realtimeRoom === null) return () => undefined;
+      const listener: RealtimeRoomListener = () => {
+        onStoreChange();
+      };
+      realtimeRoom.on(REALTIME_ROOM_EVENT.audioPlaybackChanged, listener);
+      return () => {
+        realtimeRoom.off(REALTIME_ROOM_EVENT.audioPlaybackChanged, listener);
+      };
+    },
+    [realtimeRoom],
+  );
+  const blocked = useSyncExternalStore(
+    subscribe,
+    () => realtimeRoom?.audioPlaybackBlocked ?? false,
+    () => false,
+  );
+  // A resume normally emits the event, but re-rendering after the port call
+  // keeps the notice correct even if the provider reports asynchronously.
+  const [, bump] = useReducer((count: number) => count + 1, 0);
+
+  const startAudio = useCallback(async () => {
+    if (realtimeRoom === null) return;
+    try {
+      await realtimeRoom.startAudio();
+    } catch {
+      // A refused resume keeps the notice visible; the next click retries.
+    }
+    bump();
+  }, [realtimeRoom]);
+
+  return { blocked, startAudio };
+}
+
+/**
+ * Live interview room. Exactly one adapter is chosen from the session's
+ * runtime mode and both runtimes then follow the same conversation path:
+ * shared adapter contract, shared hook, shared shell, shared copy.
  */
 export function InterviewRoom({
   token,
@@ -19,39 +271,277 @@ export function InterviewRoom({
   interview: InvitationView;
   autoJoin?: boolean;
 }) {
-  if (interview.runtimeMode === "preset_realtime") {
-    return (
-      <RealtimeInterview
-        token={token}
-        interview={interview}
-        autoJoin={autoJoin}
-      />
+  const isPresetRealtime = interview.runtimeMode === "preset_realtime";
+
+  // `attempt` is a connection generation, not conversation state. A realtime
+  // rejoin increments it to build a fresh adapter: the realtime adapter's
+  // start is once-only, so a distinct connection attempt is a new adapter
+  // instance. The hook disposes the previous instance when its identity
+  // changes; retrying the old adapter in place cannot reconnect.
+  const [attempt, setAttempt] = useState(0);
+  const [joinRequested, setJoinRequested] = useState(
+    !isPresetRealtime || autoJoin,
+  );
+
+  // Keyed by the only values that select a connection: the runtime, the
+  // invitation token and the attempt generation. It must stay identity-stable
+  // between those changes because useConversationRoom keys its reset,
+  // subscribe and dispose lifecycle on adapter identity. Teardown is the
+  // hook's responsibility (its cleanup disposes after a StrictMode-safe
+  // microtask), so this page deliberately does not dispose a second time.
+  const { gate, adapter, realtimeRoom } = useMemo(() => {
+    // The candidate already joined when this is a rejoin attempt, so the new
+    // gate starts open instead of showing Join again. On the first mount the
+    // joinRequested effect below opens it for autoJoin or a Join click.
+    const startGate = createStartGate(!isPresetRealtime || attempt > 0);
+    if (!isPresetRealtime) {
+      return {
+        gate: startGate,
+        adapter: createComposedAdapter({
+          kind: "interviewer",
+          candidateName: INTERVIEW_CANDIDATE_NAME,
+          // The adapter takes a transport factory so the port is built once,
+          // lazily, and only when the room actually starts.
+          transport: () => createInterviewerComposedTransport({ token }),
+        }),
+        realtimeRoom: null,
+      };
+    }
+
+    // Kept beside the adapter so the page can observe blocked browser playback
+    // on the same room instance the adapter drives.
+    const room = createLiveKitRoom({ surface: "interview", token });
+    return {
+      gate: startGate,
+      adapter: rejectTypedAnswers(
+        gateAdapterStart(
+          createRealtimeAdapter({
+            kind: "interviewer",
+            candidateName: INTERVIEW_CANDIDATE_NAME,
+            room,
+            // The room is rebuilt on rejoin, so the transcript must come from
+            // the turns the server already persisted rather than from memory.
+            // A slow or failed load is not fatal: the adapter lets the live
+            // conversation continue and the next request tries again.
+            loadHistory: () => loadPersistedTurns(token),
+          }),
+          startGate,
+        ),
+      ),
+      realtimeRoom: room,
+    };
+  }, [isPresetRealtime, token, attempt]);
+
+  // A blocked autoplay is recovered only by a user gesture, so it is rendered
+  // as a notice with its own control. Composed playback uses an audio element
+  // the browser is already allowed to play, so it never takes this path.
+  const audioPlayback = useAudioPlaybackControl(realtimeRoom);
+
+  // Declared before useConversationRoom so the gate is open before the hook's
+  // mount effect calls start. autoJoin (or a Join click) is the decision.
+  useEffect(() => {
+    if (joinRequested) gate.release();
+  }, [gate, joinRequested]);
+
+  // The waiting room adds ?autojoin=1 for a single click. Once consumed, drop
+  // it so a reload or a back navigation does not silently reconnect the room.
+  useEffect(() => {
+    if (!isPresetRealtime || !autoJoin) return;
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has("autojoin")) return;
+    url.searchParams.delete("autojoin");
+    window.history.replaceState(
+      null,
+      "",
+      `${url.pathname}${url.search}${url.hash}`,
     );
-  }
-  return <ComposedInterview token={token} interview={interview} />;
-}
+  }, [autoJoin, isPresetRealtime]);
 
-function ComposedInterview({ token, interview }: { token: string; interview: InvitationView }) {
-  return <VoiceRoomShell {...useComposedInterview({ token, interview })} />;
-}
+  // The completion action is the approved end-interview request. It is
+  // idempotent server-side, and the script single-flights it, so a server
+  // end-call and an explicit End button cannot complete the interview twice.
+  const completeInterview = useCallback(async () => {
+    const outcome = await requestEndInterview(token);
+    if (!outcome.ok) throw new Error(outcome.message);
+  }, [token]);
 
-function RealtimeInterview({
-  token,
-  interview,
-  autoJoin,
-}: {
-  token: string;
-  interview: InvitationView;
-  autoJoin: boolean;
-}) {
-  return (
-    <VoiceRoomShell
-      {...useRealtimeInterview({
-        token,
-        sessionId: interview.sessionId,
+  const script = useMemo(
+    () =>
+      interviewerScript({
         jobRole: interview.jobRole,
-        autoJoin,
-      })}
+        evaluationMode: interview.evaluationMode,
+        candidateName: INTERVIEW_CANDIDATE_NAME,
+        complete: completeInterview,
+      }),
+    [
+      completeInterview,
+      interview.evaluationMode,
+      interview.jobRole,
+    ],
+  );
+
+  const view = useConversationRoom({
+    adapter,
+    script,
+    candidateName: INTERVIEW_CANDIDATE_NAME,
+  });
+
+  // Rejoin is a new connection attempt, never a retry of the disposed one.
+  // The gate is already open from attempt > 0; keeping joinRequested true
+  // also prevents the Join control from reappearing.
+  const rejoin = useCallback(() => {
+    if (!isPresetRealtime) return;
+    setJoinRequested(true);
+    setAttempt((current) => current + 1);
+  }, [isPresetRealtime]);
+
+  return (
+    <InterviewRoomView
+      view={view}
+      token={token}
+      interview={interview}
+      isPresetRealtime={isPresetRealtime}
+      autoJoin={autoJoin}
+      joinRequested={joinRequested}
+      onJoin={() => setJoinRequested(true)}
+      onRejoin={rejoin}
+      audioPlaybackBlocked={audioPlayback.blocked}
+      onStartAudio={audioPlayback.startAudio}
     />
   );
 }
+
+/**
+ * The single interview room view. Both runtimes render through it; only the
+ * adapter chosen above differs.
+ */
+function InterviewRoomView({
+  view,
+  token,
+  interview,
+  isPresetRealtime,
+  autoJoin,
+  joinRequested,
+  onJoin,
+  onRejoin,
+  audioPlaybackBlocked,
+  onStartAudio,
+}: {
+  view: ConversationRoomView;
+  token: string;
+  interview: InvitationView;
+  isPresetRealtime: boolean;
+  autoJoin: boolean;
+  joinRequested: boolean;
+  onJoin: () => void;
+  onRejoin: () => void;
+  audioPlaybackBlocked: boolean;
+  onStartAudio: () => Promise<void>;
+}) {
+  const showJoin =
+    isPresetRealtime &&
+    !autoJoin &&
+    !joinRequested &&
+    view.status !== "done";
+
+  // A disconnected or never-joined realtime room is recovered with a new
+  // adapter, not the hook's last-action retry. A composed failure must stay on
+  // the generic retry path and must never rebuild its adapter.
+  const rejoinAvailable =
+    isPresetRealtime &&
+    view.status !== "done" &&
+    view.retry !== null &&
+    view.error !== null &&
+    REALTIME_RECONNECT_MESSAGES.has(view.error);
+
+  // The realtime worker has no typed-answer handler, so this page shows an
+  // annotated but inert typed bar. The composed interview and both planners
+  // keep the shared typed input.
+  const shellView = isPresetRealtime ? lockTypedAnswers(view) : view;
+
+  return (
+    <ConversationShell
+      view={shellView}
+      copy={{
+        title: `Mock Interview for ${interview.jobRole}`,
+        subtitle: `${interview.categoryNameSnapshot} - ${evaluationModeLabel(interview.evaluationMode)} mode`,
+        typedAriaLabel: isPresetRealtime
+          ? TYPED_UNAVAILABLE_MESSAGE
+          : "Your interview answer",
+        typedPlaceholder: isPresetRealtime
+          ? TYPED_UNAVAILABLE_MESSAGE
+          : undefined,
+        typedSubmitVariant: "primary",
+        endedMessage:
+          "The interview has ended. Your transcript has been saved.",
+        overlayTitle: "Live transcription",
+        overlayEmpty: "The conversation will appear here as it happens.",
+      }}
+      extras={{
+        headerActions: (
+          <div className="flex flex-wrap items-center gap-2">
+            {showJoin ? (
+              <button
+                type="button"
+                onClick={onJoin}
+                className="inline-flex h-10 items-center rounded-full border border-line px-5 text-sm font-semibold text-ink-soft"
+              >
+                Join WebRTC call
+              </button>
+            ) : null}
+            {view.status === "done" ? null : (
+              <EndInterviewButton
+                token={token}
+                feedbackHref={`/dashboard/interview/${interview.sessionId}/feedback`}
+                onEnded={() => view.finish()}
+              />
+            )}
+          </div>
+        ),
+        // A blocked autoplay is not an error: the room is connected and the
+        // transcript continues, but the interviewer is inaudible until the
+        // browser receives a user gesture. The notice disappears when LiveKit
+        // reports playback resumed.
+        notices:
+          isPresetRealtime && audioPlaybackBlocked ? (
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-400/40 bg-surface px-5 py-3 text-sm text-ink"
+            >
+              <span>
+                Your browser blocked the interviewer audio. Play it to hear the
+                interview.
+              </span>
+              <button
+                type="button"
+                onClick={() => void onStartAudio()}
+                className="btn-ghost"
+              >
+                Play interviewer audio
+              </button>
+            </div>
+          ) : undefined,
+        // A disconnected realtime room needs a new adapter, not the hook's
+        // last-action retry. Other retryable failures keep the generic retry.
+        extraAfterError: rejoinAvailable ? (
+          <button
+            type="button"
+            onClick={onRejoin}
+            className="btn-ghost self-center"
+          >
+            Rejoin call
+          </button>
+        ) : view.retry ? (
+          <button
+            type="button"
+            onClick={() => view.retry?.()}
+            className="btn-ghost self-center"
+          >
+            Try again
+          </button>
+        ) : undefined,
+      }}
+    />
+  );
+}
+

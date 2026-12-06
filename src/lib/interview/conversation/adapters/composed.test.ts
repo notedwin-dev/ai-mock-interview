@@ -1,0 +1,974 @@
+import { describe, expect, it } from "vitest";
+import type {
+  ConversationEvent,
+  ConversationKind,
+  ConversationStatus,
+} from "../contract";
+import {
+  ComposedAdapterError,
+  ComposedTransportError,
+  createComposedAdapter,
+  flushableText,
+  mapComposedError,
+  nextCommitIdentity,
+  type ComposedCaptureHandlers,
+  type ComposedCaptureSession,
+  type ComposedReply,
+  type ComposedTransport,
+  type ComposedTurnInput,
+  type ComposedHistoryTurn,
+  type ComposedUtterance,
+} from "./composed";
+
+function deferred<T = void>(): {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (cause: unknown) => void;
+} {
+  let resolve!: (value: T) => void;
+  let reject!: (cause: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+interface HarnessOptions {
+  opening?: ComposedUtterance[];
+  /** Turns restored on a reload; rendered, never spoken. */
+  history?: ComposedHistoryTurn[];
+  reply?: ComposedReply;
+  submitFailures?: number;
+  openError?: unknown;
+  /** How many `open` calls reject; defaults to every call when `openError` is set. */
+  openFailures?: number;
+  /** Rejects the first `speak` call with this cause. */
+  speakError?: unknown;
+  finalizeQueue?: Array<{ text: string; itemId?: string } | null>;
+  /** How many `finalize` calls reject as a refused upload. */
+  finalizeFailures?: number;
+  speakClosing?: boolean;
+  /** Per-`speak` hold: the nth entry blocks the nth interviewer utterance. */
+  speakWaits?: Array<Promise<void>>;
+  /** Per-`submitTurn` hold: the nth entry blocks the nth submission. */
+  submitWaits?: Array<Promise<void>>;
+}
+
+function harness(options: HarnessOptions = {}) {
+  const events: ConversationEvent[] = [];
+  const calls = {
+    factoryKind: null as ConversationKind | null,
+    open: [] as Array<{ candidateName: string | null; greeting: string; asksReady: boolean }>,
+    submit: [] as ComposedTurnInput[],
+    speak: [] as string[],
+    speakClosing: [] as string[],
+    startCapture: 0,
+    finalize: 0,
+    stop: 0,
+    dispose: 0,
+  };
+  let submitFailures = options.submitFailures ?? 0;
+  let openFailures =
+    options.openError !== undefined
+      ? (options.openFailures ?? Number.POSITIVE_INFINITY)
+      : 0;
+  let speakError = options.speakError;
+  let handlers: ComposedCaptureHandlers | null = null;
+  let gate: Promise<void> | null = null;
+  const speakStarted = deferred();
+  const submitStarted = deferred();
+  const speakWaits = [...(options.speakWaits ?? [])];
+  const submitWaits = [...(options.submitWaits ?? [])];
+  const finalizeQueue = [...(options.finalizeQueue ?? [])];
+  let finalizeFailures = options.finalizeFailures ?? 0;
+  const speakStartedAt = new Map<number, ReturnType<typeof deferred<void>>>();
+
+  function speakSignal(index: number): ReturnType<typeof deferred<void>> {
+    let signal = speakStartedAt.get(index);
+    if (!signal) {
+      signal = deferred();
+      speakStartedAt.set(index, signal);
+    }
+    return signal;
+  }
+
+  let session = createSession();
+  /** A fresh session per capture start, so a restart is visible in `stop`. */
+  function createSession(): ComposedCaptureSession {
+    return {
+      async finalize() {
+        calls.finalize += 1;
+        if (finalizeFailures > 0) {
+          finalizeFailures -= 1;
+          throw new ComposedTransportError(
+            "asr_refused",
+            "The recording could not be transcribed.",
+            true,
+          );
+        }
+        return finalizeQueue.length > 0 ? finalizeQueue.shift() ?? null : null;
+      },
+      async stop() {
+        calls.stop += 1;
+      },
+    };
+  }
+
+  const transport: ComposedTransport = {
+    async open(input) {
+      calls.open.push(input);
+      if (options.openError && openFailures > 0) {
+        openFailures -= 1;
+        throw options.openError;
+      }
+      return {
+        utterances: options.opening ?? [{ text: "Welcome." }],
+        ...(options.history ? { history: options.history } : {}),
+      };
+    },
+    async submitTurn(input) {
+      submitStarted.resolve();
+      calls.submit.push(input);
+      const wait = submitWaits.shift();
+      if (wait) await wait;
+      if (submitFailures > 0) {
+        submitFailures -= 1;
+        throw new ComposedTransportError(
+          "provider_rejected",
+          "The provider rejected that turn.",
+          true,
+        );
+      }
+      return options.reply ?? { utterances: [], endCall: false };
+    },
+    async speak(utterance) {
+      calls.speak.push(utterance.text);
+      speakSignal(calls.speak.length - 1).resolve();
+      const wait = speakWaits.length > 0 ? speakWaits.shift() : gate;
+      if (wait) {
+        speakStarted.resolve();
+        await wait;
+      }
+      if (speakError !== undefined) {
+        const cause = speakError;
+        speakError = undefined;
+        throw cause;
+      }
+    },
+    async startCapture(next) {
+      calls.startCapture += 1;
+      handlers = next;
+      session = createSession();
+      return session;
+    },
+    async dispose() {
+      calls.dispose += 1;
+    },
+  };
+  if (options.speakClosing) {
+    transport.speakClosing = async (closing) => {
+      calls.speakClosing.push(closing);
+    };
+  }
+
+  const ids = ["id-1", "id-2", "id-3"];
+  const adapter = createComposedAdapter({
+    kind: "planner",
+    candidateName: "Sam",
+    transport: (kind) => {
+      calls.factoryKind = kind;
+      return transport;
+    },
+    createId: () => ids.shift() ?? `id-${calls.submit.length + 10}`,
+  });
+  adapter.subscribe((event) => events.push(event));
+
+  return {
+    adapter,
+    events,
+    calls,
+    session,
+    handlers: () => handlers,
+    setGate(next: Promise<void>) {
+      gate = next;
+    },
+    speakStarted,
+    submitStarted,
+    speakStartedAt(index: number): Promise<void> {
+      return speakSignal(index).promise;
+    },
+  };
+}
+
+function types(events: ConversationEvent[]): string[] {
+  return events.map((event) => event.type);
+}
+
+function statuses(events: ConversationEvent[]): ConversationStatus[] {
+  return events
+    .filter(
+      (event): event is Extract<ConversationEvent, { type: "status" }> =>
+        event.type === "status",
+    )
+    .map((event) => event.status);
+}
+
+describe("createComposedAdapter start", () => {
+  it("speaks the greeting and first question in order without a candidate line", async () => {
+    const h = harness({
+      opening: [
+        { text: "Welcome to your mock interview." },
+        { text: "Tell me about yourself." },
+      ],
+    });
+
+    await h.adapter.start({
+      candidateName: "Sam",
+      greeting: "Welcome to your mock interview.",
+      asksReady: false,
+    });
+
+    expect(h.calls.factoryKind).toBe("planner");
+    expect(h.calls.open).toEqual([
+      {
+        candidateName: "Sam",
+        greeting: "Welcome to your mock interview.",
+        asksReady: false,
+      },
+    ]);
+    expect(h.calls.speak).toEqual([
+      "Welcome to your mock interview.",
+      "Tell me about yourself.",
+    ]);
+
+    expect(types(h.events)).toEqual([
+      "status",
+      "status",
+      "opening",
+      "reply",
+      "speaking",
+      "status",
+      "speaking",
+      "status",
+    ]);
+    expect(h.events[0]).toEqual({ type: "status", status: "connecting" });
+    expect(h.events[1]).toEqual({ type: "status", status: "ready" });
+    expect(h.events[2]).toEqual({
+      type: "opening",
+      text: "Welcome to your mock interview.",
+    });
+    expect(h.events[3]).toEqual({
+      type: "reply",
+      text: "Tell me about yourself.",
+    });
+    expect(statuses(h.events)).toEqual([
+      "connecting",
+      "ready",
+      "speaking",
+      "listening",
+    ]);
+    expect(h.events.filter((event) => event.type === "caption")).toEqual([]);
+    expect(types(h.events)).not.toContain("turnCommitted");
+  });
+
+  it("starts only once when the hook calls start twice", async () => {
+    const h = harness();
+    await Promise.all([
+      h.adapter.start({ candidateName: null, greeting: "Hello", asksReady: true }),
+      h.adapter.start({ candidateName: null, greeting: "Hello", asksReady: true }),
+    ]);
+    expect(h.calls.open).toHaveLength(1);
+  });
+
+  it("surfaces an opening failure as a retryable error and allows a retry", async () => {
+    const h = harness({
+      openError: new Error("https://example.test/?token=secret"),
+      openFailures: 1,
+    });
+    await expect(
+      h.adapter.start({ candidateName: "Sam", greeting: "Hi", asksReady: false }),
+    ).rejects.toBeInstanceOf(ComposedAdapterError);
+
+    const error = h.events.find(
+      (event): event is Extract<ConversationEvent, { type: "error" }> =>
+        event.type === "error",
+    );
+    expect(error?.error).toEqual({
+      code: "open_failed",
+      message: "The conversation could not start.",
+      retryable: true,
+    });
+    expect(JSON.stringify(h.events)).not.toContain("secret");
+
+    // The rejected start promise must not be retained: a retry has to reach
+    // the transport again and deliver the opening.
+    await h.adapter.start({ candidateName: "Sam", greeting: "Hi", asksReady: false });
+    expect(h.calls.open).toHaveLength(2);
+    expect(h.events).toContainEqual({ type: "opening", text: "Welcome." });
+    expect(statuses(h.events)).toContain("ready");
+  });
+});
+
+  it("restores a reloaded transcript without speaking or reposting it", async () => {
+    const h = harness({
+      opening: [],
+      history: [
+        { speaker: "interviewer", text: "Welcome back.", itemId: "m1" },
+        { speaker: "candidate", text: "I already said this.", itemId: "m2" },
+      ],
+    });
+
+    await h.adapter.start({
+      candidateName: "Sam",
+      greeting: "Hi",
+      asksReady: false,
+    });
+
+    // Nothing is spoken again and nothing is posted again.
+    expect(h.calls.speak).toEqual([]);
+    expect(h.calls.submit).toEqual([]);
+    expect(h.events).toContainEqual({
+      type: "caption",
+      speaker: "interviewer",
+      text: "Welcome back.",
+      itemId: "m1",
+      final: true,
+    });
+    expect(h.events).toContainEqual({
+      type: "turnCommitted",
+      text: "I already said this.",
+      source: "voice",
+      id: "voice:m2",
+    });
+    expect(statuses(h.events)).toContain("listening");
+    expect(h.events.some((event) => event.type === "error")).toBe(false);
+  });
+
+  it("pins the first answer after a history-only reload to the restored question", async () => {
+    const h = harness({
+      opening: [],
+      history: [
+        { speaker: "interviewer", text: "First question?", itemId: "m1", unitId: "unit-1" },
+        { speaker: "candidate", text: "First answer.", itemId: "m2" },
+        {
+          speaker: "interviewer",
+          text: "Second question?",
+          itemId: "m3",
+          unitId: "unit-2",
+        },
+      ],
+    });
+
+    await h.adapter.start({
+      candidateName: "Sam",
+      greeting: "Hi",
+      asksReady: false,
+    });
+    // No live utterance carries a unit, so the last restored interviewer row
+    // must seed it. Without that the server's stale-unit guard is skipped.
+    await h.adapter.commitTurn("After the reload", "typed");
+
+    expect(h.calls.submit[0]?.expectedUnitId).toBe("unit-2");
+  });
+
+  it("pins each answer to the unit of the question on screen", async () => {
+    const h = harness({
+      opening: [{ text: "First question?", itemId: "m1", unitId: "unit-1" }],
+      reply: {
+        utterances: [
+          { text: "Second question?", itemId: "m2", unitId: "unit-2" },
+        ],
+        endCall: false,
+      },
+    });
+    await h.adapter.start({
+      candidateName: "Sam",
+      greeting: "Hi",
+      asksReady: false,
+    });
+    await h.adapter.commitTurn("my first answer", "typed");
+    await h.adapter.commitTurn("my second answer", "typed");
+
+    expect(h.calls.submit.map((call) => call.expectedUnitId)).toEqual([
+      "unit-1",
+      "unit-2",
+    ]);
+  });
+
+describe("createComposedAdapter commitTurn", () => {
+  it("reuses the key of a failed attempt and mints a new key after success", async () => {
+    const h = harness({ submitFailures: 1 });
+
+    await expect(h.adapter.commitTurn("Yes", "voice")).rejects.toBeInstanceOf(
+      ComposedAdapterError,
+    );
+    expect(h.calls.submit).toHaveLength(1);
+    expect(
+      h.events.filter((event) => event.type === "turnCommitted"),
+    ).toHaveLength(0);
+
+    await h.adapter.commitTurn("Yes", "voice");
+    await h.adapter.commitTurn("Yes", "voice");
+
+    expect(h.calls.submit.map((call) => call.idempotencyKey)).toEqual([
+      "id-1",
+      "id-1",
+      "id-2",
+    ]);
+    expect(h.calls.submit.map((call) => call.text)).toEqual(["Yes", "Yes", "Yes"]);
+
+    const committed = h.events.filter(
+      (event): event is Extract<ConversationEvent, { type: "turnCommitted" }> =>
+        event.type === "turnCommitted",
+    );
+    expect(committed).toEqual([
+      { type: "turnCommitted", text: "Yes", source: "voice", id: "id-1" },
+      { type: "turnCommitted", text: "Yes", source: "voice", id: "id-2" },
+    ]);
+  });
+
+  it("speaks the reply and raises readyToFinish only once", async () => {
+    const h = harness({
+      reply: {
+        utterances: [{ text: "Thank you.", itemId: "msg-2" }],
+        endCall: true,
+      },
+    });
+
+    await h.adapter.commitTurn("I am done", "typed");
+    await h.adapter.commitTurn("I am done", "typed");
+
+    expect(h.calls.speak).toEqual(["Thank you.", "Thank you."]);
+    expect(h.events.filter((event) => event.type === "readyToFinish")).toHaveLength(1);
+    expect(
+      h.events.filter(
+        (event): event is Extract<ConversationEvent, { type: "reply" }> =>
+          event.type === "reply",
+      ),
+    ).toEqual([
+      { type: "reply", text: "Thank you.", itemId: "msg-2" },
+      { type: "reply", text: "Thank you.", itemId: "msg-2" },
+    ]);
+  });
+
+  it("treats playback failure as visible but does not discard the turn", async () => {
+    const h = harness({
+      reply: { utterances: [{ text: "Reply" }], endCall: false },
+      speakError: new ComposedTransportError(
+        "tts_refused",
+        "Stream and unary refused.",
+        false,
+      ),
+    });
+
+    await h.adapter.commitTurn("Hello", "typed");
+
+    // The turn and its reply text are accepted even though playback failed.
+    expect(h.calls.submit).toHaveLength(1);
+    expect(h.events).toContainEqual({
+      type: "turnCommitted",
+      text: "Hello",
+      source: "typed",
+      id: "id-1",
+    });
+    expect(h.events).toContainEqual({ type: "reply", text: "Reply" });
+    // The failure is surfaced from the playback path itself, not only from the
+    // mapper: removing the emit in speakAll must fail this test.
+    expect(
+      h.events.find(
+        (event): event is Extract<ConversationEvent, { type: "error" }> =>
+          event.type === "error",
+      )?.error,
+    ).toEqual({
+      code: "tts_refused",
+      message: "Stream and unary refused.",
+      retryable: false,
+    });
+    expect(statuses(h.events)).not.toContain("error");
+  });
+});
+
+describe("createComposedAdapter mute flush", () => {
+  it("submits already spoken words and is a no-op when the buffer is empty", async () => {
+    const h = harness({
+      finalizeQueue: [null, { text: "  I said this  ", itemId: "asr-1" }],
+    });
+    await h.adapter.setMic(true);
+
+    await h.adapter.flushSpoken();
+    expect(h.calls.submit).toHaveLength(0);
+    expect(h.calls.finalize).toBe(1);
+
+    await h.adapter.flushSpoken();
+    expect(h.calls.submit).toHaveLength(1);
+    expect(h.calls.submit[0]).toMatchObject({
+      text: "I said this",
+      source: "voice",
+      idempotencyKey: "id-1",
+    });
+    expect(h.events).toContainEqual({
+      type: "turnCommitted",
+      text: "I said this",
+      source: "voice",
+      id: "id-1",
+    });
+  });
+
+  it("flushes the final partial on stop and ignores late windows", async () => {
+    const h = harness({
+      finalizeQueue: [{ text: "Trailing words", itemId: "asr-9" }],
+    });
+    await h.adapter.setMic(true);
+    const handlers = h.handlers();
+    expect(handlers).not.toBeNull();
+    expect(handlers?.isRelayActive()).toBe(true);
+
+    await h.adapter.setMic(false);
+
+    expect(h.calls.finalize).toBe(1);
+    expect(h.calls.stop).toBe(1);
+    expect(h.calls.submit[0]?.text).toBe("Trailing words");
+
+    handlers?.onCaption({ text: "Late words", final: true, itemId: "asr-10" });
+    expect(h.events.filter((event) => event.type === "caption")).toEqual([]);
+    expect(statuses(h.events).at(-1)).toBe("ready");
+  });
+
+  it("drops capture windows while the interviewer is speaking", async () => {
+    const h = harness({
+      reply: { utterances: [{ text: "Reply" }], endCall: false },
+    });
+    await h.adapter.start({ candidateName: "Sam", greeting: "Hi", asksReady: false });
+    await h.adapter.setMic(true);
+
+    const gate = deferred();
+    h.setGate(gate.promise);
+    const commit = h.adapter.commitTurn("Answer", "typed");
+
+    await h.speakStarted.promise;
+    expect(h.handlers()?.isRelayActive()).toBe(false);
+
+    gate.resolve();
+    await commit;
+    expect(h.handlers()?.isRelayActive()).toBe(true);
+  });
+
+  it("stopCapture releases capture without posting or retrying", async () => {
+    const h = harness({ finalizeQueue: [{ text: "Unused words" }] });
+    await h.adapter.setMic(true);
+
+    await h.adapter.stopCapture();
+    expect(h.calls.stop).toBe(1);
+    expect(h.calls.finalize).toBe(0);
+    expect(h.calls.submit).toHaveLength(0);
+    expect(h.handlers()?.isRelayActive()).toBe(false);
+
+    // Idempotent and safe when capture is not running.
+    await h.adapter.stopCapture();
+    expect(h.calls.stop).toBe(1);
+  });
+
+  it("stops capture before waiting for the mute turn request", async () => {
+    const gate = deferred();
+    const h = harness({
+      finalizeQueue: [{ text: "Trailing words", itemId: "asr-9" }],
+      submitWaits: [gate.promise],
+    });
+    await h.adapter.setMic(true);
+
+    const mute = h.adapter.setMic(false);
+    await h.submitStarted.promise;
+    // The microphone must be released even while the submission is stalled.
+    expect(h.calls.stop).toBe(1);
+
+    gate.resolve();
+    await mute;
+    expect(h.events).toContainEqual({
+      type: "turnCommitted",
+      text: "Trailing words",
+      source: "voice",
+      id: "id-1",
+    });
+  });
+
+  it("retries a failed voice submission from its retained text and key", async () => {
+    const h = harness({
+      finalizeQueue: [{ text: "Hello there", itemId: "asr-1" }],
+      submitFailures: 1,
+    });
+    await h.adapter.setMic(true);
+
+    await expect(h.adapter.flushSpoken()).rejects.toBeInstanceOf(ComposedAdapterError);
+    expect(h.calls.submit).toHaveLength(1);
+
+    // The transcript was consumed by the failed flush; the retry must send the
+    // retained words with the same idempotency key instead of a new answer.
+    await h.adapter.flushSpoken();
+    expect(h.calls.submit.map((call) => call.idempotencyKey)).toEqual(["id-1", "id-1"]);
+    expect(h.calls.submit[1]).toMatchObject({
+      text: "Hello there",
+      source: "voice",
+    });
+    expect(
+      h.events.filter((event) => event.type === "turnCommitted"),
+    ).toHaveLength(1);
+  });
+
+  it("retries a failed mute submission after the capture session stopped", async () => {
+    const h = harness({
+      finalizeQueue: [{ text: "Trailing words", itemId: "asr-9" }],
+      submitFailures: 1,
+    });
+    await h.adapter.setMic(true);
+
+    await expect(h.adapter.setMic(false)).rejects.toBeInstanceOf(ComposedAdapterError);
+    expect(h.calls.stop).toBe(1);
+    expect(h.calls.submit).toHaveLength(1);
+
+    // Retrying the mute finds no capture; the retained answer must still post.
+    await h.adapter.setMic(false);
+    expect(h.calls.submit.map((call) => call.idempotencyKey)).toEqual(["id-1", "id-1"]);
+    expect(h.calls.submit[1]).toMatchObject({
+      text: "Trailing words",
+      source: "voice",
+    });
+    expect(
+      h.events.filter((event) => event.type === "turnCommitted"),
+    ).toHaveLength(1);
+  });
+
+  it("discardSpoken drops the current words but keeps capture listening", async () => {
+    const h = harness({
+      finalizeQueue: [{ text: "Frontend engineer", itemId: "asr-4" }],
+    });
+    await h.adapter.setMic(true);
+
+    // The candidate typed instead of speaking: the buffered voice answer is
+    // closed and dropped, but capture must stay open for a later answer.
+    await h.adapter.discardSpoken();
+    expect(h.calls.finalize).toBe(1);
+    expect(h.calls.stop).toBe(0);
+    expect(h.calls.submit).toHaveLength(0);
+    expect(h.events.filter((event) => event.type === "turnCommitted")).toHaveLength(0);
+    // Finalizing closes the provider session, so listening resumes on a new
+    // capture rather than pretending the old one is still open.
+    expect(h.calls.startCapture).toBe(2);
+    expect(h.handlers()?.isRelayActive()).toBe(true);
+
+    // The next mute closes the new capture; the discarded words are gone.
+    await h.adapter.setMic(false);
+    expect(h.calls.finalize).toBe(2);
+    expect(h.calls.stop).toBe(1);
+    expect(h.calls.submit).toHaveLength(0);
+  });
+
+  it("restarts capture after a discard whose upload was refused", async () => {
+    const h = harness({ finalizeFailures: 1 });
+    await h.adapter.setMic(true);
+
+    await h.adapter.discardSpoken();
+    expect(h.calls.finalize).toBe(1);
+    expect(h.calls.startCapture).toBe(2);
+    // The refusal is visible but the typed answer continues, so no submit runs.
+    expect(h.events.filter((event) => event.type === "error")).toHaveLength(1);
+    expect(h.calls.submit).toHaveLength(0);
+  });
+
+  it("keeps an earlier answer that is still owed when a later capture is discarded", async () => {
+    const h = harness({
+      finalizeQueue: [
+        { text: "First answer", itemId: "asr-1" },
+        { text: "Second answer", itemId: "asr-2" },
+      ],
+      submitFailures: 1,
+    });
+    await h.adapter.setMic(true);
+    await expect(h.adapter.setMic(false)).rejects.toBeInstanceOf(ComposedAdapterError);
+    expect(h.calls.submit).toHaveLength(1);
+
+    // A later capture is replaced by a typed answer and discarded. The first
+    // answer was already spoken and delivered, so it is still owed.
+    await h.adapter.setMic(true);
+    await h.adapter.discardSpoken();
+    expect(h.calls.submit).toHaveLength(1);
+
+    // The next mute resends the owed answer with its original key, not the
+    // discarded words.
+    await h.adapter.setMic(false);
+    expect(h.calls.submit.map((call) => call.idempotencyKey)).toEqual(["id-1", "id-1"]);
+    expect(h.calls.submit[1]).toMatchObject({ text: "First answer", source: "voice" });
+  });
+
+  it("keeps a refused capture upload retryable instead of destroying the audio", async () => {
+    const h = harness({
+      finalizeQueue: [{ text: "I said this", itemId: "asr-1" }],
+      finalizeFailures: 1,
+    });
+    await h.adapter.setMic(true);
+
+    // The upload is refused: the mute must fail visibly, but the session that
+    // holds the only copy of the answer must stay open.
+    await expect(h.adapter.setMic(false)).rejects.toMatchObject({
+      info: { code: "asr_refused" },
+    });
+    expect(h.calls.finalize).toBe(1);
+    expect(h.calls.stop).toBe(0);
+    expect(h.calls.submit).toHaveLength(0);
+    expect(h.handlers()?.isRelayActive()).toBe(true);
+
+    // Retry finalizes the same session again and posts the same audio.
+    await h.adapter.setMic(false);
+    expect(h.calls.finalize).toBe(2);
+    expect(h.calls.stop).toBe(1);
+    expect(h.calls.submit).toHaveLength(1);
+    expect(h.calls.submit[0]).toMatchObject({
+      text: "I said this",
+      source: "voice",
+    });
+  });
+
+  it("skips a queued retry whose voice answer already succeeded", async () => {
+    const h = harness({
+      finalizeQueue: [{ text: "Hello there", itemId: "asr-1" }],
+      submitFailures: 1,
+    });
+    await h.adapter.setMic(true);
+    await expect(h.adapter.setMic(false)).rejects.toBeInstanceOf(ComposedAdapterError);
+    expect(h.calls.submit).toHaveLength(1);
+
+    // A flush and a mute queued together both target the same owed answer.
+    await Promise.all([h.adapter.flushSpoken(), h.adapter.setMic(false)]);
+
+    // The first retry succeeds; the second must see that the record is gone and
+    // skip, not post the same words under a fresh key as a second answer.
+    expect(h.calls.submit).toHaveLength(2);
+    expect(h.calls.submit.map((call) => call.idempotencyKey)).toEqual([
+      "id-1",
+      "id-1",
+    ]);
+    expect(
+      h.events.filter((event) => event.type === "turnCommitted"),
+    ).toHaveLength(1);
+  });
+
+  it("does not let a typed success erase a failed voice answer", async () => {
+    const h = harness({
+      finalizeQueue: [{ text: "Spoken answer", itemId: "asr-1" }],
+      submitFailures: 1,
+    });
+    await h.adapter.setMic(true);
+    await expect(h.adapter.setMic(false)).rejects.toBeInstanceOf(ComposedAdapterError);
+    expect(h.calls.submit).toHaveLength(1);
+    const voiceKey = h.calls.submit[0]?.idempotencyKey;
+
+    // The typed answer succeeds while the spoken one is still owed.
+    await h.adapter.commitTurn("Typed answer", "typed");
+    expect(h.calls.submit.map((call) => call.text)).toEqual([
+      "Spoken answer",
+      "Typed answer",
+    ]);
+
+    // The typed success cleared only its own identity; the next mute still
+    // resends the spoken answer with its original key.
+    await h.adapter.setMic(false);
+    expect(h.calls.submit).toHaveLength(3);
+    expect(h.calls.submit[2]).toMatchObject({
+      text: "Spoken answer",
+      source: "voice",
+      idempotencyKey: voiceKey,
+    });
+  });
+
+  it("does not carry caption suppression into the next capture session", async () => {
+    const h = harness({ finalizeQueue: [{ text: "Yes" }] });
+    await h.adapter.setMic(true);
+    await h.adapter.flushSpoken();
+
+    await h.adapter.setMic(false);
+    await h.adapter.setMic(true);
+    h.handlers()?.onCaption({ text: "Yes", final: true });
+
+    // A genuine yes in the new session must not be dropped by the previous
+    // session's finalized (id-less) segment.
+    expect(h.events).toContainEqual({
+      type: "caption",
+      speaker: "candidate",
+      text: "Yes",
+      final: true,
+    });
+  });
+
+  it("keeps the speaking flag while overlapping interviewer speech is audible", async () => {
+    const openingGate = deferred();
+    const replyGate = deferred();
+    const h = harness({
+      opening: [{ text: "Greeting" }],
+      reply: { utterances: [{ text: "Reply" }], endCall: false },
+      speakWaits: [openingGate.promise, replyGate.promise],
+    });
+    await h.adapter.setMic(true);
+
+    const start = h.adapter.start({
+      candidateName: "Sam",
+      greeting: "Greeting",
+      asksReady: false,
+    });
+    await h.speakStartedAt(0);
+    const commit = h.adapter.commitTurn("Answer", "typed");
+    await h.speakStartedAt(1);
+    expect(h.handlers()?.isRelayActive()).toBe(false);
+
+    // The greeting ends while the typed-answer reply is still audible.
+    openingGate.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(h.handlers()?.isRelayActive()).toBe(false);
+    expect(h.events.filter((event) => event.type === "speaking")).toEqual([
+      { type: "speaking", speaking: true },
+    ]);
+
+    replyGate.resolve();
+    await Promise.all([start, commit]);
+    expect(h.handlers()?.isRelayActive()).toBe(true);
+    expect(h.events.filter((event) => event.type === "speaking")).toEqual([
+      { type: "speaking", speaking: true },
+      { type: "speaking", speaking: false },
+    ]);
+  });
+});
+
+describe("createComposedAdapter lifecycle", () => {
+  it("lets a planner-like transport speak the closing exactly once", async () => {
+    const h = harness({ speakClosing: true });
+    await h.adapter.start({ candidateName: "Sam", greeting: "Hi", asksReady: false });
+
+    await h.adapter.finish("Thank you for your time.");
+    await h.adapter.finish("Thank you for your time.");
+
+    expect(h.calls.speakClosing).toEqual(["Thank you for your time."]);
+    expect(h.calls.speak).not.toContain("Thank you for your time.");
+    expect(types(h.events).at(-1)).toBe("done");
+    expect(h.calls.dispose).toBe(1);
+  });
+
+  it("ends without speaking or erroring on a server-owned interviewer transport", async () => {
+    const h = harness();
+    await h.adapter.start({ candidateName: "Sam", greeting: "Hi", asksReady: false });
+
+    await h.adapter.finish("Thank you for your time.");
+
+    expect(h.calls.speakClosing).toEqual([]);
+    expect(h.calls.speak).not.toContain("Thank you for your time.");
+    expect(h.events.filter((event) => event.type === "error")).toEqual([]);
+    expect(types(h.events).at(-1)).toBe("done");
+    expect(h.calls.dispose).toBe(1);
+  });
+
+  it("dispose is idempotent and releases capture, transport and listeners", async () => {
+    const h = harness();
+    await h.adapter.start({ candidateName: "Sam", greeting: "Hi", asksReady: false });
+    await h.adapter.setMic(true);
+
+    await Promise.all([h.adapter.dispose(), h.adapter.dispose()]);
+    await h.adapter.dispose();
+
+    expect(h.calls.stop).toBe(1);
+    expect(h.calls.dispose).toBe(1);
+    await expect(h.adapter.commitTurn("Hello", "typed")).rejects.toBeInstanceOf(
+      ComposedAdapterError,
+    );
+  });
+
+  it("does not emit a disposed error event after teardown", async () => {
+    const h = harness();
+    await h.adapter.dispose();
+    await expect(h.adapter.start({ candidateName: null, greeting: "Hi", asksReady: false })).rejects.toMatchObject({
+      info: { code: "disposed", retryable: false },
+    });
+    expect(h.events.filter((event) => event.type === "error")).toEqual([]);
+  });
+
+  it("cancels queued submissions when the adapter is disposed", async () => {
+    const gate = deferred();
+    const h = harness({ submitWaits: [gate.promise] });
+    const first = h.adapter.commitTurn("First", "typed");
+    await h.submitStarted.promise;
+    const second = h.adapter.commitTurn("Second", "typed");
+    await h.adapter.dispose();
+
+    gate.resolve();
+    await first;
+    // The queued answer must not reach the transport after teardown.
+    await expect(second).rejects.toMatchObject({ info: { code: "disposed" } });
+    expect(h.calls.submit.map((call) => call.text)).toEqual(["First"]);
+  });
+
+  it("does not open a conversation when the queued start runs after disposal", async () => {
+    const h = harness();
+    await h.adapter.setMic(true);
+
+    const start = h.adapter.start({
+      candidateName: "Sam",
+      greeting: "Hi",
+      asksReady: false,
+    });
+    await h.adapter.dispose();
+
+    await expect(start).rejects.toMatchObject({ info: { code: "disposed" } });
+    expect(h.calls.open).toHaveLength(0);
+  });
+});
+
+describe("pure helpers", () => {
+  it("reuses a pending identity only for the same answer and source", () => {
+    const pending = { text: "Yes", source: "voice" as const, id: "key-1" };
+    expect(nextCommitIdentity(pending, "Yes", "voice", () => "new")).toEqual(pending);
+    expect(nextCommitIdentity(pending, "Yes", "typed", () => "new")).toEqual({
+      text: "Yes",
+      source: "typed",
+      id: "new",
+    });
+    expect(nextCommitIdentity(pending, "No", "voice", () => "new")).toEqual({
+      text: "No",
+      source: "voice",
+      id: "new",
+    });
+  });
+
+  it("flushes only non-blank transcripts", () => {
+    expect(flushableText(null)).toBeNull();
+    expect(flushableText({ text: "   " })).toBeNull();
+    expect(flushableText({ text: "  keep me " })).toBe("keep me");
+  });
+
+  it("never leaks an unknown error message", () => {
+    const fallback = { code: "turn_failed", message: "That answer could not be sent.", retryable: true };
+    expect(mapComposedError(new Error("https://x.test/?token=secret"), fallback)).toEqual(
+      fallback,
+    );
+    expect(
+      mapComposedError(
+        new ComposedTransportError("Bad Code!", "line\nbreak", false),
+        fallback,
+      ),
+    ).toEqual({
+      code: "turn_failed",
+      message: "line break",
+      retryable: false,
+    });
+    expect(
+      mapComposedError(
+        new ComposedTransportError(
+          "bad_url",
+          "Request failed at https://x.test/call?token=secret",
+          true,
+        ),
+        fallback,
+      ),
+    ).toEqual({
+      code: "bad_url",
+      message: "Request failed at [url]",
+      retryable: true,
+    });
+  });
+});

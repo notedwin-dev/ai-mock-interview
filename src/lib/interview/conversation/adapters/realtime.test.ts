@@ -1,0 +1,1474 @@
+import { describe, expect, it, vi } from "vitest";
+import { CAPTION_TOPIC, LK_TRANSCRIPTION_TOPIC, TYPED_TURN_TOPIC } from "@/lib/utils/constants";
+import type { ConversationEvent } from "../contract";
+import { overlayModel } from "../projection";
+import { initialConversationState, reduceConversation } from "../state";
+import {
+  REALTIME_ROOM_EVENT,
+  createRealtimeAdapter,
+  type RealtimeHistoryTurn,
+  type RealtimeRoom,
+  type RealtimeRoomEvent,
+  type RealtimeRoomListener,
+  type RealtimeTextStreamHandler,
+  type RealtimeTextStreamInfo,
+  type RealtimeTextStreamReader,
+} from "./realtime";
+
+/* ------------------------------- fake room -------------------------------- */
+
+class FakeRoom implements RealtimeRoom {
+  readonly publishDataMock = vi.fn(
+    async (data: Uint8Array, options: { topic: string; reliable: boolean }) => {
+      void data;
+      void options;
+      return undefined;
+    },
+  );
+  readonly localParticipant = {
+    identity: "candidate-1",
+    setMicrophoneEnabled: vi.fn(async () => undefined),
+    publishData: (data: Uint8Array, options: { topic: string; reliable: boolean }) =>
+      this.publishDataMock(data, options),
+  };
+  readonly handlers = new Map<RealtimeRoomEvent, Set<RealtimeRoomListener>>();
+  readonly textHandlers = new Map<string, RealtimeTextStreamHandler>();
+  audioPlaybackBlocked = false;
+  readonly startAudioMock = vi.fn(async () => {
+    this.audioPlaybackBlocked = false;
+  });
+  connected = false;
+  listenersAtConnect = false;
+  connectImpl = vi.fn(async () => {
+    this.connected = true;
+  });
+  disconnectMock = vi.fn(async () => {
+    this.connected = false;
+  });
+
+  async connect(): Promise<void> {
+    this.listenersAtConnect =
+      (this.handlers.get(REALTIME_ROOM_EVENT.dataReceived)?.size ?? 0) > 0 &&
+      (this.handlers.get(REALTIME_ROOM_EVENT.transcriptionReceived)?.size ?? 0) > 0 &&
+      this.textHandlers.has(LK_TRANSCRIPTION_TOPIC);
+    await this.connectImpl();
+  }
+
+  disconnect(): Promise<void> {
+    return this.disconnectMock();
+  }
+
+  startAudio(): Promise<void> {
+    return this.startAudioMock();
+  }
+
+  registerTextStreamHandler(topic: string, handler: RealtimeTextStreamHandler): void {
+    this.textHandlers.set(topic, handler);
+  }
+
+  unregisterTextStreamHandler(topic: string): void {
+    this.textHandlers.delete(topic);
+  }
+
+  on(event: RealtimeRoomEvent, listener: RealtimeRoomListener): void {
+    let set = this.handlers.get(event);
+    if (!set) {
+      set = new Set();
+      this.handlers.set(event, set);
+    }
+    set.add(listener);
+  }
+
+  off(event: RealtimeRoomEvent, listener: RealtimeRoomListener): void {
+    this.handlers.get(event)?.delete(listener);
+  }
+
+  emit(event: RealtimeRoomEvent, ...args: unknown[]): void {
+    for (const listener of [...(this.handlers.get(event) ?? [])]) {
+      listener(...args);
+    }
+  }
+
+  emitData(packet: Record<string, unknown>): void {
+    this.emit(
+      REALTIME_ROOM_EVENT.dataReceived,
+      new TextEncoder().encode(JSON.stringify(packet)),
+      { identity: "agent-1" },
+      0,
+      CAPTION_TOPIC,
+    );
+  }
+
+  handlerCount(): number {
+    let count = 0;
+    for (const set of this.handlers.values()) count += set.size;
+    return count;
+  }
+}
+
+function textReader(
+  chunks: string[],
+  info: RealtimeTextStreamInfo = {},
+): RealtimeTextStreamReader {
+  return {
+    info,
+    async *[Symbol.asyncIterator]() {
+      for (const chunk of chunks) yield chunk;
+    },
+  };
+}
+
+function wait(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function startInput() {
+  return { candidateName: "Sam", greeting: "Hello Sam", asksReady: true };
+}
+
+function reduceAll(events: readonly ConversationEvent[]) {
+  return events.reduce(reduceConversation, initialConversationState());
+}
+
+function eventTexts(events: ConversationEvent[]): string[] {
+  return events.flatMap((event) => {
+    if (event.type === "opening" || event.type === "reply") return [event.text];
+    if (event.type === "caption" || event.type === "turnCommitted") return [event.text];
+    return [];
+  });
+}
+
+/* --------------------------------- tests ---------------------------------- */
+
+describe("createRealtimeAdapter opening", () => {
+  it("attaches listeners before connecting and emits the worker's opening in order", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: "Sam",
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+
+    await adapter.start(startInput());
+
+    expect(room.listenersAtConnect).toBe(true);
+    expect(events).toEqual([
+      { type: "status", status: "connecting" },
+      { type: "status", status: "ready" },
+    ]);
+
+    // A partial interviewer frame is the opening still forming: it must not
+    // become a truncated opening line.
+    room.emitData({
+      speaker: "agent",
+      itemId: "a1",
+      text: "Wel",
+      isFinal: false,
+      revision: 0,
+    });
+    expect(events.some((event) => event.type === "opening")).toBe(false);
+
+    room.emitData({
+      speaker: "agent",
+      itemId: "a1",
+      text: "Welcome to your interview.",
+      isFinal: true,
+      revision: 1,
+    });
+
+    const openingIndex = events.findIndex((event) => event.type === "opening");
+    expect(openingIndex).toBeGreaterThan(1);
+    expect(events[openingIndex]).toEqual({
+      type: "opening",
+      text: "Welcome to your interview.",
+    });
+    // The script greeting was not spoken as a second opening line.
+    expect(events.filter((event) => event.type === "opening")).toHaveLength(1);
+    expect(eventTexts(events)).not.toContain("Hello Sam");
+
+    await adapter.dispose();
+  });
+
+  it("adds no opening line when the worker's first caption is empty", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+
+    room.emitData({
+      speaker: "agent",
+      itemId: "a0",
+      text: "",
+      isFinal: true,
+      revision: 0,
+    });
+    expect(events.some((event) => event.type === "opening")).toBe(false);
+
+    // The worker later provides the real opening; that is the only line added.
+    room.emitData({
+      speaker: "agent",
+      itemId: "a1",
+      text: "Ready when you are.",
+      isFinal: true,
+      revision: 0,
+    });
+    expect(events.filter((event) => event.type === "opening")).toEqual([
+      { type: "opening", text: "Ready when you are." },
+    ]);
+
+    await adapter.dispose();
+  });
+
+  it("reports worker silence instead of waiting forever", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+      openingTimeoutMs: 10,
+      finishTimeoutMs: 60_000,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+    await wait(25);
+
+    const error = events.find((event) => event.type === "error");
+    expect(error).toMatchObject({
+      type: "error",
+      error: { code: "worker_silent", retryable: true },
+    });
+    expect(room.disconnectMock).toHaveBeenCalled();
+
+    await adapter.dispose();
+  });
+
+  it("reports a refused or unreachable room instead of reconnecting", async () => {
+    const room = new FakeRoom();
+    room.connectImpl = vi.fn(async () => {
+      throw new Error("token rejected");
+    });
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+
+    await adapter.start(startInput());
+
+    expect(events).toEqual([
+      { type: "status", status: "connecting" },
+      {
+        type: "error",
+        error: {
+          code: "room_connect_failed",
+          message:
+            "The live room could not be reached. Your room token may have been refused.",
+          retryable: true,
+        },
+      },
+    ]);
+    expect(room.disconnectMock).not.toHaveBeenCalled();
+
+    await adapter.dispose();
+  });
+});
+
+describe("createRealtimeAdapter caption mapping", () => {
+  it("maps data packets, replies and retractions with stable item ids", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+
+    room.emitData({
+      speaker: "agent",
+      itemId: "open",
+      text: "Tell me about yourself.",
+      isFinal: true,
+      revision: 0,
+    });
+    room.emitData({
+      speaker: "candidate",
+      itemId: "c1",
+      text: "I build",
+      isFinal: false,
+      revision: 0,
+    });
+    room.emitData({
+      speaker: "candidate",
+      itemId: "c1",
+      text: "I build reliable systems.",
+      isFinal: true,
+      revision: 1,
+    });
+    room.emitData({
+      speaker: "agent",
+      itemId: "a2",
+      text: "What was the hardest part",
+      isFinal: false,
+      revision: 0,
+    });
+    room.emitData({
+      speaker: "agent",
+      itemId: "a2",
+      text: "What was the hardest part?",
+      isFinal: true,
+      revision: 1,
+    });
+
+    const captions = events.filter((event) => event.type === "caption");
+    expect(captions).toEqual([
+      { type: "caption", speaker: "candidate", text: "I build", itemId: "c1", final: false },
+      {
+        type: "caption",
+        speaker: "candidate",
+        text: "I build reliable systems.",
+        itemId: "c1",
+        final: true,
+      },
+      {
+        type: "caption",
+        speaker: "interviewer",
+        text: "What was the hardest part",
+        itemId: "a2",
+        final: false,
+      },
+    ]);
+    expect(events.filter((event) => event.type === "reply")).toEqual([
+      { type: "reply", text: "What was the hardest part?", itemId: "a2" },
+    ]);
+    expect(events.filter((event) => event.type === "turnCommitted")).toEqual([
+      {
+        type: "turnCommitted",
+        text: "I build reliable systems.",
+        source: "voice",
+        id: "voice:c1",
+      },
+    ]);
+
+    // Retraction: a partial draft exists, then a final with empty text clears
+    // it. The adapter emits `retract`, never a blank caption or a fallback.
+    room.emitData({
+      speaker: "candidate",
+      itemId: "c2",
+      text: "Maybe I should",
+      isFinal: false,
+      revision: 0,
+    });
+    const beforeRetraction = events.length;
+    room.emitData({
+      speaker: "candidate",
+      itemId: "c2",
+      text: "",
+      isFinal: true,
+      revision: 1,
+    });
+    expect(events.slice(beforeRetraction)).toEqual([
+      { type: "retract", speaker: "candidate", itemId: "c2" },
+    ]);
+    expect(
+      events.some((event) => event.type === "caption" && event.itemId === "c2" && event.final),
+    ).toBe(false);
+    expect(events.some((event) => event.type === "turnCommitted" && event.text === "")).toBe(
+      false,
+    );
+
+    // Later empty frames for the retracted item stay ignored.
+    const afterRetraction = events.length;
+    room.emitData({
+      speaker: "candidate",
+      itemId: "c2",
+      text: "",
+      isFinal: true,
+      revision: 2,
+    });
+    expect(events).toHaveLength(afterRetraction);
+
+    // A delayed partial from before the retraction carries an older revision
+    // and must not revive the line or erase the tombstone.
+    room.emitData({
+      speaker: "candidate",
+      itemId: "c2",
+      text: "Maybe I should",
+      isFinal: false,
+      revision: 0,
+    });
+    expect(events).toHaveLength(afterRetraction);
+
+    // The provider reusing the id with non-empty text is a fresh line.
+    room.emitData({
+      speaker: "candidate",
+      itemId: "c2",
+      text: "Actually, let me finish that thought.",
+      isFinal: true,
+      revision: 3,
+    });
+    expect(events.slice(afterRetraction)).toEqual([
+      {
+        type: "caption",
+        speaker: "candidate",
+        text: "Actually, let me finish that thought.",
+        itemId: "c2",
+        final: true,
+      },
+      {
+        type: "turnCommitted",
+        text: "Actually, let me finish that thought.",
+        source: "voice",
+        id: "voice:c2",
+      },
+    ]);
+
+    await adapter.dispose();
+  });
+
+  it("drops a replayed item but keeps the same words from a distinct item", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+
+    const final = {
+      speaker: "candidate",
+      itemId: "c1",
+      text: "Yes",
+      isFinal: true,
+      revision: 0,
+    };
+    room.emitData(final);
+    const afterFirst = events.length;
+    // Replay of the same item: dropped.
+    room.emitData(final);
+    expect(events).toHaveLength(afterFirst);
+
+    // A genuine second answer with the same words has a different item id.
+    room.emitData({ ...final, itemId: "c2", revision: 0 });
+    const turns = events.filter((event) => event.type === "turnCommitted");
+    expect(turns).toEqual([
+      { type: "turnCommitted", text: "Yes", source: "voice", id: "voice:c1" },
+      { type: "turnCommitted", text: "Yes", source: "voice", id: "voice:c2" },
+    ]);
+
+    await adapter.dispose();
+  });
+
+  it("accepts a shorter partial when its revision is strictly newer", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+
+    room.emitData({
+      speaker: "candidate",
+      itemId: "c1",
+      text: "I led a team of five",
+      isFinal: false,
+      revision: 0,
+    });
+    room.emitData({
+      speaker: "candidate",
+      itemId: "c1",
+      text: "I led a team",
+      isFinal: false,
+      revision: 1,
+    });
+    // The provider corrected itself in place: a newer revision may be shorter.
+    expect(events.filter((event) => event.type === "caption")).toEqual([
+      { type: "caption", speaker: "candidate", text: "I led a team of five", itemId: "c1", final: false },
+      { type: "caption", speaker: "candidate", text: "I led a team", itemId: "c1", final: false },
+    ]);
+
+    // Without a newer revision a shorter partial is still a regression.
+    room.emitData({
+      speaker: "candidate",
+      itemId: "c1",
+      text: "I led",
+      isFinal: false,
+      revision: 1,
+    });
+    expect(events.filter((event) => event.type === "caption")).toHaveLength(2);
+
+    await adapter.dispose();
+  });
+
+  it("uses the native transcription stream as a final fallback without doubling data captions", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+
+    const handler = room.textHandlers.get(LK_TRANSCRIPTION_TOPIC);
+    expect(handler).toBeDefined();
+    await handler!(
+      textReader(["Hi ", "there"], {
+        id: "stream-1",
+        attributes: { "lk.transcription_final": "true" },
+      }),
+      { identity: "candidate-1" },
+    );
+
+    expect(events.filter((event) => event.type === "caption")).toEqual([
+      {
+        type: "caption",
+        speaker: "candidate",
+        text: "Hi there",
+        itemId: "native:stream-1",
+        final: true,
+      },
+    ]);
+
+    // The same turn later arrives on the authoritative data channel. It is an
+    // echo, not a second answer.
+    room.emitData({
+      speaker: "candidate",
+      itemId: "c1",
+      text: "Hi there",
+      isFinal: true,
+      revision: 0,
+    });
+    expect(events.filter((event) => event.type === "caption")).toHaveLength(1);
+    expect(events.filter((event) => event.type === "turnCommitted")).toHaveLength(1);
+
+    await adapter.dispose();
+  });
+
+  it("does not apply the composed half-duplex gate to the microphone", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    await adapter.start(startInput());
+
+    // The interviewer is speaking, which the composed room would gate.
+    room.emit(REALTIME_ROOM_EVENT.activeSpeakersChanged, [{ identity: "agent-1" }]);
+    await adapter.setMic(true);
+
+    expect(room.localParticipant.setMicrophoneEnabled).toHaveBeenCalledWith(true);
+
+    await adapter.dispose();
+  });
+
+  it("rejects when the microphone cannot be enabled so the surface keeps it off", async () => {
+    const room = new FakeRoom();
+    room.localParticipant.setMicrophoneEnabled.mockRejectedValueOnce(
+      new Error("NotAllowedError"),
+    );
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+
+    await expect(adapter.setMic(true)).rejects.toThrow(
+      "Microphone unavailable - you can listen to the interviewer.",
+    );
+    expect(events.find((event) => event.type === "error")).toMatchObject({
+      type: "error",
+      error: { code: "mic_unavailable", retryable: true },
+    });
+
+    await adapter.dispose();
+  });
+});
+
+describe("createRealtimeAdapter history hydration", () => {
+  it("renders persisted turns oldest first with the shared labels and opening", async () => {
+    const room = new FakeRoom();
+    const loadHistory = vi.fn(
+      async (): Promise<readonly RealtimeHistoryTurn[]> => [
+        { speaker: "interviewer", text: "Welcome back.", itemId: "open" },
+        { speaker: "candidate", text: "Thanks.", itemId: "c1" },
+        { speaker: "interviewer", text: "Why this role?", itemId: "a2" },
+      ],
+    );
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+      loadHistory,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+
+    await adapter.start(startInput());
+
+    expect(events).toEqual([
+      { type: "status", status: "connecting" },
+      {
+        type: "caption",
+        speaker: "interviewer",
+        text: "Welcome back.",
+        itemId: "open",
+        final: true,
+      },
+      { type: "caption", speaker: "candidate", text: "Thanks.", itemId: "c1", final: true },
+      { type: "turnCommitted", text: "Thanks.", source: "voice", id: "voice:c1" },
+      {
+        type: "caption",
+        speaker: "interviewer",
+        text: "Why this role?",
+        itemId: "a2",
+        final: true,
+      },
+      { type: "status", status: "ready" },
+    ]);
+    expect(loadHistory).toHaveBeenCalledTimes(1);
+
+    const projected = overlayModel(reduceAll(events).lines).lines;
+    expect(projected.map((line) => line.speaker)).toEqual([
+      "AI Interviewer",
+      "You",
+      "AI Interviewer",
+    ]);
+    expect(projected.map((line) => line.text)).toEqual([
+      "Welcome back.",
+      "Thanks.",
+      "Why this role?",
+    ]);
+
+    await adapter.dispose();
+  });
+
+  it("drops a live caption that repeats a hydrated item id", async () => {
+    const room = new FakeRoom();
+    const loadHistory = vi.fn(
+      async (): Promise<readonly RealtimeHistoryTurn[]> => [
+        { speaker: "interviewer", text: "Welcome back.", itemId: "open" },
+        { speaker: "candidate", text: "My earlier answer.", itemId: "c1" },
+      ],
+    );
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+      loadHistory,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+    const hydrated = events.length;
+
+    room.emitData({
+      speaker: "agent",
+      itemId: "open",
+      text: "Welcome back.",
+      isFinal: true,
+      revision: 0,
+    });
+    room.emitData({
+      speaker: "candidate",
+      itemId: "c1",
+      text: "My earlier answer.",
+      isFinal: true,
+      revision: 0,
+    });
+    expect(events).toHaveLength(hydrated);
+    expect(events.filter((event) => event.type === "turnCommitted")).toEqual([
+      { type: "turnCommitted", text: "My earlier answer.", source: "voice", id: "voice:c1" },
+    ]);
+
+    // A genuinely new interviewer line still arrives, and the hydrated opening
+    // already claimed opening detection, so this one is a reply.
+    room.emitData({
+      speaker: "agent",
+      itemId: "a2",
+      text: "Next question?",
+      isFinal: true,
+      revision: 0,
+    });
+    expect(events.slice(hydrated)).toEqual([
+      { type: "reply", text: "Next question?", itemId: "a2" },
+    ]);
+
+    await adapter.dispose();
+  });
+
+  it("holds live frames until the persisted history has been reduced", async () => {
+    const room = new FakeRoom();
+    let releaseHistory: (turns: readonly RealtimeHistoryTurn[]) => void = () => {
+      throw new Error("history was not pending");
+    };
+    const loadHistory = vi.fn(
+      () =>
+        new Promise<readonly RealtimeHistoryTurn[]>((resolve) => {
+          releaseHistory = resolve;
+        }),
+    );
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+      loadHistory,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+
+    const starting = adapter.start(startInput());
+    await wait(0);
+    // The room is connected while the loader is still pending: a live line now
+    // must not be reduced ahead of the older persisted turns.
+    room.emitData({
+      speaker: "agent",
+      itemId: "a2",
+      text: "A new question.",
+      isFinal: true,
+      revision: 0,
+    });
+    releaseHistory([
+      { speaker: "interviewer", text: "Welcome back.", itemId: "open" },
+      { speaker: "candidate", text: "Earlier answer.", itemId: "c1" },
+    ]);
+    await starting;
+
+    expect(events).toEqual([
+      { type: "status", status: "connecting" },
+      {
+        type: "caption",
+        speaker: "interviewer",
+        text: "Welcome back.",
+        itemId: "open",
+        final: true,
+      },
+      {
+        type: "caption",
+        speaker: "candidate",
+        text: "Earlier answer.",
+        itemId: "c1",
+        final: true,
+      },
+      {
+        type: "turnCommitted",
+        text: "Earlier answer.",
+        source: "voice",
+        id: "voice:c1",
+      },
+      { type: "status", status: "ready" },
+      { type: "reply", text: "A new question.", itemId: "a2" },
+    ]);
+
+    await adapter.dispose();
+  });
+
+  it("starts a working conversation when the history loader rejects", async () => {
+    const room = new FakeRoom();
+    const loadHistory = vi.fn(async (): Promise<readonly RealtimeHistoryTurn[]> => {
+      throw new Error("history unavailable");
+    });
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+      loadHistory,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+
+    await adapter.start(startInput());
+
+    expect(events).toEqual([
+      { type: "status", status: "connecting" },
+      { type: "status", status: "ready" },
+    ]);
+    expect(events.some((event) => event.type === "error")).toBe(false);
+
+    room.emitData({
+      speaker: "agent",
+      itemId: "open",
+      text: "Welcome.",
+      isFinal: true,
+      revision: 0,
+    });
+    expect(events[events.length - 1]).toEqual({ type: "opening", text: "Welcome." });
+
+    // A failed load is not retried by the adapter; later live traffic leaves it
+    // at the single attempt `start` made.
+    await adapter.commitTurn("A typed answer", "typed");
+    expect(loadHistory).toHaveBeenCalledTimes(1);
+
+    await adapter.dispose();
+  });
+
+  it("keeps today's live-first behaviour without a history loader", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+
+    await adapter.start(startInput());
+    expect(events).toEqual([
+      { type: "status", status: "connecting" },
+      { type: "status", status: "ready" },
+    ]);
+
+    room.emitData({
+      speaker: "agent",
+      itemId: "open",
+      text: "Welcome.",
+      isFinal: true,
+      revision: 0,
+    });
+    expect(events.slice(2)).toEqual([{ type: "opening", text: "Welcome." }]);
+
+    await adapter.dispose();
+  });
+
+  it("restores a legacy candidate answer as a committed turn without resubmitting", async () => {
+    const room = new FakeRoom();
+    const loadHistory = vi.fn(
+      async (): Promise<readonly RealtimeHistoryTurn[]> => [
+        { speaker: "interviewer", text: "Welcome back." },
+        { speaker: "candidate", text: "My earlier answer." },
+      ],
+    );
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+      loadHistory,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+
+    await adapter.start(startInput());
+
+    expect(events).toEqual([
+      { type: "status", status: "connecting" },
+      { type: "caption", speaker: "interviewer", text: "Welcome back.", final: true },
+      { type: "caption", speaker: "candidate", text: "My earlier answer.", final: true },
+      { type: "turnCommitted", text: "My earlier answer.", source: "voice" },
+      { type: "status", status: "ready" },
+    ]);
+    // The saved answer is restored into the transcript, not sent again.
+    const projected = overlayModel(reduceAll(events).lines).lines;
+    expect(projected.map((line) => line.text)).toEqual([
+      "Welcome back.",
+      "My earlier answer.",
+    ]);
+    expect(room.publishDataMock).not.toHaveBeenCalled();
+
+    await adapter.dispose();
+  });
+
+  it("suppresses a live replay of a legacy persisted turn and keeps a distinct repeat", async () => {
+    const room = new FakeRoom();
+    const loadHistory = vi.fn(
+      async (): Promise<readonly RealtimeHistoryTurn[]> => [
+        { speaker: "interviewer", text: "Welcome back." },
+        { speaker: "candidate", text: "Yes" },
+      ],
+    );
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+      loadHistory,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+    const hydrated = events.length;
+
+    // A legacy row has no id, so the replay is matched once by speaker and
+    // text instead of being rendered as a second saved answer.
+    room.emitData({
+      speaker: "candidate",
+      itemId: "c9",
+      text: "Yes",
+      isFinal: true,
+      revision: 0,
+    });
+    expect(events).toHaveLength(hydrated);
+
+    // The same words from a distinct item are a genuine new answer.
+    room.emitData({
+      speaker: "candidate",
+      itemId: "c10",
+      text: "Yes",
+      isFinal: true,
+      revision: 0,
+    });
+    expect(events.slice(hydrated)).toEqual([
+      { type: "caption", speaker: "candidate", text: "Yes", itemId: "c10", final: true },
+      { type: "turnCommitted", text: "Yes", source: "voice", id: "voice:c10" },
+    ]);
+
+    // The legacy interviewer row is matched the same way.
+    const afterRepeat = events.length;
+    room.emitData({
+      speaker: "agent",
+      itemId: "a9",
+      text: "Welcome back.",
+      isFinal: true,
+      revision: 0,
+    });
+    expect(events).toHaveLength(afterRepeat);
+
+    await adapter.dispose();
+  });
+});
+
+describe("createRealtimeAdapter typed turns", () => {
+  it("publishes each sequential typed answer, even when the words repeat, and treats voice as worker-owned", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+
+    await adapter.commitTurn("  My typed answer  ", "typed");
+    // A later answer that repeats the same words is a new turn, not a replay of
+    // the first submission (another "Yes" to a different question).
+    await adapter.commitTurn("My typed answer", "typed");
+    await adapter.commitTurn("A spoken answer", "voice");
+
+    expect(room.publishDataMock).toHaveBeenCalledTimes(2);
+    const [data, options] = room.publishDataMock.mock.calls[0]!;
+    expect(options).toEqual({ topic: TYPED_TURN_TOPIC, reliable: true });
+    const packet = JSON.parse(new TextDecoder().decode(data)) as { text: string };
+    expect(packet).toEqual({ text: "My typed answer" });
+
+    expect(events.filter((event) => event.type === "turnCommitted")).toEqual([
+      {
+        type: "turnCommitted",
+        text: "My typed answer",
+        source: "typed",
+        id: "typed-1",
+      },
+      {
+        type: "turnCommitted",
+        text: "My typed answer",
+        source: "typed",
+        id: "typed-2",
+      },
+    ]);
+
+    await adapter.dispose();
+  });
+
+  it("coalesces only the same typed answer while it is in flight", async () => {
+    const room = new FakeRoom();
+    let release: () => void = () => undefined;
+    room.publishDataMock.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return undefined;
+    });
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+
+    const first = adapter.commitTurn("Yes", "typed");
+    const second = adapter.commitTurn("Yes", "typed");
+    expect(room.publishDataMock).toHaveBeenCalledTimes(1);
+
+    release();
+    await Promise.all([first, second]);
+    expect(events.filter((event) => event.type === "turnCommitted")).toEqual([
+      { type: "turnCommitted", text: "Yes", source: "typed", id: "typed-1" },
+    ]);
+
+    // Once publication settled, the same words are a fresh answer.
+    await adapter.commitTurn("Yes", "typed");
+    expect(room.publishDataMock).toHaveBeenCalledTimes(2);
+    expect(events.filter((event) => event.type === "turnCommitted")).toHaveLength(2);
+
+    await adapter.dispose();
+  });
+
+  it("treats the worker's typed caption as the confirmation of the typed answer", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+
+    await adapter.commitTurn("Yes", "typed");
+    const afterTyped = events.length;
+
+    // The planner re-publishes the typed answer as a final candidate caption.
+    // It confirms the typed commit; it is not a second voice answer.
+    room.emitData({
+      speaker: "candidate",
+      itemId: "candidate-typed-1",
+      text: "Yes",
+      isFinal: true,
+      revision: 0,
+    });
+    expect(events).toHaveLength(afterTyped);
+
+    // A spoken final always has a different id and stays a separate answer.
+    room.emitData({
+      speaker: "candidate",
+      itemId: "c3",
+      text: "Yes",
+      isFinal: true,
+      revision: 0,
+    });
+    expect(events.slice(afterTyped)).toEqual([
+      { type: "caption", speaker: "candidate", text: "Yes", itemId: "c3", final: true },
+      { type: "turnCommitted", text: "Yes", source: "voice", id: "voice:c3" },
+    ]);
+
+    await adapter.dispose();
+  });
+
+  it("trims and bounds a typed answer to the worker's 2000-char limit", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    await adapter.start(startInput());
+
+    await adapter.commitTurn("  " + "x".repeat(2500) + "  ", "typed");
+
+    expect(room.publishDataMock).toHaveBeenCalledTimes(1);
+    const [data] = room.publishDataMock.mock.calls[0]!;
+    const packet = JSON.parse(new TextDecoder().decode(data)) as { text: string };
+    expect(packet.text).toBe("x".repeat(2000));
+
+    await adapter.dispose();
+  });
+
+  it("reports a failed publication as retryable and allows the retry", async () => {
+    const room = new FakeRoom();
+    room.publishDataMock.mockRejectedValueOnce(new Error("Data channel closed."));
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+
+    await expect(adapter.commitTurn("Retry me", "typed")).rejects.toThrow(
+      "Data channel closed.",
+    );
+    expect(events.find((event) => event.type === "error")).toMatchObject({
+      type: "error",
+      error: { code: "typed_turn_failed", message: "Data channel closed.", retryable: true },
+    });
+    expect(events.some((event) => event.type === "turnCommitted")).toBe(false);
+
+    await adapter.commitTurn("Retry me", "typed");
+    expect(room.publishDataMock).toHaveBeenCalledTimes(2);
+    expect(events.filter((event) => event.type === "turnCommitted")).toEqual([
+      { type: "turnCommitted", text: "Retry me", source: "typed", id: "typed-2" },
+    ]);
+
+    await adapter.dispose();
+  });
+});
+
+describe("createRealtimeAdapter finish", () => {
+  it("disconnects an interviewer as soon as the caller's save is confirmed", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+      // The pre-fix adapter waited this long for a `done` packet that only the
+      // planner worker publishes. A short budget keeps the regression test
+      // fast while still proving finish() does not take the planner path.
+      finishTimeoutMs: 200,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+
+    const closing = "Thank you for your time. That concludes the interview.";
+    const finished = adapter.finish(closing);
+    const settledWithoutDonePacket = await Promise.race([
+      finished.then(() => true),
+      wait(50).then(() => false),
+    ]);
+
+    // Regression: the interviewer must not wait for the planner-only `done`.
+    expect(settledWithoutDonePacket).toBe(true);
+    await finished;
+
+    expect(events.filter((event) => event.type === "done")).toHaveLength(1);
+    expect(events.some((event) => event.type === "status" && event.status === "finishing")).toBe(
+      true,
+    );
+    // The browser never speaks the closing: it is not in any emitted line.
+    expect(eventTexts(events)).not.toContain(closing);
+    expect(room.disconnectMock).toHaveBeenCalledTimes(1);
+    expect(
+      events.some(
+        (event) =>
+          event.type === "error" && event.error.code === "worker_done_timeout",
+      ),
+    ).toBe(false);
+
+    // A repeated finish after done is a no-op.
+    await adapter.finish(closing);
+    expect(room.disconnectMock).toHaveBeenCalledTimes(1);
+
+    await adapter.dispose();
+  });
+
+  it("keeps a planner connected until the worker's done packet arrives", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "planner",
+      candidateName: null,
+      room,
+      finishTimeoutMs: 200,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+
+    const finished = adapter.finish("Thank you for your time.");
+    const settledWithoutDonePacket = await Promise.race([
+      finished.then(() => true),
+      wait(50).then(() => false),
+    ]);
+
+    expect(settledWithoutDonePacket).toBe(false);
+    room.emitData({ done: true });
+    await finished;
+
+    expect(events.filter((event) => event.type === "done")).toHaveLength(1);
+    expect(room.disconnectMock).toHaveBeenCalledTimes(1);
+
+    await adapter.dispose();
+  });
+
+  it("emits a retryable error instead of hanging when a planner's done never arrives", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "planner",
+      candidateName: null,
+      room,
+      finishTimeoutMs: 10,
+      openingTimeoutMs: 60_000,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+
+    const startedAt = Date.now();
+    await adapter.finish("Thank you for your time.");
+    expect(Date.now() - startedAt).toBeLessThan(500);
+
+    expect(events.find((event) => event.type === "error")).toMatchObject({
+      type: "error",
+      error: { code: "worker_done_timeout", retryable: true },
+    });
+    expect(events.some((event) => event.type === "done")).toBe(false);
+    expect(room.disconnectMock).toHaveBeenCalled();
+
+    await adapter.dispose();
+  });
+
+  it("reports an unexpected disconnect as a retryable error", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+
+    room.emit(REALTIME_ROOM_EVENT.disconnected);
+
+    expect(events.find((event) => event.type === "error")).toMatchObject({
+      type: "error",
+      error: { code: "room_disconnected", retryable: true },
+    });
+    // No reconnect attempt is made by the adapter.
+    expect(room.connectImpl).toHaveBeenCalledTimes(1);
+
+    await adapter.dispose();
+  });
+});
+
+describe("createRealtimeAdapter capture lifecycle", () => {
+  it("stopCapture only disables the microphone", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+
+    await adapter.stopCapture();
+
+    expect(room.localParticipant.setMicrophoneEnabled).toHaveBeenCalledWith(
+      false,
+    );
+    // The worker owns voice persistence; completion must not post a turn.
+    expect(room.publishDataMock).not.toHaveBeenCalled();
+    expect(events.some((event) => event.type === "turnCommitted")).toBe(false);
+    expect(room.disconnectMock).not.toHaveBeenCalled();
+
+    await adapter.dispose();
+  });
+
+  it("discardSpoken is an honest no-op for worker-owned voice", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+    await adapter.setMic(true);
+    room.localParticipant.setMicrophoneEnabled.mockClear();
+    room.publishDataMock.mockClear();
+    events.length = 0;
+
+    await adapter.discardSpoken();
+
+    expect(room.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalled();
+    expect(room.publishDataMock).not.toHaveBeenCalled();
+    expect(events).toEqual([]);
+    expect(room.disconnectMock).not.toHaveBeenCalled();
+    expect(room.connected).toBe(true);
+
+    await adapter.dispose();
+  });
+
+  it("keeps both operations safe after dispose", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    await adapter.start(startInput());
+    await adapter.dispose();
+
+    room.localParticipant.setMicrophoneEnabled.mockClear();
+    room.publishDataMock.mockClear();
+    const disconnects = room.disconnectMock.mock.calls.length;
+
+    await expect(adapter.stopCapture()).resolves.toBeUndefined();
+    await expect(adapter.discardSpoken()).resolves.toBeUndefined();
+
+    expect(room.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalled();
+    expect(room.publishDataMock).not.toHaveBeenCalled();
+    expect(room.disconnectMock).toHaveBeenCalledTimes(disconnects);
+  });
+});
+
+describe("createRealtimeAdapter dispose", () => {
+  it("removes every listener and is idempotent", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const listener = vi.fn();
+    adapter.subscribe(listener);
+    await adapter.start(startInput());
+    expect(room.handlerCount()).toBeGreaterThan(0);
+    expect(room.textHandlers.has(LK_TRANSCRIPTION_TOPIC)).toBe(true);
+    const callsBeforeDispose = listener.mock.calls.length;
+
+    await adapter.dispose();
+    expect(room.handlerCount()).toBe(0);
+    expect(room.textHandlers.has(LK_TRANSCRIPTION_TOPIC)).toBe(false);
+    expect(room.disconnectMock).toHaveBeenCalledTimes(1);
+
+    await adapter.dispose();
+    expect(room.disconnectMock).toHaveBeenCalledTimes(1);
+
+    room.emitData({
+      speaker: "agent",
+      itemId: "late",
+      text: "Late",
+      isFinal: true,
+      revision: 0,
+    });
+    expect(listener).toHaveBeenCalledTimes(callsBeforeDispose);
+  });
+});
+
+describe("createRealtimeAdapter startup recovery", () => {
+  it("disconnects when disposed while the room connection is still settling", async () => {
+    const room = new FakeRoom();
+    let release: () => void = () => undefined;
+    room.connectImpl.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          release = () => {
+            room.connected = true;
+            resolve();
+          };
+        }),
+    );
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+
+    const starting = adapter.start(startInput());
+    // dispose() runs while connect() is pending, when the adapter has no
+    // connected socket to tear down yet.
+    await adapter.dispose();
+    expect(room.disconnectMock).not.toHaveBeenCalled();
+
+    release();
+    await starting;
+    // The successful connection is still recorded and closed by dispose.
+    expect(room.disconnectMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("allows a fresh start after the room connection is refused", async () => {
+    const room = new FakeRoom();
+    room.connectImpl.mockRejectedValueOnce(new Error("token rejected"));
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+
+    await adapter.start(startInput());
+    expect(events.find((event) => event.type === "error")).toMatchObject({
+      type: "error",
+      error: { code: "room_connect_failed", retryable: true },
+    });
+    const beforeRetry = events.length;
+
+    await adapter.start(startInput());
+    expect(room.connectImpl).toHaveBeenCalledTimes(2);
+    expect(events.slice(beforeRetry)).toEqual([
+      { type: "status", status: "connecting" },
+      { type: "status", status: "ready" },
+    ]);
+
+    await adapter.dispose();
+  });
+
+  it("allows a fresh start after the worker stays silent", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+      openingTimeoutMs: 10,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+
+    await adapter.start(startInput());
+    await wait(30);
+    expect(events.find((event) => event.type === "error")).toMatchObject({
+      type: "error",
+      error: { code: "worker_silent", retryable: true },
+    });
+    const beforeRetry = events.length;
+
+    await adapter.start(startInput());
+    expect(room.connectImpl).toHaveBeenCalledTimes(2);
+    expect(events.slice(beforeRetry)).toEqual([
+      { type: "status", status: "connecting" },
+      { type: "status", status: "ready" },
+    ]);
+
+    await adapter.dispose();
+  });
+
+  it("keeps repeated start calls single-flight during a valid attempt", async () => {
+    const room = new FakeRoom();
+    let release: () => void = () => undefined;
+    room.connectImpl.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          release = () => {
+            room.connected = true;
+            resolve();
+          };
+        }),
+    );
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+
+    const first = adapter.start(startInput());
+    const second = adapter.start(startInput());
+    await second;
+    expect(room.connectImpl).toHaveBeenCalledTimes(1);
+
+    release();
+    await first;
+    expect(events.filter((event) => event.type === "status" && event.status === "ready")).toHaveLength(
+      1,
+    );
+
+    await adapter.dispose();
+  });
+});
