@@ -220,6 +220,101 @@ describe("reply events", () => {
   });
 });
 
+describe("retract events", () => {
+  it("removes a partial line and leaves the rest of the conversation intact", () => {
+    const base = run([
+      { type: "opening", text: "Question one" },
+      { type: "caption", speaker: "candidate", text: "Half an ans", itemId: "a", final: false },
+    ]);
+    const next = reduceConversation(base, {
+      type: "retract",
+      speaker: "candidate",
+      itemId: "a",
+    });
+    expect(next.lines).toEqual([
+      { speaker: "interviewer", text: "Question one", final: true },
+    ]);
+    // The retracted active line is gone; no older caption is restored.
+    expect(latestCandidateCaption(next)).toBeNull();
+  });
+
+  it("removes a final line", () => {
+    const base = run([
+      { type: "caption", speaker: "candidate", text: "Full answer", itemId: "a", final: true },
+    ]);
+    const next = reduceConversation(base, {
+      type: "retract",
+      speaker: "candidate",
+      itemId: "a",
+    });
+    expect(next.lines).toEqual([]);
+  });
+
+  it("returns the same state when the id is unknown", () => {
+    const base = run([{ type: "opening", text: "Question one" }]);
+    const next = reduceConversation(base, {
+      type: "retract",
+      speaker: "candidate",
+      itemId: "missing",
+    });
+    expect(next).toBe(base);
+  });
+
+  it("accepts a caption re-emitted after a retract as a new line", () => {
+    const base = run([
+      { type: "opening", text: "Question one" },
+      { type: "caption", speaker: "candidate", text: "First try", itemId: "a", final: false },
+    ]);
+    const retracted = reduceConversation(base, {
+      type: "retract",
+      speaker: "candidate",
+      itemId: "a",
+    });
+    const next = reduceConversation(retracted, {
+      type: "caption",
+      speaker: "candidate",
+      text: "Second try",
+      itemId: "a",
+      final: true,
+    });
+    expect(next.lines).toEqual([
+      { speaker: "interviewer", text: "Question one", final: true },
+      { speaker: "candidate", text: "Second try", itemId: "a", final: true },
+    ]);
+  });
+
+  it("leaves a different item untouched", () => {
+    const base = run([
+      { type: "caption", speaker: "candidate", text: "First", itemId: "a", final: true },
+      { type: "caption", speaker: "candidate", text: "Second", itemId: "b", final: false },
+    ]);
+    const next = reduceConversation(base, {
+      type: "retract",
+      speaker: "candidate",
+      itemId: "a",
+    });
+    expect(next.lines).toEqual([
+      { speaker: "candidate", text: "Second", itemId: "b", final: false },
+    ]);
+  });
+
+  it("does not touch committed turns or a terminal status", () => {
+    const base = run([
+      { type: "turnCommitted", text: "Answer", source: "voice", id: "t1" },
+      { type: "status", status: "done" },
+      { type: "caption", speaker: "candidate", text: "Late caption", itemId: "a", final: true },
+    ]);
+    const next = reduceConversation(base, {
+      type: "retract",
+      speaker: "candidate",
+      itemId: "a",
+    });
+    expect(next.lines).toEqual([]);
+    expect(next.status).toBe("done");
+    expect(next.committedTurns).toEqual(base.committedTurns);
+  });
+});
+
 describe("speaking events", () => {
   it("toggles the flag without adding or removing lines", () => {
     const base = run([{ type: "opening", text: "Hello" }]);

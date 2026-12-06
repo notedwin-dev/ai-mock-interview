@@ -49,6 +49,11 @@ export type ConversationEvent =
   | { type: "status"; status: ConversationStatus }
   | { type: "opening"; text: string }
   | { type: "caption"; speaker: ConversationLine["speaker"]; text: string; itemId?: string; final: boolean }
+  /**
+   * The provider retracted a line it had already streamed (SMART transcription
+   * does this). The line is removed, never replaced by a fallback line.
+   */
+  | { type: "retract"; speaker: ConversationLine["speaker"]; itemId: string }
   | { type: "reply"; text: string; itemId?: string }
   | { type: "speaking"; speaking: boolean }
   | {
@@ -125,4 +130,4 @@ export interface ConversationScript {
   complete(): Promise<void>;
 }
 
-export const CONVERSATION_CONTRACT_VERSION = 2;
+export const CONVERSATION_CONTRACT_VERSION = 3;

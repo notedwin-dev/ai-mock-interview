@@ -128,6 +128,20 @@ function reduceReply(
   };
 }
 
+function reduceRetract(
+  state: ConversationState,
+  event: Extract<ConversationEvent, { type: "retract" }>,
+): ConversationState {
+  // Removal is by identity only. Nothing is restored in place of the line: a
+  // retracted active caption must not make an older line reappear.
+  const index = state.lines.findIndex((line) => line.itemId === event.itemId);
+  if (index < 0) return state;
+  return {
+    ...state,
+    lines: state.lines.filter((line) => line.itemId !== event.itemId),
+  };
+}
+
 function reduceTurnCommitted(
   state: ConversationState,
   event: Extract<ConversationEvent, { type: "turnCommitted" }>,
@@ -195,6 +209,9 @@ export function reduceConversation(
 
     case "reply":
       return reduceReply(state, event);
+
+    case "retract":
+      return reduceRetract(state, event);
 
     case "speaking":
       return { ...state, speaking: event.speaking };
