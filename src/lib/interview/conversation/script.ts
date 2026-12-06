@@ -82,8 +82,14 @@ export interface InterviewerScript extends ConversationScript {
   readonly jobRole: string;
   readonly evaluationMode: string;
   readonly candidateName: string | null;
-  /** The first question is delivered as its own turn, after the greeting. */
-  readonly asksReady: true;
+  /**
+   * No transport gates the first question on a ready cue: the composed
+   * transport returns the greeting and the first question from the same
+   * opening request, and the realtime worker speaks both from its opening
+   * instruction. The greeting does not ask whether the candidate is ready, so
+   * claiming a ready pause here would be false.
+   */
+  readonly asksReady: false;
   readonly closing: typeof INTERVIEWER_CLOSING;
   greeting(): string;
 }
@@ -147,9 +153,11 @@ export function interviewerScript(options: InterviewerScriptOptions): Interviewe
     // Same approved opening line as the composed room and the realtime worker.
     greeting: () =>
       interviewGreeting({ jobRole: options.jobRole, evaluationMode: options.evaluationMode }),
-    // The opening is followed by the first question as a separate turn, so the
-    // hook waits for the candidate's ready cue before asking it.
-    asksReady: true,
+    // The opening line is followed by the first question in the same turn; no
+    // transport waits for a separate ready cue, so the script must not claim
+    // one. The shared opening wording stays single-sourced in
+    // interview-opening.mjs and generation-contract.mjs.
+    asksReady: false,
     closing: INTERVIEWER_CLOSING,
     complete: singleFlight(options.complete),
   };
