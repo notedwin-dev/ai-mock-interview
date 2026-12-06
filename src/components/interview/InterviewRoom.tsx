@@ -1,14 +1,107 @@
 "use client";
 
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { EndInterviewButton } from "@/components/interview/EndInterviewButton";
+import { ConversationShell } from "@/components/interview/conversation/ConversationShell";
+import {
+  useConversationRoom,
+  type ConversationRoomView,
+} from "@/components/interview/conversation/use-conversation-room";
+import { createComposedAdapter } from "@/lib/interview/conversation/adapters/composed";
+import { createRealtimeAdapter } from "@/lib/interview/conversation/adapters/realtime";
+import type { ConversationAdapter } from "@/lib/interview/conversation/contract";
+import { interviewerScript } from "@/lib/interview/conversation/script";
+import { createInterviewerComposedTransport } from "@/lib/interview/conversation/transports/interviewer-composed";
+import { createLiveKitRoom } from "@/lib/interview/conversation/transports/livekit-room";
+import { requestEndInterview } from "@/lib/interview/end-interview-client";
 import type { InvitationView } from "@/lib/interview/invitations";
-import { VoiceRoomShell } from "@/components/interview/VoiceRoomShell";
-import { useComposedInterview } from "@/components/interview/interview-room/use-composed-interview";
-import { useRealtimeInterview } from "@/components/interview/interview-room/use-realtime-interview";
+import { evaluationModeLabel } from "@/lib/interview/labels";
 
 /**
- * Live interview room. One shared shell, one runtime-specific adapter:
- * composed (custom ASR/LLM/TTS over the token API) or realtime (LiveKit).
- * Exactly one runtime UI is rendered per session.
+ * The realtime adapter's disconnect notice.
+ *
+ * The adapter emits this with code "room_disconnected", but exports neither
+ * the code nor the message, and useConversationRoom reduces the event to the
+ * message in `view.error`. Matching this exact text is therefore the only
+ * disconnect signal the page can use without changing the hook or adapter.
+ */
+const REALTIME_DISCONNECT_MESSAGE =
+  "The live room disconnected. Rejoin to continue the interview.";
+
+/**
+ * The invitation view carries no candidate name. The approved interviewer
+ * greeting names the role and evaluation mode instead, so the contract's
+ * candidate value is genuinely absent rather than overlooked.
+ */
+const INTERVIEW_CANDIDATE_NAME: string | null = null;
+
+/**
+ * One-click join gate for the realtime room.
+ *
+ * The shared hook always calls `adapter.start` on mount, so the waiting room's
+ * `autoJoin` flag can only keep its old meaning (connect immediately vs wait
+ * for a Join click) by holding that start until the candidate asks to join.
+ * The gate is created once per adapter attempt, resolves at most once, and is
+ * not conversation state; it is carried in a mount-stable state value together
+ * with the adapter.
+ */
+interface StartGate {
+  wait(): Promise<void>;
+  release(): void;
+}
+
+function createStartGate(initiallyOpen: boolean): StartGate {
+  let open = initiallyOpen;
+  let resolveOpen: (() => void) | null = null;
+  const opened = initiallyOpen
+    ? Promise.resolve()
+    : new Promise<void>((resolve) => {
+        resolveOpen = resolve;
+      });
+
+  return {
+    wait: () => opened,
+    release: () => {
+      if (open) return;
+      open = true;
+      resolveOpen?.();
+      resolveOpen = null;
+    },
+  };
+}
+
+/**
+ * Hold the realtime start behind the join gate. Every other method forwards to
+ * the adapter unchanged, so this wrapper is a start-timing decorator, not a
+ * second adapter implementation. Disposing releases the gate so a pending
+ * start cannot outlive the component.
+ */
+function gateAdapterStart(
+  adapter: ConversationAdapter,
+  gate: StartGate,
+): ConversationAdapter {
+  return {
+    kind: adapter.kind,
+    async start(input) {
+      await gate.wait();
+      await adapter.start(input);
+    },
+    commitTurn: (text, source) => adapter.commitTurn(text, source),
+    flushSpoken: () => adapter.flushSpoken(),
+    setMic: (on) => adapter.setMic(on),
+    finish: (closing) => adapter.finish(closing),
+    subscribe: (listener) => adapter.subscribe(listener),
+    dispose: () => {
+      gate.release();
+      return adapter.dispose();
+    },
+  };
+}
+
+/**
+ * Live interview room. Exactly one adapter is chosen from the session's
+ * runtime mode and both runtimes then follow the same conversation path:
+ * shared adapter contract, shared hook, shared shell, shared copy.
  */
 export function InterviewRoom({
   token,
@@ -19,39 +112,211 @@ export function InterviewRoom({
   interview: InvitationView;
   autoJoin?: boolean;
 }) {
-  if (interview.runtimeMode === "preset_realtime") {
-    return (
-      <RealtimeInterview
-        token={token}
-        interview={interview}
-        autoJoin={autoJoin}
-      />
+  const isPresetRealtime = interview.runtimeMode === "preset_realtime";
+
+  // `attempt` is a connection generation, not conversation state. A realtime
+  // rejoin increments it to build a fresh adapter: the realtime adapter's
+  // start is once-only, so a distinct connection attempt is a new adapter
+  // instance. The hook disposes the previous instance when its identity
+  // changes; retrying the old adapter in place cannot reconnect.
+  const [attempt, setAttempt] = useState(0);
+  const [joinRequested, setJoinRequested] = useState(
+    !isPresetRealtime || autoJoin,
+  );
+
+  // Keyed by the only values that select a connection: the runtime, the
+  // invitation token and the attempt generation. It must stay identity-stable
+  // between those changes because useConversationRoom keys its reset,
+  // subscribe and dispose lifecycle on adapter identity. Teardown is the
+  // hook's responsibility (its cleanup disposes after a StrictMode-safe
+  // microtask), so this page deliberately does not dispose a second time.
+  const { gate, adapter } = useMemo(() => {
+    // The candidate already joined when this is a rejoin attempt, so the new
+    // gate starts open instead of showing Join again. On the first mount the
+    // joinRequested effect below opens it for autoJoin or a Join click.
+    const startGate = createStartGate(!isPresetRealtime || attempt > 0);
+    const conversationAdapter = isPresetRealtime
+      ? gateAdapterStart(
+          createRealtimeAdapter({
+            kind: "interviewer",
+            candidateName: INTERVIEW_CANDIDATE_NAME,
+            room: createLiveKitRoom({ surface: "interview", token }),
+          }),
+          startGate,
+        )
+      : createComposedAdapter({
+          kind: "interviewer",
+          candidateName: INTERVIEW_CANDIDATE_NAME,
+          // The adapter takes a transport factory so the port is built once,
+          // lazily, and only when the room actually starts.
+          transport: () => createInterviewerComposedTransport({ token }),
+        });
+    return { gate: startGate, adapter: conversationAdapter };
+  }, [isPresetRealtime, token, attempt]);
+
+  // Declared before useConversationRoom so the gate is open before the hook's
+  // mount effect calls start. autoJoin (or a Join click) is the decision.
+  useEffect(() => {
+    if (joinRequested) gate.release();
+  }, [gate, joinRequested]);
+
+  // The waiting room adds ?autojoin=1 for a single click. Once consumed, drop
+  // it so a reload or a back navigation does not silently reconnect the room.
+  useEffect(() => {
+    if (!isPresetRealtime || !autoJoin) return;
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has("autojoin")) return;
+    url.searchParams.delete("autojoin");
+    window.history.replaceState(
+      null,
+      "",
+      `${url.pathname}${url.search}${url.hash}`,
     );
-  }
-  return <ComposedInterview token={token} interview={interview} />;
+  }, [autoJoin, isPresetRealtime]);
+
+  // The completion action is the approved end-interview request. It is
+  // idempotent server-side, and the script single-flights it, so a server
+  // end-call and an explicit End button cannot complete the interview twice.
+  const completeInterview = useCallback(async () => {
+    const outcome = await requestEndInterview(token);
+    if (!outcome.ok) throw new Error(outcome.message);
+  }, [token]);
+
+  const script = useMemo(
+    () =>
+      interviewerScript({
+        jobRole: interview.jobRole,
+        evaluationMode: interview.evaluationMode,
+        candidateName: INTERVIEW_CANDIDATE_NAME,
+        complete: completeInterview,
+      }),
+    [
+      completeInterview,
+      interview.evaluationMode,
+      interview.jobRole,
+    ],
+  );
+
+  const view = useConversationRoom({
+    adapter,
+    script,
+    candidateName: INTERVIEW_CANDIDATE_NAME,
+  });
+
+  // Rejoin is a new connection attempt, never a retry of the disposed one.
+  // The gate is already open from attempt > 0; keeping joinRequested true
+  // also prevents the Join control from reappearing.
+  const rejoin = useCallback(() => {
+    if (!isPresetRealtime) return;
+    setJoinRequested(true);
+    setAttempt((current) => current + 1);
+  }, [isPresetRealtime]);
+
+  return (
+    <InterviewRoomView
+      view={view}
+      token={token}
+      interview={interview}
+      isPresetRealtime={isPresetRealtime}
+      autoJoin={autoJoin}
+      joinRequested={joinRequested}
+      onJoin={() => setJoinRequested(true)}
+      onRejoin={rejoin}
+    />
+  );
 }
 
-function ComposedInterview({ token, interview }: { token: string; interview: InvitationView }) {
-  return <VoiceRoomShell {...useComposedInterview({ token, interview })} />;
-}
-
-function RealtimeInterview({
+/**
+ * The single interview room view. Both runtimes render through it; only the
+ * adapter chosen above differs.
+ */
+function InterviewRoomView({
+  view,
   token,
   interview,
+  isPresetRealtime,
   autoJoin,
+  joinRequested,
+  onJoin,
+  onRejoin,
 }: {
+  view: ConversationRoomView;
   token: string;
   interview: InvitationView;
+  isPresetRealtime: boolean;
   autoJoin: boolean;
+  joinRequested: boolean;
+  onJoin: () => void;
+  onRejoin: () => void;
 }) {
+  const showJoin =
+    isPresetRealtime &&
+    !autoJoin &&
+    !joinRequested &&
+    view.status !== "done";
+
+  // Only the realtime adapter emits this disconnect. A composed failure must
+  // stay on the generic retry path and must never rebuild its adapter.
+  const rejoinAvailable =
+    isPresetRealtime &&
+    view.status !== "done" &&
+    view.retry !== null &&
+    view.error === REALTIME_DISCONNECT_MESSAGE;
+
   return (
-    <VoiceRoomShell
-      {...useRealtimeInterview({
-        token,
-        sessionId: interview.sessionId,
-        jobRole: interview.jobRole,
-        autoJoin,
-      })}
+    <ConversationShell
+      view={view}
+      copy={{
+        title: `Mock Interview for ${interview.jobRole}`,
+        subtitle: `${interview.categoryNameSnapshot} - ${evaluationModeLabel(interview.evaluationMode)} mode`,
+        typedAriaLabel: "Your interview answer",
+        typedSubmitVariant: "primary",
+        endedMessage:
+          "The interview has ended. Your transcript has been saved.",
+        overlayTitle: "Live transcription",
+        overlayEmpty: "The conversation will appear here as it happens.",
+      }}
+      extras={{
+        headerActions: (
+          <div className="flex flex-wrap items-center gap-2">
+            {showJoin ? (
+              <button
+                type="button"
+                onClick={onJoin}
+                className="inline-flex h-10 items-center rounded-full border border-line px-5 text-sm font-semibold text-ink-soft"
+              >
+                Join WebRTC call
+              </button>
+            ) : null}
+            {view.status === "done" ? null : (
+              <EndInterviewButton
+                token={token}
+                feedbackHref={`/dashboard/interview/${interview.sessionId}/feedback`}
+                onEnded={() => view.finish()}
+              />
+            )}
+          </div>
+        ),
+        // A disconnected realtime room needs a new adapter, not the hook's
+        // last-action retry. Other retryable failures keep the generic retry.
+        extraAfterError: rejoinAvailable ? (
+          <button
+            type="button"
+            onClick={onRejoin}
+            className="btn-ghost self-center"
+          >
+            Rejoin call
+          </button>
+        ) : view.retry ? (
+          <button
+            type="button"
+            onClick={() => view.retry?.()}
+            className="btn-ghost self-center"
+          >
+            Try again
+          </button>
+        ) : undefined,
+      }}
     />
   );
 }
