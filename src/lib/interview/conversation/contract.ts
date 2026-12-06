@@ -77,8 +77,10 @@ export type ConversationEvent =
  * rooms, SSE or HTTP routes.
  *
  * Rules every adapter must honour:
- * - `commitTurn` posts exactly once per committed answer; a repeated call with
- *   the same text must not produce a second answer.
+ * - `commitTurn` posts exactly once per committed answer. A replay of the same
+ *   submission must not produce a second answer; a later, genuinely repeated
+ *   answer ("Yes" said twice) is a new submission and must post again, so the
+ *   adapter dedupes an in-flight submission, never a text for the whole call.
  * - `flushSpoken` commits the words already delivered by the provider and
  *   resolves when they are posted; it must not clear or park them.
  * - `setMic(false)` stops capture only. Committing is the hook's decision,
@@ -86,6 +88,16 @@ export type ConversationEvent =
  * - Events are delivered in order; `subscribe` is additive and returns an
  *   unsubscribe function.
  */
+/** Extra instruction for {@link ConversationAdapter.setMic}. */
+export interface MicOptions {
+  /**
+   * Drop buffered voice text instead of committing it. Set when a typed answer
+   * replaced the buffered voice answer, so muting afterwards must not post the
+   * words the candidate already replaced.
+   */
+  discardSpoken?: boolean;
+}
+
 export interface ConversationAdapter {
   readonly kind: ConversationKind;
   /**
@@ -95,7 +107,12 @@ export interface ConversationAdapter {
   start(input: ConversationStart): Promise<void>;
   commitTurn(text: string, source: TurnSource): Promise<void>;
   flushSpoken(): Promise<void>;
-  setMic(on: boolean): Promise<void>;
+  /**
+   * Starts or stops capture. `options.discardSpoken` means the buffered voice
+   * answer was replaced by a typed one: stop capture and drop those words
+   * instead of committing them, so a later mute cannot resurrect them.
+   */
+  setMic(on: boolean, options?: MicOptions): Promise<void>;
   /**
    * Ends the call and speaks `closing` as the last turn. The caller passes the
    * sentence only after `script.complete()` resolved, so a failed save cannot
@@ -130,4 +147,10 @@ export interface ConversationScript {
   complete(): Promise<void>;
 }
 
-export const CONVERSATION_CONTRACT_VERSION = 3;
+/**
+ * Version of the adapter/script shape. v2 added `start(input)` and
+ * `finish(closing)`; v3 added identified `turnCommitted` and `retract`; v4 adds
+ * `setMic(on, { discardSpoken })` so a typed answer can replace a buffered
+ * voice answer without a later mute resurrecting it.
+ */
+export const CONVERSATION_CONTRACT_VERSION = 4;

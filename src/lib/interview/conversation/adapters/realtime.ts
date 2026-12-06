@@ -270,6 +270,8 @@ export function createRealtimeAdapter(
   let closed = false;
   let connected = false;
   let disconnecting = false;
+  /** The teardown in progress, so a fresh start can wait for it. */
+  let disconnectPending: Promise<void> | null = null;
 
   let openingDelivered = false;
   let openingItemId: string | null = null;
@@ -294,8 +296,12 @@ export function createRealtimeAdapter(
 
   /** Per-item acceptance store: partial regressions and replayed finals lose. */
   const tracked = new Map<string, TrackedItem>();
-  /** Items whose final was an empty retraction; every later frame is dropped. */
-  const retracted = new Set<string>();
+  /**
+   * Items whose final was an empty retraction, keyed to the retraction
+   * revision. A delayed partial carrying an older revision must not revive the
+   * line; a frame that proves it is newer may reuse the id for a fresh line.
+   */
+  const retracted = new Map<string, number | undefined>();
   /** Speakers whose authoritative CAPTION_TOPIC stream has been seen. */
   const dataSpeakers = new Set<Speaker>();
   /** Recent finals, used only to drop a cross-source echo of the same turn. */
@@ -303,8 +309,19 @@ export function createRealtimeAdapter(
 
   /** Typed answers in flight, keyed by the exact submitted text. */
   const pendingPublishes = new Map<string, Promise<void>>();
-  /** Typed answers already published: the contract forbids a second send. */
-  const publishedTexts = new Set<string>();
+  /**
+   * Submitted typed answers awaiting the worker's typed caption confirmation,
+   * keyed by text. The worker re-publishes a typed answer as a candidate
+   * caption with a `candidate-typed-*` id; that caption is this same turn, not
+   * a second voice answer, so the first confirmation consumes one count.
+   */
+  const typedEchoes = new Map<string, number>();
+  /**
+   * Persisted candidate/interviewer turns from the legacy history shape, which
+   * carries no item id. A live replay of one of these is matched by speaker and
+   * text once, so older saved rows do not render twice after a rejoin.
+   */
+  const legacyHydrated: Array<{ speaker: Speaker; text: string }> = [];
   let typedCounter = 0;
   let nativeCounter = 0;
 
@@ -346,11 +363,20 @@ export function createRealtimeAdapter(
     if (!connected || disconnecting) return;
     disconnecting = true;
     connected = false;
+    const pending = (async () => {
+      try {
+        await room.disconnect();
+      } catch {
+        // The call is already over; a failed teardown must not be reported as a
+        // conversation error on top of the real outcome.
+      }
+    })();
+    disconnectPending = pending;
     try {
-      await room.disconnect();
-    } catch {
-      // The call is already over; a failed teardown must not be reported as a
-      // conversation error on top of the real outcome.
+      await pending;
+    } finally {
+      if (disconnectPending === pending) disconnectPending = null;
+      disconnecting = false;
     }
   }
 
@@ -359,7 +385,8 @@ export function createRealtimeAdapter(
   /**
    * One item contributes one line. A late partial may not overwrite its final,
    * a stale revision loses, and a shorter partial is only a correction when a
-   * newer revision proves it. Returns false when the frame must be ignored.
+   * strictly newer revision proves it. Returns false when the frame must be
+   * ignored.
    */
   function acceptFrame(
     itemId: string,
@@ -370,9 +397,19 @@ export function createRealtimeAdapter(
   ): boolean {
     const blank = text.trim().length === 0;
     if (retracted.has(itemId)) {
-      // A retracted item stays silent unless the provider re-emits non-empty
-      // text, which reuses the id for a fresh line. Empty frames stay ignored.
+      // A retracted item stays silent until a frame proves it is newer than the
+      // retraction. A delayed partial published before the retraction carries
+      // an older revision and must not revive the line; empty frames stay
+      // ignored.
       if (blank) return false;
+      const retractedAt = retracted.get(itemId);
+      if (
+        revision !== undefined &&
+        retractedAt !== undefined &&
+        revision < retractedAt
+      ) {
+        return false;
+      }
       retracted.delete(itemId);
       tracked.delete(itemId);
     }
@@ -397,13 +434,24 @@ export function createRealtimeAdapter(
     ) {
       return false;
     }
-    if (previous && !final && text.length < previous.text.length) return false;
+    if (
+      previous &&
+      !final &&
+      text.length < previous.text.length &&
+      !(
+        revision !== undefined &&
+        previous.revision !== undefined &&
+        revision > previous.revision
+      )
+    ) {
+      return false;
+    }
 
     // An empty final is the worker's retraction: it removes an abandoned draft
     // instead of committing a fallback sentence. Every later empty frame for
     // the same item is ignored; a non-empty re-emission revives it above.
     if (final && blank) {
-      retracted.add(itemId);
+      retracted.set(itemId, revision);
     }
     tracked.set(
       itemId,
@@ -438,6 +486,36 @@ export function createRealtimeAdapter(
     if (recentFinals.length > 16) {
       recentFinals.splice(0, recentFinals.length - 16);
     }
+  }
+
+  function releaseTypedEcho(text: string): void {
+    const count = typedEchoes.get(text);
+    if (count === undefined) return;
+    if (count <= 1) {
+      typedEchoes.delete(text);
+    } else {
+      typedEchoes.set(text, count - 1);
+    }
+  }
+
+  function consumeTypedEcho(text: string): boolean {
+    if (!typedEchoes.has(text)) return false;
+    releaseTypedEcho(text);
+    return true;
+  }
+
+  /**
+   * Suppress the first live replay of a legacy persisted turn whose id was not
+   * stored. Only one match is consumed, so a later genuine answer with the same
+   * words and its own id still renders.
+   */
+  function consumeLegacyReplay(speaker: Speaker, text: string): boolean {
+    const index = legacyHydrated.findIndex(
+      (turn) => turn.speaker === speaker && turn.text === text,
+    );
+    if (index < 0) return false;
+    legacyHydrated.splice(index, 1);
+    return true;
   }
 
   /**
@@ -486,6 +564,31 @@ export function createRealtimeAdapter(
       return;
     }
     if (text.trim().length === 0) return;
+
+    // The planner worker re-publishes a typed answer as a final candidate
+    // caption with a `candidate-typed-*` id. That is the confirmation of the
+    // typed commit, not a second voice answer: one identity, one committed
+    // answer. A spoken final always has a different id, so it stays separate
+    // even when the words repeat.
+    if (
+      final &&
+      speaker === "candidate" &&
+      itemId !== undefined &&
+      itemId.startsWith("candidate-typed-") &&
+      consumeTypedEcho(text.trim())
+    ) {
+      return;
+    }
+    // A legacy history row carries no item id, so the live replay of that turn
+    // cannot be recognised by identity. Match it once by speaker and text at
+    // the history-to-live boundary instead of appending the saved answer again.
+    if (
+      final &&
+      itemId !== undefined &&
+      consumeLegacyReplay(speaker, text.trim())
+    ) {
+      return;
+    }
 
     if (final && isCrossSourceEcho(speaker, text, source)) return;
     if (final) rememberFinal(speaker, text, source);
@@ -727,6 +830,9 @@ export function createRealtimeAdapter(
       finishResolve = null;
       void safeDisconnect();
       resolve?.();
+      // Opening silence is a startup failure, not a spent session: allow a
+      // retry on this instance while the page may offer a fresh-adapter rejoin.
+      resetStartupFailure();
     }, openingTimeoutMs);
   }
 
@@ -751,6 +857,9 @@ export function createRealtimeAdapter(
       // The same identity store as live frames, so a live replay of this id is
       // dropped instead of rendering the persisted turn twice.
       if (!acceptFrame(itemId, text, true, undefined, true)) return;
+    } else {
+      // Legacy rows have no id; keep them for the text-based replay check.
+      legacyHydrated.push({ speaker: turn.speaker, text });
     }
     if (turn.speaker === "interviewer" && !openingDelivered) {
       openingDelivered = true;
@@ -762,6 +871,21 @@ export function createRealtimeAdapter(
         ? { type: "caption", speaker: turn.speaker, text, final: true }
         : { type: "caption", speaker: turn.speaker, text, itemId, final: true },
     );
+    if (turn.speaker === "candidate") {
+      // A saved candidate answer is a committed turn, not a draft. The surface
+      // appends committed candidate turns to the transcript; emitting only a
+      // final caption would leave the restored answer invisible.
+      emit(
+        itemId === undefined
+          ? { type: "turnCommitted", text, source: "voice" }
+          : {
+              type: "turnCommitted",
+              text,
+              source: "voice",
+              id: `voice:${itemId}`,
+            },
+      );
+    }
   }
 
   async function hydrateHistory(): Promise<void> {
@@ -818,6 +942,37 @@ export function createRealtimeAdapter(
     }
   }
 
+  function detachListeners(): void {
+    for (const entry of boundListeners) {
+      try {
+        room.off(entry.event, entry.listener);
+      } catch {
+        // A torn-down room may already have forgotten the listener.
+      }
+    }
+    boundListeners.length = 0;
+    try {
+      room.unregisterTextStreamHandler(LK_TRANSCRIPTION_TOPIC);
+    } catch {
+      // No handler was registered, or the room is already gone.
+    }
+  }
+
+  /**
+   * A startup failure before `ready` is recoverable: the page builds a fresh
+   * adapter for a rejoin, but a caller that retries this one must be able to
+   * connect again. Reset only the pre-ready attempt state; a later disconnect
+   * after `ready` stays terminal because the session/room pair is spent.
+   */
+  function resetStartupFailure(): void {
+    started = false;
+    hydrating = false;
+    closed = false;
+    pendingCaptions.length = 0;
+    clearOpeningTimer();
+    detachListeners();
+  }
+
   const adapter: ConversationAdapter = {
     kind,
 
@@ -836,6 +991,12 @@ export function createRealtimeAdapter(
       // a rejoin never puts today's traffic ahead of turns the server already
       // holds. With no loader this is false and nothing is buffered.
       hydrating = options.loadHistory !== undefined;
+      // A previous startup failure may still be tearing its socket down. Wait
+      // for that teardown so the fresh connection is not closed by the old
+      // disconnect, and re-check disposal while waiting.
+      const teardown = disconnectPending;
+      if (teardown !== null) await teardown;
+      if (disposed) return;
       // Listeners must exist before the connection can deliver the worker's
       // opening, so a fast first caption is never missed.
       attachListeners();
@@ -843,21 +1004,25 @@ export function createRealtimeAdapter(
       try {
         await room.connect();
       } catch {
-        hydrating = false;
-        pendingCaptions.length = 0;
+        // A refused connection is a terminal startup failure, not a dead
+        // adapter: clear the attempt so a retry on this instance can connect.
+        resetStartupFailure();
         fail(
           "room_connect_failed",
           "The live room could not be reached. Your room token may have been refused.",
         );
         return;
       }
+      // Record the connection before the disposal check: if dispose() ran while
+      // connect() was pending it saw `connected === false`, so this is the first
+      // point where that path can actually disconnect the socket.
+      connected = true;
       if (disposed) {
         hydrating = false;
         pendingCaptions.length = 0;
         void safeDisconnect();
         return;
       }
-      connected = true;
       await hydrateHistory();
       if (disposed) {
         hydrating = false;
@@ -885,8 +1050,9 @@ export function createRealtimeAdapter(
 
       const trimmed = text.trim().slice(0, TYPED_TURN_MAX_CHARS);
       if (!trimmed) return;
-      // Contract rule: a repeated call for the same answer sends exactly once.
-      if (publishedTexts.has(trimmed)) return;
+      // Coalesce only an answer that is still in flight. The contract's
+      // once-only rule covers retrying one submission; a later turn that
+      // happens to repeat the words (another "Yes") is a new answer.
       const inFlight = pendingPublishes.get(trimmed);
       if (inFlight) return inFlight;
 
@@ -894,6 +1060,11 @@ export function createRealtimeAdapter(
       // identity; no browser-generated id is trusted or transmitted.
       const id = `typed-${++typedCounter}`;
       const pending = (async () => {
+        // Claim the worker's typed confirmation before publishing: the caption
+        // can arrive before publishData resolves, and it must be recognised as
+        // this turn rather than a second voice answer.
+        typedEchoes.set(trimmed, (typedEchoes.get(trimmed) ?? 0) + 1);
+        let sent = false;
         try {
           // The worker reads typed input from this reliable data channel and
           // validates the sender identity itself. Publishing is the entire
@@ -902,7 +1073,7 @@ export function createRealtimeAdapter(
             new TextEncoder().encode(JSON.stringify({ text: trimmed })),
             { topic: TYPED_TURN_TOPIC, reliable: true },
           );
-          publishedTexts.add(trimmed);
+          sent = true;
           emit({ type: "turnCommitted", text: trimmed, source: "typed", id });
         } catch (error) {
           const message =
@@ -915,6 +1086,7 @@ export function createRealtimeAdapter(
           });
           throw error instanceof Error ? error : new Error(message);
         } finally {
+          if (!sent) releaseTypedEcho(trimmed);
           pendingPublishes.delete(trimmed);
         }
       })();
@@ -940,10 +1112,13 @@ export function createRealtimeAdapter(
       try {
         await room.localParticipant.setMicrophoneEnabled(on);
       } catch {
-        fail(
-          "mic_unavailable",
-          "Microphone unavailable - you can listen to the interviewer.",
-        );
+        const message =
+          "Microphone unavailable - you can listen to the interviewer.";
+        fail("mic_unavailable", message);
+        // The surface flips its mic state only after this resolves, so enabling
+        // must reject when the track never started. Disabling can stay a
+        // best-effort teardown because the surface is moving to the safe state.
+        if (on) throw new Error(message);
       }
     },
 
@@ -991,19 +1166,7 @@ export function createRealtimeAdapter(
       disposed = true;
       clearOpeningTimer();
       clearFinishTimer();
-      for (const entry of boundListeners) {
-        try {
-          room.off(entry.event, entry.listener);
-        } catch {
-          // A torn-down room may already have forgotten the listener.
-        }
-      }
-      boundListeners.length = 0;
-      try {
-        room.unregisterTextStreamHandler(LK_TRANSCRIPTION_TOPIC);
-      } catch {
-        // No handler was registered, or the room is already gone.
-      }
+      detachListeners();
       const resolve = finishResolve;
       finishResolve = null;
       listeners.clear();
