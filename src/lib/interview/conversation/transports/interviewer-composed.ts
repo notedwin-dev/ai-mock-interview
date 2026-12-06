@@ -43,6 +43,7 @@ import {
   ComposedTransportError,
   type ComposedCaptureHandlers,
   type ComposedCaptureSession,
+  type ComposedHistoryTurn,
   type ComposedOpening,
   type ComposedReply,
   type ComposedTransport,
@@ -69,6 +70,7 @@ export interface InterviewerTranscriptMessage {
   messageKind: string;
   contentText: string;
   captionItemId?: string | null;
+  assessmentUnitId?: string | null;
 }
 
 interface TurnBody {
@@ -300,8 +302,28 @@ function utteranceFor(
   return {
     text: message.contentText,
     itemId: message.captionItemId ?? String(message.sequenceNumber),
+    ...(message.assessmentUnitId ? { unitId: message.assessmentUnitId } : {}),
     speech,
   };
+}
+
+/**
+ * The reload path returns the transcript the candidate already saw. Speaker
+ * labels and ids come from the persisted rows; the caller renders these turns
+ * without speaking them or posting them again.
+ */
+function historyOf(body: TurnBody): ComposedHistoryTurn[] {
+  return messagesOf(body)
+    .filter(
+      (message) =>
+        message.speakerType === "candidate" || message.speakerType === "interviewer",
+    )
+    .sort((left, right) => left.sequenceNumber - right.sequenceNumber)
+    .map((message) => ({
+      speaker: message.speakerType === "candidate" ? "candidate" : "interviewer",
+      text: message.contentText,
+      ...(message.captionItemId ? { itemId: message.captionItemId } : {}),
+    }));
 }
 
 /**
@@ -439,6 +461,8 @@ export function createInterviewerComposedTransport(
   const deletedStreams = new Set<string>();
   const activeAudioElements = new Set<HTMLAudioElement>();
   const activePcmSources = new Set<AudioBufferSourceNode>();
+  /** Settle a finalize that is waiting for the bridge's SSE close on dispose. */
+  const closedWaiters = new Set<() => void>();
 
   let disposed = false;
   let disposePromise: Promise<void> | null = null;
@@ -556,12 +580,22 @@ export function createInterviewerComposedTransport(
   async function deleteStream(streamId: string): Promise<void> {
     if (deletedStreams.has(streamId)) return;
     deletedStreams.add(streamId);
+    // The DELETE is best-effort teardown: a bridge that never answers must not
+    // keep mute or disposal pending. Local resources are released by the
+    // caller regardless of the outcome.
+    const controller = new AbortController();
+    controllers.add(controller);
+    const timer = schedule(() => controller.abort(), finalizeTimeoutMs);
     try {
       await fetchImpl(`${baseUrl}/asr/stream?streamId=${encodeURIComponent(streamId)}`, {
         method: "DELETE",
+        signal: controller.signal,
       });
     } catch {
       // The bridge may already be gone; teardown must still complete.
+    } finally {
+      clearScheduled(timer);
+      controllers.delete(controller);
     }
   }
 
@@ -917,9 +951,14 @@ export function createInterviewerComposedTransport(
     const closedPromise = new Promise<void>((resolve) => {
       resolveClosed = resolve;
     });
+    const cancelClosedWait = () => resolveClosed?.();
+    closedWaiters.add(cancelClosedWait);
 
     const handleBridgeEvent = (event: LiveBridgeEvent): void => {
-      if (stopped) return;
+      // Shutdown stops the relay but keeps reading the bridge: the provider's
+      // final transcript can still arrive while DELETE drains, and finalize()
+      // returns that text. Captions are closed from the first shutdown moment.
+      if (stopped && !finalizing) return;
       if (event.type === "ready") {
         const transition = nextLiveBridgeStream(
           currentStreamId,
@@ -935,7 +974,7 @@ export function createInterviewerComposedTransport(
       }
       if (event.type === "partial") {
         latestText = event.text;
-        handlers.onCaption({ text: event.text, final: false });
+        if (!finalizing) handlers.onCaption({ text: event.text, final: false });
         return;
       }
       if (event.type === "transcript") {
@@ -945,6 +984,12 @@ export function createInterviewerComposedTransport(
       }
       if (event.type === "final" && event.decisive && pendingTranscript) {
         const text = pendingTranscript;
+        latestText = text;
+        if (finalizing) {
+          // Keep the text for finalize(); do not emit a second caption after
+          // the adapter has already invalidated this capture generation.
+          return;
+        }
         pendingTranscript = null;
         committedText = text.trim();
         commitCaption(handlers, text, createItemId());
@@ -1067,6 +1112,7 @@ export function createInterviewerComposedTransport(
         resolveClosed?.();
         activeBridge = null;
         stopTracks(mediaStream);
+        closedWaiters.delete(cancelClosedWait);
       })();
       return shutdownPromise;
     }
@@ -1106,51 +1152,58 @@ export function createInterviewerComposedTransport(
     signal: AbortSignal,
     mediaStream: MediaStream,
   ): Promise<ComposedCaptureSession> {
+    type BatchLine = { text: string; itemId: string };
+
     let stopped = false;
-    let shutdownPromise: Promise<void> | null = null;
+    let shutdownPromise: Promise<BatchLine | null> | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let recorder: MediaRecorder | null = null;
     let pending: Blob[] = [];
-    const deliverer = createOrderedWindowDeliverer<{
-      text: string;
-      itemId: string;
-    } | null>((line) => {
+    let settleFinalWindow: ((blob: Blob | null) => void) | null = null;
+    // Startup owns a separate abort signal. Uploads must outlive the successful
+    // startup; they are cancelled only when this capture is discarded.
+    const uploadController = new AbortController();
+    const deliverer = createOrderedWindowDeliverer<BatchLine | null>((line) => {
       if (line) commitCaption(handlers, line.text, line.itemId);
     });
-    const inflight = new Set<Promise<void>>();
+    const inflight = new Set<Promise<unknown>>();
 
-    const submitWindow = (blob: Blob, mimeType: string): Promise<void> => {
-      const sequence = deliverer.issue();
+    const submitWindow = (
+      blob: Blob,
+      mimeType: string,
+      deliver: boolean,
+    ): Promise<BatchLine | null> => {
+      const sequence = deliver ? deliverer.issue() : null;
+      let line: BatchLine | null = null;
       const run = (async () => {
         try {
           const audioBase64 = await blobToBase64(blob);
-          if (stopped || audioBase64.length === 0) {
-            deliverer.settle(sequence, null);
-            return;
-          }
+          if (audioBase64.length === 0) return null;
           const response = await fetchImpl(`${baseUrl}/transcribe`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ audioBase64, mimeType }),
-            signal,
+            signal: uploadController.signal,
           });
           if (!response.ok) {
             if (!stopped) {
               handlers.onError(await httpFailure(response));
             }
-            deliverer.settle(sequence, null);
-            return;
+            return null;
           }
           const body = (await response.json()) as { text?: unknown };
           const text = typeof body.text === "string" ? body.text.trim() : "";
-          deliverer.settle(sequence, text ? { text, itemId: createItemId() } : null);
+          line = text ? { text, itemId: createItemId() } : null;
+          return line;
         } catch (cause) {
-          if (!stopped) {
+          if (!stopped && !uploadController.signal.aborted) {
             handlers.onError(
               cause instanceof ComposedTransportError ? cause : networkError(),
             );
           }
-          deliverer.settle(sequence, null);
+          return null;
+        } finally {
+          if (sequence !== null) deliverer.settle(sequence, line);
         }
       })().finally(() => {
         inflight.delete(run);
@@ -1175,9 +1228,24 @@ export function createInterviewerComposedTransport(
         if (recorder === next) recorder = null;
         const chunks = pending;
         pending = [];
+        const settleFinal = settleFinalWindow;
+        settleFinalWindow = null;
+        if (settleFinal) {
+          // The trailing window is returned from finalize() instead of being
+          // emitted as a caption: muting has already invalidated the adapter's
+          // caption callbacks for this capture generation.
+          settleFinal(
+            chunks.length > 0
+              ? new Blob(chunks, {
+                  type: recorderWindowMime(next.mimeType, chunks[0]?.type),
+                })
+              : null,
+          );
+          return;
+        }
         if (chunks.length > 0 && !stopped) {
           const mimeType = recorderWindowMime(next.mimeType, chunks[0]?.type);
-          void submitWindow(new Blob(chunks, { type: mimeType }), mimeType);
+          void submitWindow(new Blob(chunks, { type: mimeType }), mimeType, true);
         }
         if (!stopped) startRecorder();
       };
@@ -1198,38 +1266,73 @@ export function createInterviewerComposedTransport(
     }
     startRecorder();
 
-    async function shutdownBatch(): Promise<void> {
+    async function shutdownBatch(discard: boolean): Promise<BatchLine | null> {
       if (shutdownPromise) return shutdownPromise;
       stopped = true;
       shutdownPromise = (async () => {
-        if (timer) {
-          clearScheduled(timer);
-          timer = null;
-        }
-        const current = recorder;
-        recorder = null;
-        if (current && current.state !== "inactive") {
-          try {
-            current.stop();
-          } catch {
-            // Already stopped.
+        try {
+          if (timer) {
+            clearScheduled(timer);
+            timer = null;
           }
+          const current = recorder;
+          recorder = null;
+          if (current) {
+            if (discard) {
+              // Discarding never needs the trailing audio; release the
+              // recorder and let its stop event settle without blocking.
+              try {
+                current.stop();
+              } catch {
+                // Already stopped.
+              }
+              uploadController.abort();
+              await Promise.allSettled([...inflight]);
+              return null;
+            }
+            // Wait for the recorder's own final `dataavailable`/`stop` pair so
+            // the audio recorded since the last 5 s window is not dropped.
+            const window = new Promise<Blob | null>((resolve) => {
+              settleFinalWindow = resolve;
+              try {
+                current.stop();
+              } catch {
+                settleFinalWindow = null;
+                resolve(null);
+              }
+            });
+            const outcome = await trackedTimeout(window, finalizeTimeoutMs);
+            if (outcome.timedOut) settleFinalWindow = null;
+            const finalBlob = outcome.timedOut ? null : (outcome.value ?? null);
+            // Earlier windows deliver their captions in capture order before
+            // the trailing audio becomes this finalize result.
+            await Promise.allSettled([...inflight]);
+            if (!finalBlob || finalBlob.size === 0) return null;
+            const mimeType = recorderWindowMime(finalBlob.type, undefined);
+            return await submitWindow(finalBlob, mimeType, false);
+          }
+          if (discard) uploadController.abort();
+          await Promise.allSettled([...inflight]);
+          return null;
+        } finally {
+          // Release the microphone even if the final upload failed or the
+          // wait timed out.
+          uploadController.abort();
+          stopTracks(mediaStream);
         }
-        await Promise.allSettled([...inflight]);
-        stopTracks(mediaStream);
       })();
       return shutdownPromise;
     }
 
     return {
       async finalize() {
-        // Batch windows are already complete recordings; the last one is
-        // delivered through onCaption, so there is no trailing partial to return.
-        await shutdownBatch();
-        return null;
+        // Batch windows are complete recordings, but the last, partial window
+        // is only flushed when the recorder stops. Return its transcript here:
+        // the adapter invalidates caption callbacks before finalizing.
+        return shutdownBatch(false);
       },
       async stop() {
-        await shutdownBatch();
+        await shutdownBatch(true);
       },
     };
   }
@@ -1255,6 +1358,17 @@ export function createInterviewerComposedTransport(
         { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" },
         openOptions.signal,
       );
+      if (deferredOf(body) === null) {
+        // An explicit null means the opening was already consumed (a reload).
+        // Restore the persisted transcript instead of failing as an empty
+        // conversation; a failed fetch must surface rather than fabricate one.
+        const persisted = await requestJson<TurnBody>(
+          "/turns",
+          { method: "GET" },
+          openOptions.signal,
+        );
+        return { utterances: [], history: historyOf(persisted) };
+      }
       return { utterances: openingUtterances(body) };
     },
 
@@ -1270,6 +1384,9 @@ export function createInterviewerComposedTransport(
           body: JSON.stringify({
             contentText: input.text,
             idempotencyKey: input.idempotencyKey,
+            ...(input.expectedUnitId !== undefined
+              ? { expectedUnitId: input.expectedUnitId }
+              : {}),
           }),
         },
         turnOptions.signal,
@@ -1343,6 +1460,19 @@ export function createInterviewerComposedTransport(
       disposePromise = (async () => {
         for (const controller of controllers) controller.abort();
         controllers.clear();
+        // Settle a finalize that is waiting for the bridge's SSE close. Clearing
+        // its timeout alone would leave the wait (and this disposal) pending.
+        for (const settle of closedWaiters) settle();
+        closedWaiters.clear();
+        const bridge = activeBridge;
+        activeBridge = null;
+        if (bridge) {
+          try {
+            bridge.eventSource.close();
+          } catch {
+            // Already closed.
+          }
+        }
         for (const timer of timers) clearTimeout(timer);
         timers.clear();
         const capture = activeCapture;
@@ -1352,15 +1482,6 @@ export function createInterviewerComposedTransport(
             await capture.stop();
           } catch {
             // Idempotent teardown: a second caller still resolves.
-          }
-        }
-        const bridge = activeBridge;
-        activeBridge = null;
-        if (bridge) {
-          try {
-            bridge.eventSource.close();
-          } catch {
-            // Already closed.
           }
         }
         for (const audio of activeAudioElements) {

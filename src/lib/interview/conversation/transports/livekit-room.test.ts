@@ -11,6 +11,7 @@ import {
 import {
   INTERVIEW_CREDENTIALS_PREFIX,
   PLANNER_CREDENTIALS_PATH,
+  attachRemoteAudio,
   attachRoomListener,
   createIdempotentAsyncAction,
   createLiveKitRoom,
@@ -22,6 +23,7 @@ import {
   roomConstructorOptions,
   roomTokenRequest,
   toLiveKitRoomEvent,
+  type RemoteAudioSink,
   type RoomEventEmitter,
 } from "./livekit-room";
 
@@ -72,7 +74,9 @@ afterEach(() => {
  * Minimal Room double for orchestration tests: it knows just enough to satisfy
  * the transport's post-connect invariant. There is no signaling or WebRTC.
  */
-function createFakeRoom(): Room {
+function createFakeRoom(
+  emitter: FakeRoomEmitter = new FakeRoomEmitter(),
+): Room {
   const room = {
     state: ConnectionState.Disconnected as ConnectionState,
     localParticipant: {
@@ -80,8 +84,10 @@ function createFakeRoom(): Room {
       setMicrophoneEnabled: async () => undefined,
       publishData: async () => undefined,
     },
-    on: () => {},
-    off: () => {},
+    on: (event: RoomEvent, listener: RealtimeRoomListener) =>
+      emitter.on(event, listener),
+    off: (event: RoomEvent, listener: RealtimeRoomListener) =>
+      emitter.off(event, listener),
     registerTextStreamHandler: () => {},
     unregisterTextStreamHandler: () => {},
     connect: async () => {
@@ -469,6 +475,158 @@ describe("createLiveKitRoom generation id", () => {
     expect(port.generationId).toBeUndefined();
 
     await port.disconnect();
+  });
+});
+
+/* ------------------------------ remote audio ------------------------------ */
+
+describe("remote audio hosting", () => {
+  interface FakeAudioElement {
+    autoplay: boolean;
+    hidden: boolean;
+    srcObject: unknown;
+    pause: ReturnType<typeof vi.fn>;
+    setAttribute: ReturnType<typeof vi.fn>;
+  }
+
+  function createAudioSink(): {
+    sink: RemoteAudioSink;
+    elements: HTMLAudioElement[];
+    appended: HTMLAudioElement[];
+    removed: HTMLAudioElement[];
+    fakeElements: FakeAudioElement[];
+  } {
+    const elements: HTMLAudioElement[] = [];
+    const fakeElements: FakeAudioElement[] = [];
+    const appended: HTMLAudioElement[] = [];
+    const removed: HTMLAudioElement[] = [];
+    const sink: RemoteAudioSink = {
+      createElement: () => {
+        const fake: FakeAudioElement = {
+          autoplay: false,
+          hidden: false,
+          srcObject: "stream",
+          pause: vi.fn(),
+          setAttribute: vi.fn(),
+        };
+        const element = fake as unknown as HTMLAudioElement;
+        fakeElements.push(fake);
+        elements.push(element);
+        return element;
+      },
+      append: (element) => {
+        appended.push(element);
+      },
+      remove: (element) => {
+        removed.push(element);
+      },
+    };
+    return { sink, elements, appended, removed, fakeElements };
+  }
+
+  function createAudioTrack(kind = "audio") {
+    return {
+      kind,
+      attach: vi.fn<(element: HTMLAudioElement) => unknown>(),
+      detach: vi.fn<(element?: HTMLAudioElement) => unknown>(),
+    };
+  }
+
+  it("attaches an audio track and detaches it on dispose", () => {
+    const track = createAudioTrack();
+    const { sink, elements, appended, removed, fakeElements } = createAudioSink();
+
+    const detach = attachRemoteAudio(track, sink);
+    expect(detach).not.toBeNull();
+    expect(appended).toEqual(elements);
+    expect(track.attach).toHaveBeenCalledWith(elements[0]);
+
+    detach?.();
+    expect(track.detach).toHaveBeenCalledWith(elements[0]);
+    expect(fakeElements[0]?.pause).toHaveBeenCalledTimes(1);
+    expect(fakeElements[0]?.srcObject).toBeNull();
+    expect(removed).toEqual(elements);
+
+    detach?.();
+    expect(track.detach).toHaveBeenCalledTimes(1);
+    expect(removed).toEqual(elements);
+  });
+
+  it("does not host a non-audio track", () => {
+    const track = createAudioTrack("video");
+    const { sink, elements } = createAudioSink();
+
+    expect(attachRemoteAudio(track, sink)).toBeNull();
+    expect(elements).toHaveLength(0);
+    expect(track.attach).not.toHaveBeenCalled();
+  });
+
+  it("hosts subscribed room audio and removes it on unsubscribe", () => {
+    const emitter = new FakeRoomEmitter();
+    const { sink, elements, removed } = createAudioSink();
+    const port = createLiveKitRoomWith(
+      { token: "invitation-1" },
+      () => createFakeRoom(emitter),
+      sink,
+    );
+    const track = createAudioTrack();
+
+    emitter.emit(RoomEvent.TrackSubscribed, track, {}, {});
+    expect(track.attach).toHaveBeenCalledWith(elements[0]);
+
+    // A repeated subscribe for the same track must not create a second element.
+    emitter.emit(RoomEvent.TrackSubscribed, track, {}, {});
+    expect(elements).toHaveLength(1);
+
+    emitter.emit(RoomEvent.TrackUnsubscribed, track, {}, {});
+    expect(track.detach).toHaveBeenCalledWith(elements[0]);
+    expect(removed).toEqual(elements);
+
+    return port.disconnect();
+  });
+
+  it("removes every hosted element on dispose and on room disconnect", async () => {
+    const emitter = new FakeRoomEmitter();
+    const { sink, elements, removed } = createAudioSink();
+    const port = createLiveKitRoomWith(
+      { token: "invitation-1" },
+      () => createFakeRoom(emitter),
+      sink,
+    );
+    const first = createAudioTrack();
+    const second = createAudioTrack();
+
+    emitter.emit(RoomEvent.TrackSubscribed, first, {}, {});
+    emitter.emit(RoomEvent.TrackSubscribed, second, {}, {});
+    expect(elements).toHaveLength(2);
+
+    // The room itself dropping the connection must not leave elements behind.
+    emitter.emit(RoomEvent.Disconnected);
+    expect(first.detach).toHaveBeenCalledTimes(1);
+    expect(second.detach).toHaveBeenCalledTimes(1);
+    expect(removed).toEqual(elements);
+
+    // A later subscribe after disconnect is still tracked, and dispose clears it.
+    const third = createAudioTrack();
+    emitter.emit(RoomEvent.TrackSubscribed, third, {}, {});
+    await port.disconnect();
+    expect(third.detach).toHaveBeenCalledTimes(1);
+    expect(removed).toEqual(elements);
+  });
+
+  it("does not host a track when there is no document sink", () => {
+    const emitter = new FakeRoomEmitter();
+    const port = createLiveKitRoomWith(
+      { token: "invitation-1" },
+      () => createFakeRoom(emitter),
+      null,
+    );
+    const track = createAudioTrack();
+
+    emitter.emit(RoomEvent.TrackSubscribed, track, {}, {});
+    expect(track.attach).not.toHaveBeenCalled();
+
+    return port.disconnect();
   });
 });
 

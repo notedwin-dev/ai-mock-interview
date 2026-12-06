@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { encodePcm16Base64 } from "@/lib/interview/planner/audio-capture";
+import { encodePcm16Base64, toBase64 } from "@/lib/interview/planner/audio-capture";
 import { mergePcmBase64 } from "@/lib/interview/interview-room/pcm-upload";
 import { ComposedTransportError } from "../adapters/composed";
 import { createPlannerComposedTransport } from "./planner-composed";
@@ -116,6 +116,7 @@ class FakeMediaRecorder {
   static instances: FakeMediaRecorder[] = [];
   mimeType = "audio/webm";
   state: "inactive" | "recording" = "inactive";
+  stopBlob: Blob | null = new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/webm" });
   ondataavailable: ((event: { data: Blob }) => void) | null = null;
   onstop: (() => void) | null = null;
   start = vi.fn((timeslice?: number) => {
@@ -125,7 +126,7 @@ class FakeMediaRecorder {
   stop = vi.fn(() => {
     if (this.state === "inactive") return;
     this.state = "inactive";
-    this.emit(new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/webm" }));
+    if (this.stopBlob) this.emit(this.stopBlob);
     this.onstop?.();
   });
   stream: unknown;
@@ -511,6 +512,7 @@ describe("planner composed transport", () => {
     let source: FakeEventSource | null = null;
     route(isDelete, () => {
       source?.emit({ type: "transcript", text: "I led a team to launch it." });
+      source?.emit({ type: "final", decisive: true });
       return json({ ok: true });
     });
 
@@ -538,6 +540,131 @@ describe("planner composed transport", () => {
     expect(second).toBeNull();
 
     await started.session.stop();
+    await transport.dispose();
+  });
+
+  it("waits for the provider final before returning the trailing answer", async () => {
+    const gate = deferred<void>();
+    let deleteStarted = false;
+    let source: FakeEventSource | null = null;
+    route(isDelete, async () => {
+      deleteStarted = true;
+      source?.emit({ type: "transcript", text: "I led a team" });
+      await gate.promise;
+      return json({ ok: true });
+    });
+
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const handlers = captureHandlers();
+    const started = await beginCapture(transport, handlers, controller.signal);
+    source = started.source;
+
+    started.source.emit({ type: "partial", text: "I led" });
+    const finalize = started.session.finalize({ signal: controller.signal });
+    await vi.waitFor(() => expect(deleteStarted).toBe(true));
+
+    gate.resolve();
+    // Let DELETE settle and the tail wait start before the provider final.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    started.source.emit({ type: "transcript", text: "I led a team to launch it." });
+    started.source.emit({ type: "final", decisive: true });
+
+    await expect(finalize).resolves.toEqual({
+      text: "I led a team to launch it.",
+      itemId: expect.any(String),
+    });
+
+    await started.session.stop();
+    await transport.dispose();
+  });
+
+  it("releases the capture when the PCM relay cannot start", async () => {
+    route(isConfig, () => json({ mode: "stream", providerName: "test" }));
+    class BrokenAudioContext {
+      constructor() {
+        throw new Error("Audio is unavailable.");
+      }
+    }
+    vi.stubGlobal("AudioContext", BrokenAudioContext);
+
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const handlers = captureHandlers();
+    const controller = new AbortController();
+    const pending = transport.startCapture(handlers, { signal: controller.signal });
+    await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+    FakeEventSource.instances[0]!.emit({ type: "ready", streamId: "stream-1" });
+
+    await expect(pending).rejects.toMatchObject({
+      code: "mic_failed",
+      retryable: true,
+    });
+    expect(fakeTrack.stop).toHaveBeenCalledTimes(1);
+
+    // The failed runtime must not stay registered and block the next attempt.
+    vi.stubGlobal("AudioContext", FakeAudioContext);
+    const retry = transport.startCapture(handlers, { signal: controller.signal });
+    await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(2));
+    FakeEventSource.instances[1]!.emit({ type: "ready", streamId: "stream-2" });
+    const session = await retry;
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("cancels a stream handshake when the caller aborts", async () => {
+    route(isConfig, () => json({ mode: "stream", providerName: "test" }));
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const handlers = captureHandlers();
+    const pending = transport.startCapture(handlers, { signal: controller.signal });
+    await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+    const source = FakeEventSource.instances[0]!;
+
+    controller.abort();
+    source.emit({ type: "ready", streamId: "stream-1" });
+
+    await expect(pending).rejects.toMatchObject({ code: "aborted" });
+    expect(source.close).toHaveBeenCalledTimes(1);
+    expect(fakeTrack.stop).toHaveBeenCalledTimes(1);
+
+    await transport.dispose();
+  });
+
+  it("reports a ready opening to the result observer", async () => {
+    const config = {
+      purpose: "practice",
+      jobRole: "Engineer",
+      jobDescription: "Build",
+      strictness: "balanced",
+      category: "technical",
+    };
+    route(isTurn, () =>
+      json({
+        result: {
+          reply: "The plan is ready.",
+          missingFields: [],
+          config,
+          ready: true,
+        },
+      }),
+    );
+    const onResult = vi.fn();
+    const transport = createPlannerComposedTransport({
+      generationId: "gen-1",
+      onResult,
+    });
+
+    const opening = await transport.open(
+      { candidateName: null, greeting: "ignored", asksReady: false },
+      { signal: new AbortController().signal },
+    );
+
+    expect(opening.utterances).toEqual([{ text: "The plan is ready." }]);
+    expect(onResult).toHaveBeenCalledTimes(1);
+    expect(onResult).toHaveBeenCalledWith(
+      expect.objectContaining({ config, ready: true }),
+    );
+
     await transport.dispose();
   });
 
@@ -681,6 +808,71 @@ describe("planner composed transport", () => {
     await transport.dispose();
   });
 
+  it("keeps only batch windows that were active for the whole recording span", async () => {
+    const uploads: string[] = [];
+    route(isBatch, (_url, init) => {
+      uploads.push(String(bodyOf(init).audioBase64));
+      return json({ text: "" });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    let active = true;
+    const handlers = captureHandlers({ isRelayActive: () => active });
+    const session = await beginBatchCapture(transport, handlers, controller.signal);
+    const recorder = FakeMediaRecorder.instances[0]!;
+    recorder.stopBlob = null;
+    const emit = (byte: number): void => {
+      recorder.emit(new Blob([new Uint8Array([byte])], { type: "audio/webm" }));
+    };
+
+    emit(1); // window starts active
+    active = false; // interviewer audio begins
+    emit(2); // window ends inactive
+    active = true; // playback finishes before the next chunk arrives
+    emit(3); // this window overlapped playback
+    emit(4); // unaffected window
+
+    const result = await session.finalize({ signal: controller.signal });
+    expect(result).toBeNull();
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0]).toBe(toBase64(new Uint8Array([1, 4]).buffer));
+
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("returns the trailing batch recording when muting stops capture", async () => {
+    const uploads: Array<Record<string, unknown>> = [];
+    route(isBatch, (_url, init) => {
+      uploads.push(bodyOf(init));
+      return json({ text: "  Last words.  " });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    let active = true;
+    const captions = vi.fn();
+    const handlers = captureHandlers({
+      isRelayActive: () => active,
+      onCaption: captions,
+    });
+    const session = await beginBatchCapture(transport, handlers, controller.signal);
+
+    // The adapter invalidates the relay for this generation before calling
+    // finalize on mute. The audio was recorded while the mic was live.
+    active = false;
+    const result = await session.finalize({ signal: controller.signal });
+
+    expect(result).toEqual({
+      text: "Last words.",
+      itemId: expect.any(String),
+    });
+    expect(uploads).toHaveLength(1);
+    expect(captions).not.toHaveBeenCalled();
+
+    await session.stop();
+    await transport.dispose();
+  });
+
   it("fails a refused batch upload explicitly with a retryable microphone error", async () => {
     route(isBatch, () =>
       json({ error: { code: "provider_failed", message: "The upstream ASR broke." } }, 502),
@@ -701,6 +893,49 @@ describe("planner composed transport", () => {
       retryable: true,
     });
     expect(handlers.onCaption).not.toHaveBeenCalled();
+
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("re-uploads the recorded batch window after a failed upload", async () => {
+    const uploads: Array<Record<string, unknown>> = [];
+    route(isBatch, (_url, init) => {
+      uploads.push(bodyOf(init));
+      if (uploads.length === 1) {
+        return json(
+          { error: { code: "provider_failed", message: "The upstream ASR broke." } },
+          502,
+        );
+      }
+      return json({ text: "  The words survived.  " });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const handlers = captureHandlers();
+    const session = await beginBatchCapture(transport, handlers, controller.signal);
+
+    FakeMediaRecorder.instances[0]!.emit(
+      new Blob([new Uint8Array([1, 2, 3])], { type: "audio/webm" }),
+    );
+
+    await expect(session.finalize({ signal: controller.signal })).rejects.toMatchObject({
+      name: "ComposedTransportError",
+      code: "mic_failed",
+      retryable: true,
+    });
+    expect(uploads).toHaveLength(1);
+
+    const retried = await session.finalize({ signal: controller.signal });
+    expect(retried).toEqual({
+      text: "The words survived.",
+      itemId: expect.any(String),
+    });
+    expect(uploads).toHaveLength(2);
+    expect(uploads[1]!.audioBase64).toBe(uploads[0]!.audioBase64);
+
+    await expect(session.finalize({ signal: controller.signal })).resolves.toBeNull();
+    expect(uploads).toHaveLength(2);
 
     await session.stop();
     await transport.dispose();
@@ -734,16 +969,28 @@ describe("planner composed transport", () => {
       strictness: "balanced",
       category: "technical",
     };
-    route(isTurn, () =>
-      json({
+    let turnCalls = 0;
+    route(isTurn, () => {
+      turnCalls += 1;
+      if (turnCalls === 1) {
+        return json({
+          result: {
+            reply: "Welcome. Tell me about yourself.",
+            missingFields: [],
+            config: null,
+            ready: false,
+          },
+        });
+      }
+      return json({
         result: {
           reply: "The plan is ready.",
           missingFields: [],
           config,
           ready: true,
         },
-      }),
-    );
+      });
+    });
     const onResult = vi.fn();
     const transport = createPlannerComposedTransport({
       generationId: "gen-1",
