@@ -53,6 +53,12 @@ interface HarnessOptions {
   speakWaits?: Array<Promise<void>>;
   /** Per-`submitTurn` hold: the nth entry blocks the nth submission. */
   submitWaits?: Array<Promise<void>>;
+  /**
+   * Model a transport that keeps its capture registration until `stop()`:
+   * `finalize()` does not release it, so a second `startCapture()` before a
+   * `stop()` is refused as capture_busy (the planner transport does this).
+   */
+  captureBusy?: boolean;
 }
 
 function harness(options: HarnessOptions = {}) {
@@ -94,9 +100,12 @@ function harness(options: HarnessOptions = {}) {
   }
 
   let session = createSession();
+  let captureRegistered = false;
   /** A fresh session per capture start, so a restart is visible in `stop`. */
-  function createSession(): ComposedCaptureSession {
-    return {
+  type HarnessSession = ComposedCaptureSession & { stopped: boolean };
+  function createSession(): HarnessSession {
+    const created: HarnessSession = {
+      stopped: false,
       async finalize() {
         calls.finalize += 1;
         if (finalizeFailures > 0) {
@@ -111,8 +120,10 @@ function harness(options: HarnessOptions = {}) {
       },
       async stop() {
         calls.stop += 1;
+        created.stopped = true;
       },
     };
+    return created;
   }
 
   const transport: ComposedTransport = {
@@ -157,9 +168,17 @@ function harness(options: HarnessOptions = {}) {
       }
     },
     async startCapture(next) {
+      if (options.captureBusy && captureRegistered && !session.stopped) {
+        throw new ComposedTransportError(
+          "capture_busy",
+          "The microphone is already active.",
+          false,
+        );
+      }
       calls.startCapture += 1;
       handlers = next;
       session = createSession();
+      captureRegistered = true;
       return session;
     },
     async dispose() {
@@ -638,49 +657,50 @@ describe("createComposedAdapter mute flush", () => {
     ).toHaveLength(1);
   });
 
-  it("discardSpoken drops the current words but keeps capture listening", async () => {
-    const h = harness({
-      finalizeQueue: [{ text: "Frontend engineer", itemId: "asr-4" }],
-    });
+  it("discardSpoken stops the current capture and resumes listening without submitting", async () => {
+    const h = harness();
     await h.adapter.setMic(true);
 
     // The candidate typed instead of speaking: the buffered voice answer is
-    // closed and dropped, but capture must stay open for a later answer.
+    // dropped, but capture must stay open for a later answer.
     await h.adapter.discardSpoken();
-    expect(h.calls.finalize).toBe(1);
-    expect(h.calls.stop).toBe(0);
+    // The transcript is not needed, so discard stops rather than finalizes: it
+    // never uploads or posts the words the typed answer replaced.
+    expect(h.calls.finalize).toBe(0);
+    expect(h.calls.stop).toBe(1);
     expect(h.calls.submit).toHaveLength(0);
     expect(h.events.filter((event) => event.type === "turnCommitted")).toHaveLength(0);
-    // Finalizing closes the provider session, so listening resumes on a new
+    // Stopping closes the provider session, so listening resumes on a new
     // capture rather than pretending the old one is still open.
     expect(h.calls.startCapture).toBe(2);
     expect(h.handlers()?.isRelayActive()).toBe(true);
 
-    // The next mute closes the new capture; the discarded words are gone.
+    // The next mute closes the new capture and posts nothing.
     await h.adapter.setMic(false);
-    expect(h.calls.finalize).toBe(2);
-    expect(h.calls.stop).toBe(1);
+    expect(h.calls.finalize).toBe(1);
+    expect(h.calls.stop).toBe(2);
     expect(h.calls.submit).toHaveLength(0);
   });
 
-  it("restarts capture after a discard whose upload was refused", async () => {
-    const h = harness({ finalizeFailures: 1 });
+  it("stops the discarded capture before restarting so the restart is not capture_busy", async () => {
+    // A transport whose finalize closes the relay but keeps the capture
+    // registered (the planner does this) refuses a second startCapture until
+    // stop() runs. A discard that finalized the old session and then started a
+    // new one would leave the adapter without a microphone.
+    const h = harness({ captureBusy: true });
     await h.adapter.setMic(true);
 
     await h.adapter.discardSpoken();
-    expect(h.calls.finalize).toBe(1);
+    expect(h.calls.finalize).toBe(0);
+    expect(h.calls.stop).toBe(1);
     expect(h.calls.startCapture).toBe(2);
-    // The refusal is visible but the typed answer continues, so no submit runs.
-    expect(h.events.filter((event) => event.type === "error")).toHaveLength(1);
-    expect(h.calls.submit).toHaveLength(0);
+    expect(h.events.filter((event) => event.type === "error")).toHaveLength(0);
+    expect(h.handlers()?.isRelayActive()).toBe(true);
   });
 
   it("keeps an earlier answer that is still owed when a later capture is discarded", async () => {
     const h = harness({
-      finalizeQueue: [
-        { text: "First answer", itemId: "asr-1" },
-        { text: "Second answer", itemId: "asr-2" },
-      ],
+      finalizeQueue: [{ text: "First answer", itemId: "asr-1" }],
       submitFailures: 1,
     });
     await h.adapter.setMic(true);
@@ -688,9 +708,11 @@ describe("createComposedAdapter mute flush", () => {
     expect(h.calls.submit).toHaveLength(1);
 
     // A later capture is replaced by a typed answer and discarded. The first
-    // answer was already spoken and delivered, so it is still owed.
+    // answer was already spoken and delivered, so it is still owed. Discarding
+    // stops the new capture without uploading, so the finalize count stays at 1.
     await h.adapter.setMic(true);
     await h.adapter.discardSpoken();
+    expect(h.calls.finalize).toBe(1);
     expect(h.calls.submit).toHaveLength(1);
 
     // The next mute resends the owed answer with its original key, not the
@@ -708,14 +730,16 @@ describe("createComposedAdapter mute flush", () => {
     await h.adapter.setMic(true);
 
     // The upload is refused: the mute must fail visibly, but the session that
-    // holds the only copy of the answer must stay open.
+    // holds the only copy of the answer must stay open. The hook shows the
+    // microphone as off after the failure, so the retained session must stop
+    // forwarding audio at the same moment; only the upload is retryable.
     await expect(h.adapter.setMic(false)).rejects.toMatchObject({
       info: { code: "asr_refused" },
     });
     expect(h.calls.finalize).toBe(1);
     expect(h.calls.stop).toBe(0);
     expect(h.calls.submit).toHaveLength(0);
-    expect(h.handlers()?.isRelayActive()).toBe(true);
+    expect(h.handlers()?.isRelayActive()).toBe(false);
 
     // Retry finalizes the same session again and posts the same audio.
     await h.adapter.setMic(false);
@@ -726,6 +750,33 @@ describe("createComposedAdapter mute flush", () => {
       text: "I said this",
       source: "voice",
     });
+  });
+
+  it("submits a retained answer before turning the microphone back on", async () => {
+    const h = harness({
+      finalizeQueue: [{ text: "I said this", itemId: "asr-1" }],
+      finalizeFailures: 1,
+    });
+    await h.adapter.setMic(true);
+    await expect(h.adapter.setMic(false)).rejects.toMatchObject({
+      info: { code: "asr_refused" },
+    });
+    expect(h.handlers()?.isRelayActive()).toBe(false);
+
+    // The hook keeps the microphone off after the refusal. Pressing it back on
+    // must settle the retained recording first: the transport still holds the
+    // only capture, so a second start would be capture_busy (and dropping the
+    // session would lose the answer).
+    await h.adapter.setMic(true);
+    expect(h.calls.finalize).toBe(2);
+    expect(h.calls.stop).toBe(1);
+    expect(h.calls.submit).toHaveLength(1);
+    expect(h.calls.submit[0]).toMatchObject({
+      text: "I said this",
+      source: "voice",
+    });
+    expect(h.calls.startCapture).toBe(2);
+    expect(h.handlers()?.isRelayActive()).toBe(true);
   });
 
   it("skips a queued retry whose voice answer already succeeded", async () => {
@@ -777,6 +828,53 @@ describe("createComposedAdapter mute flush", () => {
       text: "Spoken answer",
       source: "voice",
       idempotencyKey: voiceKey,
+    });
+  });
+
+  it("resends an owed voice answer bound to the unit it failed on", async () => {
+    const h = harness({
+      opening: [{ text: "First question?", itemId: "m1", unitId: "unit-1" }],
+      reply: {
+        utterances: [
+          { text: "Second question?", itemId: "m2", unitId: "unit-2" },
+        ],
+        endCall: false,
+      },
+      finalizeQueue: [{ text: "My first answer", itemId: "asr-1" }],
+      submitFailures: 1,
+    });
+    await h.adapter.start({
+      candidateName: "Sam",
+      greeting: "Hi",
+      asksReady: false,
+    });
+    await h.adapter.setMic(true);
+    await expect(h.adapter.setMic(false)).rejects.toBeInstanceOf(
+      ComposedAdapterError,
+    );
+    // The voice answer failed against the first question.
+    expect(h.calls.submit[0]).toMatchObject({
+      text: "My first answer",
+      expectedUnitId: "unit-1",
+    });
+    const voiceKey = h.calls.submit[0]?.idempotencyKey;
+
+    // A typed answer succeeds and the reply moves the conversation to unit-2.
+    await h.adapter.commitTurn("Typed answer", "typed");
+    expect(h.calls.submit[1]).toMatchObject({
+      text: "Typed answer",
+      expectedUnitId: "unit-1",
+    });
+
+    // The retained voice answer must still name unit-1: rebinding it to the
+    // question now on screen would attach the old words to the wrong unit.
+    await h.adapter.setMic(false);
+    expect(h.calls.submit).toHaveLength(3);
+    expect(h.calls.submit[2]).toMatchObject({
+      text: "My first answer",
+      source: "voice",
+      idempotencyKey: voiceKey,
+      expectedUnitId: "unit-1",
     });
   });
 
@@ -933,6 +1031,17 @@ describe("pure helpers", () => {
       source: "voice",
       id: "new",
     });
+    // A new submission binds the unit on screen; a reused identity keeps the
+    // unit it was created against, even when a later unit is passed in.
+    expect(nextCommitIdentity(null, "Yes", "voice", () => "new", "unit-2")).toEqual({
+      text: "Yes",
+      source: "voice",
+      id: "new",
+      expectedUnitId: "unit-2",
+    });
+    expect(
+      nextCommitIdentity(pending, "Yes", "voice", () => "new", "unit-2"),
+    ).toBe(pending);
   });
 
   it("flushes only non-blank transcripts", () => {

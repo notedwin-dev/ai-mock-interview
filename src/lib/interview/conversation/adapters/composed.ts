@@ -273,11 +273,18 @@ export function mapComposedError(
  * Reuse only the key of an attempt that failed. Two genuine answers with the
  * same words after a success must get distinct identities, otherwise the
  * reducer would drop the second one as a replay.
+ *
+ * The assessment unit is part of the identity, not of the moment the retry is
+ * sent: a voice answer that failed on unit U1 and is resent after a typed
+ * answer advanced the conversation to U2 must still name U1, or the server
+ * would attach (or accept) it against the following question. A genuine new
+ * submission binds the unit that is on screen when it is created.
  */
 export interface PendingCommit {
   text: string;
   source: TurnSource;
   id: string;
+  expectedUnitId?: string | null;
 }
 
 export function nextCommitIdentity(
@@ -285,11 +292,17 @@ export function nextCommitIdentity(
   text: string,
   source: TurnSource,
   createId: () => string,
+  expectedUnitId?: string | null,
 ): PendingCommit {
   if (pending && pending.text === text && pending.source === source) {
     return pending;
   }
-  return { text, source, id: createId() };
+  return {
+    text,
+    source,
+    id: createId(),
+    ...(expectedUnitId !== undefined ? { expectedUnitId } : {}),
+  };
 }
 
 /** Trimmed text of a mute flush, or null when there is nothing to submit. */
@@ -336,6 +349,14 @@ export function createComposedAdapter(
   /** Number of interviewer utterances currently audible (opening and replies overlap). */
   let speakingCount = 0;
   let capture: ComposedCaptureSession | null = null;
+  /**
+   * True when `capture` is a retained session whose finalize was refused. The
+   * hook already shows the microphone as off after that failure, so the session
+   * must not forward audio any more; it is kept only so the same recording can
+   * be finalized again. `session.stop()` would discard the recording, so the
+   * relay is closed through the gate instead.
+   */
+  let captureRetained = false;
   let captureGeneration = 0;
   let pendingCommit: PendingCommit | null = null;
   /**
@@ -506,9 +527,11 @@ export function createComposedAdapter(
     if (!text) return;
 
     // An explicit retained identity (a resend of an owed voice answer) keeps its
-    // original key even when a later submission replaced `pendingCommit`.
+    // original key and its original assessment unit even when the conversation
+    // has moved on. A new submission binds the unit that is on screen now.
     const identity =
-      retained ?? nextCommitIdentity(pendingCommit, text, source, createId);
+      retained ??
+      nextCommitIdentity(pendingCommit, text, source, createId, currentUnitId);
     pendingCommit = identity;
     emitStatus("thinking");
 
@@ -519,7 +542,9 @@ export function createComposedAdapter(
           text,
           source,
           idempotencyKey: identity.id,
-          ...(currentUnitId ? { expectedUnitId: currentUnitId } : {}),
+          ...(identity.expectedUnitId != null
+            ? { expectedUnitId: identity.expectedUnitId }
+            : {}),
         },
         { signal },
       );
@@ -581,12 +606,16 @@ export function createComposedAdapter(
     return {
       isRelayActive: () =>
         micRelayActive({
-          relayStopped: generation !== captureGeneration,
+          // A refused finalize leaves the session holder's microphone off in
+          // the UI; stop forwarding at the same moment. The retained recording
+          // is still retryable because the transport owns that buffer, not the
+          // relay.
+          relayStopped: captureRetained || generation !== captureGeneration,
           stale: generation !== captureGeneration,
           speaking,
         }),
       onCaption: (line) => {
-        if (generation !== captureGeneration) return;
+        if (generation !== captureGeneration || captureRetained) return;
         const text = line.text;
         if (!text.trim()) return;
         emit({
@@ -628,6 +657,45 @@ export function createComposedAdapter(
         if (!current || current.id !== owed.id) return;
         await postTurn(current.text, "voice", controller.signal, current);
       });
+    } finally {
+      endAbort(controller);
+    }
+  }
+
+  /**
+   * Settle a retained (refused-finalize) session before a fresh capture can
+   * start. Only one capture may exist per transport, and stopping the retained
+   * session without finalizing would destroy the only copy of those words. The
+   * hook shows the microphone as off after the refusal, so while the recording
+   * is retained the gate stops forwarding audio (`captureHandlers`) and the
+   * microphone can only come back on after this submit succeeds.
+   */
+  async function settleRetainedCapture(): Promise<void> {
+    const session = capture;
+    if (!session) return;
+    const controller = beginAbort();
+    try {
+      let text: string | null;
+      try {
+        text = await finalizeCapture(session, controller.signal);
+      } catch (cause) {
+        // Still refused: keep the session (and its recording) for the next
+        // retry, and keep the microphone off in the UI by rejecting.
+        throw fail(cause, COMPOSED_ERROR_FALLBACKS.flush);
+      }
+      // The recording is consumed; release the transport registration before
+      // starting another capture or the next start would be capture_busy.
+      capture = null;
+      captureRetained = false;
+      captureGeneration += 1;
+      try {
+        await session.stop();
+      } catch {
+        // The capture is already closed; teardown still completes.
+      }
+      if (text && !disposed) {
+        await enqueueCommit(() => postTurn(text, "voice", controller.signal));
+      }
     } finally {
       endAbort(controller);
     }
@@ -750,7 +818,9 @@ export function createComposedAdapter(
         } catch (cause) {
           // Keep the capture session: the words only exist in the provider
           // buffer, and dropping the session would destroy them. A retry calls
-          // finalize again on the same session.
+          // finalize again on the same session. The relay is closed while the
+          // session is retained, matching the microphone the hook shows as off.
+          captureRetained = true;
           throw fail(cause, COMPOSED_ERROR_FALLBACKS.flush);
         }
         if (text) {
@@ -774,7 +844,14 @@ export function createComposedAdapter(
         // disposal, even though the call that queued it saw a live adapter.
         if (disposed) return;
         if (on) {
-          if (capture) return;
+          if (capture) {
+            if (!captureRetained) return;
+            // Turning the microphone back on after a refused mute first
+            // submits the retained answer; a second capture cannot start while
+            // the transport still holds this one.
+            await settleRetainedCapture();
+            if (disposed) return;
+          }
           const controller = beginAbort();
           try {
             const generation = captureGeneration + 1;
@@ -788,6 +865,7 @@ export function createComposedAdapter(
             }
             captureGeneration = generation;
             capture = session;
+            captureRetained = false;
             emitStatus("listening");
           } catch (cause) {
             throw fail(cause, COMPOSED_ERROR_FALLBACKS.mic);
@@ -814,6 +892,9 @@ export function createComposedAdapter(
           // Finalize is the upload. If it is refused the session is kept: it
           // holds the only copy of the answer, so a later mute can finalize the
           // same audio again instead of making the candidate speak again.
+          // The hook reports the microphone as off after this rejection, so
+          // mark the session retained to close its relay gate at the same time.
+          captureRetained = true;
           throw fail(cause, COMPOSED_ERROR_FALLBACKS.flush);
         }
 
@@ -823,6 +904,7 @@ export function createComposedAdapter(
           // the turn request or its reply: a stalled submit must not leave
           // capture open after mute.
           capture = null;
+          captureRetained = false;
           captureGeneration += 1;
           try {
             await session.stop();
@@ -862,6 +944,7 @@ export function createComposedAdapter(
         // Invalidate the generation before awaiting so a late window or
         // caption from this session can never commit.
         capture = null;
+        captureRetained = false;
         captureGeneration += 1;
         try {
           await session.stop();
@@ -881,20 +964,23 @@ export function createComposedAdapter(
         // planner deletes its bridge and the interviewer stops its recorder, so
         // listening does not survive a finalize. Release the old session and
         // start a new one, or speech started after the typed answer is lost.
+        //
+        // The words are not needed, so stop rather than finalize: finalize
+        // also closes the relay but leaves the transport's capture registered
+        // (the planner then rejects the restart as capture_busy), and it pays
+        // for a transcription that would be thrown away. Invalidate the
+        // generation first so no late window or caption from this session can
+        // commit while it is being stopped. A separately owed voice answer is
+        // untouched: this discards only the current buffer.
         capture = null;
+        captureRetained = false;
+        captureGeneration += 1;
         const controller = beginAbort();
         try {
           try {
-            await session.finalize({ signal: controller.signal });
-          } catch (cause) {
-            // Visible but not fatal: the typed answer that replaced this voice
-            // buffer continues.
-            if (!disposed) {
-              emitError(
-                mapComposedError(cause, COMPOSED_ERROR_FALLBACKS.flush),
-                false,
-              );
-            }
+            await session.stop();
+          } catch {
+            // The capture is already closed; the restart below still runs.
           }
           if (disposed) return;
           const generation = captureGeneration + 1;
@@ -909,6 +995,7 @@ export function createComposedAdapter(
             }
             captureGeneration = generation;
             capture = next;
+            captureRetained = false;
           } catch (cause) {
             // Capture failed to restart. The typed answer is unaffected, and the
             // hook can start the microphone again.
@@ -978,6 +1065,7 @@ export function createComposedAdapter(
 
       const pendingCapture = capture;
       capture = null;
+      captureRetained = false;
       captureGeneration += 1;
       releaseControllers();
 
