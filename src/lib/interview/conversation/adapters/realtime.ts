@@ -117,6 +117,13 @@ export interface RealtimeRoom {
 
 /* -------------------------------- options --------------------------------- */
 
+/** One turn the server already persisted for this interview session. */
+export interface RealtimeHistoryTurn {
+  speaker: "interviewer" | "candidate";
+  text: string;
+  itemId?: string | null;
+}
+
 export interface RealtimeAdapterOptions {
   kind: ConversationKind;
   /**
@@ -142,6 +149,15 @@ export interface RealtimeAdapterOptions {
    * treated as the same turn echoed twice (native transcription + data packet).
    */
   crossSourceEchoWindowMs?: number;
+  /**
+   * Returns the turns already persisted for this session, oldest first. When
+   * provided, `start` emits them as final captions after the room connects and
+   * before any live frame is reduced, so a reload or a rejoin shows the
+   * transcript the server already holds instead of an empty panel. The loader
+   * is called during `start` and is never retried automatically; a rejected
+   * load is non-fatal and leaves the live conversation untouched.
+   */
+  loadHistory?: () => Promise<readonly RealtimeHistoryTurn[]>;
 }
 
 /* ------------------------------- internals -------------------------------- */
@@ -158,6 +174,22 @@ interface TrackedItem {
   text: string;
   final: boolean;
   revision?: number;
+  /**
+   * True when this item was emitted from the server's persisted history. The
+   * server copy is authoritative, so a live replay of the same id is dropped by
+   * `acceptFrame` rather than rendered a second time.
+   */
+  hydrated?: boolean;
+}
+
+/** One caption frame before reduction, buffered while history is loading. */
+interface CaptionInput {
+  speaker: Speaker;
+  text: string;
+  itemId?: string;
+  final: boolean;
+  revision?: number;
+  source: CaptionSource;
 }
 
 interface NativeFinal {
@@ -243,6 +275,15 @@ export function createRealtimeAdapter(
   let openingItemId: string | null = null;
   let openingTimer: ReturnType<typeof setTimeout> | null = null;
 
+  /**
+   * True while `start` is loading persisted history. Live caption frames that
+   * arrive during that window are queued so the hydrated turns are reduced
+   * first, oldest first, instead of being interleaved with (or losing their
+   * place behind) the room's live traffic.
+   */
+  let hydrating = false;
+  const pendingCaptions: CaptionInput[] = [];
+
   let doneReceived = false;
   let doneEmitted = false;
   let finishRequested = false;
@@ -325,6 +366,7 @@ export function createRealtimeAdapter(
     text: string,
     final: boolean,
     revision: number | undefined,
+    hydrated = false,
   ): boolean {
     const blank = text.trim().length === 0;
     if (retracted.has(itemId)) {
@@ -335,6 +377,10 @@ export function createRealtimeAdapter(
       tracked.delete(itemId);
     }
     const previous = tracked.get(itemId);
+    // A hydrated item is the server's persisted copy of this turn. Any later
+    // live frame with the same id is that same line, whatever revision it
+    // carries, so it loses here before it can render twice.
+    if (previous?.hydrated) return false;
     if (previous?.final && !final) return false;
     if (
       revision !== undefined &&
@@ -359,7 +405,12 @@ export function createRealtimeAdapter(
     if (final && blank) {
       retracted.add(itemId);
     }
-    tracked.set(itemId, { text, final, revision });
+    tracked.set(
+      itemId,
+      hydrated
+        ? { text, final, revision, hydrated: true }
+        : { text, final, revision },
+    );
     return true;
   }
 
@@ -390,6 +441,20 @@ export function createRealtimeAdapter(
   }
 
   /**
+   * Accept one live caption frame. While persisted history is loading, the
+   * frame is queued and reduced after the hydrated turns, so a rejoin cannot
+   * put a new live line ahead of older persisted ones.
+   */
+  function handleCaption(input: CaptionInput): void {
+    if (disposed || closed) return;
+    if (hydrating) {
+      pendingCaptions.push(input);
+      return;
+    }
+    reduceCaption(input);
+  }
+
+  /**
    * Translate one caption frame into contract events.
    *
    * - The first final interviewer line is the worker's opening. Its partials
@@ -401,14 +466,7 @@ export function createRealtimeAdapter(
    * - An empty final is a `retract` event with its item id, never a blank
    *   caption and never a fallback line.
    */
-  function handleCaption(input: {
-    speaker: Speaker;
-    text: string;
-    itemId?: string;
-    final: boolean;
-    revision?: number;
-    source: CaptionSource;
-  }): void {
+  function reduceCaption(input: CaptionInput): void {
     if (disposed || closed) return;
     const { speaker, text, itemId, final, source } = input;
     const blankFinal = final && text.trim().length === 0;
@@ -672,6 +730,68 @@ export function createRealtimeAdapter(
     }, openingTimeoutMs);
   }
 
+  /* ------------------------------- history --------------------------------- */
+
+  /**
+   * Render one persisted turn. Persisted rows are final and already ordered by
+   * the server, so they become captions and the shared projection supplies the
+   * interviewer/candidate label. The first interviewer row still claims opening
+   * detection, exactly as a live final does, so a later live greeting is a
+   * reply and the worker-silence timer is not armed on top of a transcript
+   * that has already opened.
+   */
+  function emitHydratedTurn(turn: RealtimeHistoryTurn): void {
+    const text = turn.text.trim();
+    if (text.length === 0) return;
+    const itemId =
+      typeof turn.itemId === "string" && turn.itemId.length > 0
+        ? turn.itemId
+        : undefined;
+    if (itemId !== undefined) {
+      // The same identity store as live frames, so a live replay of this id is
+      // dropped instead of rendering the persisted turn twice.
+      if (!acceptFrame(itemId, text, true, undefined, true)) return;
+    }
+    if (turn.speaker === "interviewer" && !openingDelivered) {
+      openingDelivered = true;
+      openingItemId = itemId ?? null;
+      clearOpeningTimer();
+    }
+    emit(
+      itemId === undefined
+        ? { type: "caption", speaker: turn.speaker, text, final: true }
+        : { type: "caption", speaker: turn.speaker, text, itemId, final: true },
+    );
+  }
+
+  async function hydrateHistory(): Promise<void> {
+    const loadHistory = options.loadHistory;
+    if (loadHistory === undefined) return;
+    let turns: readonly RealtimeHistoryTurn[] = [];
+    try {
+      turns = await loadHistory();
+    } catch {
+      // History is a convenience after a reload or rejoin, never a prerequisite
+      // for speaking. A rejected load emits nothing, is never retried here (the
+      // page owns any recovery) and leaves the live conversation untouched.
+      return;
+    }
+    if (disposed || closed) return;
+    for (const turn of turns) {
+      if (disposed || closed) return;
+      emitHydratedTurn(turn);
+    }
+  }
+
+  function flushPendingCaptions(): void {
+    if (pendingCaptions.length === 0) return;
+    const queued = pendingCaptions.splice(0);
+    for (const input of queued) {
+      if (disposed || closed) return;
+      reduceCaption(input);
+    }
+  }
+
   /* ------------------------------- wiring ---------------------------------- */
 
   function bind(event: RealtimeRoomEvent, listener: RealtimeRoomListener): void {
@@ -712,6 +832,10 @@ export function createRealtimeAdapter(
       if (disposed || started) return;
       started = true;
       emitStatus("connecting");
+      // Live frames are held until the persisted history has been reduced, so
+      // a rejoin never puts today's traffic ahead of turns the server already
+      // holds. With no loader this is false and nothing is buffered.
+      hydrating = options.loadHistory !== undefined;
       // Listeners must exist before the connection can deliver the worker's
       // opening, so a fast first caption is never missed.
       attachListeners();
@@ -719,6 +843,8 @@ export function createRealtimeAdapter(
       try {
         await room.connect();
       } catch {
+        hydrating = false;
+        pendingCaptions.length = 0;
         fail(
           "room_connect_failed",
           "The live room could not be reached. Your room token may have been refused.",
@@ -726,12 +852,28 @@ export function createRealtimeAdapter(
         return;
       }
       if (disposed) {
+        hydrating = false;
+        pendingCaptions.length = 0;
         void safeDisconnect();
         return;
       }
       connected = true;
+      await hydrateHistory();
+      if (disposed) {
+        hydrating = false;
+        pendingCaptions.length = 0;
+        void safeDisconnect();
+        return;
+      }
+      if (closed) {
+        hydrating = false;
+        pendingCaptions.length = 0;
+        return;
+      }
       emitStatus("ready");
-      armOpeningTimer();
+      hydrating = false;
+      flushPendingCaptions();
+      if (!openingDelivered) armOpeningTimer();
     },
 
     async commitTurn(text: string, source: TurnSource): Promise<void> {

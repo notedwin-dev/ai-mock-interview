@@ -1,9 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { CAPTION_TOPIC, LK_TRANSCRIPTION_TOPIC, TYPED_TURN_TOPIC } from "@/lib/utils/constants";
 import type { ConversationEvent } from "../contract";
+import { overlayModel } from "../projection";
+import { initialConversationState, reduceConversation } from "../state";
 import {
   REALTIME_ROOM_EVENT,
   createRealtimeAdapter,
+  type RealtimeHistoryTurn,
   type RealtimeRoom,
   type RealtimeRoomEvent,
   type RealtimeRoomListener,
@@ -113,6 +116,10 @@ function wait(ms: number): Promise<void> {
 
 function startInput() {
   return { candidateName: "Sam", greeting: "Hello Sam", asksReady: true };
+}
+
+function reduceAll(events: readonly ConversationEvent[]) {
+  return events.reduce(reduceConversation, initialConversationState());
 }
 
 function eventTexts(events: ConversationEvent[]): string[] {
@@ -506,6 +513,243 @@ describe("createRealtimeAdapter caption mapping", () => {
     await adapter.setMic(true);
 
     expect(room.localParticipant.setMicrophoneEnabled).toHaveBeenCalledWith(true);
+
+    await adapter.dispose();
+  });
+});
+
+describe("createRealtimeAdapter history hydration", () => {
+  it("renders persisted turns oldest first with the shared labels and opening", async () => {
+    const room = new FakeRoom();
+    const loadHistory = vi.fn(
+      async (): Promise<readonly RealtimeHistoryTurn[]> => [
+        { speaker: "interviewer", text: "Welcome back.", itemId: "open" },
+        { speaker: "candidate", text: "Thanks.", itemId: "c1" },
+        { speaker: "interviewer", text: "Why this role?", itemId: "a2" },
+      ],
+    );
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+      loadHistory,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+
+    await adapter.start(startInput());
+
+    expect(events).toEqual([
+      { type: "status", status: "connecting" },
+      {
+        type: "caption",
+        speaker: "interviewer",
+        text: "Welcome back.",
+        itemId: "open",
+        final: true,
+      },
+      { type: "caption", speaker: "candidate", text: "Thanks.", itemId: "c1", final: true },
+      {
+        type: "caption",
+        speaker: "interviewer",
+        text: "Why this role?",
+        itemId: "a2",
+        final: true,
+      },
+      { type: "status", status: "ready" },
+    ]);
+    expect(loadHistory).toHaveBeenCalledTimes(1);
+
+    const projected = overlayModel(reduceAll(events).lines).lines;
+    expect(projected.map((line) => line.speaker)).toEqual([
+      "AI Interviewer",
+      "You",
+      "AI Interviewer",
+    ]);
+    expect(projected.map((line) => line.text)).toEqual([
+      "Welcome back.",
+      "Thanks.",
+      "Why this role?",
+    ]);
+
+    await adapter.dispose();
+  });
+
+  it("drops a live caption that repeats a hydrated item id", async () => {
+    const room = new FakeRoom();
+    const loadHistory = vi.fn(
+      async (): Promise<readonly RealtimeHistoryTurn[]> => [
+        { speaker: "interviewer", text: "Welcome back.", itemId: "open" },
+        { speaker: "candidate", text: "My earlier answer.", itemId: "c1" },
+      ],
+    );
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+      loadHistory,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+    const hydrated = events.length;
+
+    room.emitData({
+      speaker: "agent",
+      itemId: "open",
+      text: "Welcome back.",
+      isFinal: true,
+      revision: 0,
+    });
+    room.emitData({
+      speaker: "candidate",
+      itemId: "c1",
+      text: "My earlier answer.",
+      isFinal: true,
+      revision: 0,
+    });
+    expect(events).toHaveLength(hydrated);
+    expect(events.some((event) => event.type === "turnCommitted")).toBe(false);
+
+    // A genuinely new interviewer line still arrives, and the hydrated opening
+    // already claimed opening detection, so this one is a reply.
+    room.emitData({
+      speaker: "agent",
+      itemId: "a2",
+      text: "Next question?",
+      isFinal: true,
+      revision: 0,
+    });
+    expect(events.slice(hydrated)).toEqual([
+      { type: "reply", text: "Next question?", itemId: "a2" },
+    ]);
+
+    await adapter.dispose();
+  });
+
+  it("holds live frames until the persisted history has been reduced", async () => {
+    const room = new FakeRoom();
+    let releaseHistory: (turns: readonly RealtimeHistoryTurn[]) => void = () => {
+      throw new Error("history was not pending");
+    };
+    const loadHistory = vi.fn(
+      () =>
+        new Promise<readonly RealtimeHistoryTurn[]>((resolve) => {
+          releaseHistory = resolve;
+        }),
+    );
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+      loadHistory,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+
+    const starting = adapter.start(startInput());
+    await wait(0);
+    // The room is connected while the loader is still pending: a live line now
+    // must not be reduced ahead of the older persisted turns.
+    room.emitData({
+      speaker: "agent",
+      itemId: "a2",
+      text: "A new question.",
+      isFinal: true,
+      revision: 0,
+    });
+    releaseHistory([
+      { speaker: "interviewer", text: "Welcome back.", itemId: "open" },
+      { speaker: "candidate", text: "Earlier answer.", itemId: "c1" },
+    ]);
+    await starting;
+
+    expect(events).toEqual([
+      { type: "status", status: "connecting" },
+      {
+        type: "caption",
+        speaker: "interviewer",
+        text: "Welcome back.",
+        itemId: "open",
+        final: true,
+      },
+      {
+        type: "caption",
+        speaker: "candidate",
+        text: "Earlier answer.",
+        itemId: "c1",
+        final: true,
+      },
+      { type: "status", status: "ready" },
+      { type: "reply", text: "A new question.", itemId: "a2" },
+    ]);
+
+    await adapter.dispose();
+  });
+
+  it("starts a working conversation when the history loader rejects", async () => {
+    const room = new FakeRoom();
+    const loadHistory = vi.fn(async (): Promise<readonly RealtimeHistoryTurn[]> => {
+      throw new Error("history unavailable");
+    });
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+      loadHistory,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+
+    await adapter.start(startInput());
+
+    expect(events).toEqual([
+      { type: "status", status: "connecting" },
+      { type: "status", status: "ready" },
+    ]);
+    expect(events.some((event) => event.type === "error")).toBe(false);
+
+    room.emitData({
+      speaker: "agent",
+      itemId: "open",
+      text: "Welcome.",
+      isFinal: true,
+      revision: 0,
+    });
+    expect(events[events.length - 1]).toEqual({ type: "opening", text: "Welcome." });
+
+    // A failed load is not retried by the adapter; later live traffic leaves it
+    // at the single attempt `start` made.
+    await adapter.commitTurn("A typed answer", "typed");
+    expect(loadHistory).toHaveBeenCalledTimes(1);
+
+    await adapter.dispose();
+  });
+
+  it("keeps today's live-first behaviour without a history loader", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+
+    await adapter.start(startInput());
+    expect(events).toEqual([
+      { type: "status", status: "connecting" },
+      { type: "status", status: "ready" },
+    ]);
+
+    room.emitData({
+      speaker: "agent",
+      itemId: "open",
+      text: "Welcome.",
+      isFinal: true,
+      revision: 0,
+    });
+    expect(events.slice(2)).toEqual([{ type: "opening", text: "Welcome." }]);
 
     await adapter.dispose();
   });
