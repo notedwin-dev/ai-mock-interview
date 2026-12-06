@@ -124,15 +124,18 @@ const DEFAULT_FINALIZE_TIMEOUT_MS = 5_000;
 const DEFAULT_TRANSCRIBE_TIMEOUT_MS = 20_000;
 const SPEAKING_REPORT_TIMEOUT_MS = 1_500;
 const BATCH_WINDOW_MS = 5_000;
-/** How often a live batch window asks whether its audio is the candidate's. */
-const BATCH_ELIGIBILITY_SAMPLE_MS = 250;
+/**
+ * How often a live batch capture reads the gate without a flush to learn from.
+ * Flushes are the primary reading; this timer only catches the reading taken
+ * right after capture starts and a reopening that lands between flushes.
+ */
+const BATCH_GATE_SAMPLE_MS = 250;
 /**
  * How often a running batch recorder flushes the audio it already holds.
- * Without a timeslice the browser delivers everything in one final chunk after
- * `stop()`, by which point the window is closed for eligibility: speech spoken
- * after the gate opened but muted before the next 250 ms sample would be judged
- * by that late chunk and dropped. A short flush interval lets the gate observe
- * that audio while the window is still recording.
+ * Every flush is also a gate reading, so a transition is noticed within one
+ * flush. Keeping it short also bounds how much audio around a close can end up
+ * in the last recording: without a timeslice the browser delivers everything in
+ * one final chunk after `stop()`, when the gate can no longer be observed.
  */
 const BATCH_CHUNK_TIMESLICE_MS = 100;
 const PCM_SAMPLE_RATE = 24_000;
@@ -1217,13 +1220,18 @@ export function createInterviewerComposedTransport(
   }
 
   /**
-   * Batch-recognition capture. Each recorder window is a complete recording;
-   * the last, partial window is only flushed when finalize stops the recorder.
+   * Batch-recognition capture. Audio is gated before it is encoded: a recorder
+   * exists only for a gate episode that was observed open, and every upload is
+   * one recorder's own complete stream. A probe recorder runs while the gate is
+   * closed so reopening is noticed; its audio is never collected.
    *
    * Ownership rules:
-   * - A window is transcribed only when at least one eligibility sample said
-   *   its audio belongs to the candidate. A window that stayed inactive for its
-   *   whole life (for example the interviewer spoke throughout) is discarded.
+   * - An uploaded recording contains only audio captured after a gate reading
+   *   said the candidate has the floor. Playback captured while the gate was
+   *   closed is never part of an upload, and two recordings are never glued
+   *   together: each upload starts with the header of the recorder that made it.
+   * - Mute closes the gate episode; it never opens one, so a window whose gate
+   *   only turned active at mute is discarded.
    * - Text from an earlier window that settles after mute is not delivered as
    *   a caption, because the adapter has invalidated that generation. It is
    *   kept in capture order and returned with the trailing transcript.
@@ -1242,6 +1250,20 @@ export function createInterviewerComposedTransport(
   ): Promise<ComposedCaptureSession> {
     type BatchLine = { text: string; itemId: string };
     type BatchWindow = { blob: Blob; mimeType: string };
+    /**
+     * One recorder and the audio it produced. `allowed` is null only for the
+     * recorder opened before the first gate reading: it becomes true if that
+     * reading says "open" before the recorder flushed any audio. `collecting`
+     * goes false when a close reading ends the episode, so nothing the
+     * microphone hears after the interviewer starts is ever appended.
+     */
+    type BatchSegment = {
+      recorder: MediaRecorder;
+      chunks: Blob[];
+      allowed: boolean | null;
+      collecting: boolean;
+      finalizer: ((blob: Blob | null) => void) | null;
+    };
 
     let stopped = false;
     let discarded = false;
@@ -1262,12 +1284,9 @@ export function createInterviewerComposedTransport(
      */
     const pendingWindows: { sequence: number; blob: Blob }[] = [];
 
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    let sampleTimer: ReturnType<typeof setTimeout> | null = null;
-    let recorder: MediaRecorder | null = null;
-    let chunks: Blob[] = [];
-    let windowEligible = false;
-    let settleFinalWindow: ((blob: Blob | null) => void) | null = null;
+    let rotateTimer: ReturnType<typeof setTimeout> | null = null;
+    let gateTimer: ReturnType<typeof setTimeout> | null = null;
+    let segment: BatchSegment | null = null;
 
     // Uploads must outlive the successful startup signal, which the adapter
     // aborts as soon as startCapture resolves. They are cancelled only when
@@ -1444,131 +1463,252 @@ export function createInterviewerComposedTransport(
     };
 
     /**
-     * Record that a sample or flushed chunk observed the gate open while this
-     * window was capturing. This is sampled immediately after capture starts
-     * (not only on the periodic tick) because a one-word answer can be muted
-     * before the first 250 ms sample, and the recorder flushes a chunk every
-     * timeslice so audio recorded while the gate is open marks the window even
-     * when mute lands before the next sample. Once `stopped` is set, the
-     * mute-time flush can no longer make the window eligible.
+     * The recording assembled from one segment, or null when it holds no
+     * candidate audio. Chunks are only ever taken from a single recorder, so
+     * the blob is one self-describing recording rather than the concatenation
+     * of two streams (which a decoder could not read).
      */
-    function markWindowEligible(): void {
-      if (stopped) return;
-      if (handlers.isRelayActive()) windowEligible = true;
+    function assembleSegment(target: BatchSegment): Blob | null {
+      if (target.allowed !== true || target.chunks.length === 0) return null;
+      return new Blob(target.chunks, {
+        type: recorderWindowMime(target.recorder.mimeType, target.chunks[0]?.type),
+      });
     }
 
-    function scheduleWindowSample(delayMs = BATCH_ELIGIBILITY_SAMPLE_MS): void {
-      if (stopped || sampleTimer) return;
-      sampleTimer = schedule(() => {
-        sampleTimer = null;
+    function clearRotateTimer(): void {
+      if (!rotateTimer) return;
+      clearScheduled(rotateTimer);
+      rotateTimer = null;
+    }
+
+    /**
+     * Stop one recorder. Its `stop` handler assembles and delivers the audio:
+     * an allowed segment is uploaded, a probe is thrown away.
+     */
+    function stopRecorder(target: BatchSegment): void {
+      clearRotateTimer();
+      if (segment === target) segment = null;
+      if (target.recorder.state === "inactive") {
+        target.collecting = false;
+        const finalizer = target.finalizer;
+        target.finalizer = null;
+        finalizer?.(assembleSegment(target));
+        return;
+      }
+      try {
+        target.recorder.stop();
+      } catch {
+        // Already stopped by a concurrent teardown; no `stop` event will come.
+        target.collecting = false;
+        const finalizer = target.finalizer;
+        target.finalizer = null;
+        finalizer?.(assembleSegment(target));
+      }
+    }
+
+    /** Rotate a long episode so every upload stays a bounded, complete file. */
+    function scheduleRotation(): void {
+      if (stopped || rotateTimer) return;
+      rotateTimer = schedule(() => {
+        rotateTimer = null;
+        if (stopped || !segment) return;
+        // `collecting` stays true: the flush that `stop()` delivers holds the
+        // candidate's audio since the previous flush and belongs to this file.
+        stopRecorder(segment);
+      }, BATCH_WINDOW_MS);
+    }
+
+    /**
+     * Start a recorder. A gate that is open produces an allowed segment; a
+     * closed one produces a probe whose audio is only used to notice reopening.
+     * The recorder opened at capture start passes null because the adapter
+     * publishes the capture generation after `startCapture` resolves, so the
+     * earliest honest reading is the sample scheduled at 0 ms.
+     */
+    function beginRecorder(allowed: boolean | null): void {
+      // The startup signal is aborted as soon as startCapture resolves, so it
+      // cannot gate recorders that outlive startup; `stopped`/`disposed` do.
+      if (stopped || disposed) return;
+      const recorder = new MediaRecorder(mediaStream);
+      const next: BatchSegment = {
+        recorder,
+        chunks: [],
+        allowed,
+        collecting: true,
+        finalizer: null,
+      };
+      segment = next;
+      recorder.ondataavailable = (event) => {
+        const data = event.data;
+        if (!data || data.size === 0 || !next.collecting) return;
+        if (stopped) {
+          // Finalize owns the tail, and only an already-trusted recording may
+          // keep it: the audio since the last flush is the candidate's last
+          // words at mute.
+          if (next.allowed === true) next.chunks.push(data);
+          return;
+        }
+        const active = handlers.isRelayActive();
+        if (next.allowed === true) {
+          // The flush covers the interval that ends now, and every earlier
+          // reading of that interval said the candidate had the floor. It is
+          // kept, then a close ends the episode so nothing recorded during
+          // playback is added after it.
+          next.chunks.push(data);
+          if (!active) {
+            next.collecting = false;
+            stopRecorder(next);
+          }
+          return;
+        }
+        if (!active) {
+          // The first reading says playback, so the recorder opened at capture
+          // start is a probe: hearing the gate open must restart it instead of
+          // promoting audio it already recorded.
+          if (next.allowed === null) next.allowed = false;
+          return;
+        }
+        if (next.allowed === null && next.chunks.length === 0) {
+          // The probe opened at capture start heard the gate open before it
+          // flushed anything: promoting it is byte-identical to starting a
+          // fresh recorder now, and it keeps speech muted before the first
+          // periodic sample.
+          next.allowed = true;
+          next.chunks.push(data);
+          scheduleRotation();
+          return;
+        }
+        // A probe heard the gate open: its audio is playback. Throw it away and
+        // start a recording that begins with candidate audio.
+        next.collecting = false;
+        stopRecorder(next);
+      };
+      recorder.onstop = () => {
+        clearRotateTimer();
+        if (segment === next) segment = null;
+        const blob = assembleSegment(next);
+        const finalizer = next.finalizer;
+        next.finalizer = null;
+        if (finalizer) {
+          // The trailing recording is returned from finalize() instead of
+          // being emitted as a caption: muting has already invalidated the
+          // adapter's caption callbacks for this capture generation.
+          finalizer(blob);
+          return;
+        }
         if (stopped) return;
-        markWindowEligible();
-        scheduleWindowSample();
+        if (blob) void submitWindow(blob);
+        // A rotation leaves the gate open and starts the next episode; a close
+        // starts a probe. Re-reading is cheaper than tracking why we stopped.
+        beginRecorder(handlers.isRelayActive() ? true : false);
+      };
+      recorder.start(BATCH_CHUNK_TIMESLICE_MS);
+      if (allowed === true) scheduleRotation();
+    }
+
+    /**
+     * Read the gate without a flush. The recorder flushes are the primary
+     * reading; this catches the 0 ms reading after capture starts and a
+     * transition that lands between flushes.
+     */
+    function observeGate(): void {
+      if (stopped) return;
+      const active = handlers.isRelayActive();
+      const current = segment;
+      if (!current) {
+        beginRecorder(active ? true : false);
+        return;
+      }
+      if (active) {
+        if (current.allowed === true) return;
+        if (current.allowed === null && current.chunks.length === 0) {
+          current.allowed = true;
+          scheduleRotation();
+          return;
+        }
+        // A probe heard the gate open: discard its playback and start over.
+        current.collecting = false;
+        stopRecorder(current);
+        return;
+      }
+      if (current.allowed === null) {
+        // First reading is "playback": the startup recorder is a probe, so a
+        // later open restarts it rather than promoting audio it already heard.
+        current.allowed = false;
+        return;
+      }
+      if (current.allowed === true) {
+        // Close observed between flushes. The flush `stop()` delivers is
+        // dropped, because it can only hold audio from after the interviewer
+        // started.
+        current.collecting = false;
+        stopRecorder(current);
+      }
+    }
+
+    function scheduleGateSample(delayMs = BATCH_GATE_SAMPLE_MS): void {
+      if (stopped || gateTimer) return;
+      gateTimer = schedule(() => {
+        gateTimer = null;
+        if (stopped) return;
+        observeGate();
+        scheduleGateSample();
       }, delayMs);
     }
 
-    function stopWindowSample(): void {
-      if (!sampleTimer) return;
-      clearScheduled(sampleTimer);
-      sampleTimer = null;
+    function stopGateSample(): void {
+      if (!gateTimer) return;
+      clearScheduled(gateTimer);
+      gateTimer = null;
     }
-
-    const startRecorder = (): void => {
-      if (stopped) return;
-      const next = new MediaRecorder(mediaStream);
-      recorder = next;
-      chunks = [];
-      windowEligible = false;
-      next.ondataavailable = (event) => {
-        if (event.data.size === 0) return;
-        chunks.push(event.data);
-        // A chunk that arrives while the gate is open proves this window holds
-        // candidate audio even if the gate closes before the window stops.
-        markWindowEligible();
-      };
-      next.onstop = () => {
-        if (timer) {
-          clearScheduled(timer);
-          timer = null;
-        }
-        stopWindowSample();
-        if (recorder === next) recorder = null;
-        const windowChunks = chunks;
-        const eligible = windowEligible;
-        chunks = [];
-        windowEligible = false;
-        const settleFinal = settleFinalWindow;
-        settleFinalWindow = null;
-        const blob =
-          eligible && windowChunks.length > 0
-            ? new Blob(windowChunks, {
-                type: recorderWindowMime(next.mimeType, windowChunks[0]?.type),
-              })
-            : null;
-        if (settleFinal) {
-          // The trailing window is returned from finalize() instead of being
-          // emitted as a caption: muting has already invalidated the adapter's
-          // caption callbacks for this capture generation.
-          settleFinal(blob);
-          return;
-        }
-        if (blob && !stopped) void submitWindow(blob);
-        if (!stopped) startRecorder();
-      };
-      // Flush while recording so the eligibility gate sees candidate audio as
-      // it arrives, not only in the chunk delivered after `stopped` is set.
-      next.start(BATCH_CHUNK_TIMESLICE_MS);
-      // The first sample runs once the adapter has had a chance to activate
-      // this capture generation. Periodic samples follow.
-      scheduleWindowSample(0);
-      timer = schedule(() => {
-        timer = null;
-        try {
-          next.stop();
-        } catch {
-          // Already stopped by teardown.
-        }
-      }, BATCH_WINDOW_MS);
-    };
 
     if (disposed || signal.aborted) {
       stopTracks(mediaStream);
       throw disposed ? disposedError() : abortedError();
     }
-    startRecorder();
+    beginRecorder(null);
+    // The first sample runs once the adapter has had a chance to activate this
+    // capture generation. Periodic samples follow.
+    scheduleGateSample(0);
 
-    /** Stop the recorder and return its eligible trailing window. */
+    /**
+     * Stop the recorder and return its candidate-only trailing recording.
+     *
+     * Mute itself closes the gate episode, it never opens one: a gate reading
+     * taken here cannot make a probe eligible, so a window whose gate only
+     * turned active at mute is discarded rather than uploading playback as the
+     * candidate's answer.
+     */
     function releaseCapture(): Promise<BatchWindow | null> {
       if (released) return released;
-      // Muting may only close the window, never open it. A gate that turns
-      // active at mute says nothing about audio recorded while the interviewer
-      // held the floor, so opening it here would retain their voice as the
-      // candidate's answer. The window is eligible only when a sample or a
-      // recorded frame observed the gate open while this window was capturing.
       stopped = true;
       released = (async () => {
         try {
-          if (timer) {
-            clearScheduled(timer);
-            timer = null;
-          }
-          stopWindowSample();
-          const current = recorder;
-          recorder = null;
+          clearRotateTimer();
+          stopGateSample();
+          const current = segment;
+          segment = null;
           if (!current) return null;
-          // Wait for the recorder's own final `dataavailable`/`stop` pair so
-          // the audio recorded since the last window is not dropped.
+          // Wait for the recorder's own final `dataavailable`/`stop` pair. The
+          // final flush holds the audio since the previous 100 ms chunk, which
+          // is the candidate's last words at mute; only an allowed segment may
+          // keep it.
           const window = new Promise<Blob | null>((resolve) => {
-            settleFinalWindow = resolve;
+            current.finalizer = resolve;
+            if (current.recorder.state === "inactive") {
+              current.finalizer = null;
+              resolve(assembleSegment(current));
+              return;
+            }
             try {
-              current.stop();
+              current.recorder.stop();
             } catch {
-              settleFinalWindow = null;
-              resolve(null);
+              current.finalizer = null;
+              resolve(assembleSegment(current));
             }
           });
           const outcome = await trackedTimeout(window, finalizeTimeoutMs);
-          if (outcome.timedOut) settleFinalWindow = null;
+          if (outcome.timedOut) current.finalizer = null;
           const blob = outcome.timedOut ? null : (outcome.value ?? null);
           if (!blob || blob.size === 0) return null;
           return {
@@ -1690,10 +1830,9 @@ export function createInterviewerComposedTransport(
           once: true,
         });
         try {
-          // Batch windows are complete recordings, but the last, partial
-          // window is only flushed when the recorder stops. Return its
-          // transcript here: the adapter invalidates caption callbacks before
-          // finalizing.
+          // Batch recordings are complete files, but the trailing episode is
+          // only flushed when its recorder stops. Return its transcript here:
+          // the adapter invalidates caption callbacks before finalizing.
           return await takeTail();
         } finally {
           finalizeOptions.signal.removeEventListener("abort", abortUploads);

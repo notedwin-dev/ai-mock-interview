@@ -81,8 +81,37 @@ class FakeEventSource {
   }
 }
 
+/** First bytes of every fake recording; a real webm header is not this short. */
+const FAKE_WEBM_HEADER = "WEBM-H";
+
+/** ASCII bytes so a test can read an upload back as text. */
+function asciiBytes(text: string): Uint8Array<ArrayBuffer> {
+  return Uint8Array.from([...text].map((char) => char.charCodeAt(0)));
+}
+
+function asciiOf(base64: string): string {
+  const binary = atob(base64);
+  let text = "";
+  for (let index = 0; index < binary.length; index += 1) {
+    text += String.fromCharCode(binary.charCodeAt(index));
+  }
+  return text;
+}
+
 class FakeMediaRecorder {
   static instances: FakeMediaRecorder[] = [];
+  /**
+   * Whether `start(timeslice)` models the periodic flush. Tests that need a
+   * deterministic flush order drive `flush()` themselves.
+   */
+  static autoFlush = true;
+  /**
+   * 1-based identity of this recorder. Its first flush carries
+   * `WEBM-H<serial>`, so an upload can prove it is one complete recording and
+   * not two recorders' streams concatenated.
+   */
+  readonly serial: number;
+  private flushes = 0;
   mimeType = "audio/webm";
   state: "inactive" | "recording" = "inactive";
   ondataavailable: ((event: { data: Blob }) => void) | null = null;
@@ -94,7 +123,7 @@ class FakeMediaRecorder {
     // it keeps recording. Modelling that is what lets an eligibility test show
     // that audio arriving before mute is seen, instead of only the final chunk
     // delivered after `stop()`.
-    if (timeslice !== undefined && timeslice > 0) {
+    if (FakeMediaRecorder.autoFlush && timeslice !== undefined && timeslice > 0) {
       this.sliceTimer = setInterval(() => {
         if (this.state !== "recording") return;
         this.emit(new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/webm" }));
@@ -113,11 +142,30 @@ class FakeMediaRecorder {
   });
 
   constructor(readonly stream: unknown) {
+    this.serial = FakeMediaRecorder.instances.length + 1;
     FakeMediaRecorder.instances.push(this);
   }
 
   emit(data: Blob): void {
     this.ondataavailable?.({ data });
+  }
+
+  /**
+   * Deliver one flush from this recorder's own stream. The first flush carries
+   * this recorder's header, exactly as a real MediaRecorder emits the container
+   * header once, before audio. `heard` names what the microphone picked up, so
+   * an upload's bytes can show that playback never reached `/transcribe`.
+   */
+  flush(heard: "candidate" | "interviewer"): void {
+    this.flushes += 1;
+    const header =
+      this.flushes === 1 ? `${FAKE_WEBM_HEADER}${this.serial}|` : "";
+    this.emit(
+      new Blob(
+        [asciiBytes(`${header}${heard}#${this.serial}.${this.flushes}|`)],
+        { type: "audio/webm" },
+      ),
+    );
   }
 }
 
@@ -349,8 +397,21 @@ function createHarness(options: HarnessOptions = {}) {
 
 afterEach(() => {
   FakeMediaRecorder.instances = [];
+  FakeMediaRecorder.autoFlush = true;
   vi.unstubAllGlobals();
 });
+
+/** Decoded audio posted to `/transcribe`, in request order. */
+function transcribeBodies(
+  harness: ReturnType<typeof createHarness>,
+): { audio: string; mimeType: string }[] {
+  return harness.calls
+    .filter((call) => call.method === "POST" && call.url.endsWith("/transcribe"))
+    .map((call) => ({
+      audio: asciiOf(String(call.body?.audioBase64 ?? "")),
+      mimeType: String(call.body?.mimeType ?? ""),
+    }));
+}
 
 function isClosingPropertyPresent(transport: object): boolean {
   return "speakClosing" in transport;
@@ -820,6 +881,115 @@ describe("createInterviewerComposedTransport", () => {
     expect(harness.tracks[0]!.stop).toHaveBeenCalledTimes(1);
   });
 
+  it("uploads only the recording opened after playback, never the playback it heard", async () => {
+    vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+    const harness = createHarness({ asrMode: "batch" });
+    let active = false; // the interviewer holds the floor when capture starts
+    const session = await harness.openBatchCapture({
+      isRelayActive: () => active,
+    });
+
+    const probe = FakeMediaRecorder.instances[0]!;
+    // Let the 0 ms reading run: it sees the interviewer holding the floor and
+    // turns the startup recorder into a probe.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // The gate is closed, so this is playback the microphone picked up. Those
+    // bytes must never reach /transcribe.
+    probe.flush("interviewer");
+    probe.flush("interviewer");
+
+    // Playback ends. The flush that observes it ends the probe: its audio is
+    // discarded, and a fresh recording starts at the open reading.
+    active = true;
+    probe.flush("candidate");
+    const recording = FakeMediaRecorder.instances.at(-1)!;
+    recording.flush("candidate");
+    active = false;
+
+    const line = await session.finalize({ signal: harness.signal });
+
+    const uploads = transcribeBodies(harness);
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0]!.mimeType).toBe("audio/webm");
+    const audio = uploads[0]!.audio;
+    // One self-describing recording: the header that opened it, then only the
+    // candidate's flushes from that recorder.
+    expect(audio.startsWith("WEBM-H2|")).toBe(true);
+    expect(audio).toContain("candidate#2.1");
+    expect(audio).not.toContain("WEBM-H1|");
+    expect(audio).not.toContain("interviewer");
+    expect(audio).not.toContain("candidate#1.");
+    expect(line?.text).toBe("Trailing words.");
+  });
+
+  it("keeps the words spoken before playback in their own recording", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+      // The flush order is driven by the test so a gate reading, not a flush,
+      // is what ends the episode and no boundary audio is invented.
+      FakeMediaRecorder.autoFlush = false;
+      const harness = createHarness({
+        asrMode: "batch",
+        transcribe: ({ index }) =>
+          json({ text: index === 0 ? "before playback" : "after playback" }),
+      });
+      const captions = vi.fn();
+      let active = true;
+      const session = await harness.openBatchCapture({
+        isRelayActive: () => active,
+        onCaption: captions,
+      });
+
+      // The 0 ms reading sees the candidate's gate open and promotes the first
+      // recorder, so words spoken before playback keep its header.
+      await vi.advanceTimersByTimeAsync(0);
+      const first = FakeMediaRecorder.instances[0]!;
+      first.flush("candidate");
+      first.flush("candidate");
+
+      // Playback starts. The gate reading between flushes ends the episode
+      // without recording a byte of the interviewer.
+      active = false;
+      await vi.advanceTimersByTimeAsync(250);
+
+      // Playback ends: the probe is discarded and a fresh recording starts.
+      active = true;
+      await vi.advanceTimersByTimeAsync(250);
+      expect(FakeMediaRecorder.instances).toHaveLength(3);
+      const recording = FakeMediaRecorder.instances[2]!;
+      recording.flush("candidate");
+
+      const line = await session.finalize({ signal: harness.signal });
+
+      const uploads = transcribeBodies(harness);
+      expect(uploads).toHaveLength(2);
+      // The pre-playback words are kept: one header, candidate flushes only.
+      expect(uploads[0]!.audio.startsWith("WEBM-H1|")).toBe(true);
+      expect(uploads[0]!.audio).toContain("candidate#1.1");
+      expect(uploads[0]!.audio).toContain("candidate#1.2");
+      expect(uploads[0]!.audio).not.toContain("WEBM-H2|");
+      expect(uploads[0]!.audio).not.toContain("interviewer");
+      // The recording after playback starts with its own header: each upload is
+      // one complete file, never two recording streams glued together.
+      expect(uploads[1]!.audio.startsWith("WEBM-H3|")).toBe(true);
+      expect(uploads[1]!.audio).toContain("candidate#3.1");
+      expect(uploads[1]!.audio).not.toContain("WEBM-H1|");
+      expect(uploads[1]!.audio).not.toContain("interviewer");
+
+      const delivered = [
+        line?.text ?? "",
+        ...captions.mock.calls.map(
+          ([event]) => (event as { text: string }).text,
+        ),
+      ].join(" ");
+      expect(delivered).toContain("before playback");
+      expect(delivered).toContain("after playback");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("discards a trailing window that was never active", async () => {
     vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
     const harness = createHarness({ asrMode: "batch" });
@@ -1131,14 +1301,17 @@ describe("createInterviewerComposedTransport", () => {
     active = true;
     await new Promise((resolve) => setTimeout(resolve, 0));
     active = false;
-    recorder.emit(new Blob([new Uint8Array([1])], { type: "audio/webm" }));
+    recorder.flush("candidate");
 
     const line = await session.finalize({ signal: harness.signal });
 
     expect(line).toEqual({ text: "Trailing words.", itemId: expect.any(String) });
-    expect(
-      harness.calls.filter((call) => call.url.endsWith("/transcribe")),
-    ).toHaveLength(1);
+    // The words are kept as one complete candidate-only recording: the header
+    // that opened this recorder, then the flush spoken before mute.
+    const uploads = transcribeBodies(harness);
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0]!.audio.startsWith("WEBM-H1|")).toBe(true);
+    expect(uploads[0]!.audio).toContain("candidate#1.1");
   });
 
   it("pins the timeslice: keeps speech captured after the gate opens when mute lands before the next sample", async () => {
