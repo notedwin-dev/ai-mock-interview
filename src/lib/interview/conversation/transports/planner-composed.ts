@@ -13,7 +13,10 @@
  * - `planner/audio-capture.ts` / `interview-room/pcm-upload.ts` (PCM relay)
  * - `interview-room/live-bridge.ts` (SSE event parsing and reconnect ids)
  *
- * Batch (MediaRecorder) capture is intentionally not implemented here.
+ * `GET /asr/config` decides the recognition path, exactly as the interviewer
+ * room does: "stream" keeps the SSE + PCM relay, "batch" records one
+ * MediaRecorder utterance window and uploads it to `/asr/batch` on finalize.
+ * The mode is server-owned; this transport never switches between them.
  */
 
 import type { AgentResult, ChatMessage } from "@/lib/interview/planner/composed-turn";
@@ -22,7 +25,11 @@ import {
   releaseUnaryPlayback,
   requestComposedSpeech,
 } from "@/lib/interview/planner/composed-speech";
-import { startPcmRelay } from "@/lib/interview/planner/audio-capture";
+import {
+  recorderWindowMime,
+  startPcmRelay,
+  toBase64,
+} from "@/lib/interview/planner/audio-capture";
 import { nextDraftText } from "@/lib/interview/planner/quiet-committer";
 import {
   assertPcmUploadOk,
@@ -57,6 +64,9 @@ const READY_TIMEOUT_MS = 12_000;
 const FINALIZE_TAIL_TIMEOUT_MS = 2_500;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const MAX_ERROR_MESSAGE_LENGTH = 300;
+/** How often the recorder hands over a chunk the relay gate may keep. */
+const BATCH_CHUNK_MS = 1_000;
+const BATCH_UPLOAD_FAILED_MESSAGE = "Voice input could not be transcribed. Try again.";
 
 const SAFE_CODE = /^[a-z0-9_]{1,64}$/;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/g;
@@ -110,6 +120,18 @@ function invalidResultError(): ComposedTransportError {
     "provider_invalid_output",
     "The interviewer did not return a reply.",
     true,
+  );
+}
+
+function batchUploadError(): ComposedTransportError {
+  return new ComposedTransportError("mic_failed", BATCH_UPLOAD_FAILED_MESSAGE, true);
+}
+
+function batchUnavailableError(): ComposedTransportError {
+  return new ComposedTransportError(
+    "mic_failed",
+    "Voice recording is not available in this browser.",
+    false,
   );
 }
 
@@ -265,6 +287,23 @@ interface CaptureTail {
   itemId?: string;
 }
 
+type AsrMode = "stream" | "batch";
+
+interface BatchRuntime {
+  handlers: ComposedCaptureHandlers;
+  stream: MediaStream;
+  recorder: MediaRecorder | null;
+  recordingDone: Promise<void> | null;
+  settleRecording: (() => void) | null;
+  mimeType: string;
+  chunks: Blob[];
+  sawActiveAudio: boolean;
+  stopped: boolean;
+  finalizeConsumed: boolean;
+  finalizePromise: Promise<CaptureTail | null> | null;
+  itemId: string;
+}
+
 const UPLOAD_FAILURE_MESSAGES: Record<PcmUploadFailure, string> = {
   overflow: "Live transcription could not keep up. Try again.",
   timeout: "Live transcription timed out. Try again.",
@@ -289,6 +328,7 @@ export function createPlannerComposedTransport({
   let disposed = false;
   let disposePromise: Promise<void> | null = null;
   let capture: CaptureRuntime | null = null;
+  let batch: BatchRuntime | null = null;
   let history: ChatMessage[] = [];
   let lastTurn: { key: string; reply: ComposedReply } | null = null;
 
@@ -890,12 +930,191 @@ export function createPlannerComposedTransport({
     }
   }
 
+  async function resolveAsrMode(signal: AbortSignal): Promise<AsrMode> {
+    const body = await requestJson(`${baseUrl}/asr/config`, { method: "GET" }, signal);
+    const mode =
+      body && typeof body === "object" ? (body as { mode?: unknown }).mode : undefined;
+    if (mode === "stream" || mode === "batch") return mode;
+    throw new ComposedTransportError(
+      "asr_config",
+      "The speech-recognition mode is not configured.",
+      false,
+    );
+  }
+
+  /** Stop the recorder, if it is still running, and wait for its final chunk. */
+  async function stopBatchRecorder(runtime: BatchRuntime): Promise<void> {
+    const recorder = runtime.recorder;
+    runtime.recorder = null;
+    const settle = () => {
+      const resolve = runtime.settleRecording;
+      runtime.settleRecording = null;
+      resolve?.();
+    };
+    if (!recorder || recorder.state === "inactive") {
+      settle();
+      return;
+    }
+    const done = runtime.recordingDone;
+    try {
+      recorder.stop();
+    } catch {
+      settle();
+    }
+    if (done) await done;
+    runtime.recordingDone = null;
+  }
+
+  async function stopBatch(runtime: BatchRuntime): Promise<void> {
+    if (runtime.stopped) return;
+    runtime.stopped = true;
+    if (batch === runtime) batch = null;
+    runtime.chunks = [];
+    await stopBatchRecorder(runtime);
+    await removeTrackedStream(runtime.stream);
+  }
+
+  async function finalizeBatch(
+    runtime: BatchRuntime,
+    signal: AbortSignal,
+  ): Promise<CaptureTail | null> {
+    if (runtime.finalizeConsumed) return null;
+    if (runtime.finalizePromise) return runtime.finalizePromise;
+    if (runtime.stopped) return null;
+    runtime.finalizeConsumed = true;
+
+    const linked = linkSignals(signal, lifecycle.signal);
+    runtime.finalizePromise = (async () => {
+      try {
+        // Batch mode has no partials: the one complete window is transcribed
+        // here, and the server's text is the single final result.
+        await stopBatchRecorder(runtime);
+        if (linked.signal.aborted) throw abortedError();
+        // The recording is complete; release the microphone before uploading.
+        await removeTrackedStream(runtime.stream);
+        if (batch === runtime) batch = null;
+
+        if (!runtime.sawActiveAudio || runtime.chunks.length === 0) return null;
+
+        const mimeType = recorderWindowMime(runtime.mimeType, runtime.chunks[0]?.type);
+        const audioBase64 = toBase64(
+          await new Blob(runtime.chunks, { type: mimeType }).arrayBuffer(),
+        );
+
+        const body = await withFetch(
+          `${baseUrl}/asr/batch`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ audioBase64, mimeType }),
+          },
+          signal,
+          async (response) => {
+            if (!response.ok) throw batchUploadError();
+            try {
+              return (await response.json()) as { text?: unknown };
+            } catch {
+              throw batchUploadError();
+            }
+          },
+        );
+        if (linked.signal.aborted) throw abortedError();
+
+        const text = typeof body.text === "string" ? body.text.trim() : "";
+        return text ? { text, itemId: runtime.itemId } : null;
+      } catch (cause) {
+        if (cause instanceof ComposedTransportError && cause.code === "aborted") throw cause;
+        if (linked.signal.aborted) throw abortedError();
+        throw batchUploadError();
+      } finally {
+        runtime.chunks = [];
+        runtime.stopped = true;
+        if (batch === runtime) batch = null;
+        // Reaching this point may have skipped the early release (abort), so
+        // the microphone is always released exactly once.
+        await removeTrackedStream(runtime.stream);
+        linked.release();
+      }
+    })().finally(() => {
+      runtime.finalizePromise = null;
+    });
+
+    return runtime.finalizePromise;
+  }
+
+  async function startBatchCapture(
+    handlers: ComposedCaptureHandlers,
+    signal: AbortSignal,
+    stream: MediaStream,
+  ): Promise<ComposedCaptureSession> {
+    const Ctor = globalThis.MediaRecorder;
+    if (!Ctor) {
+      await removeTrackedStream(stream);
+      throw batchUnavailableError();
+    }
+
+    let recorder: MediaRecorder;
+    try {
+      recorder = new Ctor(stream);
+    } catch {
+      await removeTrackedStream(stream);
+      throw batchUnavailableError();
+    }
+
+    const runtime: BatchRuntime = {
+      handlers,
+      stream,
+      recorder,
+      recordingDone: null,
+      settleRecording: null,
+      mimeType: "",
+      chunks: [],
+      sawActiveAudio: false,
+      stopped: false,
+      finalizeConsumed: false,
+      finalizePromise: null,
+      itemId: `${newCaptureId()}-0`,
+    };
+
+    // Chunks are kept only while the adapter says audio belongs to this
+    // answer; an interviewer-speaking or stale window is dropped as recorded.
+    recorder.ondataavailable = (event: BlobEvent) => {
+      if (runtime.stopped) return;
+      if (!event.data || event.data.size === 0) return;
+      if (!runtime.handlers.isRelayActive()) return;
+      runtime.chunks.push(event.data);
+      runtime.sawActiveAudio = true;
+    };
+    runtime.recordingDone = new Promise<void>((resolve) => {
+      runtime.settleRecording = resolve;
+    });
+    recorder.onstop = () => {
+      const resolve = runtime.settleRecording;
+      runtime.settleRecording = null;
+      resolve?.();
+    };
+
+    try {
+      recorder.start(BATCH_CHUNK_MS);
+    } catch {
+      await removeTrackedStream(stream);
+      throw batchUnavailableError();
+    }
+    runtime.mimeType = recorderWindowMime(recorder.mimeType, undefined);
+    batch = runtime;
+
+    return {
+      finalize: ({ signal: finalizeSignal }) => finalizeBatch(runtime, finalizeSignal),
+      stop: () => stopBatch(runtime),
+    };
+  }
+
   async function startCapture(
     handlers: ComposedCaptureHandlers,
     options: { signal: AbortSignal },
   ): Promise<ComposedCaptureSession> {
     ensureUsable();
-    if (capture) {
+    if (capture || batch) {
       throw new ComposedTransportError(
         "capture_busy",
         "The microphone is already active.",
@@ -927,6 +1146,28 @@ export function createPlannerComposedTransport({
     if (disposed || options.signal.aborted) {
       await removeTrackedStream(stream);
       throw disposed ? disposedError() : abortedError();
+    }
+
+    let mode: AsrMode;
+    try {
+      mode = await resolveAsrMode(options.signal);
+    } catch (cause) {
+      await removeTrackedStream(stream);
+      throw cause;
+    }
+
+    if (disposed || options.signal.aborted) {
+      await removeTrackedStream(stream);
+      throw disposed ? disposedError() : abortedError();
+    }
+
+    if (mode === "batch") {
+      const session = await startBatchCapture(handlers, options.signal, stream);
+      if (disposed) {
+        await session.stop();
+        throw disposedError();
+      }
+      return session;
     }
 
     let source: EventSource;
@@ -1200,6 +1441,8 @@ export function createPlannerComposedTransport({
     const context = playbackContext;
     playbackContext = null;
     const runtime = capture;
+    const batchRuntime = batch;
+    batch = null;
     disposePromise = (async () => {
       if (context && context.state !== "closed") {
         try {
@@ -1209,6 +1452,7 @@ export function createPlannerComposedTransport({
         }
       }
       if (runtime) await stopRuntime(runtime, true);
+      if (batchRuntime) await stopBatch(batchRuntime);
     })();
     return disposePromise;
   }
