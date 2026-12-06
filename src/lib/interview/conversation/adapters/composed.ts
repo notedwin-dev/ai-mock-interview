@@ -206,6 +206,29 @@ export class ComposedAdapterError extends Error {
   }
 }
 
+/**
+ * Code the surface uses when an answer belongs to an assessment unit that the
+ * conversation has already left. It is a plain string on purpose: the adapter
+ * must not depend on a transport constant being deployed at the same time.
+ */
+const STALE_ANSWER_CODE = "stale_answer";
+
+/**
+ * A stale answer is a definitive decision, not a transient failure: the server
+ * will never store it, so retrying it can never succeed. Only this exact code
+ * is treated as stale. `invalid_state` and an HTTP 409 stay ordinary failures
+ * because they may cover a recoverable state.
+ */
+function isStaleAnswer(cause: unknown): boolean {
+  if (cause instanceof ComposedTransportError) {
+    return cause.code === STALE_ANSWER_CODE;
+  }
+  if (cause instanceof ComposedAdapterError) {
+    return cause.info.code === STALE_ANSWER_CODE;
+  }
+  return false;
+}
+
 export const COMPOSED_ERROR_FALLBACKS = {
   open: {
     code: "open_failed",
@@ -371,6 +394,14 @@ export function createComposedAdapter(
    * now on screen, or the server would accept an old answer for a new question.
    */
   let retainedUnitId: string | null = null;
+  /**
+   * True once the recording being uploaded has claimed its unit. The pin must
+   * survive until that recording is consumed, because a second mute (or flush)
+   * can start while the first upload is still pending; without the flag the
+   * later caller would rebind the same recording to a unit that arrived in the
+   * meantime.
+   */
+  let retainedUnitPinned = false;
   let pendingCommit: PendingCommit | null = null;
   /**
    * A finalized voice answer whose submission failed and that is still owed to
@@ -498,6 +529,26 @@ export function createComposedAdapter(
   }
 
   /**
+   * Pin the assessment unit of the recording the current mute is uploading.
+   * The first caller claims it before its first `await`; a later caller that
+   * receives the same (retained) recording reuses the pinned unit and never
+   * overwrites it, so an upload that fails is retried for the question the
+   * candidate actually answered.
+   */
+  function claimRetainedUnit(): string | null {
+    if (!retainedUnitPinned) {
+      retainedUnitId = currentUnitId;
+      retainedUnitPinned = true;
+    }
+    return retainedUnitId;
+  }
+
+  function clearRetainedUnit(): void {
+    retainedUnitId = null;
+    retainedUnitPinned = false;
+  }
+
+  /**
    * Renders the turns the candidate already saw before a reload. They are
    * shown, never spoken, and never posted again.
    */
@@ -562,6 +613,16 @@ export function createComposedAdapter(
         { signal },
       );
     } catch (cause) {
+      // The server has already left this answer's unit. It can never be stored,
+      // so keeping it owed would make every microphone restart resend it, be
+      // rejected, and leave capture off for the rest of the session. Discard
+      // the answer and the unit it was pinned to instead of retrying them.
+      if (source === "voice" && isStaleAnswer(cause)) {
+        if (owedVoice?.id === identity.id) owedVoice = null;
+        if (pendingCommit === identity) pendingCommit = null;
+        clearRetainedUnit();
+        throw fail(cause, COMPOSED_ERROR_FALLBACKS.turn);
+      }
       // Keep the key: a hook retry with the same answer must be deduplicated by
       // the server even if the first request was actually persisted. A voice
       // answer is also owed until it succeeds or is discarded, independently of
@@ -668,7 +729,15 @@ export function createComposedAdapter(
         if (disposed) return;
         const current = owedVoice;
         if (!current || current.id !== owed.id) return;
-        await postTurn(current.text, "voice", controller.signal, current);
+        try {
+          await postTurn(current.text, "voice", controller.signal, current);
+        } catch (cause) {
+          // postTurn already discarded a stale answer (and its pinned unit).
+          // Swallowing it here lets the caller continue: a microphone restart
+          // must open capture instead of failing forever on an answer the
+          // server will never accept.
+          if (!isStaleAnswer(cause)) throw cause;
+        }
       });
     } finally {
       endAbort(controller);
@@ -727,7 +796,7 @@ export function createComposedAdapter(
       // starting another capture or the next start would be capture_busy.
       capture = null;
       captureRetained = false;
-      retainedUnitId = null;
+      clearRetainedUnit();
       captureGeneration += 1;
       try {
         await session.stop();
@@ -853,10 +922,10 @@ export function createComposedAdapter(
       }
       // Mute starts now: the transcript belongs to the unit on screen at this
       // moment, even if a typed answer advances the unit before the upload
-      // finishes or a retry recovers the retained recording. A session that is
-      // already retained keeps the unit pinned when its first mute began.
-      const unitId = captureRetained ? retainedUnitId : currentUnitId;
-      retainedUnitId = unitId;
+      // finishes or a retry recovers the retained recording. The first caller
+      // pins it before its first await; a later caller reuses that pin instead
+      // of rebinding the same recording to the new question.
+      const unitId = claimRetainedUnit();
       const controller = beginAbort();
       try {
         let text: string | null;
@@ -870,6 +939,9 @@ export function createComposedAdapter(
           captureRetained = true;
           throw fail(cause, COMPOSED_ERROR_FALLBACKS.flush);
         }
+        // The recording is consumed, so the pin belongs to no live upload. The
+        // next flush is a new answer and must claim the unit on screen then.
+        clearRetainedUnit();
         if (text) {
           // Contract: muting is a submit, not a delete. Post the words that were
           // already delivered; a rejection reaches the hook so it can retry.
@@ -919,7 +991,7 @@ export function createComposedAdapter(
             captureGeneration = generation;
             capture = session;
             captureRetained = false;
-            retainedUnitId = null;
+            clearRetainedUnit();
             emitStatus("listening");
           } catch (cause) {
             throw fail(cause, COMPOSED_ERROR_FALLBACKS.mic);
@@ -940,10 +1012,9 @@ export function createComposedAdapter(
         const controller = beginAbort();
         // Mute starts now: the recording answers the unit on screen at this
         // moment, even if a typed answer advances the unit before the upload
-        // is retried. A session that was already refused keeps the unit pinned
-        // when its first mute began.
-        const unitId = captureRetained ? retainedUnitId : currentUnitId;
-        retainedUnitId = unitId;
+        // is retried. The first caller pins it before its first await; a later
+        // caller reuses the pin rather than rebinding the same recording.
+        const unitId = claimRetainedUnit();
         let text: string | null;
         try {
           text = await finalizeCapture(session, controller.signal);
@@ -965,7 +1036,7 @@ export function createComposedAdapter(
           // capture open after mute.
           capture = null;
           captureRetained = false;
-          retainedUnitId = null;
+          clearRetainedUnit();
           captureGeneration += 1;
           try {
             await session.stop();
@@ -1004,7 +1075,7 @@ export function createComposedAdapter(
         // caption from this session can never commit.
         capture = null;
         captureRetained = false;
-        retainedUnitId = null;
+        clearRetainedUnit();
         captureGeneration += 1;
         try {
           await session.stop();
@@ -1039,7 +1110,7 @@ export function createComposedAdapter(
         // adapter cannot send that request without transcribing the audio.
         capture = null;
         captureRetained = false;
-        retainedUnitId = null;
+        clearRetainedUnit();
         captureGeneration += 1;
         const controller = beginAbort();
         try {
@@ -1062,7 +1133,7 @@ export function createComposedAdapter(
             captureGeneration = generation;
             capture = next;
             captureRetained = false;
-            retainedUnitId = null;
+            clearRetainedUnit();
             return { resumed: true };
           } catch (cause) {
             // Capture failed to restart. The typed answer is unaffected, and the
@@ -1137,7 +1208,7 @@ export function createComposedAdapter(
       const pendingCapture = capture;
       capture = null;
       captureRetained = false;
-      retainedUnitId = null;
+      clearRetainedUnit();
       captureGeneration += 1;
       releaseControllers();
 

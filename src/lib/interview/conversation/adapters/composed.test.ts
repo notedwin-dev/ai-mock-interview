@@ -48,12 +48,20 @@ interface HarnessOptions {
   finalizeQueue?: Array<{ text: string; itemId?: string } | null>;
   /** How many `finalize` calls reject as a refused upload. */
   finalizeFailures?: number;
+  /** Per-`finalize` hold: the nth entry blocks the nth upload. */
+  finalizeWaits?: Array<Promise<void>>;
   /** How many `startCapture` calls reject as a refused microphone. */
   startCaptureFailures?: number;
   /** Successful starts to allow before `startCaptureFailures` begin. */
   startCaptureFailuresAfter?: number;
   /** Per-text submission failures, consumed like `submitFailures`. */
   submitTextFailures?: Record<string, number>;
+  /**
+   * Per-`submitTurn` cause: the nth entry is thrown (null/undefined means the
+   * call behaves normally). Lets a test pick the exact error code, including
+   * one the transport does not know about yet.
+   */
+  submitErrors?: Array<unknown | undefined>;
   speakClosing?: boolean;
   /** Per-`speak` hold: the nth entry blocks the nth interviewer utterance. */
   speakWaits?: Array<Promise<void>>;
@@ -94,9 +102,11 @@ function harness(options: HarnessOptions = {}) {
   const submitWaits = [...(options.submitWaits ?? [])];
   const finalizeQueue = [...(options.finalizeQueue ?? [])];
   let finalizeFailures = options.finalizeFailures ?? 0;
+  const finalizeWaits = [...(options.finalizeWaits ?? [])];
   let startCaptureFailures = options.startCaptureFailures ?? 0;
   let startCaptureCount = 0;
   const submitTextFailures = { ...(options.submitTextFailures ?? {}) };
+  const submitErrors = [...(options.submitErrors ?? [])];
   const speakStartedAt = new Map<number, ReturnType<typeof deferred<void>>>();
 
   function speakSignal(index: number): ReturnType<typeof deferred<void>> {
@@ -117,6 +127,8 @@ function harness(options: HarnessOptions = {}) {
       stopped: false,
       async finalize() {
         calls.finalize += 1;
+        const wait = finalizeWaits.shift();
+        if (wait) await wait;
         if (finalizeFailures > 0) {
           finalizeFailures -= 1;
           throw new ComposedTransportError(
@@ -152,6 +164,8 @@ function harness(options: HarnessOptions = {}) {
       calls.submit.push(input);
       const wait = submitWaits.shift();
       if (wait) await wait;
+      const submitError = submitErrors.shift();
+      if (submitError) throw submitError;
       const textFailures = submitTextFailures[input.text] ?? 0;
       if (textFailures > 0) {
         submitTextFailures[input.text] = textFailures - 1;
@@ -939,6 +953,57 @@ describe("createComposedAdapter mute flush", () => {
     });
   });
 
+  it("posts a recording recovered by a later mute under the unit of the first mute", async () => {
+    const firstUpload = deferred();
+    const secondUpload = deferred();
+    const h = harness({
+      opening: [{ text: "First question?", itemId: "m1", unitId: "unit-1" }],
+      reply: {
+        utterances: [
+          { text: "Second question?", itemId: "m2", unitId: "unit-2" },
+        ],
+        endCall: false,
+      },
+      finalizeQueue: [{ text: "My first answer", itemId: "asr-1" }],
+      finalizeFailures: 1,
+      finalizeWaits: [firstUpload.promise, secondUpload.promise],
+    });
+    await h.adapter.start({
+      candidateName: "Sam",
+      greeting: "Hi",
+      asksReady: false,
+    });
+    await h.adapter.setMic(true);
+
+    // The first mute starts uploading the unit-1 recording and is still pending
+    // when a typed answer advances the conversation to unit-2.
+    const flush = h.adapter.flushSpoken().catch((cause) => cause);
+    await h.adapter.commitTurn("Typed answer", "typed");
+    expect(h.calls.submit[0]).toMatchObject({ expectedUnitId: "unit-1" });
+
+    // A second mute arrives while that upload is still pending. It retries the
+    // same recording, which still answers unit-1.
+    const mute = h.adapter.setMic(false);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // The first upload fails. The transport retries that recording for the
+    // second call, and the retry must not rebind it to unit-2.
+    firstUpload.resolve();
+    await flush;
+    secondUpload.resolve();
+    await mute;
+
+    const recovered = h.calls.submit.find(
+      (call) => call.text === "My first answer",
+    );
+    expect(recovered?.expectedUnitId).toBe("unit-1");
+
+    // The recording was consumed by that post; a later flush has no text left.
+    const submits = h.calls.submit.length;
+    await h.adapter.flushSpoken();
+    expect(h.calls.submit).toHaveLength(submits);
+  });
+
   it("binds a recovered recording to the unit it was spoken for", async () => {
     const h = harness({
       opening: [{ text: "First question?", itemId: "m1", unitId: "unit-1" }],
@@ -1155,6 +1220,147 @@ describe("createComposedAdapter mute flush", () => {
       idempotencyKey: voiceKey,
       expectedUnitId: "unit-1",
     });
+  });
+
+  it("discards a stale owed answer so the microphone can restart", async () => {
+    const h = harness({
+      opening: [{ text: "First question?", itemId: "m1", unitId: "unit-1" }],
+      reply: {
+        utterances: [
+          { text: "Second question?", itemId: "m2", unitId: "unit-2" },
+        ],
+        endCall: false,
+      },
+      finalizeQueue: [{ text: "My first answer", itemId: "asr-1" }],
+      submitErrors: [
+        new ComposedTransportError(
+          "provider_rejected",
+          "The provider rejected that turn.",
+          true,
+        ),
+        undefined,
+        new ComposedTransportError(
+          "stale_answer",
+          "The conversation has moved on.",
+          false,
+        ),
+      ],
+    });
+    await h.adapter.start({
+      candidateName: "Sam",
+      greeting: "Hi",
+      asksReady: false,
+    });
+    await h.adapter.setMic(true);
+
+    // The voice answer is uploaded but its submission fails transiently, so it
+    // stays owed with its original key and unit.
+    await expect(h.adapter.setMic(false)).rejects.toBeInstanceOf(
+      ComposedAdapterError,
+    );
+    expect(h.calls.submit[0]).toMatchObject({
+      text: "My first answer",
+      expectedUnitId: "unit-1",
+    });
+
+    // A typed answer advances the conversation; the owed answer is now stale.
+    await h.adapter.commitTurn("Typed answer", "typed");
+    expect(h.calls.submit[1]).toMatchObject({ expectedUnitId: "unit-1" });
+
+    // Restarting the microphone resends it, and the server rejects it with the
+    // stale_answer code. The adapter must drop it and open capture anyway.
+    await h.adapter.setMic(true);
+    expect(h.calls.submit).toHaveLength(3);
+    expect(h.calls.submit[2]).toMatchObject({
+      text: "My first answer",
+      expectedUnitId: "unit-1",
+    });
+    expect(h.calls.startCapture).toBe(2);
+    expect(h.handlers()?.isRelayActive()).toBe(true);
+    expect(
+      h.events
+        .filter(
+          (event): event is Extract<ConversationEvent, { type: "error" }> =>
+            event.type === "error",
+        )
+        .map((event) => event.error),
+    ).toContainEqual({
+      code: "stale_answer",
+      message: "The conversation has moved on.",
+      retryable: false,
+    });
+
+    // The discarded answer is not resent on a later restart.
+    await h.adapter.setMic(false);
+    await h.adapter.setMic(true);
+    expect(h.calls.submit).toHaveLength(3);
+    expect(h.calls.startCapture).toBe(3);
+    expect(h.handlers()?.isRelayActive()).toBe(true);
+  });
+
+  it("does not treat invalid_state as a stale answer", async () => {
+    const h = harness({
+      finalizeQueue: [{ text: "First answer", itemId: "asr-1" }],
+      submitErrors: [
+        new ComposedTransportError(
+          "invalid_state",
+          "The conversation has moved on.",
+          true,
+        ),
+        new ComposedTransportError(
+          "invalid_state",
+          "The conversation has moved on.",
+          true,
+        ),
+      ],
+    });
+    await h.adapter.setMic(true);
+    await expect(h.adapter.setMic(false)).rejects.toBeInstanceOf(
+      ComposedAdapterError,
+    );
+
+    // Without the stale_answer code the answer stays owed: the restart resends
+    // the same key and unit and keeps the microphone off rather than guessing
+    // that the server moved on.
+    await expect(h.adapter.setMic(true)).rejects.toBeInstanceOf(
+      ComposedAdapterError,
+    );
+    expect(h.calls.submit.map((call) => call.idempotencyKey)).toEqual([
+      "id-1",
+      "id-1",
+    ]);
+    expect(h.calls.startCapture).toBe(1);
+  });
+
+  it("does not keep a stale answer from the mute itself", async () => {
+    const h = harness({
+      opening: [{ text: "First question?", itemId: "m1", unitId: "unit-1" }],
+      finalizeQueue: [{ text: "My first answer", itemId: "asr-1" }],
+      submitErrors: [
+        new ComposedTransportError(
+          "stale_answer",
+          "The conversation has moved on.",
+          false,
+        ),
+      ],
+    });
+    await h.adapter.start({
+      candidateName: "Sam",
+      greeting: "Hi",
+      asksReady: false,
+    });
+    await h.adapter.setMic(true);
+    await expect(h.adapter.setMic(false)).rejects.toBeInstanceOf(
+      ComposedAdapterError,
+    );
+    expect(h.calls.submit).toHaveLength(1);
+
+    // A stale answer is discarded, not owed, so the restart does not resend it
+    // and opens capture immediately.
+    await h.adapter.setMic(true);
+    expect(h.calls.submit).toHaveLength(1);
+    expect(h.calls.startCapture).toBe(2);
+    expect(h.handlers()?.isRelayActive()).toBe(true);
   });
 
   it("does not carry caption suppression into the next capture session", async () => {
