@@ -84,6 +84,13 @@ const BATCH_ELIGIBILITY_SAMPLE_MS = 250;
 /** How long finalize waits for the recorder's last chunk before releasing. */
 const BATCH_STOP_TIMEOUT_MS = 2_500;
 const BATCH_UPLOAD_FAILED_MESSAGE = "Voice input could not be transcribed. Try again.";
+/**
+ * A recorder generation that could not be replaced leaves a hole in the take.
+ * The retained bytes stop at that hole, so uploading them would present a
+ * truncated answer as a complete one.
+ */
+const BATCH_CAPTURE_LOST_MESSAGE =
+  "Recording stopped before your answer finished. Turn the microphone back on and answer again.";
 
 const SAFE_CODE = /^[a-z0-9_]{1,64}$/;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/g;
@@ -142,6 +149,16 @@ function invalidResultError(): ComposedTransportError {
 
 function batchUploadError(): ComposedTransportError {
   return new ComposedTransportError("mic_failed", BATCH_UPLOAD_FAILED_MESSAGE, true);
+}
+
+/**
+ * The take itself is gone, not merely untranscribed: a recorder generation was
+ * lost and the audio spoken while none ran cannot be uploaded or retried.
+ * `capture_failed` is the adapter's death code, so it drops this handle and
+ * offers a fresh microphone instead of showing a partial answer as complete.
+ */
+function batchCaptureLostError(): ComposedTransportError {
+  return new ComposedTransportError("capture_failed", BATCH_CAPTURE_LOST_MESSAGE, true);
 }
 
 function batchUnavailableError(): ComposedTransportError {
@@ -370,6 +387,13 @@ interface BatchRuntime {
   run: BatchRun | null;
   /** Retained chunks of every generation, in capture order. */
   chunks: Blob[];
+  /**
+   * True once a recorder generation was lost without its replacement starting.
+   * Whatever is retained after that point is not one continuous answer, so
+   * finalize refuses to upload it even when a later retry did recover the
+   * recorder: the missing audio would be presented as complete.
+   */
+  recorderLost: boolean;
   mimeType: string;
   sawActiveAudio: boolean;
   stopped: boolean;
@@ -770,7 +794,10 @@ export function createPlannerComposedTransport({
     }
   }
 
-  function notifyError(runtime: CaptureRuntime, cause: ComposedTransportError): void {
+  function notifyError(
+    runtime: { handlers: ComposedCaptureHandlers },
+    cause: ComposedTransportError,
+  ): void {
     try {
       runtime.handlers.onError(cause);
     } catch {
@@ -1175,6 +1202,21 @@ export function createPlannerComposedTransport({
         await removeTrackedStream(runtime.stream);
         if (batch === runtime) batch = null;
 
+        if (runtime.recorderLost) {
+          // A hole in the take where no recorder ran. The retained bytes are
+          // only the part before it (and, after a recovered retry, the part
+          // after), so uploading them would hand the provider a truncated
+          // answer that looks complete and commit it as one turn. Report the
+          // capture as dead instead: the adapter drops this handle and offers a
+          // fresh microphone, and this recording is discarded rather than
+          // misrepresented. A retry cannot repair audio that was never
+          // recorded, so nothing partial is submitted silently.
+          runtime.finalizeConsumed = true;
+          runtime.chunks = [];
+          notifyError(runtime, batchCaptureLostError());
+          return null;
+        }
+
         if (!runtime.sawActiveAudio || runtime.chunks.length === 0) {
           // Nothing was recorded, so there is nothing a retry could send.
           runtime.finalizeConsumed = true;
@@ -1251,8 +1293,9 @@ export function createPlannerComposedTransport({
     if (!run || run.closed) {
       // A generation that could not be started, or was rolled without a
       // replacement, is retried from the periodic sample while the gate is
-      // open, so a transient MediaRecorder failure does not silently end the
-      // answer.
+      // open. The retry may keep recording, but the audio spoken while no
+      // recorder ran is already lost: `recorderLost` stays set, so finalize
+      // reports the take as failed instead of uploading a partial answer.
       if (active && !runtime.stopped && !runtime.finalizing) {
         createBatchRun(runtime, true);
       }
@@ -1310,6 +1353,7 @@ export function createPlannerComposedTransport({
       recorder = new runtime.recorderCtor(runtime.stream);
     } catch {
       runtime.run = null;
+      runtime.recorderLost = true;
       return null;
     }
     const run: BatchRun = {
@@ -1343,6 +1387,7 @@ export function createPlannerComposedTransport({
       run.settle = null;
       settle?.();
       runtime.run = null;
+      runtime.recorderLost = true;
       return null;
     }
     runtime.run = run;
@@ -1387,6 +1432,8 @@ export function createPlannerComposedTransport({
       // keeps the retained stream header-first: the dropped window is not
       // skipped inside a live generation, a fresh one starts with its own
       // header. The same 100 ms resolution is kept, only the encoder restarts.
+      // If that replacement cannot start, the generation is marked lost and
+      // finalize reports it rather than uploading the bytes before the hole.
       discardBatchRun(run);
       createBatchRun(runtime, activeNow);
       return;
@@ -1414,6 +1461,7 @@ export function createPlannerComposedTransport({
       run: null,
       mimeType: "",
       chunks: [],
+      recorderLost: false,
       sawActiveAudio: false,
       stopped: false,
       finalizing: false,

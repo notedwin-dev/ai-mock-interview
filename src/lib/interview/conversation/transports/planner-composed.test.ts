@@ -121,6 +121,12 @@ class FakeMediaRecorder {
    */
   static flushOnTimeslice = false;
   /**
+   * Make the next `start` throw, modelling a recorder that cannot restart
+   * after its generation was rolled. The constructor still succeeds, as a real
+   * MediaRecorder may fail only once it is asked to record.
+   */
+  static failNextStart = false;
+  /**
    * The WebM initialisation data a real recorder writes into its first chunk:
    * EBML magic plus one byte that identifies the recorder generation. It is
    * prepended to the first blob this instance emits, never to later ones, so a
@@ -138,6 +144,10 @@ class FakeMediaRecorder {
   private sliceTimer: ReturnType<typeof setInterval> | null = null;
   private emittedFirst = false;
   start = vi.fn((timeslice?: number) => {
+    if (FakeMediaRecorder.failNextStart) {
+      FakeMediaRecorder.failNextStart = false;
+      throw new Error("MediaRecorder could not start");
+    }
     this.state = "recording";
     if (!FakeMediaRecorder.flushOnTimeslice || !timeslice) return;
     this.sliceTimer = setInterval(() => {
@@ -351,6 +361,7 @@ beforeEach(() => {
   FakeEventSource.instances = [];
   FakeMediaRecorder.instances = [];
   FakeMediaRecorder.flushOnTimeslice = false;
+  FakeMediaRecorder.failNextStart = false;
   fakeTrack = { stop: vi.fn() };
 
   fetchMock.mockReset();
@@ -385,6 +396,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.clearAllMocks();
   FakeMediaRecorder.flushOnTimeslice = false;
+  FakeMediaRecorder.failNextStart = false;
 });
 
 describe("planner composed transport", () => {
@@ -1023,6 +1035,109 @@ describe("planner composed transport", () => {
 
     await session.stop();
     await transport.dispose();
+  });
+
+  it("reports a lost recorder at mute instead of uploading the bytes before the gap", async () => {
+    const uploads: Array<Record<string, unknown>> = [];
+    route(isBatch, (_url, init) => {
+      uploads.push(bodyOf(init));
+      return json({ text: "Only the words before the gap." });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    let active = true;
+    const errors: unknown[] = [];
+    const handlers = captureHandlers({
+      isRelayActive: () => active,
+      onError: (cause) => {
+        errors.push(cause);
+      },
+    });
+    const session = await beginBatchCapture(transport, handlers, controller.signal);
+    const first = FakeMediaRecorder.instances[0]!;
+    // The first window is the candidate's, header-first.
+    first.stopBlob = null;
+    first.emit(new Blob([new Uint8Array([0x11])], { type: "audio/webm" }));
+
+    active = false;
+    first.emit(new Blob([new Uint8Array([0x22])], { type: "audio/webm" }));
+    // The gate reopens and this window is ineligible, so the generation is
+    // rolled; its replacement cannot start. Nothing records from here on.
+    active = true;
+    FakeMediaRecorder.failNextStart = true;
+    first.emit(new Blob([new Uint8Array([0x33])], { type: "audio/webm" }));
+
+    // The candidate speaks and mutes before the 250 ms gate sample can retry,
+    // so the bytes retained so far are only the start of the answer.
+    const result = await session.finalize({ signal: controller.signal });
+
+    // Nothing is uploaded and nothing is returned: a truncated answer is never
+    // presented as complete, and the failure is not silent.
+    expect(result).toBeNull();
+    expect(uploads).toHaveLength(0);
+    expect(errors).toHaveLength(1);
+    const failure = errors[0] as { code?: string; message?: string; retryable?: boolean };
+    expect(failure.code).toBe("capture_failed");
+    expect(failure.message).toBe(
+      "Recording stopped before your answer finished. Turn the microphone back on and answer again.",
+    );
+    expect(failure.retryable).toBe(true);
+    expect(handlers.onCaption).not.toHaveBeenCalled();
+    expect(fakeTrack.stop).toHaveBeenCalled();
+
+    // The adapter drops the dead handle, so the microphone can start again.
+    const restarted = await transport.startCapture(captureHandlers(), {
+      signal: controller.signal,
+    });
+    await restarted.stop();
+    await transport.dispose();
+  });
+
+  it("does not upload a take whose recorder recovered after a gap", async () => {
+    vi.useFakeTimers();
+    const uploads: Array<Record<string, unknown>> = [];
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    try {
+      route(isConfig, () => json({ mode: "batch", providerName: "test" }));
+      route(isBatch, (_url, init) => {
+        uploads.push(bodyOf(init));
+        return json({ text: "The answer, with a hole." });
+      });
+      let active = true;
+      const handlers = captureHandlers({ isRelayActive: () => active });
+      const session = await transport.startCapture(handlers, {
+        signal: controller.signal,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      const first = FakeMediaRecorder.instances[0]!;
+      first.stopBlob = null;
+      first.emit(new Blob([new Uint8Array([0x11])], { type: "audio/webm" }));
+      active = false;
+      first.emit(new Blob([new Uint8Array([0x22])], { type: "audio/webm" }));
+      active = true;
+      FakeMediaRecorder.failNextStart = true;
+      first.emit(new Blob([new Uint8Array([0x33])], { type: "audio/webm" }));
+
+      // The 250 ms gate sample does start a replacement, so recording resumes;
+      // the audio spoken while it was down was never captured, though.
+      await vi.advanceTimersByTimeAsync(250);
+      expect(FakeMediaRecorder.instances).toHaveLength(3);
+
+      const result = await session.finalize({ signal: controller.signal });
+
+      // A recovered recorder does not repair the hole: the take is refused
+      // rather than uploaded as one continuous answer.
+      expect(result).toBeNull();
+      expect(uploads).toHaveLength(0);
+      expect(handlers.onError).toHaveBeenCalledTimes(1);
+      expect(handlers.onError).toHaveBeenCalledWith(
+        expect.objectContaining({ code: "capture_failed", retryable: true }),
+      );
+    } finally {
+      vi.useRealTimers();
+      await transport.dispose();
+    }
   });
 
   it("returns the trailing batch recording when muting stops capture", async () => {
