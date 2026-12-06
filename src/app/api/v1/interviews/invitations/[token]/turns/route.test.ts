@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LlmError } from "@/lib/ai/llm";
 import { RoomError } from "@/lib/interview/room";
+import { ProviderConfigError } from "@/lib/providers/config";
 
 const mocks = vi.hoisted(() => ({
   runRoomTurn: vi.fn(),
@@ -119,6 +120,21 @@ describe("token-scoped room turns API", () => {
     const provider = await POST(request({ contentText: "hi" }), ctx);
     expect(provider.status).toBe(502);
     expect(JSON.stringify(await provider.json())).not.toContain("sk-secret");
+  });
+
+  it("returns the provider-setup envelope when the composed LLM is missing", async () => {
+    // A realtime session whose account has no validated composed LLM row fails
+    // before any credential is used; the candidate needs a setup action, not a
+    // generic 500.
+    mocks.runRoomTurn.mockRejectedValueOnce(
+      new ProviderConfigError(
+        "not_found",
+        "No validated large-language-model configuration is available.",
+      ),
+    );
+    const response = await POST(request({ contentText: "hi" }), ctx);
+    expect(response.status).toBe(404);
+    expect(await response.json()).toMatchObject({ error: { code: "not_found" } });
   });
 
   it("returns a clear setup envelope when custom-mode voice is unavailable", async () => {

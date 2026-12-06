@@ -47,6 +47,22 @@ export async function parseJsonBody(request: Request): Promise<unknown> {
   }
 }
 
+/**
+ * Maps a ProviderConfigError to its stable /api/v1 envelope. `not_found` means
+ * the requested capability has no usable configuration, which is a setup
+ * problem the caller must fix, not a server fault (NFR-SEC-008).
+ */
+export function providerConfigErrorResponse(error: ProviderConfigError): Response {
+  const status =
+    error.code === "not_found"
+      ? 404
+      : error.code === "config_exists" || error.code === "config_ambiguous" ||
+        error.code === "config_conflict" || error.code === "probe_failed"
+        ? 409
+        : 400; // missing_credential / invalid_base_url / capability_not_supported / unknown_preset / reserved_preset_name / invalid_input
+  return jsonError(status, error.code, error.message);
+}
+
 export function errorResponse(error: unknown): Response {
   if (error instanceof InvalidJsonBodyError) {
     return jsonError(400, "invalid_input", error.message);
@@ -76,14 +92,7 @@ export function errorResponse(error: unknown): Response {
     return jsonError(status, error.code, error.message);
   }
   if (error instanceof ProviderConfigError) {
-    const status =
-      error.code === "not_found"
-        ? 404
-        : error.code === "config_exists" || error.code === "config_ambiguous" ||
-          error.code === "config_conflict" || error.code === "probe_failed"
-          ? 409
-          : 400; // missing_credential / invalid_base_url / capability_not_supported / unknown_preset / reserved_preset_name / invalid_input
-    return jsonError(status, error.code, error.message);
+    return providerConfigErrorResponse(error);
   }
   if (error instanceof z.ZodError) {
     return jsonError(400, "invalid_input", "The request body is invalid.");
