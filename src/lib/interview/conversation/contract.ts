@@ -122,11 +122,18 @@ export interface ConversationAdapter {
    * them, leaving capture open. Called when a typed answer replaces buffered
    * voice; speech captured after that point is a new answer and still submits.
    *
+   * `itemId` names the utterance the candidate can see on screen. The hook
+   * passes it because it, not the adapter, decides which caption is visible: a
+   * held final can be replaced by a newer partial, and the adapter's own
+   * "latest caption" would then name the wrong one. Without it an adapter falls
+   * back to its own most recent caption, which is only correct when no later
+   * frame was held back.
+   *
    * The result says whether capture is listening again afterwards. The hook
    * must not infer that from an error code: a provider that fails silently, or
    * one whose microphone never stopped, would both look the same otherwise.
    */
-  discardSpoken(): Promise<DiscardResult>;
+  discardSpoken(itemId?: string): Promise<DiscardResult>;
   /**
    * Ends the call and speaks `closing` as the last turn. The caller passes the
    * sentence only after `script.complete()` resolved, so a failed save cannot
@@ -175,6 +182,8 @@ export interface ConversationScript {
  * explicit operations the hook actually needs - `stopCapture` (stop only, for
  * completion) and `discardSpoken` (drop this answer, keep listening); v6 has
  * `discardSpoken` report whether capture actually resumed, so the hook stops
- * inferring microphone state from an error code.
+ * inferring microphone state from an error code; v7 lets the hook name the
+ * utterance it has on screen, because a held final can be replaced by a newer
+ * partial and only the hook knows which one the candidate sees.
  */
-export const CONVERSATION_CONTRACT_VERSION = 6;
+export const CONVERSATION_CONTRACT_VERSION = 7;
