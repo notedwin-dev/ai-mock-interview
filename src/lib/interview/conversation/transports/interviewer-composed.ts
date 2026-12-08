@@ -858,7 +858,11 @@ export function createInterviewerComposedTransport(
     }
   }
 
-  async function streamedSpeech(sequenceNumber: number, signal: AbortSignal): Promise<void> {
+  async function streamedSpeech(
+    sequenceNumber: number,
+    signal: AbortSignal,
+    onStart?: () => void,
+  ): Promise<void> {
     let response: Response;
     try {
       response = await fetchImpl(`${baseUrl}/tts/stream`, {
@@ -888,6 +892,7 @@ export function createInterviewerComposedTransport(
           if (started || signal.aborted) return;
           started = true;
           void queueSpeaking(true);
+          onStart?.();
         },
       });
     } finally {
@@ -897,7 +902,7 @@ export function createInterviewerComposedTransport(
 
   async function speak(
     utterance: ComposedUtterance,
-    signal: AbortSignal,
+    { signal, onStart }: { signal: AbortSignal; onStart?: () => void },
   ): Promise<void> {
     if (disposed) throw disposedError();
     if (signal.aborted) throw abortedError();
@@ -922,6 +927,7 @@ export function createInterviewerComposedTransport(
               if (started || signal.aborted) return;
               started = true;
               void queueSpeaking(true);
+              onStart?.();
             },
           },
         );
@@ -930,7 +936,7 @@ export function createInterviewerComposedTransport(
       }
       return;
     }
-    await streamedSpeech(speech.sequenceNumber, signal);
+    await streamedSpeech(speech.sequenceNumber, signal, onStart);
   }
 
   function commitCaption(
@@ -2077,7 +2083,7 @@ export function createInterviewerComposedTransport(
     },
 
     speak(utterance, speakOptions): Promise<void> {
-      return speak(utterance, speakOptions.signal);
+      return speak(utterance, speakOptions);
     },
 
     async startCapture(

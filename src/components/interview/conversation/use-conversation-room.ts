@@ -454,6 +454,27 @@ export function captionAfterTurnCommitted(input: {
   return { text: "", itemId: null, clear: true };
 }
 
+/**
+ * A composed commit carries the submission's idempotency key, not the caption
+ * item id, so the id comparison above can never match there. The hook records
+ * the caption it submitted for a voice answer, and the commit clears the
+ * screen only when that exact caption is still the one on display. A newer
+ * partial keeps its own line and is never wiped by an earlier answer.
+ */
+export function ownsSubmittedCaption(input: {
+  active: CandidateCaptionView;
+  submitted: { text: string; itemId: string | null } | null;
+}): boolean {
+  const submitted = input.submitted;
+  if (!submitted) return false;
+  const activeText = input.active.text.trim();
+  if (!activeText) return false;
+  if (input.active.itemId && submitted.itemId) {
+    return input.active.itemId === submitted.itemId;
+  }
+  return activeText === submitted.text.trim();
+}
+
 /* -------------------------------------------------------------------------- */
 /* Pure completion helpers                                                     */
 /* -------------------------------------------------------------------------- */
@@ -1446,6 +1467,15 @@ export function useConversationRoom({
   const commitQueueRef = useRef<Promise<void>>(Promise.resolve());
   const commitOrderRef = useRef<CommitOrderState>(EMPTY_COMMIT_ORDER);
   const captionItemIdRef = useRef<string | null>(null);
+  /**
+   * The caption a voice answer was submitted from. The composed adapter commits
+   * with its submission key, so the commit clears the screen by this identity
+   * instead of the id on the event.
+   */
+  const submittedCaptionRef = useRef<{
+    text: string;
+    itemId: string | null;
+  } | null>(null);
   const lastActionRef = useRef<RetryAction | null>(null);
   const failedActionRef = useRef<RetryAction | null>(null);
   // The flush a mute (or its retry) is still waiting on. Completion waits for
@@ -1851,6 +1881,12 @@ export function useConversationRoom({
           });
           commitOrderRef.current = decision.state;
           if (decision.submit) {
+            if (decision.submit.source === "voice") {
+              submittedCaptionRef.current = {
+                text,
+                itemId: event.itemId ?? null,
+              };
+            }
             void enqueueCommit(
               decision.submit.text,
               decision.submit.source,
@@ -1888,6 +1924,25 @@ export function useConversationRoom({
             id: event.id,
           });
           commitOrderRef.current = decision.state;
+          if (event.source === "voice") {
+            // The composed adapter commits with its submission key, so the
+            // caption clears by the identity the hook submitted, not by the id
+            // on the event. Consumed either way: this submission is settled.
+            const submitted = submittedCaptionRef.current;
+            submittedCaptionRef.current = null;
+            if (
+              ownsSubmittedCaption({
+                active: {
+                  text: viewRef.current.candidateCaption,
+                  itemId: captionItemIdRef.current,
+                },
+                submitted,
+              })
+            ) {
+              captionItemIdRef.current = null;
+              update({ candidateCaption: "" });
+            }
+          }
           if (line) {
             // A held final may commit while a newer partial is on screen, and
             // the two can share words. Only this turn's own caption may clear.
@@ -2405,6 +2460,7 @@ export function useConversationRoom({
         // submits normally. The caption is cleared so the replaced words cannot
         // be flushed later.
         captionItemIdRef.current = null;
+        submittedCaptionRef.current = null;
         update({ candidateCaption: "" });
         const micWasOn = micOnRef.current;
         // A mute that is already settling owns the microphone. This discard
@@ -2709,6 +2765,7 @@ export function useConversationRoom({
       setView(INITIAL_STATE);
       commitOrderRef.current = EMPTY_COMMIT_ORDER;
       captionItemIdRef.current = null;
+      submittedCaptionRef.current = null;
       speakingRef.current = false;
       micOnRef.current = false;
       micBusyRef.current = false;

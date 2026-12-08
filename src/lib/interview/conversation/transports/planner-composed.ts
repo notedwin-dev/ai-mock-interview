@@ -639,7 +639,11 @@ export function createPlannerComposedTransport({
   }
 
   /** Play raw 24 kHz mono PCM16 until the last scheduled chunk is audible. */
-  async function playPcm(body: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<void> {
+  async function playPcm(
+    body: ReadableStream<Uint8Array>,
+    signal: AbortSignal,
+    onStart?: () => void,
+  ): Promise<void> {
     const context = getPlaybackContext();
     if (context.state === "suspended") {
       try {
@@ -654,6 +658,10 @@ export function createPlannerComposedTransport({
     const scheduled: AudioBufferSourceNode[] = [];
     let carry = new Uint8Array(0);
     let nextStart = 0;
+    // The indicator belongs to audible audio, not to the request or the first
+    // chunk arriving: report once, immediately after the first buffer is
+    // scheduled to play.
+    let reportedStart = false;
     const cancelReader = () => {
       void reader.cancel().catch(() => {});
     };
@@ -692,6 +700,10 @@ export function createPlannerComposedTransport({
         nextStart = startAt + buffer.duration;
         scheduled.push(source);
         playbackSources.push(source);
+        if (!reportedStart) {
+          reportedStart = true;
+          onStart?.();
+        }
       }
 
       if (signal.aborted) throw abortedError();
@@ -714,7 +726,11 @@ export function createPlannerComposedTransport({
   }
 
   /** Play a unary blob through an `<audio>` element. */
-  async function playUnary(response: Response, signal: AbortSignal): Promise<void> {
+  async function playUnary(
+    response: Response,
+    signal: AbortSignal,
+    onStart?: () => void,
+  ): Promise<void> {
     let blob: Blob;
     try {
       blob = await response.blob();
@@ -740,9 +756,18 @@ export function createPlannerComposedTransport({
     try {
       await new Promise<void>((resolve, reject) => {
         let settled = false;
+        // A unary element can report playback through the `playing` event or by
+        // resolving `play()`; whichever comes first announces the start once.
+        let announced = false;
+        const announceStart = () => {
+          if (settled || announced) return;
+          announced = true;
+          onStart?.();
+        };
         const cleanup = () => {
           audio.onended = null;
           audio.onerror = null;
+          audio.onplaying = null;
           signal.removeEventListener("abort", onAbort);
         };
         const finish = (cause?: ComposedTransportError) => {
@@ -763,12 +788,13 @@ export function createPlannerComposedTransport({
 
         audio.onended = () => finish();
         audio.onerror = () => finish(speechError());
+        audio.onplaying = announceStart;
         if (signal.aborted) {
           onAbort();
           return;
         }
         signal.addEventListener("abort", onAbort, { once: true });
-        void audio.play().catch(() => finish(speechError()));
+        void audio.play().then(announceStart, () => finish(speechError()));
       });
     } finally {
       if (unaryAudio === audio) {
@@ -1865,11 +1891,20 @@ export function createPlannerComposedTransport({
 
   async function speak(
     utterance: ComposedUtterance,
-    { signal }: { signal: AbortSignal },
+    { signal, onStart }: { signal: AbortSignal; onStart?: () => void },
   ): Promise<void> {
     ensureUsable();
     const text = utterance.text.trim();
     if (!text) return;
+
+    // One utterance produces one start edge, whether the stream or the unary
+    // fallback plays it.
+    let started = false;
+    const markStarted = () => {
+      if (started) return;
+      started = true;
+      onStart?.();
+    };
 
     const speechGenerationId = await bindGeneration();
     const linked = linkSignals(signal, lifecycle.signal);
@@ -1894,7 +1929,11 @@ export function createPlannerComposedTransport({
           await playComposedStream({
             body: speech.body,
             isCurrent,
-            play: (body) => playPcm(body, linked.signal),
+            // `playComposedStream`'s setSpeaking edges bracket the playback
+            // call, but its true edge fires before the first PCM chunk is
+            // scheduled. The start is reported from the player itself, after
+            // the first buffer is scheduled.
+            play: (body) => playPcm(body, linked.signal, markStarted),
             setSpeaking: () => {},
           });
         } catch (cause) {
@@ -1902,7 +1941,7 @@ export function createPlannerComposedTransport({
           throw speechError();
         }
       } else {
-        await playUnary(speech.response, linked.signal);
+        await playUnary(speech.response, linked.signal, markStarted);
       }
     } finally {
       linked.release();

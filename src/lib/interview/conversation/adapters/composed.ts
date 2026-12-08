@@ -155,10 +155,14 @@ export interface ComposedTransport {
   /**
    * Play one interviewer utterance. Stream first; unary only when the stream
    * is refused. Throws on failure; never silently switches provider.
+   *
+   * `onStart` is called once, when the first audio of this utterance is
+   * actually scheduled/playing; it is never called if the utterance fails
+   * before playback.
    */
   speak(
     utterance: ComposedUtterance,
-    options: { signal: AbortSignal },
+    options: { signal: AbortSignal; onStart?: () => void },
   ): Promise<void>;
   startCapture(
     handlers: ComposedCaptureHandlers,
@@ -512,13 +516,23 @@ export function createComposedAdapter(
     if (utterances.length === 0) return;
     // The opening and a typed-answer reply run on separate queues and can be
     // audible together. Count active calls so the first one to finish does not
-    // open the mic relay while the other is still playing.
+    // open the mic relay while another may still start.
+    //
+    // Nothing is announced up front. The speech request (network plus the TTS
+    // provider's time-to-first-audio) is not speaking: until a transport
+    // reports that the first audio of one of these utterances is scheduled,
+    // the room keeps its `thinking`/`ready` status and the half-duplex gate
+    // stays open because there is nothing to echo yet. The first real start
+    // paints the indicator; the flag is cleared only when the last active call
+    // finishes, so an utterance that starts later cannot produce a false edge
+    // in between.
     speakingCount += 1;
-    speaking = true;
-    if (speakingCount === 1) {
+    const announceStart = () => {
+      if (disposed || speaking) return;
+      speaking = true;
       emit({ type: "speaking", speaking: true });
       emitStatus("speaking");
-    }
+    };
     try {
       for (const utterance of utterances) {
         if (disposed || !utterance.text.trim()) continue;
@@ -526,7 +540,10 @@ export function createComposedAdapter(
         try {
           // Streamed first, unary only when the stream is refused: the transport
           // owns that order, the adapter never retries or switches provider.
-          await port().speak(utterance, { signal: controller.signal });
+          await port().speak(utterance, {
+            signal: controller.signal,
+            onStart: announceStart,
+          });
         } catch (cause) {
           if (!disposed) {
             // Playback failure is visible but does not discard the text or the
@@ -541,8 +558,12 @@ export function createComposedAdapter(
     } finally {
       speakingCount = Math.max(0, speakingCount - 1);
       if (speakingCount === 0) {
+        // Only report the stop of a start that was actually announced. If
+        // every utterance failed before any audio, there is no false edge to
+        // send and the caller restores `listening`/`ready` itself.
+        const wasSpeaking = speaking;
         speaking = false;
-        emit({ type: "speaking", speaking: false });
+        if (wasSpeaking) emit({ type: "speaking", speaking: false });
       }
     }
   }

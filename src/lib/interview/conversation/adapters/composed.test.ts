@@ -65,6 +65,12 @@ interface HarnessOptions {
   speakClosing?: boolean;
   /** Per-`speak` hold: the nth entry blocks the nth interviewer utterance. */
   speakWaits?: Array<Promise<void>>;
+  /**
+   * Whether the fake transport reports an audible start for a `speak`. Set
+   * false to model a TTS request that is still in flight (or one that fails
+   * before audio) and drive the start with `startAudio(index)`.
+   */
+  speakStartsAudio?: boolean;
   /** Per-`submitTurn` hold: the nth entry blocks the nth submission. */
   submitWaits?: Array<Promise<void>>;
   /**
@@ -94,6 +100,8 @@ function harness(options: HarnessOptions = {}) {
       ? (options.openFailures ?? Number.POSITIVE_INFINITY)
       : 0;
   let speakError = options.speakError;
+  const speakStartsAudio = options.speakStartsAudio ?? true;
+  const pendingStarts = new Map<number, () => void>();
   let handlers: ComposedCaptureHandlers | null = null;
   let gate: Promise<void> | null = null;
   const speakStarted = deferred();
@@ -185,9 +193,15 @@ function harness(options: HarnessOptions = {}) {
       }
       return options.reply ?? { utterances: [], endCall: false };
     },
-    async speak(utterance) {
+    async speak(utterance, speakOptions) {
       calls.speak.push(utterance.text);
-      speakSignal(calls.speak.length - 1).resolve();
+      const index = calls.speak.length - 1;
+      speakSignal(index).resolve();
+      if (speakStartsAudio) {
+        speakOptions.onStart?.();
+      } else if (speakOptions.onStart) {
+        pendingStarts.set(index, speakOptions.onStart);
+      }
       const wait = speakWaits.length > 0 ? speakWaits.shift() : gate;
       if (wait) {
         speakStarted.resolve();
@@ -260,6 +274,12 @@ function harness(options: HarnessOptions = {}) {
     submitStarted,
     speakStartedAt(index: number): Promise<void> {
       return speakSignal(index).promise;
+    },
+    /** Model the transport reporting that utterance `index` is now audible. */
+    startAudio(index: number) {
+      const start = pendingStarts.get(index);
+      pendingStarts.delete(index);
+      start?.();
     },
   };
 }
@@ -549,6 +569,105 @@ describe("createComposedAdapter commitTurn", () => {
       retryable: false,
     });
     expect(statuses(h.events)).not.toContain("error");
+  });
+});
+
+describe("createComposedAdapter speaking indicator", () => {
+  it("stays silent until the transport reports audible audio", async () => {
+    const playback = deferred();
+    const h = harness({
+      opening: [],
+      reply: { utterances: [{ text: "Reply" }], endCall: false },
+      speakStartsAudio: false,
+      speakWaits: [playback.promise],
+    });
+
+    const commit = h.adapter.commitTurn("Hello", "typed");
+    await h.speakStartedAt(0);
+
+    // The text is already on screen while the speech request is in flight.
+    expect(h.events).toContainEqual({ type: "reply", text: "Reply" });
+    expect(h.events.filter((event) => event.type === "speaking")).toEqual([]);
+    expect(statuses(h.events)).not.toContain("speaking");
+    expect(statuses(h.events).at(-1)).toBe("thinking");
+
+    h.startAudio(0);
+    expect(h.events.filter((event) => event.type === "speaking")).toEqual([
+      { type: "speaking", speaking: true },
+    ]);
+    expect(statuses(h.events).at(-1)).toBe("speaking");
+
+    playback.resolve();
+    await commit;
+    expect(h.events.filter((event) => event.type === "speaking")).toEqual([
+      { type: "speaking", speaking: true },
+      { type: "speaking", speaking: false },
+    ]);
+    expect(statuses(h.events).at(-1)).toBe("listening");
+  });
+
+  it("never claims to be speaking when playback fails before audio", async () => {
+    const h = harness({
+      reply: { utterances: [{ text: "Reply" }], endCall: false },
+      speakStartsAudio: false,
+      speakError: new ComposedTransportError(
+        "tts_refused",
+        "Stream and unary refused.",
+        false,
+      ),
+    });
+
+    await h.adapter.commitTurn("Hello", "typed");
+
+    expect(h.events.filter((event) => event.type === "speaking")).toEqual([]);
+    expect(statuses(h.events)).not.toContain("speaking");
+    // The caller restores the honest resting status instead of leaving a
+    // speaking status behind.
+    expect(statuses(h.events).at(-1)).toBe("listening");
+  });
+
+  it("keeps one start/stop edge across overlapping utterances", async () => {
+    const openingGate = deferred();
+    const replyGate = deferred();
+    const h = harness({
+      opening: [{ text: "Greeting" }],
+      reply: { utterances: [{ text: "Reply" }], endCall: false },
+      speakStartsAudio: false,
+      speakWaits: [openingGate.promise, replyGate.promise],
+    });
+    await h.adapter.setMic(true);
+
+    const start = h.adapter.start({
+      candidateName: "Sam",
+      greeting: "Greeting",
+      asksReady: false,
+    });
+    await h.speakStartedAt(0);
+    h.startAudio(0);
+    const commit = h.adapter.commitTurn("Answer", "typed");
+    await h.speakStartedAt(1);
+
+    // The opening's audio ended while the reply's speech request is still in
+    // flight: the flag must stay on rather than blink off and on again.
+    openingGate.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(h.events.filter((event) => event.type === "speaking")).toEqual([
+      { type: "speaking", speaking: true },
+    ]);
+
+    // The reply starting later is not a new edge: it joins audible speech.
+    h.startAudio(1);
+    expect(h.events.filter((event) => event.type === "speaking")).toEqual([
+      { type: "speaking", speaking: true },
+    ]);
+
+    replyGate.resolve();
+    await Promise.all([start, commit]);
+    expect(h.events.filter((event) => event.type === "speaking")).toEqual([
+      { type: "speaking", speaking: true },
+      { type: "speaking", speaking: false },
+    ]);
+    expect(h.handlers()?.isRelayActive()).toBe(true);
   });
 });
 

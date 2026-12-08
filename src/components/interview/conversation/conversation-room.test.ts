@@ -33,6 +33,7 @@ import {
   nextCommitAction,
   nextMicAction,
   nextVoiceRetry,
+  ownsSubmittedCaption,
   releaseCaptureForCompletion,
   retryActionAfterAdapterError,
   settleInFlightFlush,
@@ -1141,6 +1142,58 @@ describe("captionAfterTurnCommitted", () => {
         committed: { text: "yes", itemId: "item-b" },
       }),
     ).toEqual({ text: "  ", itemId: "item-b", clear: false });
+  });
+});
+
+describe("ownsSubmittedCaption (composed commit clears its own caption)", () => {
+  // The composed adapter commits with its submission key, so the event id can
+  // never match a caption item id. The hook remembers what it submitted.
+  it("clears the caption it submitted even though the commit id differs", () => {
+    expect(
+      ownsSubmittedCaption({
+        active: { text: "Frontend engineer", itemId: "asr-7" },
+        submitted: { text: "Frontend engineer", itemId: "asr-7" },
+      }),
+    ).toBe(true);
+  });
+
+  it("keeps a newer partial that arrives before the commit settles", () => {
+    expect(
+      ownsSubmittedCaption({
+        active: { text: "Frontend engineer. And also backend.", itemId: "asr-8" },
+        submitted: { text: "Frontend engineer", itemId: "asr-7" },
+      }),
+    ).toBe(false);
+  });
+
+  it("matches by text when the caption has no item id", () => {
+    expect(
+      ownsSubmittedCaption({
+        active: { text: "Frontend engineer", itemId: null },
+        submitted: { text: "Frontend engineer", itemId: null },
+      }),
+    ).toBe(true);
+    expect(
+      ownsSubmittedCaption({
+        active: { text: "Backend engineer", itemId: null },
+        submitted: { text: "Frontend engineer", itemId: null },
+      }),
+    ).toBe(false);
+  });
+
+  it("never clears when nothing was submitted or the caption is empty", () => {
+    expect(
+      ownsSubmittedCaption({
+        active: { text: "Frontend engineer", itemId: "asr-7" },
+        submitted: null,
+      }),
+    ).toBe(false);
+    expect(
+      ownsSubmittedCaption({
+        active: { text: "", itemId: null },
+        submitted: { text: "Frontend engineer", itemId: "asr-7" },
+      }),
+    ).toBe(false);
   });
 });
 

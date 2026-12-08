@@ -216,6 +216,8 @@ interface HarnessOptions {
   historyBody?: unknown;
   historyFailure?: { status: number; message: string };
   playGate?: Promise<void>;
+  /** Make the player report its start twice, to pin the transport's guard. */
+  doubleStart?: boolean;
   asrMode?: "stream" | "batch";
   deleteTranscript?: string;
   deleteHangs?: boolean;
@@ -375,6 +377,7 @@ function createHarness(options: HarnessOptions = {}) {
         if (done) break;
       }
       playback.onStart();
+      if (options.doubleStart) playback.onStart();
       if (options.playGate) await options.playGate;
     },
     playAudioBase64: async (_base64, _mimeType, playback) => {
@@ -699,6 +702,28 @@ describe("createInterviewerComposedTransport", () => {
       speaking: false,
     });
     expect(harness.getRelay()?.isActive()).toBe(true);
+
+    await session.stop();
+  });
+
+  it("forwards the audible start once through its speak option", async () => {
+    const harness = createHarness({ doubleStart: true });
+    const { session } = await harness.openCapture();
+    const onStart = vi.fn();
+
+    await harness.transport.speak(
+      {
+        text: "What did you build?",
+        speech: { kind: "streamed", sequenceNumber: 3 },
+      },
+      { signal: harness.signal, onStart },
+    );
+
+    expect(onStart).toHaveBeenCalledTimes(1);
+    const controls = harness.calls.filter((call) => call.method === "PUT");
+    expect(controls).toHaveLength(2);
+    expect(controls[0]!.body).toMatchObject({ speaking: true });
+    expect(controls[1]!.body).toMatchObject({ speaking: false });
 
     await session.stop();
   });

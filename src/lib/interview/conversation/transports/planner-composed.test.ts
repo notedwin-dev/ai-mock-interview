@@ -76,8 +76,13 @@ class FakeAudio {
   static instances: FakeAudio[] = [];
   onended: (() => void) | null = null;
   onerror: (() => void) | null = null;
+  /** Mirrors the browser's `playing` event so the start edge is observable. */
+  onplaying: (() => void) | null = null;
   play = vi.fn(async () => {
-    queueMicrotask(() => this.onended?.());
+    queueMicrotask(() => {
+      this.onplaying?.();
+      this.onended?.();
+    });
   });
   pause = vi.fn(() => {});
   src: string;
@@ -519,6 +524,54 @@ describe("planner composed transport", () => {
 
     expect(streamCalls).toHaveLength(1);
     expect(unaryCalls).toHaveLength(1);
+    expect(FakeAudio.instances).toHaveLength(1);
+    expect(FakeAudio.instances[0]!.play).toHaveBeenCalledTimes(1);
+
+    await transport.dispose();
+  });
+
+  it("reports the first scheduled audio of a streamed reply exactly once", async () => {
+    route(
+      (url) => url.endsWith("/tts/stream"),
+      () => pcmStream(),
+    );
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const onStart = vi.fn();
+
+    await transport.speak(
+      { text: "One streamed reply." },
+      { signal: new AbortController().signal, onStart },
+    );
+
+    expect(onStart).toHaveBeenCalledTimes(1);
+    const context = FakeAudioContext.instances.at(-1);
+    expect(context?.sources[0]?.start).toHaveBeenCalledTimes(1);
+
+    await transport.dispose();
+  });
+
+  it("reports the start of a unary fallback exactly once", async () => {
+    route(
+      (url) => url.endsWith("/tts/stream"),
+      () =>
+        json(
+          { error: { code: "stream_unsupported", message: "Streaming is unavailable." } },
+          409,
+        ),
+    );
+    route(
+      (url) => url.endsWith("/tts"),
+      () => unaryAudio(),
+    );
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const onStart = vi.fn();
+
+    await transport.speak(
+      { text: "One streamed reply." },
+      { signal: new AbortController().signal, onStart },
+    );
+
+    expect(onStart).toHaveBeenCalledTimes(1);
     expect(FakeAudio.instances).toHaveLength(1);
     expect(FakeAudio.instances[0]!.play).toHaveBeenCalledTimes(1);
 
