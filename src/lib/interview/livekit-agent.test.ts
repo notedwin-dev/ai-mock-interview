@@ -1,8 +1,16 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  interviewGreeting,
+  interviewOpeningInstruction,
+} from "./interview-opening.mjs";
 
 /** Hermetic tests for the LiveKit agent's pure helpers (no worker connection). */
 type Helpers = {
   buildInstructions: (meta: { jobRole?: string; jobDescription?: string | null }) => string;
+  buildOpeningPrompt: (meta: {
+    jobRole?: string;
+    evaluationMode?: string;
+  }) => string;
   itemText: (content: unknown) => string;
   parseTypedTurn: (
     payload: unknown,
@@ -147,6 +155,27 @@ describe("LiveKit interviewer agent", () => {
     expect(helpers.itemText([{ type: "text", text: "Tell me more." }])).toBe("Tell me more.");
     expect(helpers.itemText("Hello")).toBe("Hello");
     expect(helpers.itemText([])).toBe("");
+  });
+
+  it("opens with the shared greeting and first-turn instruction", () => {
+    const meta = {
+      jobRole: "Backend Engineer",
+      jobDescription: "Design APIs",
+      evaluationMode: "rigorous",
+    };
+    const opening = helpers.buildOpeningPrompt(meta);
+
+    expect(opening).toBe(
+      interviewOpeningInstruction({
+        jobRole: "Backend Engineer",
+        evaluationMode: "rigorous",
+      }),
+    );
+    expect(opening).toContain(
+      interviewGreeting({ jobRole: "Backend Engineer", evaluationMode: "rigorous" }),
+    );
+    // The agent config and the opening reply use the same instruction.
+    expect(helpers.buildInstructions(meta)).toContain(opening);
   });
 });
 

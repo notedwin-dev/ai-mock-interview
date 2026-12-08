@@ -118,6 +118,39 @@ describe("probeWebSocketSession", () => {
     expect(socket.sent).toEqual(['{"setup":{"model":"models/exact"}}']);
   });
 
+  it("sends an ordered frame list when a wire needs more than one open frame", async () => {
+    const socket = new FakeSocket();
+    queueMicrotask(() => {
+      socket.open();
+      socket.message();
+    });
+
+    await probeWebSocketSession({
+      url: "wss://provider.example/stream",
+      openFrames: ["start", "text", "flush"],
+      factory: () => socket,
+    });
+
+    expect(socket.sent).toEqual(["start", "text", "flush"]);
+  });
+
+  it("keeps openFrame ahead of openFrames when both are supplied", async () => {
+    const socket = new FakeSocket();
+    queueMicrotask(() => {
+      socket.open();
+      socket.message();
+    });
+
+    await probeWebSocketSession({
+      url: "wss://provider.example/stream",
+      openFrame: "setup",
+      openFrames: ["text", "flush"],
+      factory: () => socket,
+    });
+
+    expect(socket.sent).toEqual(["setup", "text", "flush"]);
+  });
+
   it("closes the socket when the provider never answers, with a bounded timeout", async () => {
     const socket = new FakeSocket();
     queueMicrotask(() => socket.open());

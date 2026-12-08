@@ -33,10 +33,21 @@ describe("POST .../realtime/transcript", () => {
     expect(await response.json()).toEqual({ saved: 2 });
     expect(mocks.append).toHaveBeenCalledTimes(2);
     expect(mocks.append).toHaveBeenNthCalledWith(1, "s1", {
-      speaker: "candidate", contentText: "my answer", clientId: "evt-1",
+      speaker: "candidate", contentText: "my answer", clientId: "evt-1", captionItemId: null,
     });
     expect(mocks.append).toHaveBeenNthCalledWith(2, "s1", {
-      speaker: "interviewer", contentText: "a question", clientId: "evt-2",
+      speaker: "interviewer", contentText: "a question", clientId: "evt-2", captionItemId: null,
+    });
+  });
+
+  it("stores the caption frame id so a live caption can match its own turn", async () => {
+    const response = await POST(body([
+      { speaker: "candidate", content: "my answer", clientId: "evt-1", captionItemId: "candidate-item-7" },
+    ]), ctx);
+    expect(response.status).toBe(200);
+    expect(mocks.append).toHaveBeenCalledWith("s1", {
+      speaker: "candidate", contentText: "my answer", clientId: "evt-1",
+      captionItemId: "candidate-item-7",
     });
   });
 

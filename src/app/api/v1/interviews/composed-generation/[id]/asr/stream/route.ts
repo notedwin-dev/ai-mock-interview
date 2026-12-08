@@ -7,10 +7,11 @@ import {
 } from "@/lib/ai/live-transcribe";
 import { requireApiAccount } from "@/lib/auth/guard";
 import { db } from "@/lib/db";
-import { subtractCommittedText } from "@/lib/interview/cumulative-transcript";
+import { reduceCumulativeSnapshot } from "@/lib/interview/cumulative-transcript";
 import { getDecisionsApiKey } from "@/lib/interview/decisions-env";
 import { assertComposedOwner, GenerationError } from "@/lib/interview/generation";
 import { createStreamOrder } from "@/lib/interview/stream-order";
+import { continuedSpeaking } from "@/lib/interview/pcm-speech";
 import { decideTurnCompletion } from "@/lib/interview/turn-decision";
 import { resolveForOutboundCall } from "@/lib/providers/config";
 import { ASR_STREAM_MAX_AGE_MS } from "@/lib/utils/constants";
@@ -65,6 +66,9 @@ interface StreamEntry {
   segmentCumulative: string;
   /** Raw final seen at the previous provider boundary, used to strip its prefix. */
   providerBaseline: string;
+  /** Furthest raw snapshot already seen on this bridge, kept across boundaries so
+   * a re-sent older cumulative is recognised as a replay instead of new speech. */
+  providerWatermark: string;
   /** Raw final where the current answer began; kept while a turn stays open. */
   answerBaseline: string;
   /** Increments once per provider final so a decisive reply can be bound to
@@ -142,6 +146,7 @@ function clearTurnBuffer(entry: StreamEntry) {
   entry.transcript = "";
   entry.segmentCumulative = "";
   entry.providerBaseline = "";
+  entry.providerWatermark = "";
   entry.answerBaseline = "";
 }
 
@@ -168,21 +173,44 @@ async function handleFinal(id: string): Promise<void> {
   // stripped at the previous boundary, while the answer keeps everything since
   // the last *committed* boundary so an open turn can still be judged whole.
   const rawCumulative = entry.segmentCumulative.trim();
+  // The reducer strips the committed prefix and rejects provider shapes that
+  // would replay an earlier answer (a re-sent older cumulative, a snapshot that
+  // appends the committed answer after the new one, a SMART revision inside the
+  // committed span). `subtractCommittedText` alone returns the whole snapshot in
+  // those cases, which is how two answers ended up in one turn.
+  const answerReduction = rawCumulative
+    ? reduceCumulativeSnapshot(entry.answerBaseline, "", rawCumulative)
+    : null;
   const answerText =
-    (rawCumulative ? subtractCommittedText(entry.answerBaseline, rawCumulative) : "").trim() ||
-    entry.transcript.trim();
+    (answerReduction
+      ? answerReduction.kind === "stale"
+        ? ""
+        : answerReduction.delta
+      : ""
+    ).trim() || entry.transcript.trim();
   // This final's own new words. It is safe to send as the open-turn partial:
   // the client keeps its own fixed boundary prefix and appends this segment.
   // Never use `answerText` for the partial, because a stale decision may have
   // rewound `answerBaseline` while the client ignored that revision. An empty
   // segment stays empty: it must not resend older answer text as this turn's
   // new words, and the guard below suppresses its partial.
+  const segmentReduction = rawCumulative
+    ? reduceCumulativeSnapshot(entry.providerBaseline, entry.providerWatermark, rawCumulative)
+    : null;
   const segmentText = (
-    rawCumulative
-      ? subtractCommittedText(entry.providerBaseline, rawCumulative)
+    segmentReduction
+      ? segmentReduction.kind === "stale"
+        ? ""
+        : segmentReduction.delta
       : entry.transcript
   ).trim();
-  if (rawCumulative) entry.providerBaseline = rawCumulative;
+  if (rawCumulative && segmentReduction?.kind !== "stale") {
+    // A stale snapshot contributes no new speech. Advancing either cursor to it
+    // would move the committed boundary backwards, so the next longer snapshot
+    // would replay the words in between as a new answer's prefix.
+    entry.providerBaseline = rawCumulative;
+    entry.providerWatermark = rawCumulative;
+  }
   // Take ownership of the buffer now: PCM arriving during the request belongs
   // to the NEXT turn decision, not to this one.
   const audio = entry.audioChunks;
@@ -200,7 +228,9 @@ async function handleFinal(id: string): Promise<void> {
   const revision = ++entry.revision;
   entry.push(sse({ type: "final", revision }));
   const closeAnswer = () => {
-    if (rawCumulative) entry.answerBaseline = rawCumulative;
+    if (rawCumulative && segmentReduction?.kind !== "stale") {
+      entry.answerBaseline = rawCumulative;
+    }
   };
   // Decide the deferred case FIRST. A final that arrives while an earlier
   // decision is still pending often has no PCM of its own (that final detached
@@ -217,9 +247,11 @@ async function handleFinal(id: string): Promise<void> {
     return;
   }
   // No decision is pending: an empty buffer (or no consent) keeps the original
-  // timed-grace flow and closes the answer at this provider boundary.
+  // timed-grace flow and closes the answer at this provider boundary. Without a
+  // gate the boundary is the only evidence there is, so it is decisive.
   if (!entry.turnDecisionEnabled || audio.length === 0) {
     closeAnswer();
+    entry.push(sse({ type: "final", decisive: true, revision }));
     return;
   }
   entry.decisionInFlight = true;
@@ -236,12 +268,25 @@ async function handleFinal(id: string): Promise<void> {
     // baseline or emit a decisive event: the client ignores that revision, and
     // closing here would drop the newer segment from later gate transcripts.
     if (revision !== entry.revision) return;
-    // A failed/rate-limited decision keeps the plain `final` above as-is.
+    // A failed/rate-limited decision keeps the plain `final` above as-is, and
+    // still closes the answer: without a gate the boundary is the evidence.
     if (!decision) {
       closeAnswer();
+      entry.push(sse({ type: "final", decisive: true, revision }));
       return;
     }
     if (decision.complete) {
+      // The gate judges the audio captured before this request. When the
+      // candidate carried on talking while it ran, the answer is not finished:
+      // closing here would advance the interview mid-sentence, and the rest of
+      // the answer would land on the next question. Keep the turn open and let
+      // the next boundary judge the whole answer.
+      if (continuedSpeaking(entry.audioChunks)) {
+        if (segmentText) {
+          entry.push(sse({ type: "partial", text: segmentText, revision }));
+        }
+        return;
+      }
       closeAnswer();
       entry.push(sse({ type: "final", decisive: true, revision }));
     } else {
@@ -447,9 +492,22 @@ export async function GET(
               if (live) live.segmentCumulative = text;
               // Providers may repeat the whole session in a SMART final. Emit
               // only this segment's new tail; the client stitches segments.
-              const delta = live ? subtractCommittedText(live.providerBaseline, text) : text;
+              // The reducer also refuses replayed or reordered snapshots, which
+              // is what kept an earlier answer inside the next one.
+              const reduction = live
+                ? reduceCumulativeSnapshot(live.providerBaseline, live.providerWatermark, text)
+                : null;
+              if (live && !reduction) {
+                // No bridge state (teardown raced this frame): keep the raw text.
+                live.transcript = text;
+                push(sse({ type: "transcript", text }));
+                return;
+              }
+              if (!live || !reduction || reduction.kind === "stale") return;
+              const delta = reduction.delta;
               if (!delta.trim()) return;
-              if (live) live.transcript = delta.trim();
+              live.transcript = delta.trim();
+              live.providerWatermark = text;
               push(sse({ type: "transcript", text: delta }));
             },
             // turnComplete is a final-turn signal, not a teardown signal: the
@@ -495,6 +553,7 @@ export async function GET(
           transcript: "",
           segmentCumulative: "",
           providerBaseline: "",
+          providerWatermark: "",
           answerBaseline: "",
           revision: 0,
           decisionInFlight: false,

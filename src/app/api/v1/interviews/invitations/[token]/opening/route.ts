@@ -24,7 +24,15 @@ export async function POST(
         tts: {
           resolveRoute: async (userId: string): Promise<ProviderRoute | null> => {
             try {
-              const resolved = await resolveForOutboundCall(userId, "tts");
+              // Composed opening speech resolves mode-agnostically (see the
+              // rule in config.ts/room.ts): realtime rows need not carry tts.
+              // The selected runtime decides the pipeline, but the composed
+              // voice must come from a validated row -- never an unvalidated
+              // one, and never a silent substitution.
+              const resolved = await resolveForOutboundCall(userId, "tts", {
+                ignoreActiveMode: true,
+                requireValidated: true,
+              });
               return {
                 providerName: resolved.providerName,
                 providerType: resolved.providerType,

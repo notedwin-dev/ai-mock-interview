@@ -15,7 +15,9 @@ export interface PlannerTranscriptLine {
 /**
  * Full planner conversation, including the live interim draft while the
  * candidate speaks. The overlay renders every line; the panels render the last
- * two via `plannerTranscriptLines`.
+ * two via `plannerTranscriptLines`. The agent label matches the realtime
+ * planner exactly ("AI Interviewer") so the two pipelines show the same
+ * conversation, not just the same words.
  */
 export function plannerConversationLines(
   messages: readonly PlannerMessage[],
@@ -23,7 +25,7 @@ export function plannerConversationLines(
   busy: boolean,
 ): PlannerTranscriptLine[] {
   const lines: PlannerTranscriptLine[] = messages.map((message) => ({
-    speaker: message.role === "agent" ? "Interviewer" : "You",
+    speaker: message.role === "agent" ? "AI Interviewer" : "You",
     text: message.content,
   }));
   const draft = liveDraft.trim();

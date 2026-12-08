@@ -1,13 +1,22 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LlmError } from "@/lib/ai/llm";
 import { RoomError } from "@/lib/interview/room";
+import { ProviderConfigError } from "@/lib/providers/config";
 
-const mocks = vi.hoisted(() => ({ runRoomTurn: vi.fn(), resolveInvitation: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  runRoomTurn: vi.fn(),
+  resolveInvitation: vi.fn(),
+  resolveForOutboundCall: vi.fn(),
+}));
 vi.mock("@/lib/interview/room", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/interview/room")>();
   return { ...actual, runRoomTurn: mocks.runRoomTurn };
 });
 vi.mock("@/lib/interview/invitations", () => ({ resolveInvitation: mocks.resolveInvitation }));
+vi.mock("@/lib/providers/config", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/providers/config")>();
+  return { ...actual, resolveForOutboundCall: mocks.resolveForOutboundCall };
+});
 
 import { GET, POST } from "./route";
 
@@ -54,6 +63,40 @@ describe("token-scoped room turns API", () => {
     );
   });
 
+  it("resolves typed-turn TTS mode-agnostically for a realtime session", async () => {
+    mocks.runRoomTurn.mockResolvedValue({
+      messages: [],
+      endCall: false,
+      created: true,
+      audioBase64: null,
+      audioMimeType: null,
+      deferredInterviewerSequenceNumber: null,
+    });
+    mocks.resolveForOutboundCall.mockResolvedValue({
+      providerName: "fish-audio",
+      providerType: "preset",
+      baseUrl: "https://api.fish.audio",
+      modelId: "s3-pro-free",
+      apiKey: "key",
+    });
+
+    await POST(request({ contentText: "my answer" }), ctx);
+
+    const deps = mocks.runRoomTurn.mock.calls[0]![2] as {
+      tts: { resolveRoute: (userId: string) => Promise<unknown> };
+    };
+    await deps.tts.resolveRoute("11111111-1111-4111-8111-111111111111");
+
+    // A typed turn's speech is a composed capability: the session's realtime
+    // mode must not scope the lookup to a row that carries no tts capability,
+    // and composed speech must never come from an unvalidated credential.
+    expect(mocks.resolveForOutboundCall).toHaveBeenCalledWith(
+      "11111111-1111-4111-8111-111111111111",
+      "tts",
+      { ignoreActiveMode: true, requireValidated: true },
+    );
+  });
+
   it("GET refuses an invalid or revoked link", async () => {
     mocks.resolveInvitation.mockResolvedValue(null);
     const response = await GET(new Request("http://localhost/x"), ctx);
@@ -77,6 +120,21 @@ describe("token-scoped room turns API", () => {
     const provider = await POST(request({ contentText: "hi" }), ctx);
     expect(provider.status).toBe(502);
     expect(JSON.stringify(await provider.json())).not.toContain("sk-secret");
+  });
+
+  it("returns the provider-setup envelope when the composed LLM is missing", async () => {
+    // A realtime session whose account has no validated composed LLM row fails
+    // before any credential is used; the candidate needs a setup action, not a
+    // generic 500.
+    mocks.runRoomTurn.mockRejectedValueOnce(
+      new ProviderConfigError(
+        "not_found",
+        "No validated large-language-model configuration is available.",
+      ),
+    );
+    const response = await POST(request({ contentText: "hi" }), ctx);
+    expect(response.status).toBe(404);
+    expect(await response.json()).toMatchObject({ error: { code: "not_found" } });
   });
 
   it("returns a clear setup envelope when custom-mode voice is unavailable", async () => {

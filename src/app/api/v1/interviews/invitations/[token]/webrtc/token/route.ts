@@ -132,6 +132,7 @@ export async function POST(
           experienceLevel: interview.experienceLevel,
           techStack: interview.techStack,
           questionCount: interview.questionCount,
+          firstQuestion: interview.plannedQuestions?.[0] ?? null,
           candidateContext: interview.candidateContext,
           appBaseUrl: getAppBaseUrl(),
           realtime,

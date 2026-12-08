@@ -1,9 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { LlmRoute } from "@/lib/ai/llm";
 import {
   AGENT_FIELDS,
   agentLlmOutputSchema,
   agentTurnInputSchema,
+  COMPOSED_READY_REPLY,
   createInterviewFromAgentConfig,
   runAgentTurn,
   type AgentLlmOutput,
@@ -13,7 +14,46 @@ import {
   buildInstructions,
   GENERATION_FIELDS,
   mapAnswersToConfig,
+  questionForField,
 } from "./generation-contract.mjs";
+
+// The planner must create the session in the account's ACTIVE runtime. Provider
+// resolution is stubbed so these tests never touch Prisma.
+const providerMocks = vi.hoisted(() => ({
+  activeMode: vi.fn(),
+  listRows: vi.fn(),
+}));
+
+vi.mock("@/lib/providers/config", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/providers/config")>();
+  return {
+    ...actual,
+    getActiveRuntimeMode: providerMocks.activeMode,
+    listProviderConfigurations: providerMocks.listRows,
+  };
+});
+
+const CUSTOM_ROWS = [
+  {
+    providerName: "google",
+    providerType: "preset",
+    baseUrl: null,
+    isEnabled: true,
+    credentialStatus: "valid",
+    capabilities: { asr: { modelId: "a" }, llm: { modelId: "l" }, tts: { modelId: "t" } },
+  },
+] as never;
+
+const REALTIME_ROWS = [
+  {
+    providerName: "google",
+    providerType: "preset",
+    baseUrl: null,
+    isEnabled: true,
+    credentialStatus: "valid",
+    capabilities: { realtime: { modelId: "r" } },
+  },
+] as never;
 
 /**
  * Hermetic tests for the AI Interview Agent (FR-SETUP-006). The LLM and the
@@ -67,6 +107,28 @@ describe("planner prompt and schema alignment", () => {
     expect(instructions).toContain("Which would you like?");
     expect(instructions).toContain("do not read it as a bulleted list");
     expect(instructions).not.toContain("Do not wait to be asked before explaining the options");
+  });
+
+  it("asks the same six questions and strictness explanation as the realtime prompt", () => {
+    const instructions = buildComposedInstructions("Adrian", { opening: false });
+    for (const field of GENERATION_FIELDS) {
+      expect(instructions).toContain(field.description);
+      // The deterministic repair question must be the realtime wording, not a
+      // paraphrase that only the composed path would ever speak.
+      expect(questionForField(field.name)).toBe(field.description);
+    }
+    expect(instructions).toContain("I can give feedback three ways");
+    expect(instructions).toContain("Which would you like?");
+    expect(instructions).toContain("do not read it as a bulleted list");
+    // The closing sentence is duplicated in agent.ts; this keeps it in sync.
+    expect(instructions).toContain(COMPOSED_READY_REPLY);
+  });
+
+  it("records every answer and accepts several details in one sentence", () => {
+    const instructions = buildComposedInstructions("Adrian", { opening: false });
+    expect(instructions).toContain("include every answer the candidate has given so far");
+    expect(instructions).toContain("One sentence may answer several fields");
+    expect(instructions).toContain("never ask again for a detail that is already answered");
   });
 
   it("accepts follow-up turns beyond the old 13-message cap", () => {
@@ -130,15 +192,23 @@ describe("runAgentTurn", () => {
 
     expect(result.ready).toBe(true);
     expect(result.config).toEqual(mapAnswersToConfig(fullAnswers));
+    // The closing intent is the shared deterministic sentence, not whatever the
+    // model chose to say on the turn that completed the gather.
+    expect(result.reply).toBe(COMPOSED_READY_REPLY);
+    expect(result.reply).not.toContain("?");
   });
 
   it.each([
     { amount: "0", ready: false },
     { amount: "51", ready: false },
     { amount: "not-a-number", ready: false },
-    { amount: "five", ready: false },
-    { amount: "5", ready: true },
-  ])("validates the question budget $amount before declaring ready", async ({ amount, ready }) => {
+    { amount: "five or six", ready: false },
+    { amount: "five", ready: true, questionCount: 5 },
+    { amount: "ten", ready: true, questionCount: 10 },
+    { amount: "ten questions", ready: true, questionCount: 10 },
+    { amount: "twenty five", ready: true, questionCount: 25 },
+    { amount: "5", ready: true, questionCount: 5 },
+  ])("validates the question budget $amount before declaring ready", async ({ amount, ready, questionCount }) => {
     const generate = vi.fn(async () => ({
       reply: "Your plan is ready.",
       missingFields: [],
@@ -154,7 +224,7 @@ describe("runAgentTurn", () => {
     if (ready) {
       expect(result.ready).toBe(true);
       expect(result.missingFields).not.toContain("amount");
-      expect(result.config?.questionCount).toBe(5);
+      expect(result.config?.questionCount).toBe(questionCount);
     } else {
       expect(result.ready).toBe(false);
       expect(result.missingFields).toContain("amount");
@@ -198,9 +268,9 @@ describe("runAgentTurn", () => {
     );
 
     expect(result.ready).toBe(false);
-    expect(result.missingFields).toEqual(expect.arrayContaining(["amount", "strictness"]));
-    // Amount is behind strictness in the model's array but comes first in the
-    // shared required field order.
+    expect(result.missingFields).toEqual(["amount"]);
+    // Amount comes first in the shared required field order, and the model's
+    // stale strictness entry is dropped because the value is already valid.
     expect(result.reply).toContain("How many questions");
     expect(result.reply).not.toContain("feedback mode");
   });
@@ -245,7 +315,7 @@ describe("runAgentTurn", () => {
     expect(result.reply).toBe("Which feedback mode would you prefer?");
   });
 
-  it("treats an unnormalized strictness answer as missing and asks again", async () => {
+  it("accepts a natural strictness answer instead of re-asking a normalised value", async () => {
     const generate = vi.fn(async () => ({
       reply: "Got it!",
       missingFields: [],
@@ -258,9 +328,27 @@ describe("runAgentTurn", () => {
       generate: generate as never,
     });
 
+    expect(result.ready).toBe(true);
+    expect(result.config?.strictness).toBe("supportive");
+    expect(result.missingFields).not.toContain("strictness");
+  });
+
+  it("re-asks a genuinely ambiguous strictness answer instead of guessing", async () => {
+    const generate = vi.fn(async () => ({
+      reply: "Got it!",
+      missingFields: [],
+      ...fullAnswers,
+      strictness: "not sure",
+    }));
+    const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "not sure" }] }, {
+      resolveRoute: async () => route,
+      resolveUserName: async () => "Adrian",
+      generate: generate as never,
+    });
+
     expect(result.ready).toBe(false);
     expect(result.missingFields).toContain("strictness");
-    expect(result.reply).toContain("feedback mode");
+    expect(result.reply).toContain("How strict should the feedback be");
   });
 
   it("counts empty answers as missing even when the model reports none", async () => {
@@ -281,12 +369,12 @@ describe("runAgentTurn", () => {
     expect(result.missingFields).toEqual(["techstack"]);
   });
 
-  it("never exposes a generated config while required fields are still missing", async () => {
-    // Even with every answer present, an outstanding strictness answer blocks
-    // the mapped config — the model cannot short-circuit the gather phase.
+  it("keeps a free-text field missing when the model flags it as ambiguous", async () => {
+    // A non-empty value is not proof the answer addresses the question. For
+    // free-text fields only the model can judge that, so its signal is kept.
     const generate = vi.fn(async () => ({
-      reply: "How strict should the feedback be?",
-      missingFields: ["strictness"],
+      reply: "Could you tell me which role in your own words?",
+      missingFields: ["role"],
       ...fullAnswers,
     }));
 
@@ -298,19 +386,136 @@ describe("runAgentTurn", () => {
 
     expect(result.ready).toBe(false);
     expect(result.config).toBeNull();
-    expect(result.missingFields).toEqual(["strictness"]);
+    expect(result.missingFields).toEqual(["role"]);
+  });
+
+  it("does not re-ask a canonical field the model mistakenly flagged as missing", async () => {
+    // The model normalised strictness to "Rigorous" but still listed it as
+    // missing. Re-asking here made the candidate answer the same question twice.
+    const generate = vi.fn(async () => ({
+      reply: "How strict should the feedback be?",
+      missingFields: ["strictness"],
+      ...fullAnswers,
+    }));
+
+    const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "rigorous" }] }, {
+      resolveRoute: async () => route,
+      resolveUserName: async () => "Adrian",
+      generate: generate as never,
+    });
+
+    expect(result.ready).toBe(true);
+    expect(result.config?.strictness).toBe("rigorous");
+    expect(result.missingFields).toEqual([]);
+  });
+
+  it.each([
+    { field: "type", value: "Mix", expected: "general" },
+    { field: "type", value: "technical and behavioral", expected: "general" },
+    { field: "type", value: "Behavioural", expected: "behavioral" },
+    { field: "strictness", value: "still supportive", expected: "supportive" },
+    { field: "strictness", value: "Strict", expected: "rigorous" },
+  ] as const)("normalises $field '$value' without re-asking", async ({ field, value, expected }) => {
+    const generate = vi.fn(async () => ({
+      reply: "Got it!",
+      missingFields: [],
+      ...fullAnswers,
+      [field]: value,
+    }));
+    const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: value }] }, {
+      resolveRoute: async () => route,
+      resolveUserName: async () => "Adrian",
+      generate: generate as never,
+    });
+
+    expect(result.ready).toBe(true);
+    expect(result.missingFields).not.toContain(field);
+    if (field === "type") expect(result.config?.category).toBe(expected);
+    if (field === "strictness") expect(result.config?.strictness).toBe(expected);
+  });
+
+  it("accepts several fields answered in one follow-up sentence", async () => {
+    const generate = vi.fn(
+      async (_route: LlmRoute, options: { instructions: string; prompt: string }) => {
+        // This is a follow-up, not the opening turn.
+        expect(options.instructions).not.toContain("This is the first turn");
+        expect(options.prompt).toContain(
+          "candidate: I am a senior backend engineer, give me 8 rigorous Node.js questions",
+        );
+        return { reply: "Got it!", missingFields: [], ...fullAnswers, level: "Senior", amount: "8" };
+      },
+    );
+
+    const result = await runAgentTurn(
+      USER_ID,
+      {
+        messages: [
+          { role: "agent", content: "What role would you like to train for?" },
+          {
+            role: "candidate",
+            content: "I am a senior backend engineer, give me 8 rigorous Node.js questions",
+          },
+        ],
+      },
+      {
+        resolveRoute: async () => route,
+        resolveUserName: async () => "Adrian",
+        generate: generate as never,
+      },
+    );
+
+    expect(result.ready).toBe(true);
+    expect(result.config?.questionCount).toBe(8);
+    expect(result.missingFields).toEqual([]);
+  });
+
+  it("fails explicitly when the model claims submission but no config is produced", async () => {
+    // A tech-stack token above the config limit passes the JSON schema (the
+    // whole field is valid text) but cannot become a saved plan. The turn must
+    // not end silently with `ready: false`.
+    const generate = vi.fn(async () => ({
+      reply: "I have submitted your interview.",
+      missingFields: [],
+      ...fullAnswers,
+      techstack: "x".repeat(100),
+    }));
+
+    await expect(
+      runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "done" }] }, {
+        resolveRoute: async () => route,
+        resolveUserName: async () => "Adrian",
+        generate: generate as never,
+      }),
+    ).rejects.toMatchObject({
+      code: "generation_failed",
+      message: expect.stringContaining("nothing was saved"),
+    });
+  });
+
+  it("corrects a false completion claim while fields are still outstanding", async () => {
+    const generate = vi.fn(async () => ({
+      reply: "I have submitted your interview.",
+      missingFields: ["role"],
+      ...fullAnswers,
+      role: "",
+    }));
+
+    const result = await runAgentTurn(USER_ID, { messages: [{ role: "candidate", content: "hi" }] }, {
+      resolveRoute: async () => route,
+      resolveUserName: async () => "Adrian",
+      generate: generate as never,
+    });
+
+    expect(result.ready).toBe(false);
+    expect(result.reply).toContain("I have not created the interview yet.");
+    expect(result.reply).toContain("What role would you like to train for?");
+    expect(result.reply).not.toContain("I have submitted");
   });
 
   it("rejects malformed conversation input before calling the provider", async () => {
-    const resolveRoute = vi.fn(async () => route);
-    const generate = vi.fn(async () => llmOutput);
-    const base = {
-      resolveRoute,
-      resolveUserName: async () => "Adrian",
-      generate: generate as never,
-    };
-
-    expect(() => agentTurnInputSchema.parse({ messages: [] })).toThrow();
+    // An empty conversation is the server-initiated opening turn: the
+    // interviewer speaks first, so no candidate message exists yet.
+    expect(() => agentTurnInputSchema.parse({ messages: [] })).not.toThrow();
     // Follow-up questions are allowed: no conversation-length cap.
     expect(() =>
       agentTurnInputSchema.parse({
@@ -323,10 +528,31 @@ describe("runAgentTurn", () => {
     expect(() =>
       agentTurnInputSchema.parse({ messages: [{ role: "candidate", content: "x".repeat(5001) }] }),
     ).toThrow();
-    await expect(
-      runAgentTurn(USER_ID, { messages: [] }, base),
-    ).rejects.toMatchObject({ code: "invalid_input" });
-    expect(generate).not.toHaveBeenCalled();
+    expect(() => agentTurnInputSchema.parse({ messages: [{}] })).toThrow();
+  });
+
+  it("opens the call without a candidate message and instructs the greeting", async () => {
+    const generate = vi.fn(
+      async (_route: LlmRoute, options: { instructions: string; prompt: string }) => {
+        expect(options.instructions).toContain("This is the first turn");
+        expect(options.instructions).toContain("Begin your reply with the exact greeting above");
+        expect(options.prompt).toBe("Begin the call now.");
+        return llmOutput;
+      },
+    );
+
+    const result = await runAgentTurn(
+      USER_ID,
+      { messages: [] },
+      {
+        resolveRoute: async () => route,
+        resolveUserName: async () => "Adrian",
+        generate: generate as never,
+      },
+    );
+
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(result.reply).toBe(llmOutput.reply);
   });
 });
 
@@ -338,6 +564,13 @@ describe("createInterviewFromAgentConfig", () => {
     strictness: "rigorous",
     category: "technical",
   } as const;
+
+  beforeEach(() => {
+    providerMocks.activeMode.mockReset();
+    providerMocks.listRows.mockReset();
+    providerMocks.activeMode.mockResolvedValue("custom");
+    providerMocks.listRows.mockResolvedValue(CUSTOM_ROWS);
+  });
 
   it("maps strictness and category onto the existing session creation contract", async () => {
     const createSession = vi.fn(async () => ({ sessionId: "new-session" }) as never);
@@ -358,6 +591,46 @@ describe("createInterviewFromAgentConfig", () => {
       runtimeMode: "custom",
     }, undefined);
     expect(session).toMatchObject({ sessionId: "new-session" });
+  });
+
+  it("creates a realtime session when the account's active runtime is realtime", async () => {
+    providerMocks.activeMode.mockResolvedValue("realtime");
+    providerMocks.listRows.mockResolvedValue(REALTIME_ROWS);
+    const createSession = vi.fn(async () => ({ sessionId: "new-session" }) as never);
+    const findCategory = vi.fn(async () => ({ categoryId: "category-uuid" }));
+
+    await createInterviewFromAgentConfig(
+      USER_ID,
+      { config, missingFields: [] },
+      { findCategory, createSession },
+    );
+
+    expect(createSession).toHaveBeenCalledWith(
+      USER_ID,
+      expect.objectContaining({ runtimeMode: "preset_realtime" }),
+      undefined,
+    );
+  });
+
+  it("keeps a custom account's choice when its rows are incomplete", async () => {
+    // selectRuntime returns "none" when a custom account has no usable rows.
+    // That unconfigured state must stay custom instead of becoming realtime.
+    providerMocks.activeMode.mockResolvedValue("custom");
+    providerMocks.listRows.mockResolvedValue([]);
+    const createSession = vi.fn(async () => ({ sessionId: "new-session" }) as never);
+    const findCategory = vi.fn(async () => ({ categoryId: "category-uuid" }));
+
+    await createInterviewFromAgentConfig(
+      USER_ID,
+      { config, missingFields: [] },
+      { findCategory, createSession },
+    );
+
+    expect(createSession).toHaveBeenCalledWith(
+      USER_ID,
+      expect.objectContaining({ runtimeMode: "custom" }),
+      undefined,
+    );
   });
 
   it("replays an existing session before checking category availability", async () => {
