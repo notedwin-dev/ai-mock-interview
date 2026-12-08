@@ -34,12 +34,8 @@ export async function POST(
 
   let body: { text: string };
   try {
-    await assertComposedOwner(userId, id);
     body = bodySchema.parse(await parseJsonBody(request));
   } catch (error) {
-    if (error instanceof GenerationError && error.code === "not_found") {
-      return jsonError(404, error.code, error.message);
-    }
     if (error instanceof InvalidJsonBodyError) {
       return jsonError(400, "invalid_input", error.message);
     }
@@ -49,12 +45,26 @@ export async function POST(
     return jsonError(500, "internal_error", "Something went wrong. Try again.");
   }
 
-  let resolved;
-  try {
-    resolved = await resolveForOutboundCall(userId, "tts");
-  } catch {
+  // Ownership and provider resolution are each a round trip to the database and
+  // neither needs the other's result, so they run together. On a cold function
+  // the round trip that is saved is a visible slice of the wait the candidate
+  // notices between the reply text appearing and the first audio sample.
+  const [owner, voice] = await Promise.allSettled([
+    assertComposedOwner(userId, id),
+    resolveForOutboundCall(userId, "tts"),
+  ]);
+  if (owner.status === "rejected") {
+    const error: unknown = owner.reason;
+    if (error instanceof GenerationError && error.code === "not_found") {
+      return jsonError(404, error.code, error.message);
+    }
+    return jsonError(500, "internal_error", "Something went wrong. Try again.");
+  }
+  if (voice.status === "rejected") {
     return jsonError(409, "voice_not_configured", "No text-to-speech provider is enabled.");
   }
+
+  const resolved = voice.value;
   const route = {
     providerName: resolved.providerName,
     providerType: resolved.providerType,
