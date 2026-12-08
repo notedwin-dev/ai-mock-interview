@@ -1016,6 +1016,10 @@ export function createInterviewerComposedTransport(
     let committedText = "";
     let stopped = false;
     let finalizing = false;
+    /** A deliberate discard owns the shutdown; a late failure loses no answer. */
+    let discarding = false;
+    /** First PCM window lost while the graceful mute drain was running. */
+    let drainFailure: PcmUploadFailure | null = null;
     let stopRelay: (() => void) | null = null;
     let uploader: BoundedPcmUploader | null = null;
     let shutdownPromise: Promise<void> | null = null;
@@ -1124,7 +1128,14 @@ export function createInterviewerComposedTransport(
         assertPcmUploadOk(response);
       },
       onFailure: (reason) => {
-        if (stopped || finalizing) return;
+        if (stopped || finalizing) {
+          // A window lost while the graceful mute drain runs cannot be retried:
+          // its audio is already gone. Record it so finalize() rejects after
+          // releasing capture instead of returning a truncated transcript the
+          // provider only partly heard. A deliberate discard is not a loss.
+          if (finalizing && !discarding) drainFailure ??= reason;
+          return;
+        }
         handlers.onError(
           new ComposedTransportError(
             "capture_failed",
@@ -1154,6 +1165,7 @@ export function createInterviewerComposedTransport(
 
     async function shutdownCapture(discard: boolean): Promise<void> {
       if (shutdownPromise) return shutdownPromise;
+      if (discard) discarding = true;
       stopped = true;
       finalizing = true;
       shutdownPromise = (async () => {
@@ -1201,9 +1213,29 @@ export function createInterviewerComposedTransport(
       finalize(): Promise<{ text: string; itemId?: string } | null> {
         // A trailing segment is returned exactly once; a later finalize waits
         // for the same teardown and then reports that nothing remains.
-        if (finalizePromise) return finalizePromise.then(() => null);
+        if (finalizePromise) {
+          // A failed finalize already released the capture. Resolving null on
+          // the retry lets the adapter drop the dead session instead of asking
+          // again for audio that no longer exists.
+          return finalizePromise.then(
+            () => null,
+            () => null,
+          );
+        }
         finalizePromise = (async () => {
           await shutdownCapture(false);
+          // Capture is released above, but the provider never received the
+          // PCM that carried the rest of the answer. Returning the words it did
+          // hear would submit a truncated answer, so reject the take. The
+          // adapter maps `capture_failed` to a fresh capture, telling the
+          // candidate to record the answer again.
+          if (drainFailure) {
+            throw new ComposedTransportError(
+              "capture_failed",
+              captureFailureMessage(drainFailure),
+              true,
+            );
+          }
           const candidate = (pendingTranscript ?? latestText).trim();
           pendingTranscript = null;
           if (!candidate || candidate === committedText) return null;
@@ -2132,17 +2164,24 @@ export function createInterviewerComposedTransport(
             // Already closed.
           }
         }
-        for (const timer of timers) clearTimeout(timer);
-        timers.clear();
         const capture = activeCapture;
         activeCapture = null;
         if (capture) {
           try {
+            // Do not clear the scheduled timers before this: a batch capture
+            // whose recorder never delivers its `stop` event settles that
+            // flush with its own bounded timeout and only then releases the
+            // tracks. Clearing the timer first would leave both waits pending
+            // forever.
             await capture.stop();
           } catch {
             // Idempotent teardown: a second caller still resolves.
           }
         }
+        // Timers scheduled by the capture teardown (its DELETE and its bounded
+        // flush) are settled now, so release whatever is still armed.
+        for (const timer of timers) clearTimeout(timer);
+        timers.clear();
         for (const audio of activeAudioElements) {
           try {
             audio.pause();

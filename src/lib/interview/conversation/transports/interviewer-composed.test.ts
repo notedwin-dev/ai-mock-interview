@@ -222,6 +222,11 @@ interface HarnessOptions {
   deleteEmitsError?: boolean;
   finalizeTimeoutMs?: number;
   transcribeTimeoutMs?: number;
+  /** Per-call POST `/asr/stream` responder; defaults to accepting the window. */
+  pcmUpload?: (call: {
+    index: number;
+    signal: AbortSignal | null | undefined;
+  }) => Promise<Response> | Response;
   /** Per-call `/transcribe` responder; defaults to one trailing sentence. */
   transcribe?: (call: {
     index: number;
@@ -323,6 +328,13 @@ function createHarness(options: HarnessOptions = {}) {
           queueMicrotask(() => source?.emitError());
         }
         return json({ ok: true });
+      }
+      if (options.pcmUpload) {
+        const index =
+          calls.filter(
+            (call) => call.method === "POST" && call.url.includes("/asr/stream"),
+          ).length - 1;
+        return await options.pcmUpload({ index, signal: init?.signal });
       }
       return json({ ok: true });
     }
@@ -837,6 +849,67 @@ describe("createInterviewerComposedTransport", () => {
     expect(captions).toEqual([{ text: "I led", final: false }]);
   });
 
+  it("returns the mute transcript when the live audio drain succeeds", async () => {
+    const harness = createHarness({ deleteTranscript: "I built and shipped it." });
+    const { session } = await harness.openCapture();
+    harness.getRelay()!.onPcm("candidate-audio");
+
+    const line = await session.finalize({ signal: harness.signal });
+
+    expect(line).toEqual({ text: "I built and shipped it." });
+    const uploads = harness.calls.filter(
+      (call) => call.method === "POST" && call.url.includes("/asr/stream"),
+    );
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0]!.body).toEqual({
+      streamId: "stream-1",
+      audioBase64: "candidate-audio",
+    });
+    expect(harness.tracks[0]!.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects the mute transcript when the last live audio window fails to upload", async () => {
+    let releasePcm: (response: Response) => void = () => undefined;
+    const pcmGate = new Promise<Response>((resolve) => {
+      releasePcm = resolve;
+    });
+    const harness = createHarness({ pcmUpload: () => pcmGate });
+    const captions: string[] = [];
+    const { session, source } = await harness.openCapture({
+      onCaption: (line) => captions.push(line.text),
+    });
+    source.emitMessage({ type: "partial", text: "I built" });
+
+    // The last window is in flight when mute starts; it is rejected instead of
+    // carrying the rest of the answer to the provider.
+    harness.getRelay()!.onPcm("lost-candidate-audio");
+    const finalize = session.finalize({ signal: harness.signal });
+    await vi.waitFor(() =>
+      expect(
+        harness.calls.filter(
+          (call) => call.method === "POST" && call.url.includes("/asr/stream"),
+        ),
+      ).toHaveLength(1),
+    );
+    releasePcm(json({ ok: false }, 500));
+
+    const failure = await finalize.catch((cause: unknown) => cause);
+
+    // The provider heard only "I built". Returning it would submit a truncated
+    // answer, so capture is released and the candidate is told to record again.
+    expect(failure).toMatchObject({
+      code: "capture_failed",
+      retryable: true,
+      message:
+        "Live audio could not be sent, so the microphone was turned off. Turn it on again to continue.",
+    });
+    expect(harness.tracks[0]!.stop).toHaveBeenCalledTimes(1);
+    expect(harness.sources[0]!.closed).toBe(true);
+    expect(captions).toEqual(["I built"]);
+    // The missing audio cannot be retried, so a later finalize reports nothing.
+    await expect(session.finalize({ signal: harness.signal })).resolves.toBeNull();
+  });
+
   it("settles a finalize waiting for the bridge close when disposed", async () => {
     const harness = createHarness({
       deleteEmitsError: false,
@@ -1345,7 +1418,7 @@ describe("createInterviewerComposedTransport", () => {
     expect(uploads[0]!.audio).toContain("candidate#1.1");
   });
 
-  it("pins the timeslice: keeps speech captured after the gate opens when mute lands before the next sample", async () => {
+  it("keeps the recorder's closing flush when mute lands before the next timeslice", async () => {
     // Fake timers make the recorder's flush interval deterministic. This is the
     // regression the review found: playback ended just after a 250 ms sample,
     // the candidate said "Yes" and muted, and the only chunk arrived after
@@ -1356,26 +1429,70 @@ describe("createInterviewerComposedTransport", () => {
       const harness = createHarness({ asrMode: "batch" });
       let active = false;
       const session = await harness.openBatchCapture({ isRelayActive: () => active });
-      const recorder = FakeMediaRecorder.instances[0]!;
+      const probe = FakeMediaRecorder.instances[0]!;
 
-      // The interviewer is still speaking at the 0 ms sample, so the window is
-      // not yet eligible. Playback then ends and the candidate answers.
+      // The 0 ms sample reads playback, so the first recorder is a probe. The
+      // playback it hears must never be uploaded.
       await vi.advanceTimersByTimeAsync(0);
+      probe.flush("interviewer");
+      // Playback ends. The first timeslice flush observes the open gate while
+      // the 250 ms sample has not run, discards the probe and starts the
+      // recording that owns the answer.
       active = true;
-      // One flush interval elapses while the gate is open; the 250 ms sample
-      // has not run. Mute follows before the next sample.
       await vi.advanceTimersByTimeAsync(100);
+      expect(FakeMediaRecorder.instances).toHaveLength(2);
+      const replacement = FakeMediaRecorder.instances[1]!;
       active = false;
 
       const line = await session.finalize({ signal: harness.signal });
 
+      const uploads = transcribeBodies(harness);
+      expect(uploads).toHaveLength(1);
+      // The only audio this scenario produces is the flush delivered at `stop`:
+      // no candidate timeslice ran before mute. The transcript text alone would
+      // not prove that, so assert the exact bytes that reached `/transcribe`.
+      expect(uploads[0]!.audio).toBe("CLOSING|");
       expect(line).toEqual({ text: "Trailing words.", itemId: expect.any(String) });
-      expect(
-        harness.calls.filter((call) => call.url.endsWith("/transcribe")),
-      ).toHaveLength(1);
-      // The audio that opened the window arrived while recording, not in the
-      // chunk delivered at stop.
-      expect(recorder.start).toHaveBeenCalledWith(100);
+      expect(replacement.start).toHaveBeenCalledWith(100);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("uploads the candidate bytes recorded before mute, not just the closing flush", async () => {
+    // Control for the timeslice regression: the replacement records real
+    // candidate audio before mute, so the upload can be checked for those exact
+    // bytes instead of relying on the fixed `/transcribe` stub.
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+      const harness = createHarness({ asrMode: "batch" });
+      let active = false;
+      const session = await harness.openBatchCapture({ isRelayActive: () => active });
+      const probe = FakeMediaRecorder.instances[0]!;
+
+      // Playback audio heard by the probe must never reach `/transcribe`.
+      await vi.advanceTimersByTimeAsync(0);
+      probe.flush("interviewer");
+      active = true;
+      await vi.advanceTimersByTimeAsync(100);
+      expect(FakeMediaRecorder.instances).toHaveLength(2);
+      const replacement = FakeMediaRecorder.instances[1]!;
+
+      // The candidate speaks before the next gate sample and before mute.
+      replacement.flush("candidate");
+      active = false;
+
+      const line = await session.finalize({ signal: harness.signal });
+
+      const uploads = transcribeBodies(harness);
+      expect(uploads).toHaveLength(1);
+      // One complete recording: the replacement's header, the candidate's
+      // words, then its closing flush. The probe's playback is absent.
+      expect(uploads[0]!.audio).toBe("WEBM-H2|candidate#2.1|CLOSING|");
+      expect(uploads[0]!.audio).not.toContain("interviewer");
+      expect(line).toEqual({ text: "Trailing words.", itemId: expect.any(String) });
+      expect(replacement.start).toHaveBeenCalledWith(100);
     } finally {
       vi.useRealTimers();
     }
@@ -1404,6 +1521,32 @@ describe("createInterviewerComposedTransport", () => {
 
     await second.stop();
     await second.stop();
+  });
+
+  it("settles a pending recorder flush on disposal instead of waiting forever", async () => {
+    vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+    // This recorder models a device that never delivers its `stop` event.
+    FakeMediaRecorder.deferStop = true;
+    const harness = createHarness({ asrMode: "batch", finalizeTimeoutMs: 25 });
+    const session = await harness.openBatchCapture();
+    const recorder = FakeMediaRecorder.instances[0]!;
+    recorder.flush("candidate");
+
+    // Mute is waiting for the recorder's final chunk when disposal joins the
+    // same flush. Only the bounded timeout can settle both and release tracks.
+    const finalize = session.finalize({ signal: harness.signal });
+    await vi.waitFor(() => expect(recorder.stop).toHaveBeenCalledTimes(1));
+
+    const outcome = await Promise.race([
+      harness.transport.dispose().then(() => "disposed" as const),
+      new Promise<"timeout">((resolve) =>
+        setTimeout(() => resolve("timeout"), 1_000),
+      ),
+    ]);
+
+    expect(outcome).toBe("disposed");
+    await expect(finalize).resolves.toBeNull();
+    expect(harness.tracks[0]!.stop).toHaveBeenCalledTimes(1);
   });
 
   it("restarts stream capture after finalize and after stop without leaking the bridge", async () => {
