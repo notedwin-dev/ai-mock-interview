@@ -18,6 +18,7 @@ import {
   AIMIS_REALTIME_MODEL_ID,
   AIMIS_REALTIME_ROOM_PROVIDERS,
   AIMIS_WORKER_TOKEN_HEADER,
+  CAPTION_TEXT_MAX_CHARS,
   TYPED_TURN_MAX_CHARS,
   TYPED_TURN_TOPIC,
 } from "../src/lib/utils/constants.mjs";
@@ -297,7 +298,7 @@ function captionPublisher(ctx) {
     lastByItem.set(id, { text, at: Date.now(), revision });
     void ctx.room.localParticipant.publishData(
       encoder.encode(
-        JSON.stringify({ speaker, itemId: id, text: text.slice(0, 1000), isFinal, revision }),
+        JSON.stringify({ speaker, itemId: id, text: text.slice(0, CAPTION_TEXT_MAX_CHARS), isFinal, revision }),
       ),
       { topic: CAPTION_TOPIC, reliable: isFinal },
     );
@@ -559,7 +560,7 @@ export async function runGeneratorJob(ctx, meta) {
   const persistCandidateCaption = (text) => {
     void fetch(
       `${apiBase}/api/v1/interviews/generation/${encodeURIComponent(generationId)}/worker/caption`,
-      { method: "POST", headers, body: JSON.stringify({ speaker: "candidate", text: text.slice(0, 1000) }) },
+      { method: "POST", headers, body: JSON.stringify({ speaker: "candidate", text: text.slice(0, CAPTION_TEXT_MAX_CHARS) }) },
     ).catch(() => undefined);
   };
   // Both packet paths are covered: a final that arrives before its discard is

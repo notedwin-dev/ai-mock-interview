@@ -32,3 +32,4 @@ export const CAPTION_TOPIC: string;
 export const LK_TRANSCRIPTION_TOPIC: string;
 export const TYPED_TURN_TOPIC: string;
 export const TYPED_TURN_MAX_CHARS: number;
+export const CAPTION_TEXT_MAX_CHARS: number;
