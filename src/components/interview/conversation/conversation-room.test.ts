@@ -7,6 +7,8 @@ import {
   applyRetract,
   captionAfterDroppedFinal,
   captionAfterFinal,
+  captionAfterTurnCommitted,
+  captureDeadAfterError,
   commitRejectionEffect,
   committedCandidateLine,
   completeThenClose,
@@ -17,6 +19,7 @@ import {
   discardRestartDecision,
   discardSupersededAnswer,
   flushThenReleaseCapture,
+  isStaleAnswer,
   isSupersededVoice,
   isTurnCancelled,
   lastActionAfterCommit,
@@ -26,6 +29,7 @@ import {
   micTapAllowed,
   micViewAfterRestartFailure,
   muteAfterSettle,
+  muteFlushFailure,
   nextCommitAction,
   nextMicAction,
   nextVoiceRetry,
@@ -772,6 +776,49 @@ describe("releaseCaptureForCompletion", () => {
     expect(requestedMs).toBe(COMPLETION_RELEASE_TIMEOUT_MS);
     stop.resolve();
   });
+
+  it("queues the stop behind a setMic(true) that has not settled yet", async () => {
+    // Completion starts while the enable still waits for permission or provider
+    // startup, so micOn is honestly false. The capture it opens would forward
+    // audio after the save, so the stop waits for it and still runs.
+    const calls: string[] = [];
+    const enable = deferred();
+    const releasing = releaseCaptureForCompletion(
+      {
+        stopCapture: async () => {
+          calls.push("stopCapture");
+        },
+      },
+      false,
+      { pendingEnable: enable.promise },
+    );
+
+    await Promise.resolve();
+    expect(calls).toEqual([]);
+    enable.resolve();
+    await releasing;
+    expect(calls).toEqual(["stopCapture"]);
+  });
+
+  it("stops capture after an enable that rejected", async () => {
+    const calls: string[] = [];
+    const enable = deferred();
+    const releasing = releaseCaptureForCompletion(
+      {
+        stopCapture: async () => {
+          calls.push("stopCapture");
+        },
+      },
+      false,
+      { pendingEnable: enable.promise },
+    );
+
+    // A rejected enable can still have opened a provider session, so the stop
+    // runs rather than being skipped.
+    enable.reject(new Error("microphone permission denied"));
+    await expect(releasing).resolves.toBeUndefined();
+    expect(calls).toEqual(["stopCapture"]);
+  });
 });
 
 describe("stopCaptureAndResend", () => {
@@ -1033,6 +1080,70 @@ describe("held candidate final", () => {
   });
 });
 
+describe("captionAfterTurnCommitted", () => {
+  it("does not clear a newer partial that happens to share the committed words", () => {
+    // Final A ("yes") was spoken first and held by the worker. Partial B ("yes")
+    // belongs to the next utterance and is on screen when A commits. Equal text
+    // is not identity: B stays visible and keeps its discard target.
+    expect(
+      captionAfterTurnCommitted({
+        active: { text: "yes", itemId: "item-b" },
+        committed: { text: "yes", itemId: "item-a" },
+      }),
+    ).toEqual({ text: "yes", itemId: "item-b", clear: false });
+  });
+
+  it("clears the caption when the committed turn is the active one", () => {
+    expect(
+      captionAfterTurnCommitted({
+        active: { text: "I built an API", itemId: "item-a" },
+        committed: { text: "I built an API", itemId: "item-a" },
+      }),
+    ).toEqual({ text: "", itemId: null, clear: true });
+  });
+
+  it("leaves a different caption alone", () => {
+    expect(
+      captionAfterTurnCommitted({
+        active: { text: "a newer answer", itemId: "item-b" },
+        committed: { text: "the held answer", itemId: "item-a" },
+      }),
+    ).toEqual({ text: "a newer answer", itemId: "item-b", clear: false });
+  });
+
+  it("falls back to text when either identity is unavailable", () => {
+    // An unkeyed caption can only be matched by its words.
+    expect(
+      captionAfterTurnCommitted({
+        active: { text: "yes", itemId: null },
+        committed: { text: "yes", itemId: "item-a" },
+      }).clear,
+    ).toBe(true);
+    // An unkeyed turn can only be matched by its words.
+    expect(
+      captionAfterTurnCommitted({
+        active: { text: "yes", itemId: "item-b" },
+        committed: { text: "yes" },
+      }).clear,
+    ).toBe(true);
+    expect(
+      captionAfterTurnCommitted({
+        active: { text: "yes", itemId: "item-b" },
+        committed: { text: "no" },
+      }).clear,
+    ).toBe(false);
+  });
+
+  it("does not clear an empty caption", () => {
+    expect(
+      captionAfterTurnCommitted({
+        active: { text: "  ", itemId: "item-b" },
+        committed: { text: "yes", itemId: "item-b" },
+      }),
+    ).toEqual({ text: "  ", itemId: "item-b", clear: false });
+  });
+});
+
 describe("flushThenReleaseCapture (failed voice answer recovery)", () => {
   it("retries the adapter's retained finalized answer with its original identity", async () => {
     // The caption said "I built"; the provider finalized "I built an API" and
@@ -1141,6 +1252,43 @@ describe("flushThenReleaseCapture (failed voice answer recovery)", () => {
     await stopCapture();
     expect(stopCalls).toBe(2);
     expect(flushCalls).toBe(1);
+  });
+});
+
+describe("muteFlushFailure", () => {
+  it("reports a stale answer without offering a retry", () => {
+    // The interview advanced before the mute uploaded; the adapter cleared the
+    // retained answer, so a flush retry would resubmit something it no longer
+    // holds.
+    const stale = muteFlushFailure({ code: "stale_answer", message: "stale" });
+    expect(stale.action).toBeNull();
+    expect(stale.retryable).toBe(false);
+    expect(stale.message).toBe(
+      "Your answer was not saved because the interview has moved on.",
+    );
+    expect(isStaleAnswer({ code: "stale_answer" })).toBe(true);
+  });
+
+  it("recognises a sanitized adapter rejection that carries the code in info", () => {
+    expect(
+      isStaleAnswer({ info: { code: "stale_answer", message: "moved on" } }),
+    ).toBe(true);
+    expect(muteFlushFailure({ info: { code: "stale_answer" } }).action).toBeNull();
+  });
+
+  it("keeps the retained-answer retry for a transient flush failure", () => {
+    const transient = muteFlushFailure(new Error("upload failed"));
+    expect(transient.action).toEqual({ type: "voice" });
+    expect(transient.retryable).toBe(true);
+    expect(transient.message).toBe("upload failed");
+  });
+
+  it("does not treat another failure code as stale", () => {
+    const transient = muteFlushFailure({ code: "network_error", message: "offline" });
+    expect(transient.action).toEqual({ type: "voice" });
+    expect(transient.retryable).toBe(true);
+    expect(isStaleAnswer({ code: "invalid_state" })).toBe(false);
+    expect(isStaleAnswer(null)).toBe(false);
   });
 });
 
@@ -1443,6 +1591,63 @@ describe("retryActionAfterAdapterError", () => {
         lastAction: acceptedAnswer,
       }),
     ).toBeNull();
+  });
+});
+
+describe("captureDeadAfterError", () => {
+  it.each(["capture_failed", "mic_failed", "bridge_failed"])(
+    "treats %s as a dead provider capture",
+    (errorCode) => {
+      expect(
+        captureDeadAfterError({
+          retryable: true,
+          startupFailed: false,
+          errorCode,
+        }),
+      ).toBe(true);
+    },
+  );
+
+  it("keeps a retryable transcription failure on the retained-answer path", () => {
+    for (const errorCode of [
+      "network_error",
+      "timeout",
+      "bad_response",
+      "provider_rejected",
+      "http_500",
+    ]) {
+      expect(
+        captureDeadAfterError({
+          retryable: true,
+          startupFailed: false,
+          errorCode,
+        }),
+      ).toBe(false);
+    }
+  });
+
+  it("does not treat a startup failure or a stale answer as a dead capture", () => {
+    expect(
+      captureDeadAfterError({
+        retryable: true,
+        startupFailed: true,
+        errorCode: "mic_failed",
+      }),
+    ).toBe(false);
+    expect(
+      captureDeadAfterError({
+        retryable: true,
+        startupFailed: false,
+        errorCode: "stale_answer",
+      }),
+    ).toBe(false);
+    expect(
+      captureDeadAfterError({
+        retryable: false,
+        startupFailed: false,
+        errorCode: "capture_failed",
+      }),
+    ).toBe(false);
   });
 });
 

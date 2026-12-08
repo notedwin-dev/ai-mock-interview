@@ -427,6 +427,33 @@ export function captionAfterDroppedFinal(final: FinalCaptionView): {
   return { text: "", itemId: null, clear: true };
 }
 
+/**
+ * A committed turn clears the caption on screen only when it is that caption's
+ * utterance. A held final A can commit after a newer partial B is already
+ * displayed; when both are keyed, equal words are not proof of identity, and
+ * clearing B would also drop B's discard target. Identity therefore decides
+ * whenever both sides have an item id, with text as the fallback for an
+ * unkeyed caption or turn. The committed turn still clears the caption when it
+ * is the active one, so the ordinary path is unchanged.
+ */
+export function captionAfterTurnCommitted(input: {
+  active: CandidateCaptionView;
+  committed: { text: string; itemId?: string };
+}): { text: string; itemId: string | null; clear: boolean } {
+  const activeText = input.active.text.trim();
+  if (!activeText) {
+    return { text: input.active.text, itemId: input.active.itemId, clear: false };
+  }
+  const owned =
+    input.active.itemId && input.committed.itemId
+      ? input.active.itemId === input.committed.itemId
+      : activeText === input.committed.text.trim();
+  if (!owned) {
+    return { text: input.active.text, itemId: input.active.itemId, clear: false };
+  }
+  return { text: "", itemId: null, clear: true };
+}
+
 /* -------------------------------------------------------------------------- */
 /* Pure completion helpers                                                     */
 /* -------------------------------------------------------------------------- */
@@ -498,6 +525,13 @@ export interface CaptureReleaseOptions {
    * so it cannot be reopened after completion has run.
    */
   pendingRestart?: Promise<unknown> | null;
+  /**
+   * A `setMic(true)` that is still waiting for permission or provider startup.
+   * It has not flipped `micOn` yet, but the provider session it opens starts
+   * after the save if nothing stops it, so completion must queue its stop
+   * behind this enable as well.
+   */
+  pendingEnable?: Promise<unknown> | null;
 }
 
 export async function releaseCaptureForCompletion(
@@ -505,7 +539,26 @@ export async function releaseCaptureForCompletion(
   micOn: boolean,
   options: CaptureReleaseOptions = {},
 ): Promise<void> {
-  if (!micOn && !options.pendingRestart) return;
+  const pending = [options.pendingRestart, options.pendingEnable].filter(
+    (entry): entry is Promise<unknown> => entry !== null && entry !== undefined,
+  );
+  if (!micOn && pending.length === 0) return;
+  // One pending operation is waited on directly, so the stop is still queued
+  // behind it with the same single hop as before. Several must all settle first;
+  // a rejection of either still leads to the stop below.
+  const wait: Promise<unknown> | null =
+    pending.length === 0
+      ? null
+      : pending.length === 1
+        ? pending[0]
+        : Promise.all(
+            pending.map((entry) =>
+              entry.then(
+                () => undefined,
+                () => undefined,
+              ),
+            ),
+          );
   const timeoutMs = options.timeoutMs ?? COMPLETION_RELEASE_TIMEOUT_MS;
   const scheduleTimeout =
     options.scheduleTimeout ??
@@ -518,8 +571,10 @@ export async function releaseCaptureForCompletion(
   // still needs the stop: it is the only thing that may leave capture open.
   let stopped: Promise<void>;
   try {
-    stopped = options.pendingRestart
-      ? options.pendingRestart
+    // A pending enable or restart settles either way; the stop runs in both
+    // cases because a rejected enable may still have opened a provider session.
+    stopped = wait
+      ? wait
           .then(
             () => adapter.stopCapture(),
             () => adapter.stopCapture(),
@@ -1188,6 +1243,25 @@ const CAPTURE_DEAD_CODES = new Set([
 ]);
 
 /**
+ * Does this adapter error mean the provider capture itself is gone? The
+ * composed adapter invalidates its handle for these codes: it holds no
+ * recording to retry, so a retry must open capture again. A transcription
+ * failure keeps a live handle and reports a provider or network code instead.
+ * A failed startup is a room problem, not a dead capture.
+ */
+export function captureDeadAfterError(input: {
+  retryable: boolean;
+  startupFailed: boolean;
+  errorCode: string;
+}): boolean {
+  return (
+    input.retryable &&
+    !input.startupFailed &&
+    CAPTURE_DEAD_CODES.has(input.errorCode)
+  );
+}
+
+/**
  * Which action a retryable adapter error may replay. A capture death is
  * recovered by opening capture again, never by resubmitting the last committed
  * answer: the answer never reached the provider, so there is nothing to resend.
@@ -1202,10 +1276,28 @@ export function retryActionAfterAdapterError(input: {
 }): RetryAction | null {
   if (!input.retryable) return null;
   if (input.startupFailed) return { type: "start" };
-  if (CAPTURE_DEAD_CODES.has(input.errorCode)) {
+  if (captureDeadAfterError(input)) {
     return { type: "setMic", on: true };
   }
   return input.lastAction;
+}
+
+/**
+ * The error code a rejection carries. A transport error exposes `code`
+ * directly; the composed adapter rethrows a sanitized failure with the same
+ * code under `info`. Both shapes are read, because the hook only sees the
+ * rejection and must not depend on an adapter class.
+ */
+function adapterErrorCode(cause: unknown): string | null {
+  if (typeof cause !== "object" || cause === null) return null;
+  const direct = (cause as { code?: unknown }).code;
+  if (typeof direct === "string") return direct;
+  const info = (cause as { info?: unknown }).info;
+  if (typeof info === "object" && info !== null) {
+    const nested = (info as { code?: unknown }).code;
+    if (typeof nested === "string") return nested;
+  }
+  return null;
 }
 
 /**
@@ -1214,12 +1306,45 @@ export function retryActionAfterAdapterError(input: {
  * no retry can reach a dead room. Match the code, never the adapter class.
  */
 export function isTurnCancelled(cause: unknown): boolean {
-  return (
-    typeof cause === "object" &&
-    cause !== null &&
-    "code" in cause &&
-    (cause as { code?: unknown }).code === "turn_cancelled"
-  );
+  return adapterErrorCode(cause) === "turn_cancelled";
+}
+
+/**
+ * The server refused an answer for an assessment unit the interview has already
+ * left. It is a definitive decision: the answer can never be stored.
+ */
+export function isStaleAnswer(cause: unknown): boolean {
+  return adapterErrorCode(cause) === "stale_answer";
+}
+
+/**
+ * What a failed mute flush leaves for the candidate. A transient rejection
+ * keeps the adapter's retained answer, so Retry must flush it again under the
+ * same identity. A `stale_answer` rejection is different: the adapter cleared
+ * the retained answer because it can never be saved, so offering Retry would
+ * resubmit an answer the adapter no longer holds. That case reports the loss and
+ * releases capture instead.
+ */
+export interface MuteFlushFailure {
+  /** The action to retry, or null when there is no answer left to resend. */
+  action: RetryAction | null;
+  retryable: boolean;
+  message: string;
+}
+
+export function muteFlushFailure(cause: unknown): MuteFlushFailure {
+  if (isStaleAnswer(cause)) {
+    return {
+      action: null,
+      retryable: false,
+      message: "Your answer was not saved because the interview has moved on.",
+    };
+  }
+  return {
+    action: { type: "voice" },
+    retryable: true,
+    message: messageFrom(cause, "Your answer could not be sent."),
+  };
 }
 
 /**
@@ -1307,6 +1432,9 @@ export function useConversationRoom({
   const micOnRef = useRef(false);
   const micBusyRef = useRef(false);
   const micEpochRef = useRef(0);
+  // A `setMic(true)` that has not settled yet. Completion must stop the capture
+  // it opens even though `micOnRef` still reads off.
+  const micEnableRef = useRef<Promise<void> | null>(null);
   const levelStopRef = useRef<(() => void) | null>(null);
   const levelCtxRef = useRef<AudioContext | null>(null);
   const pendingDisposesRef = useRef<
@@ -1404,6 +1532,10 @@ export function useConversationRoom({
     // already shows the microphone as off. It still owns provider capture, so
     // completion must stop it once the restart settles.
     const pendingRestart = discardRestartRef.current;
+    // A `setMic(true)` may still be waiting for permission or provider startup.
+    // `micOnRef` reads false until it succeeds, but the capture it opens would
+    // start forwarding audio after the save, so completion stops it too.
+    const pendingEnable = micEnableRef.current;
     const generation = adapterGenerationRef.current;
     stopMicLevel();
     micEpochRef.current += 1;
@@ -1475,7 +1607,10 @@ export function useConversationRoom({
       });
       return;
     }
-    await releaseCaptureForCompletion(adapter, wasMicOn, { pendingRestart });
+    await releaseCaptureForCompletion(adapter, wasMicOn, {
+      pendingRestart,
+      pendingEnable,
+    });
     if (!mountedRef.current || generation !== adapterGenerationRef.current) {
       return;
     }
@@ -1753,9 +1888,20 @@ export function useConversationRoom({
             id: event.id,
           });
           commitOrderRef.current = decision.state;
-          if (line && viewRef.current.candidateCaption.trim() === line.text) {
-            captionItemIdRef.current = null;
-            update({ candidateCaption: "" });
+          if (line) {
+            // A held final may commit while a newer partial is on screen, and
+            // the two can share words. Only this turn's own caption may clear.
+            const caption = captionAfterTurnCommitted({
+              active: {
+                text: viewRef.current.candidateCaption,
+                itemId: captionItemIdRef.current,
+              },
+              committed: { text: line.text, itemId: event.id },
+            });
+            if (caption.clear) {
+              captionItemIdRef.current = caption.itemId;
+              update({ candidateCaption: caption.text });
+            }
           }
           break;
         }
@@ -1801,6 +1947,11 @@ export function useConversationRoom({
           const startupFailed =
             viewRef.current.adapterStatus === "connecting" ||
             viewRef.current.adapterStatus === "idle";
+          const deadCapture = captureDeadAfterError({
+            retryable: event.error.retryable,
+            startupFailed,
+            errorCode: event.error.code,
+          });
           const action = retryActionAfterAdapterError({
             retryable: event.error.retryable,
             startupFailed,
@@ -1808,6 +1959,18 @@ export function useConversationRoom({
             lastAction: lastActionRef.current,
           });
           failedActionRef.current = action;
+          if (deadCapture) {
+            // The provider capture is gone and the adapter discarded its handle.
+            // The level monitor's own getUserMedia stream is the only thing still
+            // listening, so release it and report the microphone off: otherwise
+            // the room pulses as if it were recording while the provider hears
+            // nothing. The in-flight enable, if any, is fenced by the epoch.
+            micEpochRef.current += 1;
+            micOnRef.current = false;
+            micBusyRef.current = false;
+            stopMicLevel();
+            update(micViewAfterRestartFailure());
+          }
           update({
             retryable: action !== null,
             // Sticky until a start attempt or `done`: once the room is gone,
@@ -1824,7 +1987,7 @@ export function useConversationRoom({
         }
       }
     },
-    [appendLine, beginCompletion, enqueueCommit, update],
+    [appendLine, beginCompletion, enqueueCommit, stopMicLevel, update],
   );
 
   const ensureStarted = useCallback((): Promise<void> => {
@@ -1922,10 +2085,16 @@ export function useConversationRoom({
     const levelCtx = createMicAudioContext();
     const levelStream = requestLevelStream();
 
+    let enabling: Promise<void> | null = null;
     try {
-      await adapter.setMic(true);
+      enabling = adapter.setMic(true);
+      micEnableRef.current = enabling;
+      await enabling;
       if (epoch !== micEpochRef.current || !mountedRef.current) {
-        void adapter.setMic(false).catch(() => undefined);
+        // Completion (or a newer mute) already owns the microphone. Stop only:
+        // `setMic(false)` can finalize and submit audio captured after the save
+        // began, so it must never run from a stale continuation.
+        void adapter.stopCapture().catch(() => undefined);
         closeMicAudioContext(levelCtx);
         if (levelStream) {
           void levelStream
@@ -1967,6 +2136,12 @@ export function useConversationRoom({
           "Microphone access was denied. Type your answer below instead.",
         ),
       });
+    } finally {
+      // No longer pending once it settled; a later completion must stop the
+      // capture this enable left open, not wait for this call again.
+      if (enabling !== null && micEnableRef.current === enabling) {
+        micEnableRef.current = null;
+      }
     }
   }, [adapter, startMicLevel, update]);
 
@@ -1999,7 +2174,10 @@ export function useConversationRoom({
     muteOwnerEpochRef.current = epoch;
     update({ micBusy: true });
 
-    let failure: { action: RetryAction; cause: unknown } | null = null;
+    let failure:
+      | { kind: "retry"; action: RetryAction; cause: unknown }
+      | { kind: "stale"; message: string }
+      | null = null;
 
     // Muting is a submit gesture: flush the words the provider already heard
     // before capture stops. An empty caption is a no-op, not an error.
@@ -2011,14 +2189,27 @@ export function useConversationRoom({
         stopCapture: () => adapter.stopCapture(),
       });
       if (outcome.flushError !== null) {
-        // Nothing was submitted, so capture and the retained answer stay with
-        // the adapter. The retry is another flush (same identity, same tail);
-        // stopping here would discard audio the upload never sent.
-        failure = { action: flushAction, cause: outcome.flushError };
+        const flushFailure = muteFlushFailure(outcome.flushError);
+        if (flushFailure.action === null) {
+          // The interview already left this answer's unit and the adapter
+          // cleared it, so there is nothing left to resend. Release capture and
+          // report the loss instead of offering a retry that cannot work.
+          failure = { kind: "stale", message: flushFailure.message };
+        } else {
+          // Nothing was submitted, so capture and the retained answer stay with
+          // the adapter. The retry is another flush (same identity, same tail);
+          // stopping here would discard audio the upload never sent.
+          failure = {
+            kind: "retry",
+            action: flushAction,
+            cause: outcome.flushError,
+          };
+        }
       } else if (outcome.stopError !== null) {
         // The answer reached the server. Only releasing capture is left; mute
         // would submit the same answer a second time.
         failure = {
+          kind: "retry",
           action: { type: "releaseCapture" },
           cause: outcome.stopError,
         };
@@ -2031,7 +2222,7 @@ export function useConversationRoom({
         // post inside that call. Completion must be able to wait for it.
         await trackFlush(adapter.setMic(false));
       } catch (cause) {
-        failure = { action: stopAction, cause };
+        failure = { kind: "retry", action: stopAction, cause };
       }
     }
 
@@ -2050,6 +2241,22 @@ export function useConversationRoom({
     micBusyRef.current = false;
 
     if (failure) {
+      if (failure.kind === "stale") {
+        // The adapter already cleared the answer: no retry may resubmit it, and
+        // capture is released with a stop-only call, never a submitting mute.
+        failedActionRef.current = null;
+        lastActionRef.current = null;
+        void adapter.stopCapture().catch(() => undefined);
+        update({
+          micOn: false,
+          micBusy: false,
+          isUserSpeaking: false,
+          micLevel: 0,
+          retryable: false,
+          error: failure.message,
+        });
+        return;
+      }
       // The adapter keeps the failed flush's session but closes its relay, so
       // the microphone is honestly off. The answer and its audio are still
       // retained there; Retry flushes that answer again under the same identity,
@@ -2505,6 +2712,7 @@ export function useConversationRoom({
       speakingRef.current = false;
       micOnRef.current = false;
       micBusyRef.current = false;
+      micEnableRef.current = null;
       flushInFlightRef.current = null;
       mutePendingRef.current = false;
       muteOwnerEpochRef.current = null;
@@ -2542,6 +2750,7 @@ export function useConversationRoom({
       speakingRef.current = false;
       micOnRef.current = false;
       micBusyRef.current = false;
+      micEnableRef.current = null;
       flushInFlightRef.current = null;
       mutePendingRef.current = false;
       muteOwnerEpochRef.current = null;
