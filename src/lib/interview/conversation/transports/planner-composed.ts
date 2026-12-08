@@ -363,6 +363,12 @@ interface BatchRun {
   /** Chunks this recorder delivered, retained or not. */
   chunkCount: number;
   /**
+   * Retained chunks of this generation only. A recorder's first chunk carries
+   * the container initialisation data, so chunks of two generations must never
+   * be concatenated into one upload; each generation becomes its own upload.
+   */
+  chunks: Blob[];
+  /**
    * The relay gate at the start of the window the next chunk belongs to, or
    * null while this capture generation is still being activated. A chunk that
    * arrives after interviewer playback cleared must still be judged by the
@@ -385,8 +391,12 @@ interface BatchRuntime {
   recorderCtor: typeof MediaRecorder;
   /** The generation currently recording, or null between generations. */
   run: BatchRun | null;
-  /** Retained chunks of every generation, in capture order. */
-  chunks: Blob[];
+  /**
+   * Generations that retained at least one chunk, in capture order. Each is
+   * uploaded separately: a take may span an interviewer playback gap, and one
+   * Blob must never hold two recorder container streams.
+   */
+  runs: BatchRun[];
   /**
    * True once a recorder generation was lost without its replacement starting.
    * Whatever is retained after that point is not one continuous answer, so
@@ -1062,6 +1072,17 @@ export function createPlannerComposedTransport({
 
       if (linked.signal.aborted) throw abortedError();
 
+      // A window that failed to reach the provider during the drain is missing
+      // audio, and the draft may already hold words the provider heard before
+      // that hole. `failCapture` has reported the microphone failure and
+      // stopped this runtime, so there is no complete transcript to submit and
+      // no audio left to retry: return no take at all and let recovery open a
+      // fresh capture instead of committing text whose audio never arrived.
+      if (runtime.failed) {
+        runtime.finalizeConsumed = true;
+        return null;
+      }
+
       let tailPossible = runtime.pushedAny || runtime.draft.trim().length > 0;
       const streamId = runtime.streamId;
       if (streamId) {
@@ -1126,6 +1147,16 @@ export function createPlannerComposedTransport({
     }
   }
 
+  /**
+   * Release every retained generation. A consumed or discarded take keeps no
+   * audio; a refused upload keeps every generation so the retry re-sends the
+   * same segments.
+   */
+  function clearBatchRuns(runtime: BatchRuntime): void {
+    for (const run of runtime.runs) run.chunks = [];
+    runtime.runs = [];
+  }
+
   /** Stop the generation, if it is still running, and wait for its final chunk. */
   async function stopBatchRecorder(runtime: BatchRuntime): Promise<void> {
     const run = runtime.run;
@@ -1171,7 +1202,7 @@ export function createPlannerComposedTransport({
     // Let an in-flight finalize finish before the recording is released: a
     // stop that races the mute's flush must not cut the upload short.
     await runtime.finalizePromise?.catch(() => undefined);
-    runtime.chunks = [];
+    clearBatchRuns(runtime);
     await stopBatchRecorder(runtime);
     await removeTrackedStream(runtime.stream);
   }
@@ -1194,7 +1225,7 @@ export function createPlannerComposedTransport({
         // Muting closes the gate; a late sample must not mark the trailing
         // window as contaminated after the answer has ended.
         stopBatchGateSample(runtime);
-        // Batch mode has no partials: the one complete window is transcribed
+        // Batch mode has no partials: the recorded windows are transcribed
         // here, and the server's text is the single final result.
         await stopBatchRecorder(runtime);
         if (linked.signal.aborted) throw abortedError();
@@ -1212,47 +1243,77 @@ export function createPlannerComposedTransport({
           // misrepresented. A retry cannot repair audio that was never
           // recorded, so nothing partial is submitted silently.
           runtime.finalizeConsumed = true;
-          runtime.chunks = [];
+          clearBatchRuns(runtime);
           notifyError(runtime, batchCaptureLostError());
           return null;
         }
 
-        if (!runtime.sawActiveAudio || runtime.chunks.length === 0) {
+        const segments = runtime.runs.filter((run) => run.chunks.length > 0);
+        if (!runtime.sawActiveAudio || segments.length === 0) {
           // Nothing was recorded, so there is nothing a retry could send.
           runtime.finalizeConsumed = true;
           return null;
         }
 
-        const mimeType = recorderWindowMime(runtime.mimeType, runtime.chunks[0]?.type);
-        const audioBase64 = toBase64(
-          await new Blob(runtime.chunks, { type: mimeType }).arrayBuffer(),
-        );
+        // One upload per recorder generation. A take that crosses an
+        // interviewer playback gap has a rolled recorder, so concatenating the
+        // generations would put two container streams (and a gap) in one Blob
+        // that the provider may reject or only partly transcribe. The separate
+        // transcripts are joined in capture order into this take's answer.
+        const transcripts: string[] = [];
+        for (const segment of segments) {
+          const mimeType = recorderWindowMime(
+            runtime.mimeType,
+            segment.chunks[0]?.type,
+          );
+          const audioBase64 = toBase64(
+            await new Blob(segment.chunks, { type: mimeType }).arrayBuffer(),
+          );
 
-        const body = await withFetch(
-          `${baseUrl}/asr/batch`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ audioBase64, mimeType }),
-          },
-          signal,
-          async (response) => {
-            if (!response.ok) throw batchUploadError();
-            try {
-              return (await response.json()) as { text?: unknown };
-            } catch {
-              throw batchUploadError();
-            }
-          },
-        );
-        if (linked.signal.aborted) throw abortedError();
+          const body = await withFetch(
+            `${baseUrl}/asr/batch`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ audioBase64, mimeType }),
+            },
+            signal,
+            async (response) => {
+              // A valid recording with no recognised words is silence, not a
+              // microphone failure: consuming it prevents a retry from
+              // re-sending the same silent audio forever. Every other refusal
+              // stays retryable.
+              let parsed: unknown = null;
+              try {
+                parsed = await response.json();
+              } catch {
+                parsed = null;
+              }
+              if (!response.ok) {
+                const envelope = readErrorEnvelope(parsed);
+                if (response.status === 422 && envelope.code === "no_speech") {
+                  return { text: "" };
+                }
+                throw batchUploadError();
+              }
+              if (!parsed || typeof parsed !== "object") throw batchUploadError();
+              return parsed as { text?: unknown };
+            },
+          );
+          if (linked.signal.aborted) throw abortedError();
 
-        const text = typeof body.text === "string" ? body.text.trim() : "";
-        // Consume only after the provider accepted the recording: a failed
-        // upload must leave the audio in place so a retried finalize re-sends
-        // the same windows instead of losing the candidate's answer.
+          const text = typeof body.text === "string" ? body.text.trim() : "";
+          if (text) transcripts.push(text);
+        }
+
+        // Consume only after the provider accepted every segment: a failed
+        // upload must leave all generations in place so a retried finalize
+        // re-sends the same segments instead of losing part of the answer.
+        // Re-sending an already accepted segment on retry yields the same text
+        // once, because the joined result is rebuilt, never appended.
+        const text = transcripts.join(" ").trim();
         runtime.finalizeConsumed = true;
-        runtime.chunks = [];
+        clearBatchRuns(runtime);
         return text ? { text, itemId: runtime.itemId } : null;
       } catch (cause) {
         const aborted =
@@ -1260,7 +1321,7 @@ export function createPlannerComposedTransport({
         if (aborted || linked.signal.aborted) {
           // A cancelled capture cannot be retried; release its audio.
           runtime.finalizeConsumed = true;
-          runtime.chunks = [];
+          clearBatchRuns(runtime);
           throw aborted ? cause : abortedError();
         }
         // Keep the recorded windows for the caller's retry. The error stays
@@ -1361,6 +1422,7 @@ export function createPlannerComposedTransport({
       headerKept: false,
       closed: false,
       chunkCount: 0,
+      chunks: [],
       activeAtWindowStart: activeAtStart,
       windowSawInactive: false,
       done: Promise.resolve(),
@@ -1424,7 +1486,8 @@ export function createPlannerComposedTransport({
       !run.windowSawInactive &&
       (run.chunkCount === 1 || run.headerKept);
     if (eligible) {
-      runtime.chunks.push(event.data);
+      if (run.chunks.length === 0) runtime.runs.push(run);
+      run.chunks.push(event.data);
       run.headerKept = true;
       runtime.sawActiveAudio = true;
     } else if (!runtime.finalizing && activeNow) {
@@ -1460,7 +1523,7 @@ export function createPlannerComposedTransport({
       recorderCtor: Ctor,
       run: null,
       mimeType: "",
-      chunks: [],
+      runs: [],
       recorderLost: false,
       sawActiveAudio: false,
       stopped: false,

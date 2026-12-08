@@ -664,6 +664,55 @@ describe("planner composed transport", () => {
     await transport.dispose();
   });
 
+  it("does not submit a stream draft when the PCM drain loses a window", async () => {
+    const firstUpload = deferred<Response>();
+    const posted: string[] = [];
+    let source: FakeEventSource | null = null;
+    route(isUpload, (_url, init) => {
+      posted.push(String(bodyOf(init).audioBase64));
+      return posted.length === 1
+        ? firstUpload.promise
+        : json({ error: { code: "provider_failed" } }, 502);
+    });
+    route(isDelete, () => {
+      source?.emit({ type: "transcript", text: "I built the API." });
+      source?.emit({ type: "final", decisive: true });
+      return json({ ok: true });
+    });
+
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const errors: unknown[] = [];
+    const handlers = captureHandlers({
+      onError: (cause) => {
+        errors.push(cause);
+      },
+    });
+    const started = await beginCapture(transport, handlers, controller.signal);
+    source = started.source;
+    // The provider already heard these words before the failing window.
+    source.emit({ type: "transcript", text: "I built the API." });
+
+    emitWindow(started.context, 0.5);
+    await vi.waitFor(() => expect(posted).toHaveLength(1));
+    // Queued behind the stalled first POST, so it is the drain's last upload.
+    emitWindow(started.context, 0.6);
+    const finalize = started.session.finalize({ signal: controller.signal });
+    firstUpload.resolve(json({ ok: true }));
+    await vi.waitFor(() => expect(posted).toHaveLength(2));
+
+    // The second window's POST failed, so the draft's audio never fully
+    // arrived. No text may be returned for submission; the adapter has already
+    // been told the capture is dead and recovery opens a fresh capture.
+    await expect(finalize).resolves.toBeNull();
+    expect(posted).toHaveLength(2);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ code: "mic_failed", retryable: true });
+    expect(fakeTrack.stop).toHaveBeenCalled();
+
+    await transport.dispose();
+  });
+
   it("releases the capture when the PCM relay cannot start", async () => {
     route(isConfig, () => json({ mode: "stream", providerName: "test" }));
     class BrokenAudioContext {
@@ -922,15 +971,23 @@ describe("planner composed transport", () => {
 
     const result = await session.finalize({ signal: controller.signal });
     expect(result).toBeNull();
-    expect(uploads).toHaveLength(1);
-    // Window 3 is dropped inside a generation, so window 4 comes from a new
-    // recorder with its own header rather than a headerless continuation.
+    expect(uploads).toHaveLength(2);
+    // The two generations are uploaded separately, each starting with its own
+    // container initialisation data instead of being concatenated into one
+    // Blob. Window 3 was dropped, and window 4 opens the second generation.
     expect(uploads[0]).toBe(
       toBase64(
-        new Uint8Array([
-          0x1a, 0x45, 0xdf, 0xa3, 0x00, 0x01,
-          0x1a, 0x45, 0xdf, 0xa3, 0x01, 0x04,
-        ]).buffer,
+        new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x00, 0x01]).buffer,
+      ),
+    );
+    expect(uploads[1]).toBe(
+      toBase64(
+        new Uint8Array(
+          concatBytes([
+            FakeMediaRecorder.instances[1]!.header,
+            byte(0x04),
+          ]),
+        ).buffer,
       ),
     );
 
@@ -1010,28 +1067,75 @@ describe("planner composed transport", () => {
     const result = await session.finalize({ signal: controller.signal });
 
     expect(result).toBeNull();
-    expect(uploads).toHaveLength(1);
-    const uploaded = uploadedBytes(uploads[0]!);
+    expect(uploads).toHaveLength(2);
+    // Every upload is one complete header-first generation, and the dropped
+    // bytes are not carried into either one.
+    const firstUploaded = uploadedBytes(uploads[0]!);
+    const secondUploaded = uploadedBytes(uploads[1]!);
     const answerGeneration =
       FakeMediaRecorder.instances[FakeMediaRecorder.instances.length - 1]!;
-    // Every retained run is a complete header-first sequence, and the dropped
-    // bytes are not carried into the concatenation.
-    expect(Array.from(uploaded)).toEqual(
-      Array.from(
-        concatBytes([
-          firstGeneration.header,
-          byte(0x11),
-          answerGeneration.header,
-          byte(0x44),
-        ]),
-      ),
+    expect(Array.from(firstUploaded)).toEqual(
+      Array.from(concatBytes([firstGeneration.header, byte(0x11)])),
     );
-    expect(indexOfBytes(uploaded, firstGeneration.header)).toBe(0);
-    expect(indexOfBytes(uploaded, answerGeneration.header)).toBe(
-      firstGeneration.header.length + 1,
+    expect(Array.from(secondUploaded)).toEqual(
+      Array.from(concatBytes([answerGeneration.header, byte(0x44)])),
     );
-    expect(indexOfBytes(uploaded, byte(0x22))).toBe(-1);
-    expect(indexOfBytes(uploaded, byte(0x33))).toBe(-1);
+    expect(indexOfBytes(firstUploaded, answerGeneration.header)).toBe(-1);
+    expect(indexOfBytes(secondUploaded, firstGeneration.header)).toBe(-1);
+    expect(indexOfBytes(firstUploaded, byte(0x22))).toBe(-1);
+    expect(indexOfBytes(secondUploaded, byte(0x33))).toBe(-1);
+
+    await session.stop();
+    await transport.dispose();
+  });
+
+  it("uploads one recorder generation per request when the gate reopens mid-answer", async () => {
+    const uploads: Array<Record<string, unknown>> = [];
+    const transcripts = ["  First half.  ", "  Second half.  "];
+    route(isBatch, (_url, init) => {
+      uploads.push(bodyOf(init));
+      return json({ text: transcripts[uploads.length - 1] ?? "" });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    let active = true;
+    const handlers = captureHandlers({ isRelayActive: () => active });
+    const session = await beginBatchCapture(transport, handlers, controller.signal);
+    const emitOnCurrent = (value: number): void => {
+      const generation =
+        FakeMediaRecorder.instances[FakeMediaRecorder.instances.length - 1]!;
+      generation.stopBlob = null;
+      generation.emit(new Blob([new Uint8Array([value])], { type: "audio/webm" }));
+    };
+
+    emitOnCurrent(0x11); // the answer begins on the first recorder
+    active = false; // interviewer playback closes the gate mid-answer
+    emitOnCurrent(0x22); // dropped window, no roll while the gate is closed
+    active = true; // playback ends and the answer continues
+    emitOnCurrent(0x33); // dropped window rolls the recorder
+    emitOnCurrent(0x44); // first retained window of the second generation
+
+    const result = await session.finalize({ signal: controller.signal });
+
+    expect(result).toEqual({
+      text: "First half. Second half.",
+      itemId: expect.any(String),
+    });
+    expect(uploads).toHaveLength(2);
+    const first = uploadedBytes(uploads[0]!);
+    const second = uploadedBytes(uploads[1]!);
+    const firstGeneration = FakeMediaRecorder.instances[0]!;
+    const secondGeneration = FakeMediaRecorder.instances[1]!;
+    expect(Array.from(first)).toEqual(
+      Array.from(concatBytes([firstGeneration.header, byte(0x11)])),
+    );
+    expect(Array.from(second)).toEqual(
+      Array.from(concatBytes([secondGeneration.header, byte(0x44)])),
+    );
+    // No upload carries two container streams: the speech after the gap is a
+    // request of its own instead of trailing the first generation's header.
+    expect(indexOfBytes(first, secondGeneration.header)).toBe(-1);
+    expect(indexOfBytes(second, firstGeneration.header)).toBe(-1);
 
     await session.stop();
     await transport.dispose();
@@ -1284,6 +1388,58 @@ describe("planner composed transport", () => {
     expect(uploads).toHaveLength(2);
 
     await session.stop();
+    await transport.dispose();
+  });
+
+  it("consumes 422 no_speech as silence but keeps other 422 refusals retryable", async () => {
+    let batches = 0;
+    let response = json(
+      { error: { code: "no_speech", message: "No speech was recognised." } },
+      422,
+    );
+    route(isBatch, () => {
+      batches += 1;
+      return response;
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+
+    const silent = await beginBatchCapture(
+      transport,
+      captureHandlers(),
+      controller.signal,
+    );
+    FakeMediaRecorder.instances[0]!.emit(
+      new Blob([new Uint8Array([3, 3, 3])], { type: "audio/webm" }),
+    );
+
+    await expect(silent.finalize({ signal: controller.signal })).resolves.toBeNull();
+    // Silence is consumed: a Retry must not re-send the same silent audio.
+    await expect(silent.finalize({ signal: controller.signal })).resolves.toBeNull();
+    expect(batches).toBe(1);
+    await silent.stop();
+
+    // A 422 with any other code is still a retryable microphone failure.
+    response = json(
+      { error: { code: "provider_rejected", message: "Try again." } },
+      422,
+    );
+    const refused = await beginBatchCapture(
+      transport,
+      captureHandlers(),
+      controller.signal,
+    );
+    FakeMediaRecorder.instances[1]!.emit(
+      new Blob([new Uint8Array([4, 4, 4])], { type: "audio/webm" }),
+    );
+    await expect(refused.finalize({ signal: controller.signal })).rejects.toMatchObject({
+      code: "mic_failed",
+      message: "Voice input could not be transcribed. Try again.",
+      retryable: true,
+    });
+    expect(batches).toBe(2);
+
+    await refused.stop();
     await transport.dispose();
   });
 
