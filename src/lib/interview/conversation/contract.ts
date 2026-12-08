@@ -115,6 +115,12 @@ export interface ConversationAdapter {
    * Stops provider capture without posting or retrying a turn. Completion
    * calls this before saving so a turn cannot land after the save started.
    * Safe to call when capture is not running.
+   *
+   * It does not cancel work that is already in flight. A submission that is
+   * already being sent still completes, and in the realtime room a final the
+   * worker already holds may still be published and stored. Stop-only does not
+   * mean "unsend"; a caller that must exclude those turns has to enforce it
+   * separately (the realtime adapter's `discardSpoken` is the closest tool).
    */
   stopCapture(): Promise<void>;
   /**
