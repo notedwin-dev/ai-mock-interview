@@ -6,6 +6,7 @@ import { initialConversationState, reduceConversation } from "../state";
 import {
   REALTIME_ROOM_EVENT,
   RealtimeTurnCancelledError,
+  RealtimeWorkerNotReadyError,
   createRealtimeAdapter,
   type RealtimeHistoryTurn,
   type RealtimeRoom,
@@ -38,6 +39,11 @@ class FakeRoom implements RealtimeRoom {
   readonly startAudioMock = vi.fn(async () => {
     this.audioPlaybackBlocked = false;
   });
+  /**
+   * Optional port capability. Left undefined (the adapter then treats the room
+   * as ready) unless a test sets it to simulate the worker joining or leaving.
+   */
+  workerPresent?: boolean;
   connected = false;
   listenersAtConnect = false;
   connectImpl = vi.fn(async () => {
@@ -1111,6 +1117,127 @@ describe("createRealtimeAdapter typed turns", () => {
     expect(events.filter((event) => event.type === "turnCommitted")).toEqual([
       { type: "turnCommitted", text: "Retry me", source: "typed", id: "typed-2" },
     ]);
+
+    await adapter.dispose();
+  });
+
+  it("matches the worker's truncated confirmation for a long typed answer", async () => {
+    const room = new FakeRoom();
+    // No presence capability: the port cannot observe participants, so the
+    // adapter must keep its always-ready behaviour rather than refuse.
+    expect(room.workerPresent).toBeUndefined();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+
+    // The planner accepts 2000 characters, but the worker publishes only the
+    // first 1000 of any caption (`scripts/livekit-agent.mjs`), so a long
+    // answer's confirmation is a prefix of the submitted text.
+    const answer = "a".repeat(1_400);
+    const truncated = answer.slice(0, 1_000);
+    await adapter.commitTurn(answer, "typed");
+    const afterTyped = events.length;
+
+    room.emitData({
+      speaker: "candidate",
+      itemId: "candidate-typed-1",
+      text: truncated,
+      isFinal: true,
+      revision: 0,
+    });
+    // Consumed as this turn's confirmation, not appended as a second answer.
+    expect(events).toHaveLength(afterTyped);
+
+    // A spoken answer whose words match the typed text is still separate: it
+    // carries the worker's own id, never the typed prefix.
+    room.emitData({
+      speaker: "candidate",
+      itemId: "c9",
+      text: truncated,
+      isFinal: true,
+      revision: 0,
+    });
+    expect(events.slice(afterTyped)).toEqual([
+      { type: "caption", speaker: "candidate", text: truncated, itemId: "c9", final: true },
+      { type: "turnCommitted", text: truncated, source: "voice", id: "voice:c9" },
+    ]);
+
+    await adapter.dispose();
+  });
+});
+
+describe("createRealtimeAdapter worker readiness", () => {
+  it("refuses an unsent typed answer while the worker is absent and sends it after the join", async () => {
+    const room = new FakeRoom();
+    room.workerPresent = false;
+    const adapter = createRealtimeAdapter({
+      kind: "planner",
+      candidateName: "Sam",
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+
+    const error = await adapter
+      .commitTurn("Draft stays", "typed")
+      .catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(RealtimeWorkerNotReadyError);
+    expect(error).toMatchObject({ code: "worker_not_ready", retryable: true });
+    expect((error as Error).message).toContain("stays in the box");
+    // Nothing reached the room and no turn was reported committed, so the
+    // surface keeps the draft instead of clearing it for a lost answer.
+    expect(room.publishDataMock).not.toHaveBeenCalled();
+    expect(events.some((event) => event.type === "turnCommitted")).toBe(false);
+    // The rejection is the report; no separate transport error is emitted.
+    expect(events.some((event) => event.type === "error")).toBe(false);
+
+    // Once the worker joins, the same draft commits on the normal path.
+    room.workerPresent = true;
+    await adapter.commitTurn("Draft stays", "typed");
+    expect(room.publishDataMock).toHaveBeenCalledTimes(1);
+    expect(events.filter((event) => event.type === "turnCommitted")).toEqual([
+      { type: "turnCommitted", text: "Draft stays", source: "typed", id: "typed-1" },
+    ]);
+
+    await adapter.dispose();
+  });
+
+  it("re-checks presence after waiting for a superseded caption's discard", async () => {
+    const room = new FakeRoom();
+    room.workerPresent = true;
+    let releaseDiscard: () => void = () => undefined;
+    room.publishDataMock.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        releaseDiscard = resolve;
+      });
+      return undefined;
+    });
+    const adapter = createRealtimeAdapter({
+      kind: "planner",
+      candidateName: "Sam",
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+
+    const discard = adapter.discardSpoken("c1");
+    const typed = adapter.commitTurn("Sent after the discard", "typed");
+    // The worker leaves while the discard publication is still in flight, so
+    // only the re-check just before publishing can catch it.
+    room.workerPresent = false;
+    releaseDiscard();
+    await discard;
+
+    await expect(typed).rejects.toBeInstanceOf(RealtimeWorkerNotReadyError);
+    expect(room.publishDataMock).toHaveBeenCalledTimes(1);
+    expect(events.some((event) => event.type === "turnCommitted")).toBe(false);
 
     await adapter.dispose();
   });

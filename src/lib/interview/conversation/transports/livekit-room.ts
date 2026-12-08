@@ -344,6 +344,15 @@ export type LiveKitRoom = RealtimeRoom & {
    * only need the port can keep typing against RealtimeRoom.
    */
   readonly generationId?: string;
+
+  /**
+   * Whether anyone else is in the room yet. The adapter refuses to publish a
+   * typed answer when the worker has not joined, because LiveKit does not
+   * buffer data for a participant that is not connected - the packet would be
+   * acknowledged and lost. The worker is the only remote participant the app
+   * ever adds, so presence is the honest signal.
+   */
+  readonly workerPresent: boolean;
 };
 
 export function createLiveKitRoom(
@@ -482,6 +491,10 @@ export function createLiveKitRoomWith(
   const port: LiveKitRoom = {
     get generationId(): string | undefined {
       return generationId;
+    },
+
+    get workerPresent(): boolean {
+      return room.remoteParticipants.size > 0;
     },
 
     localParticipant: {

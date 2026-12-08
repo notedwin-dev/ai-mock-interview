@@ -39,6 +39,7 @@ import type {
 import {
   CAPTION_TOPIC,
   LK_TRANSCRIPTION_TOPIC,
+  CAPTION_TEXT_MAX_CHARS,
   TYPED_TURN_MAX_CHARS,
   TYPED_TURN_TOPIC,
 } from "@/lib/utils/constants";
@@ -99,7 +100,9 @@ export interface RealtimeTranscriptionSegment {
  * `publishData` must be the real LiveKit `localParticipant.publishData`: the
  * worker reads typed input from the reliable data channel and validates the
  * sender identity itself. The adapter sends `{ text }` on TYPED_TURN_TOPIC and
- * never persists a turn through an HTTP route.
+ * never persists a turn through an HTTP route. `publishData` resolving only
+ * means the publication request settled, never that the worker received it, so
+ * a typed answer is additionally gated on `workerPresent`.
  */
 export interface RealtimeRoom {
   readonly localParticipant: {
@@ -115,6 +118,21 @@ export interface RealtimeRoom {
       options: { topic: string; reliable: boolean },
     ): Promise<unknown>;
   };
+  /**
+   * Whether the worker participant is in the room right now.
+   *
+   * LiveKit does not buffer a data packet for a participant that is absent: the
+   * publication resolves and the packet is dropped. A typed answer must not be
+   * reported as committed on that path, so the adapter rejects it while this is
+   * explicitly `false` and lets the surface keep the draft.
+   *
+   * Optional on purpose. A port that cannot observe participants (test fakes,
+   * the parity harness) leaves it `undefined`, and the adapter then keeps its
+   * previous always-ready behaviour instead of refusing every typed answer. The
+   * LiveKit wiring must report `remoteParticipants.size > 0`, because the worker
+   * is the only remote participant in these rooms.
+   */
+  readonly workerPresent?: boolean;
   /** Connects using credentials captured by the page wiring. */
   connect(): Promise<void>;
   disconnect(): Promise<void>;
@@ -233,6 +251,21 @@ const NATIVE_TEXT_MAX_CHARS = 4_000;
  * persisted beside the typed one.
  */
 const NATIVE_CAPTION_ID_PREFIX = "native:";
+/**
+ * The worker publishes at most `CAPTION_TEXT_MAX_CHARS` of any caption
+ * (`captionPublisher.publish` in `scripts/livekit-agent.mjs`), while a typed
+ * answer may be submitted up to `TYPED_TURN_MAX_CHARS`. A typed answer's
+ * confirmation caption is therefore a prefix of the submitted text, not
+ * necessarily the text itself, so both sides of the echo lookup are keyed by
+ * this same truncation. The length lives in the shared constants module so the
+ * worker and this adapter cannot drift apart.
+ */
+const WORKER_CAPTION_MAX_CHARS = CAPTION_TEXT_MAX_CHARS;
+
+/** The text the worker will publish for a caption carrying `text`. */
+function workerCaptionText(text: string): string {
+  return text.slice(0, WORKER_CAPTION_MAX_CHARS);
+}
 
 /** True when the worker issued this caption id, i.e. the adapter did not. */
 function isWorkerCaptionId(id: string): boolean {
@@ -300,6 +333,34 @@ export class RealtimeTurnCancelledError extends Error {
     );
     super(info.message);
     this.name = "RealtimeTurnCancelledError";
+    this.info = info;
+    this.code = info.code;
+    this.retryable = info.retryable;
+  }
+}
+
+/**
+ * A typed commit refused because the worker participant is not in the room.
+ * LiveKit does not buffer a data packet for an absent receiver, so publishing
+ * would resolve while the answer was dropped; reporting it as committed would
+ * clear the candidate's draft for a turn the interviewer never saw. The turn is
+ * retryable once the worker joins, and the caller keeps the draft meanwhile.
+ */
+export class RealtimeWorkerNotReadyError extends Error {
+  readonly info: ConversationErrorInfo;
+  /** Mirrors `info.code` so a caller can match it without adapter imports. */
+  readonly code: string;
+  /** Mirrors `info.retryable`; an unsent answer may be sent again. */
+  readonly retryable: boolean;
+
+  constructor() {
+    const info = errorInfo(
+      "worker_not_ready",
+      "The AI interviewer is not in the room yet. Your answer stays in the box - send it again once the interviewer joins.",
+      true,
+    );
+    super(info.message);
+    this.name = "RealtimeWorkerNotReadyError";
     this.info = info;
     this.code = info.code;
     this.retryable = info.retryable;
@@ -392,7 +453,8 @@ export function createRealtimeAdapter(
   const pendingPublishes = new Map<string, Promise<void>>();
   /**
    * Submitted typed answers awaiting the worker's typed caption confirmation,
-   * keyed by text. The worker re-publishes a typed answer as a candidate
+   * keyed by the caption text the worker will publish for them (see
+   * `workerCaptionText`). The worker re-publishes a typed answer as a candidate
    * caption with a `candidate-typed-*` id; that caption is this same turn, not
    * a second voice answer, so the first confirmation consumes one count.
    */
@@ -570,18 +632,20 @@ export function createRealtimeAdapter(
   }
 
   function releaseTypedEcho(text: string): void {
-    const count = typedEchoes.get(text);
+    const key = workerCaptionText(text);
+    const count = typedEchoes.get(key);
     if (count === undefined) return;
     if (count <= 1) {
-      typedEchoes.delete(text);
+      typedEchoes.delete(key);
     } else {
-      typedEchoes.set(text, count - 1);
+      typedEchoes.set(key, count - 1);
     }
   }
 
   function consumeTypedEcho(text: string): boolean {
-    if (!typedEchoes.has(text)) return false;
-    releaseTypedEcho(text);
+    const key = workerCaptionText(text);
+    if (!typedEchoes.has(key)) return false;
+    releaseTypedEcho(key);
     return true;
   }
 
@@ -1186,6 +1250,13 @@ export function createRealtimeAdapter(
 
       const trimmed = text.trim().slice(0, TYPED_TURN_MAX_CHARS);
       if (!trimmed) return;
+      // LiveKit does not buffer a data packet for a participant that is not in
+      // the room: `publishData` still resolves and the answer is dropped. An
+      // explicitly absent worker therefore refuses the turn before anything is
+      // claimed or published, so the surface keeps the candidate's draft and
+      // can retry once the interviewer joins. `undefined` means the port cannot
+      // observe participants and keeps the always-ready behaviour.
+      if (room.workerPresent === false) throw new RealtimeWorkerNotReadyError();
       // Coalesce only an answer that is still in flight. The contract's
       // once-only rule covers retrying one submission; a later turn that
       // happens to repeat the words (another "Yes") is a new answer.
@@ -1198,8 +1269,10 @@ export function createRealtimeAdapter(
       const pending = (async () => {
         // Claim the worker's typed confirmation before publishing: the caption
         // can arrive before publishData resolves, and it must be recognised as
-        // this turn rather than a second voice answer.
-        typedEchoes.set(trimmed, (typedEchoes.get(trimmed) ?? 0) + 1);
+        // this turn rather than a second voice answer. Keyed by the caption text
+        // the worker will publish, which is a prefix of a long answer.
+        const echoKey = workerCaptionText(trimmed);
+        typedEchoes.set(echoKey, (typedEchoes.get(echoKey) ?? 0) + 1);
         // A typed answer supersedes the spoken utterance it replaced. Its
         // discard must reach the worker before this text, or the superseded
         // final transcript could still be persisted as a second answer. A
@@ -1221,6 +1294,11 @@ export function createRealtimeAdapter(
           // surface the answer was committed when nothing was sent, and the
           // surface has already cleared the draft.
           if (disposed || closed) throw new RealtimeTurnCancelledError();
+          // A worker can also leave while a discard is in flight. Nothing
+          // rechecks presence between here and the publish, and an absent
+          // receiver drops the packet without an error, so refuse it and let the
+          // surface retry once the worker is back.
+          if (room.workerPresent === false) throw new RealtimeWorkerNotReadyError();
           // The worker reads typed input from this reliable data channel and
           // validates the sender identity itself. Publishing is the entire
           // browser-side commit for a realtime typed turn.
@@ -1231,11 +1309,17 @@ export function createRealtimeAdapter(
           sent = true;
           emit({ type: "turnCommitted", text: trimmed, source: "typed", id });
         } catch (error) {
-          // A cancellation is not a publication failure: it says nothing was
-          // sent, and the connection's own error is already reported. Rethrow
-          // it unchanged so the caller can restore the draft without treating
-          // the turn as retryable.
-          if (error instanceof RealtimeTurnCancelledError) throw error;
+          // Neither a cancellation nor a missing worker is a publication
+          // failure: nothing was sent, and the caller's own handling keeps the
+          // draft. Rethrow them unchanged so the surface shows their message
+          // instead of a generic transport failure.
+          if (
+            error instanceof RealtimeTurnCancelledError ||
+            error instanceof RealtimeWorkerNotReadyError
+          ) {
+            throw error;
+          }
+          // Anything else is a failed publication, which the surface may retry.
           const message =
             error instanceof Error && error.message
               ? error.message
