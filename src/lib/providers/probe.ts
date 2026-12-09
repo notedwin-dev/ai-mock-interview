@@ -26,6 +26,7 @@ import {
   googleAudioBytesFrom,
 } from "@/lib/ai/tts";
 import { evaluateBaseUrl } from "./ssrf";
+import { invalidateProviderCache } from "./route-cache";
 import {
   decodeMsgpack,
   encodeMsgpack,
@@ -173,6 +174,12 @@ export interface ProbeDeps {
     disable: boolean,
     configurationVersion: number,
   ) => Promise<void>;
+  /**
+   * Drops the user's cached provider routes after a SUCCESSFUL status write
+   * (valid or invalid, including the disable that follows a failed probe).
+   * Default: the shared route cache. A failed write never reaches this hook.
+   */
+  invalidateCache?: (userId: string) => Promise<void>;
 }
 
 function loadStoredRow(
@@ -785,6 +792,7 @@ export async function probeProviderConfiguration(
   const fetchImpl = deps.fetchImpl ?? fetch;
   const socketFactory = deps.socketFactory;
   const save = deps.save ?? saveStoredStatus;
+  const invalidateCache = deps.invalidateCache ?? invalidateProviderCache;
 
   const row = await load(userId, configurationId);
   if (!row) {
@@ -1583,6 +1591,14 @@ export async function probeProviderConfiguration(
         "probe_failed",
         "This configuration changed while it was being tested. Test the current configuration again.",
       );
+    }
+    // Only after the write committed: a failed write must leave the cache as
+    // it was (the database still holds the old status). Invalidation also
+    // covers the disable path, so a cached route cannot outlive a failed probe.
+    try {
+      await invalidateCache(userId);
+    } catch {
+      // The cache is optional; a failed invalidation must not fail the probe.
     }
   }
   return {

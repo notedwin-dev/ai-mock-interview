@@ -43,6 +43,16 @@ describe("createRedisStore", () => {
     expect(fetchImpl.mock.calls[1]![1]!.body).toBe(JSON.stringify(["DEL", "k"]));
   });
 
+  it("sends EVAL with its key count, keys and arguments", async () => {
+    const fetchImpl = fakeFetch(() => okResponse(1));
+    const store = createRedisStore({ ...BASE, fetchImpl });
+    const script = "return 1";
+    await expect(store.eval?.(script, ["k1", "k2"], ["a", 2])).resolves.toBe(1);
+    expect(fetchImpl.mock.calls[0]![1]!.body).toBe(
+      JSON.stringify(["EVAL", script, 2, "k1", "k2", "a", 2]),
+    );
+  });
+
   it("rejects when the service answers with an error status", async () => {
     const store = createRedisStore({
       ...BASE,

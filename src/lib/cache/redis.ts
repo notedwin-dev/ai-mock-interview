@@ -11,6 +11,12 @@ export interface CacheStore {
   get(key: string): Promise<string | null>;
   set(key: string, value: string, ttlSeconds: number): Promise<void>;
   del(key: string): Promise<void>;
+  /**
+   * Optional atomic command used for compare-and-set publishes and
+   * generation bumps. Stores without it can still be used, but the route
+   * cache then degrades to a best-effort non-atomic check.
+   */
+  eval?(script: string, keys: string[], args: Array<string | number>): Promise<unknown>;
 }
 
 export interface RedisStoreOptions {
@@ -74,6 +80,9 @@ export function createRedisStore(options: RedisStoreOptions): CacheStore {
     },
     async del(key) {
       await command(["DEL", key]);
+    },
+    async eval(script, keys, args) {
+      return await command(["EVAL", script, keys.length, ...keys, ...args]);
     },
   };
 }

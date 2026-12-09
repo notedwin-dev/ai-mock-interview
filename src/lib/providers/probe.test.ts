@@ -170,6 +170,7 @@ function runProbe(
     load: async () => row,
     fetchImpl,
     save: async () => {}, // no-op unless a test asserts on persistence
+    invalidateCache: async () => {}, // cache invalidation is asserted in probe.cache.test.ts
     socketFactory: makeSocketFactory().factory,
     ...extra,
   });

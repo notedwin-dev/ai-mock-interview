@@ -18,7 +18,8 @@ import { encryptApiKey } from "./encryption";
 import { resolveForOutboundCall } from "./config";
 import {
   invalidateProviderCache,
-  resetProviderCacheForTests,
+  readCachedRoute,
+  routeSelector,
   setCacheStoreForTests,
 } from "./route-cache";
 
@@ -32,6 +33,37 @@ class MemoryCache implements CacheStore {
   }
   async del(key: string) {
     this.map.delete(key);
+  }
+  async eval(script: string, keys: string[], args: Array<string | number>) {
+    if (script.includes("aimis:bump-generation")) {
+      const next = Number(this.map.get(keys[0]!) ?? "0") + 1;
+      this.map.set(keys[0]!, String(next));
+      this.map.delete(keys[1]!);
+      return 1;
+    }
+    if (script.includes("aimis:conditional-set")) {
+      const current = this.map.get(keys[0]!) ?? "0";
+      if (current !== String(args[0])) return 0;
+      this.map.set(keys[1]!, String(args[1]));
+      return 1;
+    }
+    throw new Error(`unexpected script: ${script}`);
+  }
+}
+
+/** A cache that is configured but unreachable, like a Redis outage. */
+class UnavailableCache implements CacheStore {
+  async get(): Promise<string | null> {
+    throw new Error("redis down");
+  }
+  async set(): Promise<void> {
+    throw new Error("redis down");
+  }
+  async del(): Promise<void> {
+    throw new Error("redis down");
+  }
+  async eval(): Promise<unknown> {
+    throw new Error("redis down");
   }
 }
 
@@ -61,7 +93,10 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  resetProviderCacheForTests();
+  // Leave the shared store explicitly disabled instead of restoring environment
+  // discovery: a developer machine with real Redis credentials in .env must
+  // never turn a hermetic test into a live cache call.
+  setCacheStoreForTests(null);
   delete process.env["PROVIDER_ENCRYPTION_MASTER_KEY"];
   delete process.env["PROVIDER_ENCRYPTION_KEY_VERSION"];
 });
@@ -92,8 +127,35 @@ describe("resolveForOutboundCall with a shared cache", () => {
   });
 
   it("still queries the database when no cache is configured", async () => {
-    resetProviderCacheForTests();
+    setCacheStoreForTests(null);
     await resolveForOutboundCall(USER, "tts", options);
+    await resolveForOutboundCall(USER, "tts", options);
+    expect(dbMocks.findMany).toHaveBeenCalledTimes(2);
+  });
+
+  it("falls back to the database without throwing when Redis is unavailable", async () => {
+    setCacheStoreForTests(new UnavailableCache());
+    const route = await resolveForOutboundCall(USER, "tts", options);
+    expect(route.apiKey).toBe("sk-test-key");
+    await expect(resolveForOutboundCall(USER, "tts", options)).resolves.toEqual(route);
+    expect(dbMocks.findMany).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not repopulate a route invalidated while the database read was running", async () => {
+    // The resolver reads the generation, then the database read blocks while a
+    // concurrent request disables the provider and invalidates the cache.
+    dbMocks.findMany.mockImplementation(async () => {
+      await invalidateProviderCache(USER);
+      return [row()];
+    });
+
+    const route = await resolveForOutboundCall(USER, "tts", options);
+    expect(route.apiKey).toBe("sk-test-key");
+    await expect(
+      readCachedRoute(USER, routeSelector("tts", null, true)),
+    ).resolves.toBeNull();
+
+    // The next lookup must still consult the database: nothing stale remains.
     await resolveForOutboundCall(USER, "tts", options);
     expect(dbMocks.findMany).toHaveBeenCalledTimes(2);
   });

@@ -17,6 +17,7 @@ import {
   invalidateProviderCache,
   readCachedRoute,
   readCachedRuntimeMode,
+  readProviderCacheGeneration,
   routeSelector,
   storeCachedRoute,
 } from "./route-cache";
@@ -935,6 +936,11 @@ export async function resolveForOutboundCall(
   const cachedRoute = await readCachedRoute(parsedUser, selector);
   if (cachedRoute) return cachedRoute;
 
+  // Fence the publish below: if a configuration write invalidates this user
+  // while the query runs, the generation changes and this route is not
+  // written back (an in-flight resolver must never resurrect a disabled row).
+  const cacheGeneration = await readProviderCacheGeneration(parsedUser);
+
   const rows = await db.userProviderConfiguration.findMany({
     where: { userId: parsedUser, isEnabled: true },
     // Latest configuration first; a validated connection still wins below.
@@ -999,8 +1005,12 @@ export async function resolveForOutboundCall(
     apiKey: decryptApiKey(new TextDecoder().decode(envelopeBytes)),
   };
   // Cached sealed with the same master key as the database envelope: the
-  // shared cache never holds a plaintext API key (ADR-0005).
-  await storeCachedRoute(parsedUser, selector, route, shouldCacheMode ? { mode: activeMode } : {});
+  // shared cache never holds a plaintext API key (ADR-0005). The publish is
+  // conditional on the generation read before the database query.
+  await storeCachedRoute(parsedUser, selector, route, {
+    ...(shouldCacheMode ? { mode: activeMode } : {}),
+    generation: cacheGeneration,
+  });
   return route;
 }
 
