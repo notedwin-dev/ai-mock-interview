@@ -6,6 +6,10 @@ import { useRouter } from "next/navigation";
 import { Loader2, Mic, MicOff, Video, VideoOff, Volume2 } from "lucide-react";
 import type { InvitationView } from "@/lib/interview/invitations";
 import { saveDevicePreferences } from "@/lib/interview/device-preferences";
+import {
+  RECORDING_CONSENT_VERSION,
+  RECORDING_RETENTION_HOURS,
+} from "@/lib/interview/recording-policy";
 import { evaluationModeLabel } from "@/lib/interview/labels";
 
 // The first render must match the server's output in every time zone; local
@@ -87,6 +91,9 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
   const [micId, setMicId] = useState("");
   const [speakerId, setSpeakerId] = useState("");
   const [cameraId, setCameraId] = useState("");
+  // Explicit opt-in for the private review recording. It is only meaningful
+  // while the camera is on, and is never inferred from a stored preference.
+  const [recordingConsent, setRecordingConsent] = useState(false);
   const [busy, setBusy] = useState(false);
   // A join is a one-way transition: the button stays disabled while the
   // preparation request runs so a double click cannot push the room twice.
@@ -198,8 +205,11 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
   }
 
   function toggleCamera() {
-    if (cameraOn) stopCamera();
-    else void startCamera();
+    if (cameraOn) {
+      // Turning the camera off withdraws the opt-in: no checkbox, no recording.
+      setRecordingConsent(false);
+      stopCamera();
+    } else void startCamera();
   }
 
   function toggleMute() {
@@ -223,6 +233,10 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
       speakerId: speakerId || null,
       muted,
       cameraOn,
+      cameraId: cameraId || null,
+      recordingConsent: cameraOn && recordingConsent,
+      recordingConsentAt: cameraOn && recordingConsent ? Date.now() : null,
+      recordingConsentVersion: cameraOn && recordingConsent ? RECORDING_CONSENT_VERSION : null,
     });
     stopCamera();
     // Prepare the interview in the background, then navigate regardless of the
@@ -369,10 +383,27 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
             </label>
           </div>
           <p className="text-xs text-ink-muted">
-            Your microphone audio is processed by AI to run the interview. The
-            camera preview stays on this device and is not sent anywhere.
-            Microphone and speaker choices apply when you join.
+            Your microphone audio is processed by AI to run the interview. When
+            you turn the camera on, this interview can be recorded for your own
+            review: only you can watch it, it is never sent to the AI, and it is
+            deleted after {RECORDING_RETENTION_HOURS} hours. Microphone, speaker
+            and camera choices apply when you join.
           </p>
+          {cameraOn ? (
+            <label className="flex items-start gap-3 rounded-2xl border border-line bg-surface px-4 py-3 text-sm text-ink-soft">
+              <input
+                type="checkbox"
+                checked={recordingConsent}
+                onChange={(event) => setRecordingConsent(event.target.checked)}
+                className="mt-0.5 h-4 w-4 accent-emerald-500"
+              />
+              <span>
+                Record this interview for my own review. Only I can watch it, it
+                is never sent to the AI, and it is deleted after{" "}
+                {RECORDING_RETENTION_HOURS} hours.
+              </span>
+            </label>
+          ) : null}
           {micPermissionFailed ? (
             <div className="flex flex-wrap items-center gap-2">
               <p className="text-xs text-amber-300" role="status">
@@ -400,10 +431,16 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
             Your interview begins when you join. Introduce yourself in the room
             to start the conversation.
           </p>
+          {cameraOn && !recordingConsent ? (
+            <p className="text-xs text-ink-muted">
+              Tick the recording consent box above, or turn the camera off, to
+              join.
+            </p>
+          ) : null}
           <button
             type="button"
             onClick={join}
-            disabled={busy || joining}
+            disabled={busy || joining || (cameraOn && !recordingConsent)}
             aria-busy={joining}
             className="btn-primary w-full justify-center px-6">
             {joining ? "Preparing your interview..." : "Join now"}

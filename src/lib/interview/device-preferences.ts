@@ -1,7 +1,7 @@
 /**
- * Device and microphone choices made in the waiting room, carried into the live
- * room (FR-INTERVIEW-005/009). They describe this browser session only: they
- * live in `sessionStorage` and are never sent to the server.
+ * Device, microphone and recording choices made in the waiting room, carried
+ * into the live room (FR-INTERVIEW-005/009). They describe this browser session
+ * only: they live in `sessionStorage` and are never sent to the server.
  */
 export const DEVICE_PREFERENCES_KEY = "aimis:interview-devices";
 
@@ -10,10 +10,19 @@ export interface DevicePreferences {
   speakerId: string | null;
   muted: boolean;
   /**
-   * The waiting room's local camera preview choice. It is a preference only:
-   * the interview room has no camera control and never records video.
+   * The waiting room's local camera choice. The interview room has no camera
+   * control: when this and `recordingConsent` are true, it starts the private
+   * review recording once and never shows a preview.
    */
   cameraOn: boolean;
+  /** The camera previewed and recorded in the waiting room, if one was chosen. */
+  cameraId: string | null;
+  /** Explicit opt-in to the candidate-only review recording. */
+  recordingConsent: boolean;
+  /** When the opt-in was given (epoch ms), for the server consent record. */
+  recordingConsentAt: number | null;
+  /** Which consent wording the candidate saw. */
+  recordingConsentVersion: string | null;
 }
 
 export const DEFAULT_DEVICE_PREFERENCES: DevicePreferences = {
@@ -21,6 +30,10 @@ export const DEFAULT_DEVICE_PREFERENCES: DevicePreferences = {
   speakerId: null,
   muted: false,
   cameraOn: false,
+  cameraId: null,
+  recordingConsent: false,
+  recordingConsentAt: null,
+  recordingConsentVersion: null,
 };
 
 /** The subset of the Storage API this module needs (injectable in tests). */
@@ -31,6 +44,12 @@ export interface PreferenceStorage {
 
 function deviceId(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function positiveNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? value
+    : null;
 }
 
 /** Parses a stored value defensively: a stale or hand-edited blob is ignored. */
@@ -47,6 +66,12 @@ export function parseDevicePreferences(raw: string | null): DevicePreferences {
       // A value stored before the camera preference existed has no field, and
       // a hand-edited one may hold anything else: both read as "camera off".
       cameraOn: record["cameraOn"] === true,
+      cameraId: deviceId(record["cameraId"]),
+      // Consent is never inferred: only an explicit stored `true` counts, so a
+      // legacy or tampered value can never start a recording.
+      recordingConsent: record["recordingConsent"] === true,
+      recordingConsentAt: positiveNumber(record["recordingConsentAt"]),
+      recordingConsentVersion: deviceId(record["recordingConsentVersion"]),
     };
   } catch {
     return DEFAULT_DEVICE_PREFERENCES;
@@ -111,7 +136,18 @@ export function readStoredDevicePreferences(
 export function realtimeInterviewPreferences(
   stored: DevicePreferences | null,
 ): DevicePreferences {
-  return stored ?? { micId: null, speakerId: null, muted: true, cameraOn: false };
+  return (
+    stored ?? {
+      micId: null,
+      speakerId: null,
+      muted: true,
+      cameraOn: false,
+      cameraId: null,
+      recordingConsent: false,
+      recordingConsentAt: null,
+      recordingConsentVersion: null,
+    }
+  );
 }
 
 export function saveDevicePreferences(

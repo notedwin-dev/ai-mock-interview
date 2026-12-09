@@ -1,0 +1,353 @@
+/**
+ * Browser-only camera recorder for the candidate's own review.
+ *
+ * The stream is video only (no audio constraints are requested) and is recorded
+ * locally with MediaRecorder. Nothing here talks to a provider; the only
+ * network call is the bounded multipart upload in `uploadRecording`.
+ */
+import {
+  RECORDING_CONSENT_VERSION,
+  normalizeRecordingMimeType,
+  type RecordingMimeType,
+} from "./recording-policy";
+
+const MIME_CANDIDATES = [
+  "video/webm;codecs=vp9",
+  "video/webm;codecs=vp8",
+  "video/webm",
+  // Safari-family browsers may only expose MP4 recording; the upload route
+  // accepts it as the documented fallback.
+  "video/mp4",
+] as const;
+
+/** Target bitrate; 2 Mbps is plenty for a review-quality 720p stream. */
+const VIDEO_BITS_PER_SECOND = 2_000_000;
+
+/** Emit data periodically so a long interview never buffers one huge blob. */
+const RECORDER_TIMESLICE_MS = 1_000;
+
+export interface MediaRecorderLike {
+  ondataavailable: ((event: { data: Blob }) => void) | null;
+  onstop: (() => void) | null;
+  start(timeslice?: number): void;
+  stop(): void;
+}
+
+export interface MediaRecorderConstructorLike {
+  new (
+    stream: MediaStream,
+    options?: { mimeType?: string; videoBitsPerSecond?: number },
+  ): MediaRecorderLike;
+  isTypeSupported?(type: string): boolean;
+}
+
+export interface CameraRecording {
+  /** Requested device, or the browser default when omitted. */
+  start(deviceId?: string): Promise<void>;
+  /** Resolves with the recorded blob, or null when nothing was captured. */
+  stop(): Promise<Blob | null>;
+  /** Releases tracks and stops the recorder; safe to call more than once. */
+  dispose(): void;
+  /** The container chosen at start time, exposed for the upload helper. */
+  readonly mimeType: RecordingMimeType | null;
+}
+
+export interface UploadRecordingResult {
+  ok: boolean;
+  status: number;
+}
+
+/**
+ * Pick the first supported container. `isTypeSupported` is injectable so the
+ * preference order can be tested without a browser.
+ */
+export function selectRecordingMimeType(
+  isTypeSupported: (type: string) => boolean = defaultIsTypeSupported,
+): string | null {
+  for (const type of MIME_CANDIDATES) {
+    try {
+      if (isTypeSupported(type)) return type;
+    } catch {
+      // A throwing capability probe is treated as "unsupported".
+    }
+  }
+  return null;
+}
+
+function defaultIsTypeSupported(type: string): boolean {
+  if (typeof MediaRecorder === "undefined") return false;
+  return MediaRecorder.isTypeSupported(type);
+}
+
+export interface CreateCameraRecordingOptions {
+  getUserMedia?: (constraints: MediaStreamConstraints) => Promise<MediaStream>;
+  MediaRecorderImpl?: MediaRecorderConstructorLike;
+}
+
+export function createCameraRecording(
+  options: CreateCameraRecordingOptions = {},
+): CameraRecording {
+  let stream: MediaStream | null = null;
+  let recorder: MediaRecorderLike | null = null;
+  let chunks: Blob[] = [];
+  let mimeType: RecordingMimeType | null = null;
+  let starting: Promise<void> | null = null;
+  let stopped: Promise<Blob | null> | null = null;
+  let disposed = false;
+
+  function releaseTracks(): void {
+    const current = stream;
+    stream = null;
+    current?.getTracks().forEach((track) => {
+      try {
+        track.stop();
+      } catch {
+        // A track that is already ended must not break cleanup.
+      }
+    });
+  }
+
+  function resolveConstructor(): MediaRecorderConstructorLike | null {
+    if (options.MediaRecorderImpl) return options.MediaRecorderImpl;
+    if (typeof MediaRecorder === "undefined") return null;
+    return MediaRecorder as unknown as MediaRecorderConstructorLike;
+  }
+
+  async function begin(deviceId?: string): Promise<void> {
+    const request =
+      options.getUserMedia ??
+      ((constraints: MediaStreamConstraints) =>
+        navigator.mediaDevices.getUserMedia(constraints));
+
+    try {
+      stream = await request({
+        video: deviceId ? { deviceId: { exact: deviceId } } : true,
+        audio: false,
+      });
+      if (disposed) {
+        releaseTracks();
+        return;
+      }
+
+      const Recorder = resolveConstructor();
+      if (!Recorder) {
+        releaseTracks();
+        throw new Error("MediaRecorder is not available in this browser.");
+      }
+
+      const selected = selectRecordingMimeType((type) =>
+        Recorder.isTypeSupported ? Recorder.isTypeSupported(type) : true,
+      );
+      mimeType = normalizeRecordingMimeType(selected);
+
+      const created = new Recorder(stream, {
+        ...(selected ? { mimeType: selected } : {}),
+        videoBitsPerSecond: VIDEO_BITS_PER_SECOND,
+      });
+      created.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) chunks.push(event.data);
+      };
+      recorder = created;
+      created.start(RECORDER_TIMESLICE_MS);
+    } catch (error) {
+      recorder = null;
+      releaseTracks();
+      throw error;
+    }
+  }
+
+  function finalizeStop(): Promise<Blob | null> {
+    const current = recorder;
+    if (!current) {
+      releaseTracks();
+      return Promise.resolve(null);
+    }
+
+    return new Promise<Blob | null>((resolve) => {
+      current.onstop = () => {
+        const data = chunks;
+        chunks = [];
+        recorder = null;
+        releaseTracks();
+        if (data.length === 0) {
+          resolve(null);
+          return;
+        }
+        resolve(
+          new Blob(data, {
+            type: mimeType ? `video/${mimeType === "video/mp4" ? "mp4" : "webm"}` : "video/webm",
+          }),
+        );
+      };
+      try {
+        current.stop();
+      } catch {
+        chunks = [];
+        recorder = null;
+        releaseTracks();
+        resolve(null);
+      }
+    });
+  }
+
+  return {
+    get mimeType() {
+      return mimeType;
+    },
+
+    async start(deviceId?: string) {
+      if (disposed || starting || stopped || recorder) return;
+      starting = begin(deviceId).finally(() => {
+        starting = null;
+      });
+      await starting;
+    },
+
+    stop() {
+      if (!stopped) {
+        stopped = (starting ?? Promise.resolve())
+          .catch(() => undefined)
+          .then(() => finalizeStop());
+      }
+      return stopped;
+    },
+
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      if (!stopped) {
+        const current = recorder;
+        recorder = null;
+        if (current) {
+          try {
+            current.onstop = null;
+            current.stop();
+          } catch {
+            // Stopping an already-stopped recorder is a no-op.
+          }
+        }
+        chunks = [];
+        stopped = Promise.resolve(null);
+      }
+      releaseTracks();
+    },
+  };
+}
+
+export interface UploadRecordingOptions {
+  fetchImpl?: typeof fetch;
+  mimeType?: string | null;
+  consentedAt?: string | Date;
+  consentVersion?: string;
+  timeoutMs?: number;
+}
+
+/**
+ * POST the recording as multipart form data. Never throws: failures are
+ * surfaced as `{ ok: false }` so the interview can carry on silently.
+ */
+export async function uploadRecording(
+  sessionId: string,
+  blob: Blob,
+  options: UploadRecordingOptions = {},
+): Promise<UploadRecordingResult> {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const controller = new AbortController();
+  const timeoutMs = options.timeoutMs ?? 60_000;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const baseType =
+      normalizeRecordingMimeType(options.mimeType) ??
+      normalizeRecordingMimeType(blob.type) ??
+      "video/webm";
+    const form = new FormData();
+    form.set(
+      "file",
+      blob,
+      baseType === "video/mp4" ? "recording.mp4" : "recording.webm",
+    );
+    form.set("mimeType", baseType);
+    const consentedAt = options.consentedAt ?? new Date();
+    form.set(
+      "consentedAt",
+      (consentedAt instanceof Date ? consentedAt : new Date(consentedAt)).toISOString(),
+    );
+    form.set("consentVersion", options.consentVersion ?? RECORDING_CONSENT_VERSION);
+
+    const response = await fetchImpl(
+      `/api/v1/interviews/${encodeURIComponent(sessionId)}/recording`,
+      {
+        method: "POST",
+        body: form,
+        headers: { accept: "application/json" },
+        signal: controller.signal,
+      },
+    );
+    return { ok: response.ok, status: response.status };
+  } catch {
+    return { ok: false, status: 0 };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface InterviewRecordingOptions {
+  sessionId: string;
+  consentedAt: string;
+  consentVersion?: string;
+  getUserMedia?: (constraints: MediaStreamConstraints) => Promise<MediaStream>;
+  MediaRecorderImpl?: MediaRecorderConstructorLike;
+  fetchImpl?: typeof fetch;
+  onActiveChange?: (active: boolean) => void;
+}
+
+/**
+ * Room-facing wrapper: starts at most one recorder, uploads the blob at most
+ * once, and never throws. All failures leave the interview untouched.
+ */
+export function createInterviewRecording(options: InterviewRecordingOptions): {
+  start(deviceId?: string): Promise<void>;
+  stopAndUpload(): Promise<void>;
+  dispose(): void;
+} {
+  const camera = createCameraRecording({
+    getUserMedia: options.getUserMedia,
+    MediaRecorderImpl: options.MediaRecorderImpl,
+  });
+  let started = false;
+  let upload: Promise<void> | null = null;
+
+  return {
+    async start(deviceId?: string) {
+      if (started) return;
+      started = true;
+      try {
+        await camera.start(deviceId);
+        options.onActiveChange?.(true);
+      } catch {
+        options.onActiveChange?.(false);
+      }
+    },
+
+    stopAndUpload() {
+      if (upload) return upload;
+      upload = (async () => {
+        const blob = await camera.stop().catch(() => null);
+        options.onActiveChange?.(false);
+        if (!blob || blob.size === 0) return;
+        await uploadRecording(options.sessionId, blob, {
+          fetchImpl: options.fetchImpl,
+          mimeType: camera.mimeType,
+          consentedAt: options.consentedAt,
+          consentVersion: options.consentVersion,
+        });
+      })().catch(() => undefined);
+      return upload;
+    },
+
+    dispose() {
+      camera.dispose();
+    },
+  };
+}

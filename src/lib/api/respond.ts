@@ -2,6 +2,7 @@ import { ProfileError } from "@/lib/profile/service";
 import { ResumeFileError } from "@/lib/profile/resume-file";
 import { AccountDeletionError } from "@/lib/account/service";
 import { InterviewError } from "@/lib/interview/service";
+import { RecordingError } from "@/lib/interview/recording-policy";
 import { ProviderConfigError } from "@/lib/providers/config";
 import { LlmError } from "@/lib/ai/llm";
 import { z } from "zod";
@@ -89,6 +90,17 @@ export function errorResponse(error: unknown): Response {
         : error.code === "not_found"
           ? 404
           : 409; // invalid_state / provider_route_missing are conflict-shaped
+    return jsonError(status, error.code, error.message);
+  }
+  if (error instanceof RecordingError) {
+    const status =
+      error.code === "not_found"
+        ? 404
+        : error.code === "file_too_large"
+          ? 413
+          : error.code === "unsupported_type"
+            ? 415
+            : 400;
     return jsonError(status, error.code, error.message);
   }
   if (error instanceof ProviderConfigError) {

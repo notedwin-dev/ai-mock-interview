@@ -1,6 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
 import { purgeExpiredAccounts } from "@/lib/account/service";
+import { purgeExpiredRecordings } from "@/lib/interview/recordings";
 
 /**
  * Scheduled account-deletion sweep (FR-AUTH-009, ADR-0004).
@@ -39,8 +40,14 @@ async function handle(request: Request): Promise<NextResponse> {
   }
 
   try {
-    const result = await purgeExpiredAccounts();
-    return NextResponse.json(result, { headers: { "Cache-Control": "no-store" } });
+    const [accounts, recordings] = await Promise.all([
+      purgeExpiredAccounts(),
+      purgeExpiredRecordings(),
+    ]);
+    return NextResponse.json(
+      { ...accounts, recordingsPurged: recordings.purged },
+      { headers: { "Cache-Control": "no-store" } },
+    );
   } catch {
     return NextResponse.json(
       { error: { code: "internal_error" } },

@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { EndInterviewButton } from "@/components/interview/EndInterviewButton";
@@ -27,6 +28,11 @@ import { requestEndInterview } from "@/lib/interview/end-interview-client";
 import { readStoredDevicePreferences } from "@/lib/interview/device-preferences";
 import type { InvitationView } from "@/lib/interview/invitations";
 import { evaluationModeLabel } from "@/lib/interview/labels";
+import { createInterviewRecording } from "@/lib/interview/recording";
+import {
+  RECORDING_CONSENT_VERSION,
+  RECORDING_RETENTION_HOURS,
+} from "@/lib/interview/recording-policy";
 
 /**
  * The room needs a fresh adapter, not a retry of the old one. The hook reports
@@ -342,6 +348,66 @@ export function InterviewRoom({
     initialMicOn,
   });
 
+  // The waiting room is the only place that can turn the camera on, and its
+  // checkbox is the consent. Nothing here asks for either again: the room just
+  // records the same camera once the conversation is live, for the candidate's
+  // own review. Failures are silent, so a denied camera or a failed upload can
+  // never disturb the interview.
+  const shouldRecord =
+    storedDevices?.cameraOn === true &&
+    storedDevices.recordingConsent === true &&
+    storedDevices.recordingConsentAt !== null &&
+    storedDevices.recordingConsentVersion === RECORDING_CONSENT_VERSION;
+  const recordingLive =
+    view.status === "ready" ||
+    view.status === "listening" ||
+    view.status === "thinking" ||
+    view.status === "speaking";
+  const recordingFinished = view.status === "finishing" || view.status === "done";
+  const recorderRef = useRef<ReturnType<typeof createInterviewRecording> | null>(
+    null,
+  );
+  const recorderStartedRef = useRef(false);
+  const recorderStoppedRef = useRef(false);
+  const [recordingActive, setRecordingActive] = useState(false);
+
+  useEffect(() => {
+    if (!shouldRecord || !recordingLive || recorderStartedRef.current) return;
+    recorderStartedRef.current = true;
+    const recorder = createInterviewRecording({
+      sessionId: interview.sessionId,
+      consentedAt: new Date(
+        storedDevices?.recordingConsentAt ?? Date.now(),
+      ).toISOString(),
+      consentVersion: storedDevices?.recordingConsentVersion ?? undefined,
+      onActiveChange: setRecordingActive,
+    });
+    recorderRef.current = recorder;
+    void recorder.start(storedDevices?.cameraId ?? undefined);
+  }, [interview.sessionId, recordingLive, shouldRecord, storedDevices]);
+
+  useEffect(() => {
+    if (!shouldRecord || !recordingFinished) return;
+    const recorder = recorderRef.current;
+    if (!recorder || recorderStoppedRef.current) return;
+    recorderStoppedRef.current = true;
+    void recorder.stopAndUpload();
+  }, [recordingFinished, shouldRecord]);
+
+  // A navigation away from the room ends the recording too. `stopAndUpload`
+  // is single-flight, so this cannot upload a second copy after the finish
+  // effect already stopped the recorder.
+  useEffect(() => {
+    return () => {
+      const recorder = recorderRef.current;
+      recorderRef.current = null;
+      if (!recorder) return;
+      recorderStoppedRef.current = true;
+      void recorder.stopAndUpload();
+      recorder.dispose();
+    };
+  }, []);
+
   // Rejoin is a new connection attempt, never a retry of the disposed one.
   // The gate is already open from attempt > 0; keeping joinRequested true
   // also prevents the Join control from reappearing.
@@ -363,6 +429,7 @@ export function InterviewRoom({
       onRejoin={rejoin}
       audioPlaybackBlocked={audioPlayback.blocked}
       onStartAudio={audioPlayback.startAudio}
+      recordingActive={recordingActive}
     />
   );
 }
@@ -382,6 +449,7 @@ function InterviewRoomView({
   onRejoin,
   audioPlaybackBlocked,
   onStartAudio,
+  recordingActive,
 }: {
   view: ConversationRoomView;
   token: string;
@@ -393,6 +461,7 @@ function InterviewRoomView({
   onRejoin: () => void;
   audioPlaybackBlocked: boolean;
   onStartAudio: () => Promise<void>;
+  recordingActive: boolean;
 }) {
   const showJoin =
     isPresetRealtime &&
@@ -454,11 +523,21 @@ function InterviewRoomView({
         // transcript continues, but the interviewer is inaudible until the
         // browser receives a user gesture. The shared notice disappears when
         // LiveKit reports playback resumed.
-        notices: isPresetRealtime ? (
-          <AudioPlaybackNotice
-            blocked={audioPlaybackBlocked}
-            onStartAudio={onStartAudio}
-          />
+        notices: isPresetRealtime || recordingActive ? (
+          <>
+            {isPresetRealtime ? (
+              <AudioPlaybackNotice
+                blocked={audioPlaybackBlocked}
+                onStartAudio={onStartAudio}
+              />
+            ) : null}
+            {recordingActive ? (
+              <p className="text-xs text-ink-muted" role="status">
+                Camera recording for your review. Deleted after{" "}
+                {RECORDING_RETENTION_HOURS} hours.
+              </p>
+            ) : null}
+          </>
         ) : undefined,
         // A disconnected realtime room needs a new adapter, not the hook's
         // last-action retry. Other retryable failures keep the generic retry.
