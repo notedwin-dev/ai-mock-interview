@@ -33,6 +33,17 @@ function deferred<T = void>(): {
   return { promise, resolve, reject };
 }
 
+/** Await a call that must reject, returning its adapter error. */
+async function rejectionOf(promise: Promise<unknown>): Promise<ComposedAdapterError> {
+  try {
+    await promise;
+  } catch (cause) {
+    if (cause instanceof ComposedAdapterError) return cause;
+    throw cause;
+  }
+  throw new Error("expected the call to reject");
+}
+
 interface HarnessOptions {
   opening?: ComposedUtterance[];
   /** Turns restored on a reload; rendered, never spoken. */
@@ -871,7 +882,7 @@ describe("createComposedAdapter mute flush", () => {
     expect(h.calls.submit).toHaveLength(1);
     expect(
       h.events.filter((event) => event.type === "error").map((event) => event.error.code),
-    ).toContain("provider_rejected");
+    ).toEqual(["provider_rejected"]);
 
     // A repeated flush finds no capture: the failed words were discarded, not
     // retained for another attempt with the same or a new key.
@@ -881,6 +892,99 @@ describe("createComposedAdapter mute flush", () => {
     expect(
       h.events.filter((event) => event.type === "turnCommitted"),
     ).toHaveLength(0);
+  });
+
+  it("keeps the finalized transcript on the single error when the voice submission fails", async () => {
+    const h = harness({
+      finalizeQueue: [{ text: "  Hello there  ", itemId: "asr-1" }],
+      submitFailures: 1,
+    });
+    await h.adapter.setMic(true);
+
+    const thrown = await rejectionOf(h.adapter.flushSpoken());
+    // The thrown error carries the same copy the room is shown.
+    expect(thrown.info).toEqual({
+      code: "provider_rejected",
+      message: "The provider rejected that turn.",
+      retryable: true,
+      unsavedText: "Hello there",
+    });
+
+    // Exactly one visible error, and it names the words the candidate spoke.
+    expect(h.events.filter((event) => event.type === "error")).toEqual([
+      {
+        type: "error",
+        error: {
+          code: "provider_rejected",
+          message: "The provider rejected that turn.",
+          retryable: true,
+          unsavedText: "Hello there",
+        },
+      },
+    ]);
+
+    // A copy is not a retry payload: neither a repeated flush nor a mute
+    // resubmits the answer.
+    await h.adapter.flushSpoken();
+    await h.adapter.setMic(false);
+    expect(h.calls.submit).toHaveLength(1);
+    expect(
+      h.events.filter((event) => event.type === "turnCommitted"),
+    ).toHaveLength(0);
+  });
+
+  it("keeps the transcript on the error a failed mute submission throws", async () => {
+    const h = harness({
+      finalizeQueue: [{ text: "Trailing words", itemId: "asr-9" }],
+      submitFailures: 1,
+    });
+    await h.adapter.setMic(true);
+
+    const thrown = await rejectionOf(h.adapter.setMic(false));
+    expect(thrown.info.unsavedText).toBe("Trailing words");
+    expect(
+      h.events
+        .filter((event) => event.type === "error")
+        .map((event) => event.error),
+    ).toEqual([
+      {
+        code: "provider_rejected",
+        message: "The provider rejected that turn.",
+        retryable: true,
+        unsavedText: "Trailing words",
+      },
+    ]);
+    expect(h.calls.submit).toHaveLength(1);
+
+    // Muting again and enabling a fresh capture do not replay the words.
+    await h.adapter.setMic(false);
+    await h.adapter.setMic(true);
+    expect(h.calls.submit).toHaveLength(1);
+  });
+
+  it("does not attach unsavedText when transcription itself fails", async () => {
+    const h = harness({ finalizeFailures: 1 });
+    await h.adapter.setMic(true);
+
+    const thrown = await rejectionOf(h.adapter.flushSpoken());
+    expect(thrown.info).toEqual({
+      code: "asr_refused",
+      message: "The recording could not be transcribed.",
+      retryable: true,
+    });
+    expect(thrown.info).not.toHaveProperty("unsavedText");
+
+    const errors = h.events.filter(
+      (event): event is Extract<ConversationEvent, { type: "error" }> =>
+        event.type === "error",
+    );
+    expect(errors).toHaveLength(1);
+    expect(errors[0].error).toEqual({
+      code: "asr_refused",
+      message: "The recording could not be transcribed.",
+      retryable: true,
+    });
+    expect(errors[0].error).not.toHaveProperty("unsavedText");
   });
 
   it("reports a failed mute submission once and opens a fresh capture on enable", async () => {
@@ -1198,6 +1302,7 @@ describe("createComposedAdapter mute flush", () => {
       code: "stale_answer",
       message: "The conversation has moved on.",
       retryable: false,
+      unsavedText: "My first answer",
     });
 
     // The failed answer is discarded; restarting opens a fresh capture.
@@ -1234,6 +1339,7 @@ describe("createComposedAdapter mute flush", () => {
       code: "invalid_state",
       message: "The conversation has moved on.",
       retryable: true,
+      unsavedText: "First answer",
     });
 
     // Nothing is retained: the next enable starts a capture, not a retry.

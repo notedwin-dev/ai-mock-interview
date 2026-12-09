@@ -38,6 +38,17 @@ export interface ConversationErrorInfo {
   code: string;
   message: string;
   retryable: boolean;
+  /**
+   * The finalized transcript of a spoken answer that was already transcribed
+   * but could not be saved. A transport that owns the microphone (composed)
+   * has this text and must not lose it when the submission fails; a transport
+   * that has no browser-side transcript (realtime voice) omits it.
+   *
+   * It is a copy for the room to show, never a retry payload: the answer is
+   * reported once and never resent, so this text is not routed back through
+   * the submission path.
+   */
+  unsavedText?: string;
 }
 
 /**
@@ -194,6 +205,9 @@ export interface ConversationScript {
  * `discardSpoken` report whether capture actually resumed, so the hook stops
  * inferring microphone state from an error code; v7 lets the hook name the
  * utterance it has on screen, because a held final can be replaced by a newer
- * partial and only the hook knows which one the candidate sees.
+ * partial and only the hook knows which one the candidate sees; v8 lets an
+ * error carry `unsavedText`, the finalized voice transcript that was spoken but
+ * could not be saved, so the room can show the candidate's words instead of
+ * losing them (it is not a retry payload).
  */
-export const CONVERSATION_CONTRACT_VERSION = 7;
+export const CONVERSATION_CONTRACT_VERSION = 8;

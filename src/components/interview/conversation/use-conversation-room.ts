@@ -465,6 +465,12 @@ export function captionAfterTurnCommitted(input: {
  * the caption it submitted for a voice answer, and the commit clears the
  * screen only when that exact caption is still the one on display. A newer
  * partial keeps its own line and is never wiped by an earlier answer.
+ *
+ * Identity, not shared words, decides when both sides are keyed. A newer partial
+ * can legitimately be a prefix of an older answer's finalized text ("I" while
+ * "I built an API" commits); clearing it would wipe the caption the candidate is
+ * watching and its discard target. The text/prefix path is only for an unkeyed
+ * caption or submission, where words are the only identity available.
  */
 export function ownsSubmittedCaption(input: {
   active: CandidateCaptionView;
@@ -477,13 +483,127 @@ export function ownsSubmittedCaption(input: {
   const activeText = input.active.text.trim();
   if (!activeText) return false;
   if (input.active.itemId && submitted.itemId) {
-    if (input.active.itemId === submitted.itemId) return true;
-    // A different item id may still be the same utterance when the provider
-    // finalized more words than the live caption held. Clearing it is safe only
-    // while the visible text is a prefix of what actually committed.
+    return input.active.itemId === submitted.itemId;
   }
   const committedText = input.committed.text.trim();
   return activeText === committedText || committedText.startsWith(activeText);
+}
+
+/**
+ * Keeps the candidate's own words when a spoken answer was transcribed but not
+ * saved. The draft is a courtesy so the words are not lost; it is never sent
+ * automatically, because answer retries were removed on purpose.
+ */
+export function answerDraftAfterError(input: {
+  unsavedText?: string | null;
+  currentDraft: string;
+}): string {
+  const unsaved = input.unsavedText?.trim() ?? "";
+  if (!unsaved) return input.currentDraft;
+  if (input.currentDraft.trim()) return input.currentDraft;
+  return unsaved;
+}
+
+/**
+ * The caption a voice answer was submitted from. One record exists per
+ * submission, never a single shared slot: an earlier answer may still be posting
+ * when the candidate mutes on a newer partial, and that newer record must not
+ * replace the earlier one. The ledger is small and bounded so a commit that
+ * never arrives cannot grow it for the room lifetime.
+ */
+export interface SubmittedCaptionRecord {
+  text: string;
+  itemId: string | null;
+}
+
+export const MAX_SUBMITTED_CAPTIONS = 8;
+
+/** Record a caption at submit time, dropping the oldest beyond the bound. */
+export function noteSubmittedCaption(
+  records: readonly SubmittedCaptionRecord[],
+  caption: SubmittedCaptionRecord,
+): SubmittedCaptionRecord[] {
+  const next = [...records, { text: caption.text, itemId: caption.itemId }];
+  return next.length > MAX_SUBMITTED_CAPTIONS
+    ? next.slice(next.length - MAX_SUBMITTED_CAPTIONS)
+    : next;
+}
+
+/** Forget the record for a submission that will never commit. */
+export function forgetSubmittedCaption(
+  records: readonly SubmittedCaptionRecord[],
+  caption: SubmittedCaptionRecord,
+): SubmittedCaptionRecord[] {
+  const index = records.findIndex(
+    (record) =>
+      (record.itemId ?? null) === (caption.itemId ?? null) &&
+      record.text.trim() === caption.text.trim(),
+  );
+  if (index < 0) return records.slice();
+  return [...records.slice(0, index), ...records.slice(index + 1)];
+}
+
+export interface SubmittedCaptionConsumption {
+  /** The record this commit finalized owned the caption on screen. */
+  owned: boolean;
+  /** Every record except the one this commit consumed. */
+  remaining: SubmittedCaptionRecord[];
+}
+
+/**
+ * Consume at most one record for a committed turn. A commit can only settle its
+ * own submission: an older answer committing must leave a newer answer's record
+ * in place, so only the record whose caption this turn finalized is removed.
+ *
+ * The adapter does not expose the commit id to `commitTurn`/`flushSpoken`, only
+ * on `turnCommitted`, so the turn is matched to its record by the text it
+ * posted. An exact match is preferred; otherwise the longest submitted caption
+ * that the committed text extends is the same utterance finalized with more
+ * words. A commit that matches no record (a typed answer, restored history, an
+ * unrelated turn) consumes nothing and clears nothing. The committed id is the
+ * replay identity: once its record is consumed, a replay cannot clear again.
+ */
+export function consumeSubmittedCaption(input: {
+  records: readonly SubmittedCaptionRecord[];
+  active: CandidateCaptionView;
+  committed: { text: string; id?: string };
+}): SubmittedCaptionConsumption {
+  const committedText = input.committed.text.trim();
+  if (!committedText) {
+    return { owned: false, remaining: input.records.slice() };
+  }
+  let index = input.records.findIndex(
+    (record) => record.text.trim() === committedText,
+  );
+  if (index < 0) {
+    let longest = 0;
+    for (let position = 0; position < input.records.length; position += 1) {
+      const caption = input.records[position].text.trim();
+      if (
+        caption.length > longest &&
+        caption.length > 0 &&
+        committedText.startsWith(caption)
+      ) {
+        longest = caption.length;
+        index = position;
+      }
+    }
+  }
+  if (index < 0) {
+    return { owned: false, remaining: input.records.slice() };
+  }
+  const record = input.records[index];
+  return {
+    owned: ownsSubmittedCaption({
+      active: input.active,
+      submitted: record,
+      committed: { text: input.committed.text },
+    }),
+    remaining: [
+      ...input.records.slice(0, index),
+      ...input.records.slice(index + 1),
+    ],
+  };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1122,6 +1242,32 @@ export function completionAfterFlushWait(
   return { save: true, retainAnswer: false, fence: outcome === "timeout" };
 }
 
+export interface FlushRejectionRecovery {
+  /**
+   * Completion-only action for a plan that was already ready to save. It runs
+   * `beginCompletion()` again, which never resubmits audio: the rejected flush
+   * is gone and the answer is reported as not saved. Null while the plan is not
+   * ready, because there is nothing to save yet.
+   */
+  action: RetryAction | null;
+  retryable: boolean;
+}
+
+/**
+ * A rejected mute flush aborts the save so the room can report the lost answer.
+ * When the plan was already ready (`readyToFinish`), aborting without an action
+ * leaves the candidate unable to persist it at all: the only remaining work is
+ * completion, not the answer. Install a save-only retry in that case. The answer
+ * itself is never retried or replayed.
+ */
+export function flushRejectionRecovery(input: {
+  planReady: boolean;
+}): FlushRejectionRecovery {
+  return input.planReady
+    ? { action: { type: "complete" }, retryable: true }
+    : { action: null, retryable: false };
+}
+
 /**
  * Once completion has given up on a mute flush, the flush is fenced: a turn it
  * later settles with must not be applied. Only candidate transcript output is
@@ -1424,6 +1570,17 @@ export function retryActionAfterAdapterError(input: {
 }
 
 /**
+ * The room has not opened yet. A commit cannot reach a transport that is still
+ * connecting or has already failed to connect, so a rejection in this state is
+ * about the room, not the answer.
+ */
+export function isStartupFailureStatus(
+  status: ConversationStatus,
+): boolean {
+  return status === "connecting" || status === "idle";
+}
+
+/**
  * The error code a rejection carries. A transport error exposes `code`
  * directly; the composed adapter rethrows a sanitized failure with the same
  * code under `info`. Both shapes are read, because the hook only sees the
@@ -1510,6 +1667,47 @@ export function commitRejectionEffect(input: {
     restoreTypedDraft: input.source === "typed",
     restoreCaption: input.source === "voice",
   };
+}
+
+/**
+ * Whether the room is still in the startup-failure state: it has not opened and
+ * an error already armed a start retry. A commit rejection in this state is a
+ * consequence of the failed opening, so it must not replace the start retry
+ * with a dead-end answer error. Once the room has opened, the same rejection is
+ * an ordinary answer failure with no retry.
+ */
+export function startupFailureActive(input: {
+  adapterStatus: ConversationStatus;
+  roomRetryable: boolean;
+  failedAction: RetryAction | null;
+}): boolean {
+  return (
+    isStartupFailureStatus(input.adapterStatus) &&
+    (input.roomRetryable || input.failedAction?.type === "start")
+  );
+}
+
+export interface CommitRejectionRecovery {
+  /** Publish the rejection. A cancelled turn keeps the disconnect error. */
+  report: boolean;
+  retryable: boolean;
+  /** Re-arm the start retry; the answer is never resent. */
+  retryStart: boolean;
+}
+
+export function commitRejectionRecovery(input: {
+  cancelled: boolean;
+  adapterStatus: ConversationStatus;
+  roomRetryable: boolean;
+  failedAction: RetryAction | null;
+}): CommitRejectionRecovery {
+  if (input.cancelled) {
+    return { report: false, retryable: false, retryStart: false };
+  }
+  if (startupFailureActive(input)) {
+    return { report: true, retryable: true, retryStart: true };
+  }
+  return { report: true, retryable: false, retryStart: false };
 }
 
 interface RoomState {
@@ -1602,14 +1800,16 @@ export function useConversationRoom({
   const commitOrderRef = useRef<CommitOrderState>(EMPTY_COMMIT_ORDER);
   const captionItemIdRef = useRef<string | null>(null);
   /**
-   * The caption a voice answer was submitted from. The composed adapter commits
-   * with its submission key, so the commit clears the screen by this identity
-   * instead of the id on the event.
+   * The captions voice answers were submitted from, one record per submission.
+   * A composed adapter commits with its submission key, so the commit clears the
+   * screen by the caption recorded here instead of the id on the event. Keeping
+   * every pending record means an earlier answer's commit cannot consume a newer
+   * answer's caption.
    */
-  const submittedCaptionRef = useRef<{
-    text: string;
-    itemId: string | null;
-  } | null>(null);
+  const submittedCaptionsRef = useRef<SubmittedCaptionRecord[]>([]);
+  // The plan asked to finish. A mute flush that rejects during completion must
+  // still leave a way to save the ready plan.
+  const readyToFinishRef = useRef(false);
   const lastActionRef = useRef<RetryAction | null>(null);
   const failedActionRef = useRef<RetryAction | null>(null);
   // The flush a mute (or its retry) is still waiting on. Completion waits for
@@ -1751,10 +1951,17 @@ export function useConversationRoom({
       // answer is not retried: its caption is restored and the loss is reported.
       completionRunningRef.current = false;
       micBusyRef.current = false;
-      failedActionRef.current = null;
-      lastActionRef.current = null;
-      const lostCaption = submittedCaptionRef.current?.text ?? "";
-      submittedCaptionRef.current = null;
+      const lostCaption =
+        submittedCaptionsRef.current[submittedCaptionsRef.current.length - 1]
+          ?.text ?? "";
+      submittedCaptionsRef.current = [];
+      // A plan that was already ready still needs a way to be saved. The recovery
+      // action runs completion only: it never resubmits audio.
+      const recovery = flushRejectionRecovery({
+        planReady: readyToFinishRef.current,
+      });
+      failedActionRef.current = recovery.action;
+      lastActionRef.current = recovery.action;
       update({
         completion: "idle",
         typedLocked: false,
@@ -1762,7 +1969,7 @@ export function useConversationRoom({
         micBusy: false,
         micLevel: 0,
         isUserSpeaking: false,
-        retryable: false,
+        retryable: recovery.retryable,
         error: "Your answer was not saved.",
         ...(lostCaption && !viewRef.current.candidateCaption.trim()
           ? { candidateCaption: lostCaption }
@@ -1881,17 +2088,33 @@ export function useConversationRoom({
           }
           const cancelled = isTurnCancelled(cause);
           const rejected = commitRejectionEffect({ source, cancelled });
-          if (!cancelled) {
-            // An answer failure is never retryable. Report it as not saved and
-            // leave the words in place instead.
+          const recovery = commitRejectionRecovery({
+            cancelled,
+            adapterStatus: viewRef.current.adapterStatus,
+            roomRetryable: viewRef.current.retryable,
+            failedAction: failedActionRef.current,
+          });
+          if (recovery.report) {
+            // An answer failure is never replayed. A rejection while the room
+            // still failed to open is a consequence of that failure: keep the
+            // start retry visible instead of replacing it with a dead-end answer
+            // error. The typed words are restored below either way.
+            if (recovery.retryStart) {
+              failedActionRef.current = { type: "start" };
+              lastActionRef.current = { type: "start" };
+            }
             update({
-              retryable: false,
-              error: messageFrom(
-                cause,
-                source === "typed"
-                  ? "Your typed answer was not saved."
-                  : "Your spoken answer was not saved.",
-              ),
+              retryable: recovery.retryable,
+              ...(recovery.retryStart && viewRef.current.error !== null
+                ? {}
+                : {
+                    error: messageFrom(
+                      cause,
+                      source === "typed"
+                        ? "Your typed answer was not saved."
+                        : "Your spoken answer was not saved.",
+                    ),
+                  }),
             });
           }
           if (rejected.restoreTypedDraft) {
@@ -2002,10 +2225,10 @@ export function useConversationRoom({
           commitOrderRef.current = decision.state;
           if (decision.submit) {
             if (decision.submit.source === "voice") {
-              submittedCaptionRef.current = {
-                text,
-                itemId: event.itemId ?? null,
-              };
+              submittedCaptionsRef.current = noteSubmittedCaption(
+                submittedCaptionsRef.current,
+                { text, itemId: event.itemId ?? null },
+              );
             }
             void enqueueCommit(
               decision.submit.text,
@@ -2045,21 +2268,19 @@ export function useConversationRoom({
           });
           commitOrderRef.current = decision.state;
           if (event.source === "voice") {
-            // The composed adapter commits with its submission key, so the
-            // caption clears by the identity the hook submitted, not by the id
-            // on the event. Consumed either way: this submission is settled.
-            const submitted = submittedCaptionRef.current;
-            submittedCaptionRef.current = null;
-            if (
-              ownsSubmittedCaption({
-                active: {
-                  text: viewRef.current.candidateCaption,
-                  itemId: captionItemIdRef.current,
-                },
-                submitted,
-                committed: { text: event.text },
-              })
-            ) {
+            // One record per submission: the commit consumes only the caption it
+            // finalized, so an older answer settling cannot wipe a newer partial
+            // that is still posting. An unrelated commit consumes nothing.
+            const consumed = consumeSubmittedCaption({
+              records: submittedCaptionsRef.current,
+              active: {
+                text: viewRef.current.candidateCaption,
+                itemId: captionItemIdRef.current,
+              },
+              committed: { text: event.text, id: event.id },
+            });
+            submittedCaptionsRef.current = consumed.remaining;
+            if (consumed.owned) {
               captionItemIdRef.current = null;
               update({ candidateCaption: "" });
             }
@@ -2105,6 +2326,7 @@ export function useConversationRoom({
           break;
         }
         case "readyToFinish": {
+          readyToFinishRef.current = true;
           void beginCompletion();
           break;
         }
@@ -2120,9 +2342,9 @@ export function useConversationRoom({
           // retryable errors replay the action that is still in flight. A failed
           // relay restart is reported by discardSpoken()'s result, not inferred
           // from an error code.
-          const startupFailed =
-            viewRef.current.adapterStatus === "connecting" ||
-            viewRef.current.adapterStatus === "idle";
+          const startupFailed = isStartupFailureStatus(
+            viewRef.current.adapterStatus,
+          );
           const deadCapture = captureDeadAfterError({
             retryable: event.error.retryable,
             startupFailed,
@@ -2147,7 +2369,13 @@ export function useConversationRoom({
             stopMicLevel();
             update(micViewAfterRestartFailure());
           }
+          const retainedDraft = answerDraftAfterError({
+            unsavedText: event.error.unsavedText,
+            currentDraft: typedDraftRef.current,
+          });
+          typedDraftRef.current = retainedDraft;
           update({
+            typedDraft: retainedDraft,
             retryable: action !== null,
             // Sticky until a start attempt or `done`: once the room is gone,
             // later errors from teardown must not hide the rejoin affordance.
@@ -2371,8 +2599,14 @@ export function useConversationRoom({
       if (plan.kind === "stop" && plan.flush) {
         // The visible caption is the submission's identity. Record it before the
         // adapter can finalize a longer turn, so the commit can clear exactly the
-        // line the candidate is watching.
-        submittedCaptionRef.current = submittedCaption;
+        // line the candidate is watching. Each mute adds its own record: an
+        // earlier answer may still be posting when this one is muted.
+        if (submittedCaption) {
+          submittedCaptionsRef.current = noteSubmittedCaption(
+            submittedCaptionsRef.current,
+            submittedCaption,
+          );
+        }
         const outcome = await flushThenReleaseCapture({
           flushSpoken: () => trackFlush(adapter.flushSpoken()),
           stopCapture: () => adapter.stopCapture(),
@@ -2382,7 +2616,12 @@ export function useConversationRoom({
           failure = { kind: "answer", message: flushFailure.message };
           // No replay is offered. Release provider capture best-effort so the
           // room does not keep a retained capture session alive.
-          submittedCaptionRef.current = null;
+          if (submittedCaption) {
+            submittedCaptionsRef.current = forgetSubmittedCaption(
+              submittedCaptionsRef.current,
+              submittedCaption,
+            );
+          }
           void adapter.stopCapture().catch(() => undefined);
           if (
             submittedCaption &&
@@ -2432,13 +2671,20 @@ export function useConversationRoom({
         if (failure.kind === "answer") {
           // The answer is lost. It is never replayed, but the room reports that
           // plainly and the caption restoration above keeps the words visible.
-          failedActionRef.current = null;
-          lastActionRef.current = null;
+          // A ready plan can already have installed a completion-only save while
+          // this flush was settling. That action is not the replayed answer, so
+          // the mute cleanup must not remove it.
+          const saveAction =
+            failedActionRef.current?.type === "complete"
+              ? failedActionRef.current
+              : null;
+          failedActionRef.current = saveAction;
+          lastActionRef.current = saveAction;
           update({
             micOn: false,
             isUserSpeaking: false,
             micLevel: 0,
-            retryable: false,
+            retryable: saveAction !== null,
             error: failure.message,
           });
           return;
@@ -2549,8 +2795,15 @@ export function useConversationRoom({
         // candidate starts afterwards is a new answer that a later mute still
         // submits normally. The caption is cleared so the replaced words cannot
         // be flushed later.
+        const discardedCaption = {
+          text: viewRef.current.candidateCaption,
+          itemId: captionItemIdRef.current,
+        };
         captionItemIdRef.current = null;
-        submittedCaptionRef.current = null;
+        submittedCaptionsRef.current = forgetSubmittedCaption(
+          submittedCaptionsRef.current,
+          discardedCaption,
+        );
         update({ candidateCaption: "" });
         const micWasOn = micOnRef.current;
         // A mute that is already settling owns the microphone. This discard
@@ -2782,7 +3035,8 @@ export function useConversationRoom({
       setView(INITIAL_STATE);
       commitOrderRef.current = EMPTY_COMMIT_ORDER;
       captionItemIdRef.current = null;
-      submittedCaptionRef.current = null;
+      submittedCaptionsRef.current = [];
+      readyToFinishRef.current = false;
       speakingRef.current = false;
       micOnRef.current = false;
       micBusyRef.current = false;

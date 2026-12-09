@@ -410,9 +410,14 @@ export function createComposedAdapter(
     cause: unknown,
     fallback: ConversationErrorInfo,
     withStatus = true,
+    unsavedText?: string,
   ): ComposedAdapterError {
     if (cause instanceof ComposedAdapterError) return cause;
     const info = mapComposedError(cause, fallback);
+    // A spoken answer that was transcribed but not saved keeps its words on
+    // the one error the hook sees. This is a copy for display, not a retry
+    // payload: the adapter never resends it.
+    if (unsavedText) info.unsavedText = unsavedText;
     if (!disposed) emitError(info, withStatus);
     return new ComposedAdapterError(info);
   }
@@ -594,6 +599,7 @@ export function createComposedAdapter(
     signal: AbortSignal,
     retained: TurnIdentity | null = null,
     retainedOwner: number | null = null,
+    unsavedText?: string,
   ): Promise<void> {
     const text = rawText.trim();
     if (!text) return;
@@ -629,7 +635,10 @@ export function createComposedAdapter(
       // identity (and the unit it was pinned to) so nothing can replay it, even
       // if the same words are spoken again as a new answer.
       releaseRetainedUnit(retainedOwner);
-      throw fail(cause, COMPOSED_ERROR_FALLBACKS.turn);
+      // A captured answer already has its finalized transcript; carry it so the
+      // one failure the candidate sees still shows what they said. This is a
+      // copy for the room, not a retry payload.
+      throw fail(cause, COMPOSED_ERROR_FALLBACKS.turn, true, unsavedText);
     }
     emit({ type: "turnCommitted", text, source, id: identity.id });
 
@@ -732,7 +741,7 @@ export function createComposedAdapter(
         id: createId(),
         ...(unitId !== undefined ? { expectedUnitId: unitId } : {}),
       };
-      return postTurn(text, "voice", signal, identity, owner);
+      return postTurn(text, "voice", signal, identity, owner, text);
     });
   }
 

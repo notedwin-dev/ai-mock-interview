@@ -110,10 +110,14 @@ describe("shellBaseProps typed fallback", () => {
   });
 
   it("locks the typed input while the plan is saving", () => {
-    const locked = shellBaseProps(makeView({ typedLocked: true }));
+    const view = { typedDraft: "answer", status: "ready" as const };
+    // With a nonblank draft and a live status, Send is enabled until the lock
+    // is the reason it stops, so the lock itself is what this asserts.
+    expect(shellBaseProps(makeView(view)).typed.submitDisabled).toBe(false);
+    const locked = shellBaseProps(makeView({ ...view, typedLocked: true }));
     expect(locked.typed.inputDisabled).toBe(true);
     expect(locked.typed.submitDisabled).toBe(true);
-    expect(shellBaseProps(makeView({ typedLocked: false })).typed.inputDisabled).toBe(
+    expect(shellBaseProps(makeView({ ...view, typedLocked: false })).typed.inputDisabled).toBe(
       false,
     );
   });

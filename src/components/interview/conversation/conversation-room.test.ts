@@ -10,19 +10,25 @@ import {
   captionAfterTurnCommitted,
   captureDeadAfterError,
   commitRejectionEffect,
+  commitRejectionRecovery,
   committedCandidateLine,
   completeThenClose,
   completionAfterFlushWait,
+  consumeSubmittedCaption,
   createMicOperationQueue,
   createStartGate,
   discardFailureState,
   discardOwnsRestart,
   discardRestartDecision,
   discardSupersededAnswer,
+  flushRejectionRecovery,
   flushThenReleaseCapture,
+  forgetSubmittedCaption,
   isStaleAnswer,
+  isStartupFailureStatus,
   isSupersededVoice,
   isTurnCancelled,
+  MAX_SUBMITTED_CAPTIONS,
   micDuringCaptureRelease,
   micEnableFailureState,
   micStateAfterRestart,
@@ -34,7 +40,9 @@ import {
   muteFlushFailure,
   nextCommitAction,
   nextMicAction,
+  noteSubmittedCaption,
   ownsSubmittedCaption,
+  answerDraftAfterError,
   releaseCaptureForCompletion,
   retryActionAfterAdapterError,
   settleInFlightFlush,
@@ -1108,6 +1116,25 @@ describe("captionAfterTurnCommitted", () => {
   });
 });
 
+describe("answerDraftAfterError (unsaved words are kept, never resent)", () => {
+  it("puts the transcribed answer in the draft when nothing is typed", () => {
+    expect(
+      answerDraftAfterError({ unsavedText: "  I built the billing service.  ", currentDraft: "" }),
+    ).toBe("I built the billing service.");
+  });
+
+  it("never overwrites words the candidate is already typing", () => {
+    expect(
+      answerDraftAfterError({ unsavedText: "I built the billing service.", currentDraft: "Actually" }),
+    ).toBe("Actually");
+  });
+
+  it("leaves the draft alone when the failure carried no transcript", () => {
+    expect(answerDraftAfterError({ unsavedText: null, currentDraft: "typed" })).toBe("typed");
+    expect(answerDraftAfterError({ unsavedText: "   ", currentDraft: "" })).toBe("");
+  });
+});
+
 describe("ownsSubmittedCaption (mute submission clears its own caption)", () => {
   // A mute submits the live caption the candidate can see. The adapter may
   // finalize more words than that caption held, so the shorter line must clear
@@ -1122,24 +1149,38 @@ describe("ownsSubmittedCaption (mute submission clears its own caption)", () => 
     ).toBe(true);
   });
 
-  it("clears a shorter caption that is a prefix of the committed text", () => {
+  it("clears a shorter same-utterance caption when ids are absent", () => {
+    // Without ids the visible prefix is the only identity a short caption has.
     expect(
       ownsSubmittedCaption({
-        active: { text: "I built", itemId: "asr-7" },
-        submitted: { text: "I built", itemId: "asr-9" },
+        active: { text: "I built", itemId: null },
+        submitted: { text: "I built", itemId: null },
         committed: { text: "I built an API" },
       }),
     ).toBe(true);
   });
 
-  it("clears equal text even when the item ids differ", () => {
+  it("keeps a different item id even when its text is a prefix of the commit", () => {
+    // A newer partial can be a prefix of an older answer's finalized text. Its
+    // own id proves it is a different caption, so the older commit must not wipe
+    // it (and with it the discard target the candidate can see).
+    expect(
+      ownsSubmittedCaption({
+        active: { text: "I built", itemId: "asr-8" },
+        submitted: { text: "I built", itemId: "asr-7" },
+        committed: { text: "I built an API" },
+      }),
+    ).toBe(false);
+  });
+
+  it("keeps equal text from a different item id", () => {
     expect(
       ownsSubmittedCaption({
         active: { text: "Frontend engineer", itemId: "asr-8" },
         submitted: { text: "Frontend engineer", itemId: "asr-7" },
         committed: { text: "  Frontend engineer  " },
       }),
-    ).toBe(true);
+    ).toBe(false);
   });
 
   it("keeps a newer partial that arrives before the commit settles", () => {
@@ -1194,6 +1235,98 @@ describe("ownsSubmittedCaption (mute submission clears its own caption)", () => 
         committed: { text: "Frontend engineer" },
       }),
     ).toBe(false);
+  });
+});
+
+describe("submitted caption ledger (one record per submission)", () => {
+  it("clears only the caption of the submission that committed", () => {
+    // Submission A is still posting when the candidate mutes on newer partial B.
+    // B gets its own record, so A's commit cannot consume or clear it.
+    let records = noteSubmittedCaption([], {
+      text: "I built an API",
+      itemId: "item-a",
+    });
+    records = noteSubmittedCaption(records, {
+      text: "So the",
+      itemId: "item-b",
+    });
+
+    const commitA = consumeSubmittedCaption({
+      records,
+      active: { text: "So the", itemId: "item-b" },
+      committed: { text: "I built an API", id: "turn-a" },
+    });
+    expect(commitA.owned).toBe(false);
+    expect(commitA.remaining).toEqual([{ text: "So the", itemId: "item-b" }]);
+
+    const commitB = consumeSubmittedCaption({
+      records: commitA.remaining,
+      active: { text: "So the", itemId: "item-b" },
+      committed: { text: "So the answer", id: "turn-b" },
+    });
+    expect(commitB.owned).toBe(true);
+    expect(commitB.remaining).toEqual([]);
+  });
+
+  it("clears a single pending mute when its own turn commits", () => {
+    const records = noteSubmittedCaption([], {
+      text: "Frontend engineer",
+      itemId: "asr-7",
+    });
+    const consumed = consumeSubmittedCaption({
+      records,
+      active: { text: "Frontend engineer", itemId: "asr-7" },
+      committed: { text: "Frontend engineer", id: "turn-1" },
+    });
+    expect(consumed.owned).toBe(true);
+    expect(consumed.remaining).toEqual([]);
+  });
+
+  it("does not clear a newer different-id partial that happens to be a prefix", () => {
+    const records = noteSubmittedCaption([], {
+      text: "I built",
+      itemId: "item-a",
+    });
+    const consumed = consumeSubmittedCaption({
+      records,
+      active: { text: "I", itemId: "item-b" },
+      committed: { text: "I built an API", id: "turn-a" },
+    });
+    expect(consumed.owned).toBe(false);
+    expect(consumed.remaining).toEqual([]);
+  });
+
+  it("consumes nothing for a commit that matches no submission", () => {
+    const records = noteSubmittedCaption([], {
+      text: "I built an API",
+      itemId: "item-a",
+    });
+    const consumed = consumeSubmittedCaption({
+      records,
+      active: { text: "So the", itemId: "item-b" },
+      committed: { text: "A typed answer", id: "turn-typed" },
+    });
+    expect(consumed.owned).toBe(false);
+    expect(consumed.remaining).toEqual(records);
+  });
+
+  it("bounds the ledger and forgets a submission that will never commit", () => {
+    let records: ReturnType<typeof noteSubmittedCaption> = [];
+    for (let index = 0; index < MAX_SUBMITTED_CAPTIONS + 1; index += 1) {
+      records = noteSubmittedCaption(records, {
+        text: `answer ${index}`,
+        itemId: `item-${index}`,
+      });
+    }
+    expect(records).toHaveLength(MAX_SUBMITTED_CAPTIONS);
+    expect(records[0].itemId).toBe("item-1");
+
+    const forgotten = forgetSubmittedCaption(records, {
+      text: "answer 3",
+      itemId: "item-3",
+    });
+    expect(forgotten).toHaveLength(MAX_SUBMITTED_CAPTIONS - 1);
+    expect(forgotten.some((record) => record.itemId === "item-3")).toBe(false);
   });
 });
 
@@ -1668,6 +1801,87 @@ describe("completionAfterFlushWait", () => {
       retainAnswer: false,
       fence: false,
     });
+  });
+  it("goes straight to completion after a successful flush", () => {
+    // A successful flush keeps its answer, so the save proceeds without any
+    // recovery action and nothing is retained or fenced.
+    expect(completionAfterFlushWait("settled")).toEqual({
+      save: true,
+      retainAnswer: false,
+      fence: false,
+    });
+    expect(flushRejectionRecovery({ planReady: true }).action).toEqual({
+      type: "complete",
+    });
+  });
+});
+
+describe("flushRejectionRecovery (failed mute during planner completion)", () => {
+  it("offers a completion-only save action for a ready plan, never an answer retry", () => {
+    const recovery = flushRejectionRecovery({ planReady: true });
+    expect(recovery).toEqual({
+      action: { type: "complete" },
+      retryable: true,
+    });
+    // The retry runs `beginCompletion()`; it must not resubmit or replay audio.
+    expect(recovery.action?.type).not.toBe("setMic");
+    expect(recovery.action?.type).not.toBe("start");
+  });
+
+  it("offers no retry when the plan was not ready to save", () => {
+    expect(flushRejectionRecovery({ planReady: false })).toEqual({
+      action: null,
+      retryable: false,
+    });
+  });
+});
+
+describe("commitRejectionRecovery (typed answer during failed startup)", () => {
+  const failedStartup = {
+    adapterStatus: "connecting" as const,
+    roomRetryable: true,
+    failedAction: { type: "start" as const },
+  };
+
+  it("keeps the start retry visible when the room never opened", () => {
+    expect(
+      commitRejectionRecovery({ cancelled: false, ...failedStartup }),
+    ).toEqual({ report: true, retryable: true, retryStart: true });
+  });
+
+  it("reports an ordinary answer rejection without a retry after the room opened", () => {
+    expect(
+      commitRejectionRecovery({
+        cancelled: false,
+        adapterStatus: "listening",
+        roomRetryable: false,
+        failedAction: null,
+      }),
+    ).toEqual({ report: true, retryable: false, retryStart: false });
+  });
+
+  it("does not arm a start retry before any startup failure", () => {
+    const recovery = commitRejectionRecovery({
+      cancelled: false,
+      adapterStatus: "connecting",
+      roomRetryable: false,
+      failedAction: null,
+    });
+    expect(recovery.retryStart).toBe(false);
+    expect(recovery.retryable).toBe(false);
+  });
+
+  it("leaves a cancelled turn's disconnect error alone", () => {
+    expect(
+      commitRejectionRecovery({ cancelled: true, ...failedStartup }),
+    ).toEqual({ report: false, retryable: false, retryStart: false });
+  });
+
+  it("recognises the startup states and stops recognising them once open", () => {
+    expect(isStartupFailureStatus("idle")).toBe(true);
+    expect(isStartupFailureStatus("connecting")).toBe(true);
+    expect(isStartupFailureStatus("ready")).toBe(false);
+    expect(isStartupFailureStatus("listening")).toBe(false);
   });
 });
 
