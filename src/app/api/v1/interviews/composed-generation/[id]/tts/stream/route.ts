@@ -4,6 +4,7 @@ import { isFishAudio } from "@/lib/ai/tts";
 import { streamFishTts } from "@/lib/ai/fish-tts-stream";
 import { requireApiAccount } from "@/lib/auth/guard";
 import { GenerationError, requireComposedOwnership } from "@/lib/interview/generation";
+import { TTS_SETUP_REQUIRED } from "@/lib/interview/labels";
 import { resolveForOutboundCall } from "@/lib/providers/config";
 
 // Fish free tier can take ~60 s to synthesize a long reply; the default 30 s
@@ -61,7 +62,7 @@ export async function POST(
     return jsonError(500, "internal_error", "Something went wrong. Try again.");
   }
   if (voice.status === "rejected") {
-    return jsonError(409, "voice_not_configured", "No text-to-speech provider is enabled.");
+    return jsonError(409, "voice_not_configured", TTS_SETUP_REQUIRED);
   }
 
   const resolved = voice.value;

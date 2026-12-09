@@ -3,6 +3,7 @@ import { InvalidJsonBodyError, jsonError, parseJsonBody } from "@/lib/api/respon
 import { synthesizeSpeech, TtsError } from "@/lib/ai/tts";
 import { requireApiAccount } from "@/lib/auth/guard";
 import { assertComposedOwner, GenerationError } from "@/lib/interview/generation";
+import { TTS_SETUP_REQUIRED } from "@/lib/interview/labels";
 import { resolveForOutboundCall } from "@/lib/providers/config";
 
 const bodySchema = z
@@ -29,7 +30,7 @@ export async function POST(
     try {
       resolved = await resolveForOutboundCall(userId, "tts");
     } catch {
-      return jsonError(409, "voice_not_configured", "No text-to-speech provider is enabled.");
+      return jsonError(409, "voice_not_configured", TTS_SETUP_REQUIRED);
     }
     const audio = await synthesizeSpeech(
       {
@@ -64,7 +65,7 @@ export async function POST(
       // Provider text can contain URLs or credential fragments; use fixed copy.
       return error.code === "unsupported_provider"
         ? jsonError(422, "voice_unsupported", "The configured voice provider has no supported wire.")
-        : jsonError(502, "provider_failed", "The configured voice provider could not synthesise this message.");
+        : jsonError(502, "provider_failed", "The voice provider did not answer just now. Try again in a moment.");
     }
     return jsonError(500, "internal_error", "Something went wrong. Try again.");
   }

@@ -323,7 +323,7 @@ export async function synthesizeSpeech(
     throw new TtsError("generation_failed", "The configured voice provider could not be reached.");
   }
   if (!response.ok) {
-    throw new TtsError("generation_failed", "The configured voice provider could not synthesise this turn.");
+    throw new TtsError("generation_failed", "The voice provider did not answer just now. Try again in a moment.");
   }
   let bytes: Uint8Array;
   try {

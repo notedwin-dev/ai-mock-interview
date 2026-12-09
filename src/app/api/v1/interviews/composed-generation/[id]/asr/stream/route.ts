@@ -10,6 +10,7 @@ import { db } from "@/lib/db";
 import { reduceCumulativeSnapshot } from "@/lib/interview/cumulative-transcript";
 import { getDecisionsApiKey } from "@/lib/interview/decisions-env";
 import { assertComposedOwner, GenerationError } from "@/lib/interview/generation";
+import { ASR_SETUP_REQUIRED } from "@/lib/interview/labels";
 import { createStreamOrder } from "@/lib/interview/stream-order";
 import { continuedSpeaking } from "@/lib/interview/pcm-speech";
 import { decideTurnCompletion } from "@/lib/interview/turn-decision";
@@ -469,7 +470,7 @@ export async function GET(
     try {
       resolved = await resolveForOutboundCall(userId, "asr");
     } catch {
-      return jsonError(409, "voice_not_configured", "No speech-recognition provider is enabled.");
+      return jsonError(409, "voice_not_configured", ASR_SETUP_REQUIRED);
     }
     // The bridge always dials Google. Never hand a custom provider's key to it.
     if (!isLiveTranscribeRoute(resolved)) {

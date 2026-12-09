@@ -24,10 +24,24 @@ export function jsonError(status: number, code: string, message: string): Respon
  * (NFR-SEC-008).
  */
 export function llmErrorProviderResponse(error: LlmError): Response {
+  if (error.code === "invalid_output") {
+    return jsonError(
+      502,
+      "provider_invalid_output",
+      "The AI provider returned a response that could not be used. Try again, and if it repeats check the model in AI configuration.",
+    );
+  }
+  if (error.code === "unsupported") {
+    return jsonError(
+      502,
+      "provider_failed",
+      "This AI provider does not support this request. Choose a supported model in AI configuration.",
+    );
+  }
   return jsonError(
     502,
-    error.code === "invalid_output" ? "provider_invalid_output" : "provider_failed",
-    "The configured provider could not complete this request. Check the configuration and try again.",
+    "provider_failed",
+    "The AI provider did not answer just now. Try again in a moment.",
   );
 }
 

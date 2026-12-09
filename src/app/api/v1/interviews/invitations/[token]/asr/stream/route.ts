@@ -7,6 +7,7 @@ import {
 import { db } from "@/lib/db";
 import { getDecisionsApiKey } from "@/lib/interview/decisions-env";
 import { hashInvitationToken } from "@/lib/interview/invitation-token";
+import { ASR_SETUP_REQUIRED } from "@/lib/interview/labels";
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
 import { createStreamOrder } from "@/lib/interview/stream-order";
 import { reduceCumulativeSnapshot } from "@/lib/interview/cumulative-transcript";
@@ -768,7 +769,7 @@ export async function GET(
       mode: runtimeModeForSession(interview.runtimeMode),
     });
     } catch {
-      return jsonError(409, "voice_not_configured", "No speech-recognition provider is enabled.");
+      return jsonError(409, "voice_not_configured", ASR_SETUP_REQUIRED);
     }
     // The bridge always dials Google. Never hand a custom provider's key to it.
     if (!isLiveTranscribeRoute(resolved)) {
