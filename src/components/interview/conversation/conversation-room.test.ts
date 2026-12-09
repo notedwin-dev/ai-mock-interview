@@ -22,7 +22,6 @@ import {
   isStaleAnswer,
   isSupersededVoice,
   isTurnCancelled,
-  lastActionAfterCommit,
   micDuringCaptureRelease,
   micStateAfterRestart,
   micTapAction,
@@ -32,17 +31,14 @@ import {
   muteFlushFailure,
   nextCommitAction,
   nextMicAction,
-  nextVoiceRetry,
   ownsSubmittedCaption,
   releaseCaptureForCompletion,
   retryActionAfterAdapterError,
   settleInFlightFlush,
   shouldDispatchCommit,
-  shouldResumeInterruptedCompletion,
   statusAfterCompletion,
-  stopCaptureAndResend,
+  typedSubmitAllowed,
   upsertConversationLine,
-  voiceRetrySettled,
   type CommitOrderState,
 } from "./use-conversation-room";
 
@@ -479,7 +475,7 @@ describe("typed answer superseding buffered voice", () => {
       discardSpoken: async () => ({ resumed: false }),
     });
     expect(outcome).toEqual({ error: null, resumed: false });
-    expect(micTapAction({ micOn: false, voiceRetryPending: false })).toBe(
+    expect(micTapAction({ micOn: false })).toBe(
       "start",
     );
   });
@@ -527,7 +523,7 @@ describe("typed answer superseding buffered voice", () => {
     expect(anonymous).toEqual(identified);
     // The transport lost capture while restarting; the next tap starts it
     // instead of muting, exactly as for an identified discard.
-    expect(micTapAction({ micOn: false, voiceRetryPending: false })).toBe(
+    expect(micTapAction({ micOn: false })).toBe(
       "start",
     );
   });
@@ -822,51 +818,6 @@ describe("releaseCaptureForCompletion", () => {
   });
 });
 
-describe("stopCaptureAndResend", () => {
-  it("stops capture before resending the retained answer", async () => {
-    const calls: string[] = [];
-    const outcome = await stopCaptureAndResend({
-      stopCapture: async () => {
-        calls.push("stop");
-      },
-      resend: async () => {
-        calls.push("resend");
-      },
-    });
-    expect(calls).toEqual(["stop", "resend"]);
-    expect(outcome).toEqual({ stopError: null, resendError: null });
-  });
-
-  it("still resends when the stop rejects and surfaces the stop error", async () => {
-    const failure = new Error("stop failed");
-    const calls: string[] = [];
-    const outcome = await stopCaptureAndResend({
-      stopCapture: async () => {
-        calls.push("stop");
-        throw failure;
-      },
-      resend: async () => {
-        calls.push("resend");
-      },
-    });
-    expect(calls).toEqual(["stop", "resend"]);
-    expect(outcome.stopError).toBe(failure);
-    expect(outcome.resendError).toBeNull();
-  });
-
-  it("surfaces a resend failure after capture stops", async () => {
-    const failure = new Error("resend failed");
-    const outcome = await stopCaptureAndResend({
-      stopCapture: async () => undefined,
-      resend: async () => {
-        throw failure;
-      },
-    });
-    expect(outcome.stopError).toBeNull();
-    expect(outcome.resendError).toBe(failure);
-  });
-});
-
 describe("hydrated candidate answers", () => {
   it("never submits a restored answer echoed as a caption after its commit", () => {
     // The adapter emits restored history as turnCommitted; if a final caption
@@ -1145,14 +1096,36 @@ describe("captionAfterTurnCommitted", () => {
   });
 });
 
-describe("ownsSubmittedCaption (composed commit clears its own caption)", () => {
-  // The composed adapter commits with its submission key, so the event id can
-  // never match a caption item id. The hook remembers what it submitted.
-  it("clears the caption it submitted even though the commit id differs", () => {
+describe("ownsSubmittedCaption (mute submission clears its own caption)", () => {
+  // A mute submits the live caption the candidate can see. The adapter may
+  // finalize more words than that caption held, so the shorter line must clear
+  // once the commit lands - without wiping a newer utterance.
+  it("clears the caption it submitted when the item ids match", () => {
     expect(
       ownsSubmittedCaption({
-        active: { text: "Frontend engineer", itemId: "asr-7" },
+        active: { text: "I built", itemId: "asr-7" },
+        submitted: { text: "I built", itemId: "asr-7" },
+        committed: { text: "I built an API" },
+      }),
+    ).toBe(true);
+  });
+
+  it("clears a shorter caption that is a prefix of the committed text", () => {
+    expect(
+      ownsSubmittedCaption({
+        active: { text: "I built", itemId: "asr-7" },
+        submitted: { text: "I built", itemId: "asr-9" },
+        committed: { text: "I built an API" },
+      }),
+    ).toBe(true);
+  });
+
+  it("clears equal text even when the item ids differ", () => {
+    expect(
+      ownsSubmittedCaption({
+        active: { text: "Frontend engineer", itemId: "asr-8" },
         submitted: { text: "Frontend engineer", itemId: "asr-7" },
+        committed: { text: "  Frontend engineer  " },
       }),
     ).toBe(true);
   });
@@ -1162,6 +1135,17 @@ describe("ownsSubmittedCaption (composed commit clears its own caption)", () => 
       ownsSubmittedCaption({
         active: { text: "Frontend engineer. And also backend.", itemId: "asr-8" },
         submitted: { text: "Frontend engineer", itemId: "asr-7" },
+        committed: { text: "Frontend engineer" },
+      }),
+    ).toBe(false);
+  });
+
+  it("keeps shorter unrelated text from a newer utterance", () => {
+    expect(
+      ownsSubmittedCaption({
+        active: { text: "So the", itemId: "asr-8" },
+        submitted: { text: "I built", itemId: "asr-7" },
+        committed: { text: "I built an API" },
       }),
     ).toBe(false);
   });
@@ -1171,12 +1155,14 @@ describe("ownsSubmittedCaption (composed commit clears its own caption)", () => 
       ownsSubmittedCaption({
         active: { text: "Frontend engineer", itemId: null },
         submitted: { text: "Frontend engineer", itemId: null },
+        committed: { text: "Frontend engineer" },
       }),
     ).toBe(true);
     expect(
       ownsSubmittedCaption({
         active: { text: "Backend engineer", itemId: null },
         submitted: { text: "Frontend engineer", itemId: null },
+        committed: { text: "Frontend engineer" },
       }),
     ).toBe(false);
   });
@@ -1186,125 +1172,64 @@ describe("ownsSubmittedCaption (composed commit clears its own caption)", () => 
       ownsSubmittedCaption({
         active: { text: "Frontend engineer", itemId: "asr-7" },
         submitted: null,
+        committed: { text: "Frontend engineer" },
       }),
     ).toBe(false);
     expect(
       ownsSubmittedCaption({
         active: { text: "", itemId: null },
         submitted: { text: "Frontend engineer", itemId: "asr-7" },
+        committed: { text: "Frontend engineer" },
       }),
     ).toBe(false);
   });
 });
 
-describe("flushThenReleaseCapture (failed voice answer recovery)", () => {
-  it("retries the adapter's retained finalized answer with its original identity", async () => {
-    // The caption said "I built"; the provider finalized "I built an API" and
-    // the submission then failed. Retry must send the finalized answer, once.
-    const caption = "I built";
-    const committed: Array<{ text: string; key: string }> = [];
-    let owed: { text: string; key: string } | null = null;
-    let uploads = 0;
-    const flushSpoken = async () => {
-      uploads += 1;
-      if (uploads === 1) {
-        owed = { text: "I built an API", key: "voice:1" };
-        throw new Error("provider rejected the turn");
-      }
-      if (owed) {
-        committed.push(owed);
-        owed = null;
-      }
-    };
-    const stopCapture = async () => undefined;
-
-    const first = await flushThenReleaseCapture({
-      flushSpoken,
-      stopCapture,
-    });
-    expect(first.flushError).not.toBeNull();
-    expect(nextVoiceRetry(first)).toBe("flush");
-
-    const retry = await flushThenReleaseCapture({
-      flushSpoken,
-      stopCapture,
-    });
-    expect(nextVoiceRetry(retry)).toBeNull();
-    expect(committed).toEqual([{ text: "I built an API", key: "voice:1" }]);
-    expect(committed.map((entry) => entry.text)).not.toContain(caption);
-  });
-
-  it("keeps the original key while a resend still fails", async () => {
-    let owed: { text: string; key: string } | null = null;
-    let acceptedKey: string | null = null;
-    const flushSpoken = async () => {
-      if (!owed) {
-        owed = { text: "final answer", key: "voice:7" };
-        throw new Error("still failing");
-      }
-      acceptedKey = owed.key;
-      owed = null;
-    };
-    const stopCapture = async () => undefined;
-
-    const first = await flushThenReleaseCapture({
-      flushSpoken,
-      stopCapture,
-    });
-    const second = await flushThenReleaseCapture({
-      flushSpoken,
-      stopCapture,
-    });
-    expect(nextVoiceRetry(first)).toBe("flush");
-    expect(nextVoiceRetry(second)).toBeNull();
-    expect(acceptedKey).toBe("voice:7");
-  });
-
-  it("does not release capture, or drop the tail, while the flush failed", async () => {
-    let stopCalls = 0;
-    const flushSpoken = async () => {
-      throw new Error("upload failed");
-    };
-    const stopCapture = async () => {
-      stopCalls += 1;
-    };
-
+describe("flushThenReleaseCapture (mute owns the flush, release only after it settles)", () => {
+  it("flushes the buffered answer before stopping capture", async () => {
+    const calls: string[] = [];
     const outcome = await flushThenReleaseCapture({
-      flushSpoken,
-      stopCapture,
+      flushSpoken: async () => {
+        calls.push("flush");
+      },
+      stopCapture: async () => {
+        calls.push("stop");
+      },
     });
-    expect(outcome).toEqual({
-      flushError: expect.any(Error),
-      stopError: null,
-    });
-    // stopCapture is the transport stop that discards the retained recording.
-    expect(stopCalls).toBe(0);
-    expect(nextVoiceRetry(outcome)).toBe("flush");
+    expect(outcome).toEqual({ flushError: null, stopError: null });
+    expect(calls).toEqual(["flush", "stop"]);
   });
 
-  it("after a successful flush a later retry only releases capture", async () => {
-    let flushCalls = 0;
-    const flushSpoken = async () => {
-      flushCalls += 1;
-    };
-    let stopCalls = 0;
-    const stopCapture = async () => {
-      stopCalls += 1;
-      if (stopCalls === 1) throw new Error("stop failed");
-    };
-
-    const first = await flushThenReleaseCapture({
-      flushSpoken,
-      stopCapture,
+  it("does not stop capture when the flush failed", async () => {
+    let stops = 0;
+    const outcome = await flushThenReleaseCapture({
+      flushSpoken: async () => {
+        throw new Error("upload failed");
+      },
+      stopCapture: async () => {
+        stops += 1;
+      },
     });
-    expect(first.flushError).toBeNull();
-    expect(nextVoiceRetry(first)).toBe("release");
-    expect(flushCalls).toBe(1);
+    expect(outcome.flushError).toBeInstanceOf(Error);
+    expect(outcome.stopError).toBeNull();
+    // stopCapture discards the retained tail; the hook releases it itself
+    // after reporting the loss, never as part of a replay.
+    expect(stops).toBe(0);
+  });
 
-    // The hook retries "release" with stopCapture only, never with mute.
-    await stopCapture();
-    expect(stopCalls).toBe(2);
-    expect(flushCalls).toBe(1);
+  it("reports a stop failure after the answer itself was flushed", async () => {
+    let flushes = 0;
+    const outcome = await flushThenReleaseCapture({
+      flushSpoken: async () => {
+        flushes += 1;
+      },
+      stopCapture: async () => {
+        throw new Error("stop failed");
+      },
+    });
+    expect(outcome.flushError).toBeNull();
+    expect(outcome.stopError).toBeInstanceOf(Error);
+    expect(flushes).toBe(1);
   });
 });
 
@@ -1329,17 +1254,17 @@ describe("muteFlushFailure", () => {
     expect(muteFlushFailure({ info: { code: "stale_answer" } }).action).toBeNull();
   });
 
-  it("keeps the retained-answer retry for a transient flush failure", () => {
+  it("reports a transient flush failure as not saved without a retry", () => {
     const transient = muteFlushFailure(new Error("upload failed"));
-    expect(transient.action).toEqual({ type: "voice" });
-    expect(transient.retryable).toBe(true);
-    expect(transient.message).toBe("upload failed");
+    expect(transient.action).toBeNull();
+    expect(transient.retryable).toBe(false);
+    expect(transient.message).toBe("Your answer was not saved.");
   });
 
   it("does not treat another failure code as stale", () => {
     const transient = muteFlushFailure({ code: "network_error", message: "offline" });
-    expect(transient.action).toEqual({ type: "voice" });
-    expect(transient.retryable).toBe(true);
+    expect(transient.action).toBeNull();
+    expect(transient.retryable).toBe(false);
     expect(isStaleAnswer({ code: "invalid_state" })).toBe(false);
     expect(isStaleAnswer(null)).toBe(false);
   });
@@ -1524,75 +1449,18 @@ describe("micViewAfterRestartFailure", () => {
   });
 });
 
-describe("voiceRetrySettled", () => {
-  it("clears the retry slot only when no newer failure owns it", () => {
-    expect(voiceRetrySettled({ failureRecorded: false })).toEqual({
-      clearFailure: true,
-      clearError: true,
-    });
-    // A save that failed while stopCapture was settling owns the retry slot.
-    expect(voiceRetrySettled({ failureRecorded: true })).toEqual({
-      clearFailure: false,
-      clearError: false,
-    });
-  });
-});
-
-describe("lastActionAfterCommit", () => {
-  const commit = {
-    type: "commit" as const,
-    text: "my answer",
-    source: "typed" as const,
-  };
-
-  it("clears the commit record once the adapter accepted it", () => {
-    expect(
-      lastActionAfterCommit({
-        lastAction: commit,
-        committed: commit,
-        succeeded: true,
-      }),
-    ).toBeNull();
-  });
-
-  it("keeps the commit record when it failed", () => {
-    expect(
-      lastActionAfterCommit({
-        lastAction: commit,
-        committed: commit,
-        succeeded: false,
-      }),
-    ).toBe(commit);
-  });
-
-  it("keeps a newer action recorded while the commit was in flight", () => {
-    const newer: typeof commit = { ...commit, text: "later answer" };
-    expect(
-      lastActionAfterCommit({
-        lastAction: newer,
-        committed: commit,
-        succeeded: true,
-      }),
-    ).toBe(newer);
-  });
-});
-
 describe("retryActionAfterAdapterError", () => {
-  const acceptedAnswer = {
-    type: "commit" as const,
-    text: "already accepted",
-    source: "typed" as const,
-  };
+  const stopMicAction = { type: "setMic" as const, on: false };
 
   it.each(["capture_failed", "mic_failed", "bridge_failed"])(
-    "opens the microphone again after %s instead of resending the answer",
+    "opens the microphone again after %s instead of resending an answer",
     (errorCode) => {
       expect(
         retryActionAfterAdapterError({
           retryable: true,
           startupFailed: false,
           errorCode,
-          lastAction: acceptedAnswer,
+          lastAction: stopMicAction,
         }),
       ).toEqual({ type: "setMic", on: true });
     },
@@ -1604,36 +1472,24 @@ describe("retryActionAfterAdapterError", () => {
         retryable: true,
         startupFailed: true,
         errorCode: "open_failed",
-        lastAction: acceptedAnswer,
+        lastAction: stopMicAction,
       }),
     ).toEqual({ type: "start" });
   });
 
   it.each(["turn_failed", "provider_rejected", "invalid_state"])(
-    "resends the answer for an ordinary turn failure like %s",
+    "replays only a microphone action for an ordinary turn failure like %s",
     (errorCode) => {
       expect(
         retryActionAfterAdapterError({
           retryable: true,
           startupFailed: false,
           errorCode,
-          lastAction: acceptedAnswer,
+          lastAction: stopMicAction,
         }),
-      ).toBe(acceptedAnswer);
+      ).toBe(stopMicAction);
     },
   );
-
-  it("replays only the action still in flight for an ordinary retryable error", () => {
-    const flush = { type: "flush" as const };
-    expect(
-      retryActionAfterAdapterError({
-        retryable: true,
-        startupFailed: false,
-        errorCode: "flush_failed",
-        lastAction: flush,
-      }),
-    ).toBe(flush);
-  });
 
   it("offers no retry for a non-retryable stale answer", () => {
     expect(
@@ -1641,7 +1497,7 @@ describe("retryActionAfterAdapterError", () => {
         retryable: false,
         startupFailed: false,
         errorCode: "stale_answer",
-        lastAction: acceptedAnswer,
+        lastAction: stopMicAction,
       }),
     ).toBeNull();
   });
@@ -1716,12 +1572,11 @@ describe("commit rejection", () => {
     expect(isTurnCancelled({ code: "other" })).toBe(false);
   });
 
-  it("restores the draft without retry or an overwritten disconnect error", () => {
+  it("restores the typed draft without a retry or an overwritten disconnect error", () => {
     const effect = commitRejectionEffect({ source: "typed", cancelled: true });
     expect(effect).toEqual({
       restoreTypedDraft: true,
       restoreCaption: false,
-      installRetry: false,
     });
 
     // The room already reported the disconnect; the cancellation must not
@@ -1733,32 +1588,38 @@ describe("commit rejection", () => {
     };
     const after = {
       typedDraft: effect.restoreTypedDraft ? "my typed answer" : before.typedDraft,
-      retryAction: effect.installRetry
-        ? { type: "commit" as const, text: "my typed answer", source: "typed" as const }
-        : null,
-      error: effect.installRetry
-        ? "Your typed answer could not be sent."
-        : before.error,
-      retryable: effect.installRetry ? true : before.retryable,
+      error: before.error,
+      retryable: before.retryable,
     };
     expect(after).toEqual({
       typedDraft: "my typed answer",
-      retryAction: null,
       error: "The interview connection closed.",
       retryable: true,
     });
   });
 
-  it("still installs the retry for an ordinary rejection", () => {
+  it("restores the typed draft after an ordinary rejection and never retries", () => {
     expect(commitRejectionEffect({ source: "typed", cancelled: false })).toEqual({
       restoreTypedDraft: true,
       restoreCaption: false,
-      installRetry: true,
     });
+  });
+
+  it("restores a stale typed answer and never retries", () => {
+    const cause = { code: "stale_answer" };
+    expect(isStaleAnswer(cause)).toBe(true);
+    expect(
+      commitRejectionEffect({
+        source: "typed",
+        cancelled: isTurnCancelled(cause),
+      }),
+    ).toEqual({ restoreTypedDraft: true, restoreCaption: false });
+  });
+
+  it("restores the caption after an ordinary voice rejection and never retries", () => {
     expect(commitRejectionEffect({ source: "voice", cancelled: false })).toEqual({
       restoreTypedDraft: false,
       restoreCaption: true,
-      installRetry: true,
     });
   });
 
@@ -1766,28 +1627,7 @@ describe("commit rejection", () => {
     expect(commitRejectionEffect({ source: "voice", cancelled: true })).toEqual({
       restoreTypedDraft: false,
       restoreCaption: false,
-      installRetry: false,
     });
-  });
-});
-
-describe("shouldResumeInterruptedCompletion", () => {
-  it("resumes the save only after the interrupted retry succeeds", () => {
-    expect(
-      shouldResumeInterruptedCompletion({ interrupted: true, retry: null }),
-    ).toBe(true);
-    expect(
-      shouldResumeInterruptedCompletion({ interrupted: true, retry: "flush" }),
-    ).toBe(false);
-    expect(
-      shouldResumeInterruptedCompletion({ interrupted: true, retry: "release" }),
-    ).toBe(false);
-  });
-
-  it("leaves an ordinary retry alone", () => {
-    expect(
-      shouldResumeInterruptedCompletion({ interrupted: false, retry: null }),
-    ).toBe(false);
   });
 });
 
@@ -1851,16 +1691,35 @@ describe("allowsFencedEvent", () => {
   });
 });
 
+describe("typedSubmitAllowed", () => {
+  const listening = {
+    typedLocked: false,
+    closed: false,
+    persisted: false,
+    completionRunning: false,
+    completionFailed: false,
+  };
+
+  it("accepts typing while the room is listening", () => {
+    expect(typedSubmitAllowed(listening)).toBe(true);
+  });
+
+  it("refuses typing while the plan is saving or locked", () => {
+    expect(typedSubmitAllowed({ ...listening, typedLocked: true })).toBe(false);
+  });
+
+  it("refuses typing once the room is closed, persisted or finishing", () => {
+    expect(typedSubmitAllowed({ ...listening, closed: true })).toBe(false);
+    expect(typedSubmitAllowed({ ...listening, persisted: true })).toBe(false);
+    expect(typedSubmitAllowed({ ...listening, completionRunning: true })).toBe(false);
+    expect(typedSubmitAllowed({ ...listening, completionFailed: true })).toBe(false);
+  });
+});
+
 describe("micTapAction", () => {
-  it("retries the retained answer instead of silently starting a dead capture", () => {
-    expect(micTapAction({ micOn: true, voiceRetryPending: false })).toBe("stop");
-    expect(micTapAction({ micOn: false, voiceRetryPending: false })).toBe("start");
-    // A failed flush leaves the adapter holding the answer; resuming voice
-    // submits it under its original identity and releases the session before a
-    // fresh capture opens.
-    expect(micTapAction({ micOn: false, voiceRetryPending: true })).toBe(
-      "resumeVoice",
-    );
+  it("only stops a live microphone or starts a fresh one", () => {
+    expect(micTapAction({ micOn: true })).toBe("stop");
+    expect(micTapAction({ micOn: false })).toBe("start");
   });
 });
 
@@ -1879,7 +1738,7 @@ describe("release-only retry microphone ownership", () => {
     // A tap would ask for capture here. The busy flag is what makes
     // onToggleMute inert, so that intent never reaches startMic() and cannot
     // queue setMic(true) behind the stop.
-    expect(micTapAction({ micOn: pending.micOn, voiceRetryPending: false })).toBe(
+    expect(micTapAction({ micOn: pending.micOn })).toBe(
       "start",
     );
     expect(micTapAllowed({ ...roomActive, micBusy: pending.micBusy })).toBe(false);

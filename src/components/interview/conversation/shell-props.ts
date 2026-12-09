@@ -60,6 +60,7 @@ export type ConversationShellBaseProps = Pick<
  * the control here keeps the UI from inviting an action that cannot happen.
  */
 function typedSubmitDisabled(view: ConversationRoomView): boolean {
+  if (view.typedLocked) return true;
   if (view.typedDraft.trim() === "") return true;
   return view.status === "finishing" || view.status === "done";
 }
@@ -103,10 +104,8 @@ export function shellBaseProps(view: ConversationRoomView): ConversationShellBas
       // undefined lets the shell render its own fallback. ConversationShell
       // supplies `copy.typedPlaceholder` when a surface wants different wording.
       placeholder: undefined,
-      // The view model exposes no input lock. The hook already ignores typed
-      // submits after completion, so the field stays editable and only the
-      // submit control is disabled (`typedSubmitDisabled`).
-      inputDisabled: false,
+      // Typing is over while the plan is saving and after it is persisted.
+      inputDisabled: view.typedLocked,
       submitDisabled: typedSubmitDisabled(view),
       // The view model exposes no typed-request phase. A pending typed submit is
       // invisible to the shell today; claiming one would invent state.

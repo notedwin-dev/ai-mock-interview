@@ -28,6 +28,7 @@ function makeView(overrides: Partial<ConversationRoomView> = {}): ConversationRo
     micOn: false,
     micBusy: false,
     typedDraft: "",
+    typedLocked: false,
     setTypedDraft: () => {},
     onToggleMute: () => {},
     submitTyped: () => {},
@@ -106,6 +107,15 @@ describe("shellBaseProps typed fallback", () => {
     expect(props.typed.placeholder).toBeUndefined();
     expect(props.typed.inputDisabled).toBe(false);
     expect(props.typed.submitPending).toBe(false);
+  });
+
+  it("locks the typed input while the plan is saving", () => {
+    const locked = shellBaseProps(makeView({ typedLocked: true }));
+    expect(locked.typed.inputDisabled).toBe(true);
+    expect(locked.typed.submitDisabled).toBe(true);
+    expect(shellBaseProps(makeView({ typedLocked: false })).typed.inputDisabled).toBe(
+      false,
+    );
   });
 
   it("disables submit for a blank draft and for terminal statuses", () => {
