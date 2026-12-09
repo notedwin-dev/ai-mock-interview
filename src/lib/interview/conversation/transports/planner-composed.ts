@@ -78,9 +78,12 @@ const BATCH_CHUNK_TIMESLICE_MS = 100;
 /**
  * How often the batch relay gate is sampled between chunks. Two active samples
  * at the ends of a window do not prove the whole window was eligible, so a
- * playback span inside one window needs an interior observation.
+ * playback span inside one window needs an interior observation. Sampling
+ * inside one timeslice also lets a recorder roll as soon as playback ends, so
+ * a short answer muted before the first chunk boundary is still recorded from
+ * a clean generation.
  */
-const BATCH_ELIGIBILITY_SAMPLE_MS = 250;
+const BATCH_ELIGIBILITY_SAMPLE_MS = 50;
 /** How long finalize waits for the recorder's last chunk before releasing. */
 const BATCH_STOP_TIMEOUT_MS = 2_500;
 const BATCH_UPLOAD_FAILED_MESSAGE = "Voice input could not be transcribed. Try again.";
@@ -466,6 +469,11 @@ export function createPlannerComposedTransport({
   let batch: BatchRuntime | null = null;
   let history: ChatMessage[] = [];
   let lastTurn: { key: string; reply: ComposedReply } | null = null;
+  // The opening posts the greeting turn; a submit that starts while it is in
+  // flight must wait for it, or `history = [greeting]` would wipe the answer
+  // that was already appended and the next model request would omit it.
+  let opening: Promise<void> | null = null;
+  let openingError: unknown = null;
 
   let playbackContext: AudioContext | null = null;
   let playbackSources: AudioBufferSourceNode[] = [];
@@ -1109,11 +1117,14 @@ export function createPlannerComposedTransport({
         return null;
       }
 
-      let tailPossible = runtime.pushedAny || runtime.draft.trim().length > 0;
+      const tailPossible = runtime.pushedAny || runtime.draft.trim().length > 0;
       const streamId = runtime.streamId;
       if (streamId) {
-        const flushed = await deleteStream(streamId, linked.signal);
-        if (!flushed) tailPossible = false;
+        // A refused DELETE (for example `stream_unavailable` because the
+        // provider already closed the stream) is not proof that the tail is
+        // gone. Always make the bounded tail wait; the draft is submitted as
+        // captured either way.
+        await deleteStream(streamId, linked.signal);
       }
       runtime.streamId = null;
 
@@ -1392,7 +1403,20 @@ export function createPlannerComposedTransport({
       run.activeAtWindowStart = active;
       return;
     }
-    if (!active) run.windowSawInactive = true;
+    if (!active) {
+      run.windowSawInactive = true;
+      return;
+    }
+    // Playback ended inside a generation that has retained no bytes yet. Roll
+    // now, before the next chunk boundary, so the answer that follows is
+    // recorded from an eligible generation instead of being dropped with the
+    // slice that also contained the interviewer. Nothing has been retained
+    // from this run, so the roll loses only playback audio.
+    if (!run.activeAtWindowStart && !run.headerKept && run.chunks.length === 0) {
+      if (runtime.finalizing || runtime.stopped) return;
+      discardBatchRun(run);
+      createBatchRun(runtime, true);
+    }
   }
 
   /**
@@ -1809,29 +1833,48 @@ export function createPlannerComposedTransport({
     // question, so the caller's greeting/name/ready flag are unused.
     void input;
     ensureUsable();
-    await bindGeneration();
-    const body = await requestJson(
-      `${baseUrl}/turn`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ messages: [] }),
-      },
-      signal,
-    );
-    const result = readAgentResult(body);
-    history = [{ role: "agent", content: result.reply }];
-    if (result.ready) {
-      try {
-        // The opening is a server turn too: a model that fills every plan
-        // field on the greeting must report its ready result exactly like
-        // submitTurn, so the room can start completion immediately.
-        onResult?.(result);
-      } catch {
-        // Ignore observer failures.
+    openingError = null;
+    const run = (async (): Promise<ComposedOpening> => {
+      await bindGeneration();
+      const body = await requestJson(
+        `${baseUrl}/turn`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ messages: [] }),
+        },
+        signal,
+      );
+      const result = readAgentResult(body);
+      history = [{ role: "agent", content: result.reply }];
+      if (result.ready) {
+        try {
+          // The opening is a server turn too: a model that fills every plan
+          // field on the greeting must report its ready result exactly like
+          // submitTurn, so the room can start completion immediately.
+          onResult?.(result);
+        } catch {
+          // Ignore observer failures.
+        }
       }
+      return { utterances: [{ text: result.reply }] };
+    })();
+    // `gate` never rejects: a racing submit awaits it and then rethrows the
+    // stored error, so the opener's own rejection is the only one observed by
+    // the caller and no unhandled rejection is created.
+    const gate = run.then(
+      () => undefined,
+      (error: unknown) => {
+        openingError = error;
+      },
+    );
+    opening = gate;
+    try {
+      return await run;
+    } finally {
+      // Only a newer open may clear the current gate.
+      if (opening === gate) opening = null;
     }
-    return { utterances: [{ text: result.reply }] };
   }
 
   async function submitTurn(
@@ -1853,6 +1896,15 @@ export function createPlannerComposedTransport({
         endCall: lastTurn.reply.endCall,
       };
     }
+
+    // A typed submit can start while the opening greeting is still in flight.
+    // Wait for it so the greeting is already at the front of `history` and the
+    // answer is appended after it, instead of racing an assignment that would
+    // erase the answer from the next model request. If the opening failed,
+    // reject with its error: the caller keeps the draft for a retry rather
+    // than posting an answer with no interview context.
+    if (opening) await raceAbort(opening, signal);
+    if (openingError) throw openingError;
 
     const messages: ChatMessage[] = [...history, { role: "candidate", content: text }];
     await bindGeneration();

@@ -725,7 +725,10 @@ export function createRealtimeAdapter(
       speaker === "candidate" &&
       itemId !== undefined &&
       itemId.startsWith("candidate-typed-") &&
-      consumeTypedEcho(text.trim())
+      // Slice the published text exactly as the worker keys it: trimming first
+      // moves a truncation boundary that falls on a space, so the key would no
+      // longer match the worker's and the echo would become a second answer.
+      consumeTypedEcho(text)
     ) {
       return;
     }

@@ -1169,6 +1169,51 @@ describe("createRealtimeAdapter typed turns", () => {
 
     await adapter.dispose();
   });
+
+  it("consumes a typed echo truncated on the space before its last word", async () => {
+    const room = new FakeRoom();
+    const adapter = createRealtimeAdapter({
+      kind: "interviewer",
+      candidateName: null,
+      room,
+    });
+    const events: ConversationEvent[] = [];
+    adapter.subscribe((event) => events.push(event));
+    await adapter.start(startInput());
+
+    // The worker keys the echo on the raw first 1000 characters, so this key
+    // ends in the space before "b". Trimming the echo before slicing would key
+    // it without that space and append the confirmation as a second answer.
+    const answer = `${"a".repeat(999)} b`;
+    const echo = answer.slice(0, 1_000);
+    expect(echo.endsWith(" ")).toBe(true);
+    await adapter.commitTurn(answer, "typed");
+    const afterTyped = events.length;
+
+    room.emitData({
+      speaker: "candidate",
+      itemId: "candidate-typed-1",
+      text: echo,
+      isFinal: true,
+      revision: 0,
+    });
+    expect(events).toHaveLength(afterTyped);
+
+    // A genuine spoken answer with the same words is still a separate turn.
+    room.emitData({
+      speaker: "candidate",
+      itemId: "c9",
+      text: answer,
+      isFinal: true,
+      revision: 0,
+    });
+    expect(events.slice(afterTyped)).toEqual([
+      { type: "caption", speaker: "candidate", text: answer, itemId: "c9", final: true },
+      { type: "turnCommitted", text: answer, source: "voice", id: "voice:c9" },
+    ]);
+
+    await adapter.dispose();
+  });
 });
 
 describe("createRealtimeAdapter worker readiness", () => {

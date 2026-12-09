@@ -495,6 +495,123 @@ describe("planner composed transport", () => {
     await transport.dispose();
   });
 
+  it("queues a submit sent during a slow opening behind the greeting", async () => {
+    const openingGate = deferred<Response>();
+    let turnCalls = 0;
+    const reply = (text: string) =>
+      json({
+        result: { reply: text, missingFields: [], config: null, ready: false },
+      });
+    route(isTurn, (_url, init) => {
+      const body = bodyOf(init) as { messages?: unknown[] };
+      if (Array.isArray(body.messages) && body.messages.length === 0) {
+        return openingGate.promise;
+      }
+      turnCalls += 1;
+      return reply(`Reply ${turnCalls}.`);
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const signal = new AbortController().signal;
+
+    const opening = transport.open(
+      { candidateName: null, greeting: "ignored", asksReady: false },
+      { signal },
+    );
+    // A typed answer submitted while the greeting request is still in flight.
+    const submit = transport.submitTurn(
+      { text: "Typed during connect", source: "typed", idempotencyKey: "key-1" },
+      { signal },
+    );
+    let submitSettled = false;
+    void submit.then(
+      () => {
+        submitSettled = true;
+      },
+      () => {
+        submitSettled = true;
+      },
+    );
+    await nextTask();
+
+    // The answer must wait for the opening, and only the opening may be sent.
+    expect(submitSettled).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    openingGate.resolve(reply("Welcome. First question?"));
+    await opening;
+    const first = await submit;
+    expect(first.utterances).toEqual([{ text: "Reply 1." }]);
+
+    // The greeting and the typed answer must both survive into the next
+    // request; the reply must be preserved after them.
+    const [, submitInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(bodyOf(submitInit)).toEqual({
+      messages: [
+        { role: "agent", content: "Welcome. First question?" },
+        { role: "candidate", content: "Typed during connect" },
+      ],
+    });
+    await transport.submitTurn(
+      { text: "Second answer.", source: "typed", idempotencyKey: "key-2" },
+      { signal },
+    );
+    const [, nextInit] = fetchMock.mock.calls[2] as [string, RequestInit];
+    expect(bodyOf(nextInit)).toEqual({
+      messages: [
+        { role: "agent", content: "Welcome. First question?" },
+        { role: "candidate", content: "Typed during connect" },
+        { role: "agent", content: "Reply 1." },
+        { role: "candidate", content: "Second answer." },
+      ],
+    });
+
+    await transport.dispose();
+  });
+
+  it("rejects a submit sent during a failed opening without posting it", async () => {
+    const openingGate = deferred<Response>();
+    route(isTurn, (_url, init) => {
+      const body = bodyOf(init) as { messages?: unknown[] };
+      if (Array.isArray(body.messages) && body.messages.length === 0) {
+        return openingGate.promise;
+      }
+      return json({
+        result: { reply: "unexpected", missingFields: [], config: null, ready: false },
+      });
+    });
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const signal = new AbortController().signal;
+
+    const openingError = transport
+      .open(
+        { candidateName: null, greeting: "ignored", asksReady: false },
+        { signal },
+      )
+      .catch((cause: unknown) => cause);
+    const submitError = transport
+      .submitTurn(
+        { text: "Typed during connect", source: "typed", idempotencyKey: "key-1" },
+        { signal },
+      )
+      .catch((cause: unknown) => cause);
+    await nextTask();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    openingGate.resolve(
+      json({ error: { code: "provider_failed", message: "Model unavailable." } }, 502),
+    );
+    const openFailure = await openingError;
+    const submitFailure = await submitError;
+
+    expect(openFailure).toBeInstanceOf(ComposedTransportError);
+    // The racing submit rejects with the opening's error instead of silently
+    // dropping the answer or posting it with no interview context.
+    expect(submitFailure).toBe(openFailure);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await transport.dispose();
+  });
+
   it("falls back from a refused speech stream to unary exactly once", async () => {
     const streamCalls: string[] = [];
     const unaryCalls: string[] = [];
@@ -712,6 +829,63 @@ describe("planner composed transport", () => {
       text: "I led a team to launch it.",
       itemId: expect.any(String),
     });
+
+    await started.session.stop();
+    await transport.dispose();
+  });
+
+  it("waits for the tail even when DELETE is refused for a closed stream", async () => {
+    route(isDelete, () => json({ error: { code: "stream_unavailable" } }, 409));
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const handlers = captureHandlers();
+    const started = await beginCapture(transport, handlers, controller.signal);
+
+    started.source.emit({ type: "partial", text: "I led" });
+    const finalize = started.session.finalize({ signal: controller.signal });
+    // The DELETE has been answered with 409 and the bounded tail wait is now
+    // pending: the provider final still arrives and must be returned, not
+    // discarded because the stream had already closed server-side.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    started.source.emit({ type: "transcript", text: "I led a team to launch it." });
+    started.source.emit({ type: "final", decisive: true });
+
+    await expect(finalize).resolves.toEqual({
+      text: "I led a team to launch it.",
+      itemId: expect.any(String),
+    });
+
+    await started.session.stop();
+    await transport.dispose();
+  });
+
+  it("returns the captured draft when a refused stream never delivers a tail", async () => {
+    route(isDelete, () => json({ error: { code: "stream_unavailable" } }, 409));
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    const started = await beginCapture(
+      transport,
+      captureHandlers(),
+      controller.signal,
+    );
+    started.source.emit({
+      type: "transcript",
+      text: "The words captured before the close.",
+    });
+
+    vi.useFakeTimers();
+    try {
+      const finalize = started.session.finalize({ signal: controller.signal });
+      // The bounded wait expires without a provider final; the captured draft
+      // is still the answer that was heard, so it is submitted as-is.
+      await vi.advanceTimersByTimeAsync(3_000);
+      await expect(finalize).resolves.toEqual({
+        text: "The words captured before the close.",
+        itemId: expect.any(String),
+      });
+    } finally {
+      vi.useRealTimers();
+    }
 
     await started.session.stop();
     await transport.dispose();
@@ -1366,6 +1540,51 @@ describe("planner composed transport", () => {
 
       expect(result).toEqual({
         text: "Because we shipped the migration.",
+        itemId: expect.any(String),
+      });
+      expect(uploads).toHaveLength(1);
+    } finally {
+      FakeMediaRecorder.flushOnTimeslice = false;
+      vi.useRealTimers();
+      await transport.dispose();
+    }
+  });
+
+  it("keeps a short answer muted before the first clean chunk boundary", async () => {
+    FakeMediaRecorder.flushOnTimeslice = true;
+    vi.useFakeTimers();
+    const transport = createPlannerComposedTransport({ generationId: "gen-1" });
+    const controller = new AbortController();
+    try {
+      const uploads: Array<Record<string, unknown>> = [];
+      route(isConfig, () => json({ mode: "batch", providerName: "test" }));
+      route(isBatch, (_url, init) => {
+        uploads.push(bodyOf(init));
+        return json({ text: "  Short answer.  " });
+      });
+      let active = false;
+      const session = await transport.startCapture(
+        captureHandlers({ isRelayActive: () => active }),
+        { signal: controller.signal },
+      );
+      // The probe observes the interviewer still holding the floor.
+      await vi.advanceTimersByTimeAsync(0);
+      const first = FakeMediaRecorder.instances[0]!;
+      expect(first.start).toHaveBeenCalledWith(100);
+
+      await vi.advanceTimersByTimeAsync(40); // playback owns the slice start
+      active = true; // playback ends and the short answer starts
+      await vi.advanceTimersByTimeAsync(50); // gate sampled: recorder rolls
+      expect(FakeMediaRecorder.instances).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(20); // answer continues
+      active = false; // mute inside the first 100 ms slice
+
+      const result = await session.finalize({ signal: controller.signal });
+
+      // The answer never reached a chunk boundary, but the rolled generation
+      // recorded it from a clean start instead of dropping the whole slice.
+      expect(result).toEqual({
+        text: "Short answer.",
         itemId: expect.any(String),
       });
       expect(uploads).toHaveLength(1);

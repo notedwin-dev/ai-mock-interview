@@ -1024,8 +1024,14 @@ export function createInterviewerComposedTransport(
     let finalizing = false;
     /** A deliberate discard owns the shutdown; a late failure loses no answer. */
     let discarding = false;
-    /** First PCM window lost while the graceful mute drain was running. */
+    /** First refused PCM window lost while the graceful mute drain was running. */
     let drainFailure: PcmUploadFailure | null = null;
+    /**
+     * The graceful drain ran out of time and the rest of the answer is gone.
+     * Per the owner decision that is never a reason to refuse the take: the
+     * text already captured is submitted and the server judges continuity.
+     */
+    let drainLost = false;
     let stopRelay: (() => void) | null = null;
     let uploader: BoundedPcmUploader | null = null;
     let shutdownPromise: Promise<void> | null = null;
@@ -1118,6 +1124,16 @@ export function createInterviewerComposedTransport(
     currentStreamId = readyStreamId;
     activeBridge = { streamId: readyStreamId, eventSource };
 
+    // The bridge's own close (including the one DELETE triggers) settles the
+    // bounded finalize wait. Register it before relay startup so a startup
+    // failure runs the same shutdown without waiting out the whole deadline.
+    const closeHandler = () => {
+      // A clean server close after finalize is expected; a close before ready is
+      // handled by the connect promise. Resolve the bounded finalize wait.
+      resolveClosed?.();
+    };
+    eventSource.addEventListener("error", closeHandler);
+
     uploader = createBoundedPcmUploader({
       upload: async (base64, uploadSignal) => {
         const streamId = currentStreamId;
@@ -1136,10 +1152,15 @@ export function createInterviewerComposedTransport(
       onFailure: (reason) => {
         if (stopped || finalizing) {
           // A window lost while the graceful mute drain runs cannot be retried:
-          // its audio is already gone. Record it so finalize() rejects after
-          // releasing capture instead of returning a truncated transcript the
-          // provider only partly heard. A deliberate discard is not a loss.
-          if (finalizing && !discarding) drainFailure ??= reason;
+          // its audio is already gone. A refusal is remembered so finalize()
+          // can report it; a timeout only marks the drain as lost, because the
+          // owner decision is to submit the captured text rather than refuse an
+          // answer for audio that might be incomplete. A deliberate discard is
+          // not a loss.
+          if (finalizing && !discarding) {
+            if (reason === "timeout") drainLost = true;
+            else drainFailure ??= reason;
+          }
           return;
         }
         handlers.onError(
@@ -1154,18 +1175,28 @@ export function createInterviewerComposedTransport(
       merge: mergePcmBase64,
     });
 
-    stopRelay = startRelay(
-      mediaStream,
-      (base64) => {
-        if (stopped || !uploader) return;
-        uploader.push(base64);
-      },
-      {
-        // The adapter decides per window (interviewer speaking, mic off or a
-        // stale capture). The transport adds only its own teardown gate.
-        isActive: () => !stopped && handlers.isRelayActive(),
-      },
-    );
+    try {
+      stopRelay = startRelay(
+        mediaStream,
+        (base64) => {
+          if (stopped || !uploader) return;
+          uploader.push(base64);
+        },
+        {
+          // The adapter decides per window (interviewer speaking, mic off or a
+          // stale capture). The transport adds only its own teardown gate.
+          isActive: () => !stopped && handlers.isRelayActive(),
+        },
+      );
+    } catch (cause) {
+      // Relay startup failed after the bridge connected. Release the provider
+      // stream through the ordinary shutdown before propagating: the caller's
+      // catch only stops local media, so leaving the EventSource open would
+      // leak the connection (and could hit per-interview stream limits) the
+      // next time the microphone is opened.
+      await shutdownCapture(true);
+      throw cause;
+    }
 
     if (desiredSpeaking !== null) void queueSpeaking(desiredSpeaking);
 
@@ -1188,7 +1219,13 @@ export function createInterviewerComposedTransport(
             await current.stop({ discard: true });
           } else {
             const drained = await trackedTimeout(current.stop(), finalizeTimeoutMs);
-            if (drained.timedOut) await current.stop({ discard: true });
+            if (drained.timedOut) {
+              // The upload did not settle before the deadline. The audio it
+              // carried is gone, so mark the drain lost: finalize() submits the
+              // text captured so far instead of refusing the take.
+              drainLost = true;
+              await current.stop({ discard: true });
+            }
           }
         }
         if (currentStreamId) {
@@ -1207,13 +1244,6 @@ export function createInterviewerComposedTransport(
       return shutdownPromise;
     }
 
-    const closeHandler = () => {
-      // A clean server close after finalize is expected; a close before ready is
-      // handled by the connect promise. Resolve the bounded finalize wait.
-      resolveClosed?.();
-    };
-    eventSource.addEventListener("error", closeHandler);
-
     let finalizePromise: Promise<{ text: string; itemId?: string } | null> | null = null;
     const session: ComposedCaptureSession = {
       finalize(): Promise<{ text: string; itemId?: string } | null> {
@@ -1230,12 +1260,12 @@ export function createInterviewerComposedTransport(
         }
         finalizePromise = (async () => {
           await shutdownCapture(false);
-          // Capture is released above, but the provider never received the
-          // PCM that carried the rest of the answer. Returning the words it did
-          // hear would submit a truncated answer, so reject the take. The
-          // adapter maps `capture_failed` to a fresh capture, telling the
-          // candidate to record the answer again.
-          if (drainFailure) {
+          // A refused upload during the drain is retryable: the provider
+          // actively rejected audio, so the adapter offers a fresh capture. A
+          // lost drain (timeout) is different: the owner decision says never
+          // refuse because audio might be incomplete. Submit what was
+          // transcribed and let the server judge continuity.
+          if (drainFailure && !drainLost) {
             throw new ComposedTransportError(
               "capture_failed",
               captureFailureMessage(drainFailure),
@@ -1618,80 +1648,96 @@ export function createInterviewerComposedTransport(
      *
      * Ownership: never displaces a live recorder or starts while another one is
      * still delivering its stop, so two recorders cannot own the same speech.
-     * The segment is stored only after `start()` succeeds; a failed start
-     * releases the capture and is reported unless the caller is startup, which
-     * turns it into a rejected `startCapture` instead.
+     * The segment is stored only after construction and `start()` succeed; a
+     * failure releases the capture and is reported unless the caller is
+     * startup, which turns it into a rejected `startCapture` instead.
      */
     function beginRecorder(allowed: boolean | null, reportFailure: boolean): boolean {
       // The startup signal is aborted as soon as startCapture resolves, so it
       // cannot gate recorders that outlive startup; `stopped`/`disposed` do.
       if (stopped || disposed) return false;
       if (segment || closing.size > 0) return false;
-      const recorder = new MediaRecorder(mediaStream);
-      const next: BatchSegment = {
-        recorder,
-        chunks: [],
-        allowed,
-        collecting: true,
-        finalizer: null,
-        rotateTimer: null,
-        finished: false,
-      };
-      recorder.ondataavailable = (event) => {
-        const data = event.data;
-        if (!data || data.size === 0 || !next.collecting) return;
-        if (stopped) {
-          // Finalize owns the tail, and only an already-trusted recording may
-          // keep it: the audio since the last flush is the candidate's last
-          // words at mute.
-          if (next.allowed === true) next.chunks.push(data);
-          return;
-        }
-        const active = handlers.isRelayActive();
-        if (next.allowed === true) {
-          // The flush covers the interval that ends now, and every earlier
-          // reading of that interval said the candidate had the floor. It is
-          // kept, then a close ends the episode so nothing recorded during
-          // playback is added after it.
-          next.chunks.push(data);
-          if (!active) {
-            next.collecting = false;
-            stopRecorder(next);
-          }
-          return;
-        }
-        if (!active) {
-          // The first reading says playback, so the recorder opened at capture
-          // start is a probe: hearing the gate open must restart it instead of
-          // promoting audio it already recorded.
-          if (next.allowed === null) next.allowed = false;
-          return;
-        }
-        if (next.allowed === null && next.chunks.length === 0) {
-          // The probe opened at capture start heard the gate open before it
-          // flushed anything: promoting it is byte-identical to starting a
-          // fresh recorder now, and it keeps speech muted before the first
-          // periodic sample.
-          next.allowed = true;
-          next.chunks.push(data);
-          return;
-        }
-        // A probe heard the gate open: its audio is playback. Throw it away and
-        // start a recording that begins with candidate audio.
-        next.collecting = false;
-        stopRecorder(next);
-      };
-      recorder.onstop = () => {
-        finishSegment(next);
-      };
+      let next: BatchSegment | null = null;
       try {
+        const recorder = new MediaRecorder(mediaStream);
+        const candidate: BatchSegment = {
+          recorder,
+          chunks: [],
+          allowed,
+          collecting: true,
+          finalizer: null,
+          rotateTimer: null,
+          finished: false,
+        };
+        next = candidate;
+        recorder.ondataavailable = (event) => {
+          const data = event.data;
+          if (!data || data.size === 0 || !candidate.collecting) return;
+          if (stopped) {
+            // Finalize owns the tail, and only an already-trusted recording may
+            // keep it: the audio since the last flush is the candidate's last
+            // words at mute.
+            if (candidate.allowed === true) candidate.chunks.push(data);
+            return;
+          }
+          const active = handlers.isRelayActive();
+          if (candidate.allowed === true) {
+            // The flush covers the interval that ends now, and every earlier
+            // reading of that interval said the candidate had the floor. It is
+            // kept, then a close ends the episode so nothing recorded during
+            // playback is added after it.
+            candidate.chunks.push(data);
+            if (!active) {
+              candidate.collecting = false;
+              stopRecorder(candidate);
+            }
+            return;
+          }
+          if (!active) {
+            // The first reading says playback, so the recorder opened at capture
+            // start is a probe: hearing the gate open must restart it instead of
+            // promoting audio it already recorded.
+            if (candidate.allowed === null) candidate.allowed = false;
+            return;
+          }
+          if (candidate.allowed === null && candidate.chunks.length === 0) {
+            // The probe opened at capture start heard the gate open before it
+            // flushed anything: promoting it is byte-identical to starting a
+            // fresh recorder now, and it keeps speech muted before the first
+            // periodic sample.
+            candidate.allowed = true;
+            candidate.chunks.push(data);
+            return;
+          }
+          // A probe heard the gate open: its audio is playback. Throw it away and
+          // start a recording that begins with candidate audio.
+          candidate.collecting = false;
+          stopRecorder(candidate);
+        };
+        recorder.onstop = () => {
+          finishSegment(candidate);
+        };
         recorder.start(BATCH_CHUNK_TIMESLICE_MS);
       } catch {
-        // The recorder never started, so it owns nothing. Release the capture
-        // instead of leaving a segment whose `start` failed looking live.
+        // Construction or `start` failed, so no recorder owns the microphone.
+        // Drop the half-built segment so a late stop event cannot deliver a
+        // fragment, then release the capture: a replacement reports through
+        // `onError`, while startup rejects `startCapture` instead.
+        if (next) {
+          clearRotation(next);
+          next.collecting = false;
+          next.finished = true;
+          next.finalizer = null;
+          try {
+            next.recorder.stop();
+          } catch {
+            // Already inactive; nothing was recording.
+          }
+        }
         failCapture(reportFailure);
         return false;
       }
+      if (!next) return false;
       segment = next;
       // Every live recorder has its own rotation timer, probes included, so a
       // recording can never be left unrotated.

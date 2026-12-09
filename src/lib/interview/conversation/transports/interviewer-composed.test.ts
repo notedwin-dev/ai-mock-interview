@@ -114,6 +114,8 @@ class FakeMediaRecorder {
   static deferStop = false;
   /** When it matches a recorder's serial, that recorder's `start()` throws. */
   static failStartForSerial: number | null = null;
+  /** When it matches a recorder's serial, its constructor throws. */
+  static failConstructorForSerial: number | null = null;
   /**
    * 1-based identity of this recorder. Its first flush carries
    * `WEBM-H<serial>`, so an upload can prove it is one complete recording and
@@ -173,6 +175,9 @@ class FakeMediaRecorder {
   constructor(readonly stream: unknown) {
     this.serial = FakeMediaRecorder.instances.length + 1;
     FakeMediaRecorder.instances.push(this);
+    if (FakeMediaRecorder.failConstructorForSerial === this.serial) {
+      throw new Error(`recorder ${this.serial} could not be constructed`);
+    }
   }
 
   emit(data: Blob): void {
@@ -224,6 +229,8 @@ interface HarnessOptions {
   deleteEmitsError?: boolean;
   finalizeTimeoutMs?: number;
   transcribeTimeoutMs?: number;
+  /** Number of initial `startRelay` calls that throw during setup. */
+  relayStartFailures?: number;
   /** Per-call POST `/asr/stream` responder; defaults to accepting the window. */
   pcmUpload?: (call: {
     index: number;
@@ -245,6 +252,7 @@ function createHarness(options: HarnessOptions = {}) {
     isActive: () => boolean;
     stop: ReturnType<typeof vi.fn>;
   } | null = null;
+  let relayStartCalls = 0;
   let item = 0;
 
   const openingBody = options.openingBody ?? {
@@ -362,6 +370,10 @@ function createHarness(options: HarnessOptions = {}) {
       } as unknown as MediaStream;
     },
     startRelay: (_stream, onPcm, relayOptions) => {
+      relayStartCalls += 1;
+      if (relayStartCalls <= (options.relayStartFailures ?? 0)) {
+        throw new Error("relay failed to start");
+      }
       const stop = vi.fn();
       relay = {
         onPcm,
@@ -444,6 +456,7 @@ afterEach(() => {
   FakeMediaRecorder.autoFlush = true;
   FakeMediaRecorder.deferStop = false;
   FakeMediaRecorder.failStartForSerial = null;
+  FakeMediaRecorder.failConstructorForSerial = null;
   vi.unstubAllGlobals();
 });
 
@@ -890,6 +903,79 @@ describe("createInterviewerComposedTransport", () => {
       streamId: "stream-1",
       audioBase64: "candidate-audio",
     });
+    expect(harness.tracks[0]!.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("submits the captured draft when the live drain window times out", async () => {
+    // Owner decision: a drain that loses audio is never a reason to refuse the
+    // answer. The uploader's own 10 s window deadline fires first; the text the
+    // provider already transcribed is submitted and the server judges
+    // continuity.
+    const harness = createHarness({
+      finalizeTimeoutMs: 60_000,
+      pcmUpload: ({ signal }) =>
+        new Promise<Response>((_resolve, reject) => {
+          const fail = () =>
+            reject(new DOMException("The request was aborted.", "AbortError"));
+          if (signal?.aborted) fail();
+          else signal?.addEventListener("abort", fail, { once: true });
+        }),
+    });
+    const { session, source } = await harness.openCapture();
+    source.emitMessage({ type: "partial", text: "I led a team" });
+
+    // Fake timers must own the uploader's window timer too, so install them
+    // before the PCM window starts.
+    vi.useFakeTimers();
+    try {
+      harness.getRelay()!.onPcm("lost-audio");
+      const finalize = session.finalize({ signal: harness.signal });
+      await vi.advanceTimersByTimeAsync(10_000);
+      const line = await finalize;
+      expect(line).toEqual({ text: "I led a team" });
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(source.closed).toBe(true);
+    expect(harness.tracks[0]!.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("submits the captured draft when the transport drain deadline expires", async () => {
+    // Same decision at the transport bound: the upload is still in flight when
+    // the drain budget ends, so the rest of the answer is gone. The draft is
+    // returned and capture is released; no refusal is raised.
+    const harness = createHarness({
+      finalizeTimeoutMs: 25,
+      pcmUpload: ({ signal }) =>
+        new Promise<Response>((_resolve, reject) => {
+          const fail = () =>
+            reject(new DOMException("The request was aborted.", "AbortError"));
+          if (signal?.aborted) fail();
+          else signal?.addEventListener("abort", fail, { once: true });
+        }),
+    });
+    const { session, source } = await harness.openCapture();
+    source.emitMessage({ type: "partial", text: "I led a team" });
+    harness.getRelay()!.onPcm("stalled-audio");
+
+    const outcome = await Promise.race([
+      session.finalize({ signal: harness.signal }),
+      new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), 1_000)),
+    ]);
+
+    expect(outcome).toEqual({ text: "I led a team" });
+    expect(source.closed).toBe(true);
+    expect(harness.tracks[0]!.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns null when the captured stream holds no words", async () => {
+    const harness = createHarness();
+    const { session, source } = await harness.openCapture();
+
+    await expect(session.finalize({ signal: harness.signal })).resolves.toBeNull();
+
+    expect(source.closed).toBe(true);
     expect(harness.tracks[0]!.stop).toHaveBeenCalledTimes(1);
   });
 
@@ -1601,6 +1687,45 @@ describe("createInterviewerComposedTransport", () => {
     ).toHaveLength(3);
   });
 
+  it("closes the bridge when relay startup fails after the stream is ready", async () => {
+    const errors: unknown[] = [];
+    const harness = createHarness({ relayStartFailures: 1 });
+    const capture = harness.transport.startCapture(
+      {
+        isRelayActive: () => true,
+        onCaption: () => undefined,
+        onError: (cause) => errors.push(cause),
+      },
+      { signal: harness.signal },
+    );
+    await vi.waitFor(() => expect(harness.sources).toHaveLength(1));
+    harness.sources[0]!.emitMessage({ type: "ready", streamId: "stream-1" });
+
+    const failure = await capture.catch((cause: unknown) => cause);
+
+    // Startup rejects the capture; it does not report through onError.
+    expect(failure).toMatchObject({ code: "capture_failed", retryable: true });
+    expect(errors).toEqual([]);
+    // The provider stream is released exactly once instead of leaking its
+    // EventSource and holding a per-interview stream slot.
+    expect(
+      harness.calls.filter(
+        (call) => call.method === "DELETE" && call.url.includes("/asr/stream"),
+      ),
+    ).toHaveLength(1);
+    expect(harness.sources[0]!.closed).toBe(true);
+    expect(harness.tracks[0]!.stop).toHaveBeenCalled();
+
+    // Nothing stale is left registered: the next attempt opens its own bridge
+    // and the failed one stays closed.
+    const second = await harness.openCapture({}, 1);
+    expect(harness.sources).toHaveLength(2);
+    expect(harness.sources[0]!.closed).toBe(true);
+    expect(harness.sources[1]!.closed).toBe(false);
+    await second.session.stop();
+    expect(harness.sources[1]!.closed).toBe(true);
+  });
+
   it("pins the closing segment: mute during a deferred stop still finalizes its final blob", async () => {
     // Regression 6213620259 finding 1: `stopRecorder` used to clear `segment`
     // before the browser delivered the closing `dataavailable`/`stop` pair. A
@@ -1716,6 +1841,46 @@ describe("createInterviewerComposedTransport", () => {
     expect(FakeMediaRecorder.instances[1]!.state).toBe("inactive");
     expect(harness.tracks[0]!.stop).toHaveBeenCalledTimes(1);
 
+    const retry = await harness.openBatchCapture();
+    expect(FakeMediaRecorder.instances).toHaveLength(3);
+    await retry.stop();
+  });
+
+  it("pins terminal capture errors: a replacement recorder that cannot be constructed reports and releases", async () => {
+    // Same terminal path as a failed `start()`, reached before `start()` can
+    // run. A construction throw must not escape the recorder callback with the
+    // microphone still acquired and no error reported.
+    vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+    FakeMediaRecorder.autoFlush = false;
+    const onError = vi.fn();
+    const harness = createHarness({ asrMode: "batch" });
+    let active = false;
+    await harness.openBatchCapture({
+      isRelayActive: () => active,
+      onError,
+    });
+    const probe = FakeMediaRecorder.instances[0]!;
+    // Let the 0 ms sample mark the startup recorder as a probe.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    FakeMediaRecorder.failConstructorForSerial = 2;
+    active = true;
+    // The probe hears the gate open, is discarded, and its replacement cannot
+    // even be constructed. This must not throw out of the recorder handler.
+    expect(() => probe.flush("candidate")).not.toThrow();
+
+    expect(onError).toHaveBeenCalledTimes(1);
+    const cause = onError.mock.calls[0]![0];
+    expect(cause).toBeInstanceOf(ComposedTransportError);
+    expect(cause).toMatchObject({ code: "capture_failed", retryable: true });
+    // No live recorder is left behind and the microphone is released so the
+    // adapter's Retry can open a fresh capture.
+    expect(FakeMediaRecorder.instances).toHaveLength(2);
+    expect(FakeMediaRecorder.instances[1]!.state).toBe("inactive");
+    expect(FakeMediaRecorder.instances[1]!.start).not.toHaveBeenCalled();
+    expect(harness.tracks[0]!.stop).toHaveBeenCalledTimes(1);
+
+    FakeMediaRecorder.failConstructorForSerial = null;
     const retry = await harness.openBatchCapture();
     expect(FakeMediaRecorder.instances).toHaveLength(3);
     await retry.stop();
