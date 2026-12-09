@@ -29,9 +29,18 @@ import type { ProviderRoute } from "./provider-route";
 const KEY_PREFIX = "aimis:routes:";
 const GENERATION_PREFIX = "aimis:routes:gen:";
 const TTL_SECONDS = 300;
-/** A resolver request lives for milliseconds; an hour is generous for the fence. */
-const GENERATION_TTL_SECONDS = 3600;
+/**
+ * The fence token is a fresh random value per invalidation, never a counter.
+ * A counter that expires can be recreated at a value an in-flight resolver
+ * already observed, which would let that resolver publish a stale route.
+ * The token only has to outlive a resolver request; a week is generous.
+ */
+const GENERATION_TTL_SECONDS = 7 * 24 * 60 * 60;
 const MAX_SELECTORS = 32;
+
+function freshGenerationToken(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 interface CachedRouteEntry {
   envelope: string;
@@ -60,13 +69,14 @@ redis.call('SET', KEYS[2], ARGV[2], 'EX', tonumber(ARGV[3]))
 return 1`;
 
 /**
- * Bump the generation and drop the map in one atomic step, so no reader can
- * observe a bumped generation next to the old map (or vice versa).
- * KEYS: generation, map.
+ * Replace the fence token with a fresh random value and drop the map in one
+ * atomic step, so no reader can observe a new token next to the old map (or
+ * vice versa) and no later invalidation can reuse a token a resolver already
+ * observed.
+ * KEYS: generation, map. ARGV: fresh token, ttl seconds.
  */
 const INVALIDATE_SCRIPT = `-- aimis:bump-generation
-redis.call('INCR', KEYS[1])
-redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[2]))
 redis.call('DEL', KEYS[2])
 return 1`;
 
@@ -171,7 +181,25 @@ function pruneExpired(map: CachedRoutes, now: number): void {
 
 async function readGeneration(cache: CacheStore, userId: string): Promise<string | null> {
   try {
-    return (await cache.get(generationKey(userId))) ?? "0";
+    const key = generationKey(userId);
+    const current = await cache.get(key);
+    if (current) return current;
+    // The token can legitimately be absent (expiry, first use). Mint one and
+    // read back whatever won, so every resolver in this window shares a token
+    // and a later invalidation cannot collide with a token already read.
+    const token = freshGenerationToken();
+    if (cache.eval) {
+      // SET NX so a concurrent mint (or an invalidation) wins; the read-back
+      // below returns whichever token actually landed.
+      await cache.eval(
+        "-- aimis:mint-generation\nif redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', tonumber(ARGV[2])) then return 1 else return 0 end",
+        [key],
+        [token, GENERATION_TTL_SECONDS],
+      );
+    } else {
+      await cache.set(key, token, GENERATION_TTL_SECONDS);
+    }
+    return (await cache.get(key)) ?? token;
   } catch {
     return null;
   }
@@ -210,8 +238,8 @@ async function publishMap(
     }
     // Best effort for stores without EVAL: re-check, then write. Redis always
     // takes the atomic path above.
-    const current = (await cache.get(generationKey(userId))) ?? "0";
-    if (current !== generation) return;
+    const current = await cache.get(generationKey(userId));
+    if (!current || current !== generation) return;
     await cache.set(cacheKey(userId), payload, TTL_SECONDS);
   } catch {
     // Fail open: the database remains the source of truth.
@@ -297,12 +325,11 @@ export async function invalidateProviderCache(userId: string): Promise<void> {
       await cache.eval(
         INVALIDATE_SCRIPT,
         [generationKey(userId), cacheKey(userId)],
-        [GENERATION_TTL_SECONDS],
+        [freshGenerationToken(), GENERATION_TTL_SECONDS],
       );
       return;
     }
-    const next = String(Number((await cache.get(generationKey(userId))) ?? 0) + 1);
-    await cache.set(generationKey(userId), next, GENERATION_TTL_SECONDS);
+    await cache.set(generationKey(userId), freshGenerationToken(), GENERATION_TTL_SECONDS);
     await cache.del(cacheKey(userId));
   } catch {
     // Fail open; the short TTL still bounds staleness.

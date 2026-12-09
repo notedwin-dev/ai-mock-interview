@@ -35,9 +35,14 @@ class MemoryCache implements CacheStore {
    */
   async eval(script: string, keys: string[], args: Array<string | number>) {
     if (this.failReads || this.failWrites) throw new Error("redis down");
+    if (script.includes("aimis:mint-generation")) {
+      if (this.map.has(keys[0]!)) return 0;
+      this.map.set(keys[0]!, String(args[0]));
+      return 1;
+    }
     if (script.includes("aimis:bump-generation")) {
-      const next = Number(this.map.get(keys[0]!) ?? "0") + 1;
-      this.map.set(keys[0]!, String(next));
+      const token = String(args[0]);
+      this.map.set(keys[0]!, token);
       this.map.delete(keys[1]!);
       return 1;
     }
@@ -143,6 +148,22 @@ describe("route cache", () => {
     const generation = await readProviderCacheGeneration(userId);
     await storeCachedRoute(userId, selector, ROUTE, { generation });
     await expect(readCachedRoute(userId, selector)).resolves.toEqual(ROUTE);
+  });
+
+  it("does not reuse a generation value after the fence key expires", async () => {
+    const userId = "user-1";
+    const selector = routeSelector("tts", null, true);
+    const beforeExpiry = await readProviderCacheGeneration(userId);
+    expect(beforeExpiry).not.toBeNull();
+
+    // The fence key expires, then an invalidation runs. A counter would be
+    // recreated at 1 here, matching the value the resolver already holds; a
+    // fresh random token must not.
+    await cache.del(`aimis:routes:gen:${userId}`);
+    await invalidateProviderCache(userId);
+
+    await storeCachedRoute(userId, selector, ROUTE, { generation: beforeExpiry });
+    await expect(readCachedRoute(userId, selector)).resolves.toBeNull();
   });
 
   it("expires each route from when it was cached instead of refreshing the map", async () => {

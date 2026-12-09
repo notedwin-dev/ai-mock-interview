@@ -35,9 +35,14 @@ class MemoryCache implements CacheStore {
     this.map.delete(key);
   }
   async eval(script: string, keys: string[], args: Array<string | number>) {
+    if (script.includes("aimis:mint-generation")) {
+      if (this.map.has(keys[0]!)) return 0;
+      this.map.set(keys[0]!, String(args[0]));
+      return 1;
+    }
     if (script.includes("aimis:bump-generation")) {
-      const next = Number(this.map.get(keys[0]!) ?? "0") + 1;
-      this.map.set(keys[0]!, String(next));
+      const token = String(args[0]);
+      this.map.set(keys[0]!, token);
       this.map.delete(keys[1]!);
       return 1;
     }
