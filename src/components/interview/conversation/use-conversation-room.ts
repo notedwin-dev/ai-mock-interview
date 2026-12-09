@@ -883,6 +883,164 @@ export function micTapAction(input: { micOn: boolean }): MicTapAction {
   return input.micOn ? "stop" : "start";
 }
 
+/* -------------------------------------------------------------------------- */
+/* Instant microphone toggling                                                 */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Whether a settling microphone operation may still write the visible state.
+ * The button follows the candidate's last tap, so an enable or mute that a
+ * newer tap has superseded must not revert, re-light or re-error the control.
+ */
+export type MicTapSettlement = "applied" | "superseded";
+
+export function micTapSettlement(input: {
+  tapEpoch: number;
+  currentEpoch: number;
+  mounted: boolean;
+}): MicTapSettlement {
+  return input.mounted && input.tapEpoch === input.currentEpoch
+    ? "applied"
+    : "superseded";
+}
+
+/**
+ * The visible state after a provider enable fails. The candidate tapped the
+ * microphone on, so a failure rolls the button back to off and reports the
+ * existing microphone message. A superseded attempt reports nothing: its tap
+ * already lost, and the room does not flash an error for a state the candidate
+ * no longer asked for. There is no answer retry here; the microphone toggle is
+ * not a submission.
+ */
+export function micEnableFailureState(input: {
+  tapEpoch: number;
+  currentEpoch: number;
+  mounted: boolean;
+  message: string;
+}): { micOn: false; retryable: true; error: string } | null {
+  if (micTapSettlement(input) === "superseded") return null;
+  return { micOn: false, retryable: true, error: input.message };
+}
+
+/**
+ * Whether a stale enable continuation must stop provider capture itself. A
+ * mute tapped while the enable ran owns the flush and the stop: stopping first
+ * would let the flush race a closed capture and lose the submit. With no mute
+ * pending (completion, unmount, a newer enable) the stale continuation stops
+ * the capture it opened so it is never left running.
+ */
+export function staleEnableStopsCapture(input: {
+  mutePending: boolean;
+}): boolean {
+  return !input.mutePending;
+}
+
+export type MicOperationKind = "enable" | "mute";
+
+
+
+/**
+ * One queued microphone operation. The visible state is published by the tap
+ * before `run` is queued, so the queue never gates the button.
+ */
+export interface MicOperation {
+  kind: MicOperationKind;
+  run: () => Promise<void>;
+  /**
+   * Release tap-time resources (the level context and its permission request)
+   * when a later operation replaces this one before it starts.
+   */
+  discard?: () => void;
+}
+
+export interface MicOperationQueue {
+  run(operation: MicOperation): void;
+  /** True while an operation is running. Diagnostics and tests only. */
+  readonly running: boolean;
+  /** Operations waiting behind the running one. Tests only. */
+  readonly pendingCount: number;
+}
+
+/**
+ * Serialize provider microphone work so rapid taps cannot interleave two
+ * `setMic` calls, while still ending in the last requested state.
+ *
+ * - Only one operation runs at a time.
+ * - At most one enable waits: a newer enable replaces it, because the earlier
+ *   enable describes a state the candidate already left.
+ * - A mute is never dropped by a later enable. Muting is the submit gesture,
+ *   so the flush it owns must still run once; the enable simply waits behind it.
+ * - A mute supersedes a waiting enable: the candidate is now off, and opening
+ *   capture only to close it again would submit nothing.
+ */
+export function createMicOperationQueue(): MicOperationQueue {
+  let running = false;
+  const pending: MicOperation[] = [];
+
+  const discardPending = (kind: MicOperationKind) => {
+    for (let index = pending.length - 1; index >= 0; index -= 1) {
+      if (pending[index].kind !== kind) continue;
+      const [dropped] = pending.splice(index, 1);
+      dropped.discard?.();
+    }
+  };
+
+  const drain = async () => {
+    running = true;
+    while (pending.length > 0) {
+      const operation = pending.shift();
+      if (!operation) break;
+      try {
+        await operation.run();
+      } catch {
+        // Each operation reports its own failure through the visible error.
+      }
+    }
+    running = false;
+  };
+
+  return {
+    get running() {
+      return running;
+    },
+    get pendingCount() {
+      return pending.length;
+    },
+    run(operation) {
+      // A newer enable or mute always supersedes a waiting enable.
+      discardPending("enable");
+      if (operation.kind === "mute") discardPending("mute");
+      pending.push(operation);
+      if (!running) void drain();
+    },
+  };
+}
+
+/**
+ * Auto-enable the microphone once, after the room is ready and only when the
+ * waiting room stored an unmuted choice. An explicit tap always wins, and a
+ * finished, finishing or failed room never opens capture by itself.
+ */
+export function shouldAutoEnableMic(input: {
+  initialMicOn: boolean;
+  userTapped: boolean;
+  alreadyApplied: boolean;
+  roomReady: boolean;
+  roomClosed: boolean;
+  completionRunning: boolean;
+  completionFailed: boolean;
+}): boolean {
+  return (
+    input.initialMicOn &&
+    !input.userTapped &&
+    !input.alreadyApplied &&
+    input.roomReady &&
+    !input.roomClosed &&
+    !input.completionRunning &&
+    !input.completionFailed
+  );
+}
+
 /**
  * Whether a typed answer may be submitted. The input is already disabled while
  * the plan is saving, so this is defence in depth for a submission that races
@@ -1125,6 +1283,22 @@ function requestLevelStream(): Promise<MediaStream> | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Release a level context and permission stream that was created on a tap but
+ * will not be monitored: the enable it belonged to was superseded, failed, or
+ * a later tap replaced it before it ran.
+ */
+function releaseMicLevel(
+  ctx: AudioContext | null,
+  stream: Promise<MediaStream> | null,
+): void {
+  closeMicAudioContext(ctx);
+  if (!stream) return;
+  void stream
+    .then((media) => media.getTracks().forEach((track) => track.stop()))
+    .catch(() => undefined);
 }
 
 /** Measurement only: no audio is routed to the speakers and no recorder exists. */
@@ -1384,12 +1558,22 @@ export function useConversationRoom({
   adapter,
   script,
   candidateName,
+  initialMicOn = false,
 }: {
   adapter: ConversationAdapter;
   script: ConversationScript;
   candidateName: string | null;
+  /**
+   * Start capture once the room is ready, without a tap. Set from the
+   * waiting-room microphone choice; an explicit tap always wins, and this never
+   * opens capture after completion or rejoin failure.
+   */
+  initialMicOn?: boolean;
 }): ConversationRoomView {
   const [view, setView] = useState<RoomState>(INITIAL_STATE);
+  // Provider microphone work is serialized so rapid taps cannot interleave,
+  // while the visible state still flips on the tap itself.
+  const [micQueue] = useState(createMicOperationQueue);
 
   const mountedRef = useRef(false);
   const viewRef = useRef<RoomState>(INITIAL_STATE);
@@ -1398,6 +1582,11 @@ export function useConversationRoom({
   const micOnRef = useRef(false);
   const micBusyRef = useRef(false);
   const micEpochRef = useRef(0);
+  // The candidate tapped the microphone: the stored preference must not
+  // override that decision later in the room.
+  const userTappedMicRef = useRef(false);
+  // The stored preference is applied at most once per connection attempt.
+  const autoMicAppliedRef = useRef(false);
   // A `setMic(true)` that has not settled yet. Completion must stop the capture
   // it opens even though `micOnRef` still reads off.
   const micEnableRef = useRef<Promise<void> | null>(null);
@@ -2057,200 +2246,254 @@ export function useConversationRoom({
     [update],
   );
 
-  const startMic = useCallback(async () => {
+  const enableMic = useCallback(
+    async (
+      epoch: number,
+      action: RetryAction,
+      levelCtx: AudioContext | null,
+      levelStream: Promise<MediaStream> | null,
+    ) => {
+      // A newer tap or completion may have claimed the microphone while this
+      // enable waited behind another operation. Never open capture for an
+      // intent that no longer describes the button.
+      if (
+        micTapSettlement({
+          tapEpoch: epoch,
+          currentEpoch: micEpochRef.current,
+          mounted: mountedRef.current,
+        }) === "superseded"
+      ) {
+        releaseMicLevel(levelCtx, levelStream);
+        return;
+      }
+
+      let enabling: Promise<void> | null = null;
+      try {
+        enabling = adapter.setMic(true);
+        micEnableRef.current = enabling;
+        await enabling;
+        if (
+          micTapSettlement({
+            tapEpoch: epoch,
+            currentEpoch: micEpochRef.current,
+            mounted: mountedRef.current,
+          }) === "superseded"
+        ) {
+          // Completion, an unmount or a newer mute already owns the microphone.
+          // `setMic(false)` can finalize and submit audio captured after the
+          // save began, so it must never run from a stale continuation. A
+          // pending mute flushes and stops capture itself; without one the
+          // capture this call opened is stopped here.
+          if (staleEnableStopsCapture({ mutePending: mutePendingRef.current })) {
+            void adapter.stopCapture().catch(() => undefined);
+          }
+          releaseMicLevel(levelCtx, levelStream);
+          return;
+        }
+        micOnRef.current = true;
+        update({ micOn: true });
+        if (levelCtx && levelStream) {
+          startMicLevel(epoch, levelCtx, levelStream);
+        } else {
+          releaseMicLevel(levelCtx, levelStream);
+        }
+      } catch (cause) {
+        releaseMicLevel(levelCtx, levelStream);
+        // A superseded enable reports nothing: the candidate already tapped to
+        // a state this failure no longer describes.
+        const failure = micEnableFailureState({
+          tapEpoch: epoch,
+          currentEpoch: micEpochRef.current,
+          mounted: mountedRef.current,
+          message: messageFrom(
+            cause,
+            "Microphone access was denied. Type your answer below instead.",
+          ),
+        });
+        if (failure === null) return;
+        micOnRef.current = false;
+        failedActionRef.current = action;
+        update(failure);
+      } finally {
+        // No longer pending once it settled; a later completion must stop the
+        // capture this enable left open, not wait for this call again.
+        if (enabling !== null && micEnableRef.current === enabling) {
+          micEnableRef.current = null;
+        }
+      }
+    },
+    [adapter, startMicLevel, update],
+  );
+
+  const startMic = useCallback(() => {
     if (micBusyRef.current) return;
     const epoch = micEpochRef.current + 1;
     micEpochRef.current = epoch;
     const action: RetryAction = { type: "setMic", on: true };
     lastActionRef.current = action;
-    micBusyRef.current = true;
     failedActionRef.current = null;
-    update({ micBusy: true, error: null, retryable: false });
+    // The button follows the tap, not the provider: show the microphone on now
+    // and let the enable run in the background. `micBusy` is deliberately not
+    // set, so the shell never renders a "starting" spinner for a plain toggle.
+    micOnRef.current = true;
+    update({ micOn: true, error: null, retryable: false });
 
-    // The context and permission request start on the click (mobile Safari
-    // requires the user gesture), and are wired to capture once it resolves.
+    // The level context and permission request start on the click (mobile
+    // Safari requires the user gesture) and are handed to the queued enable. A
+    // later tap that replaces the queued enable releases them untouched.
     const levelCtx = createMicAudioContext();
     const levelStream = requestLevelStream();
+    micQueue.run({
+      kind: "enable",
+      run: () => enableMic(epoch, action, levelCtx, levelStream),
+      discard: () => releaseMicLevel(levelCtx, levelStream),
+    });
+  }, [enableMic, micQueue, update]);
 
-    let enabling: Promise<void> | null = null;
-    try {
-      enabling = adapter.setMic(true);
-      micEnableRef.current = enabling;
-      await enabling;
-      if (epoch !== micEpochRef.current || !mountedRef.current) {
-        // Completion (or a newer mute) already owns the microphone. Stop only:
-        // `setMic(false)` can finalize and submit audio captured after the save
-        // began, so it must never run from a stale continuation.
-        void adapter.stopCapture().catch(() => undefined);
-        closeMicAudioContext(levelCtx);
-        if (levelStream) {
-          void levelStream
-            .then((media) => media.getTracks().forEach((track) => track.stop()))
-            .catch(() => undefined);
+  const muteMic = useCallback(
+    async (
+      epoch: number,
+      bufferedText: string,
+      submittedCaption: { text: string; itemId: string | null } | null,
+    ) => {
+      const plan = nextMicAction({
+        micOn: true,
+        bufferedCaption: bufferedText,
+      });
+
+      let failure:
+        | { kind: "answer"; message: string }
+        | { kind: "release"; cause: unknown }
+        | null = null;
+
+      // Muting is a submit gesture: flush the words the provider already heard
+      // before capture stops. An empty caption is a no-op, not an error.
+      if (plan.kind === "stop" && plan.flush) {
+        // The visible caption is the submission's identity. Record it before the
+        // adapter can finalize a longer turn, so the commit can clear exactly the
+        // line the candidate is watching.
+        submittedCaptionRef.current = submittedCaption;
+        const outcome = await flushThenReleaseCapture({
+          flushSpoken: () => trackFlush(adapter.flushSpoken()),
+          stopCapture: () => adapter.stopCapture(),
+        });
+        if (outcome.flushError !== null) {
+          const flushFailure = muteFlushFailure(outcome.flushError);
+          failure = { kind: "answer", message: flushFailure.message };
+          // No replay is offered. Release provider capture best-effort so the
+          // room does not keep a retained capture session alive.
+          submittedCaptionRef.current = null;
+          void adapter.stopCapture().catch(() => undefined);
+          if (
+            submittedCaption &&
+            !viewRef.current.candidateCaption.trim()
+          ) {
+            captionItemIdRef.current = submittedCaption.itemId;
+            update({ candidateCaption: submittedCaption.text });
+          }
+        } else if (outcome.stopError !== null) {
+          // The answer reached the server. Only releasing capture is left; mute
+          // would submit the same answer a second time.
+          failure = { kind: "release", cause: outcome.stopError };
         }
+      } else {
+        try {
+          // The empty-caption mute still calls setMic(false), which may upload
+          // and post inside that call. Completion must be able to wait for it.
+          await trackFlush(adapter.setMic(false));
+        } catch {
+          failure = { kind: "answer", message: "Your answer was not saved." };
+          void adapter.stopCapture().catch(() => undefined);
+        }
+      }
+
+      // Only the mute that set the marker may clear it. A superseded mute
+      // settles later too, and must leave a newer mute's marker alone.
+      const settledMute = muteAfterSettle({
+        ownerEpoch: muteOwnerEpochRef.current,
+        settlingEpoch: epoch,
+      });
+      muteOwnerEpochRef.current = settledMute.ownerEpoch;
+      mutePendingRef.current = settledMute.pending;
+      if (
+        micTapSettlement({
+          tapEpoch: epoch,
+          currentEpoch: micEpochRef.current,
+          mounted: mountedRef.current,
+        }) === "superseded"
+      ) {
         return;
       }
-      micOnRef.current = true;
-      micBusyRef.current = false;
-      update({ micOn: true, micBusy: false });
-      if (levelCtx && levelStream) {
-        startMicLevel(epoch, levelCtx, levelStream);
-      } else {
-        closeMicAudioContext(levelCtx);
-        if (levelStream) {
-          void levelStream
-            .then((media) => media.getTracks().forEach((track) => track.stop()))
-            .catch(() => undefined);
-        }
-      }
-    } catch (cause) {
-      closeMicAudioContext(levelCtx);
-      if (levelStream) {
-        void levelStream
-          .then((media) => media.getTracks().forEach((track) => track.stop()))
-          .catch(() => undefined);
-      }
-      if (!mountedRef.current || epoch !== micEpochRef.current) return;
+
+      stopMicLevel();
       micOnRef.current = false;
-      micBusyRef.current = false;
-      failedActionRef.current = action;
-      update({
-        micOn: false,
-        micBusy: false,
-        retryable: true,
-        error: messageFrom(
-          cause,
-          "Microphone access was denied. Type your answer below instead.",
-        ),
-      });
-    } finally {
-      // No longer pending once it settled; a later completion must stop the
-      // capture this enable left open, not wait for this call again.
-      if (enabling !== null && micEnableRef.current === enabling) {
-        micEnableRef.current = null;
+
+      if (failure) {
+        if (failure.kind === "answer") {
+          // The answer is lost. It is never replayed, but the room reports that
+          // plainly and the caption restoration above keeps the words visible.
+          failedActionRef.current = null;
+          lastActionRef.current = null;
+          update({
+            micOn: false,
+            isUserSpeaking: false,
+            micLevel: 0,
+            retryable: false,
+            error: failure.message,
+          });
+          return;
+        }
+        // The answer reached the server; only the capture release failed. This is
+        // a microphone operation, not an answer resend.
+        failedActionRef.current = { type: "releaseCapture" };
+        update({
+          micOn: false,
+          isUserSpeaking: false,
+          micLevel: 0,
+          retryable: true,
+          error: messageFrom(
+            failure.cause,
+            "The microphone could not be stopped.",
+          ),
+        });
+        return;
       }
-    }
-  }, [adapter, startMicLevel, update]);
+      update({ micOn: false, isUserSpeaking: false, micLevel: 0 });
+    },
+    [adapter, stopMicLevel, trackFlush, update],
+  );
 
-  const stopMic = useCallback(async () => {
+  const stopMic = useCallback(() => {
     if (micBusyRef.current) return;
+    // Capture the answer identity on the tap: the mute submits what the
+    // candidate is looking at now, even if the queued work starts later.
     const bufferedText = viewRef.current.candidateCaption.trim();
-    const plan = nextMicAction({
-      micOn: true,
-      bufferedCaption: bufferedText,
-    });
-    const epoch = micEpochRef.current + 1;
-    micEpochRef.current = epoch;
-    micBusyRef.current = true;
-    mutePendingRef.current = true;
-    muteOwnerEpochRef.current = epoch;
-    // A mute is an answer submission, never a retry point. Drop any earlier
-    // action so an adapter failure during the flush cannot surface one.
-    lastActionRef.current = null;
-    failedActionRef.current = null;
-    update({ micBusy: true });
-
     const submittedCaption = bufferedText
       ? {
           text: viewRef.current.candidateCaption,
           itemId: captionItemIdRef.current,
         }
       : null;
-
-    let failure:
-      | { kind: "answer"; message: string }
-      | { kind: "release"; cause: unknown }
-      | null = null;
-
-    // Muting is a submit gesture: flush the words the provider already heard
-    // before capture stops. An empty caption is a no-op, not an error.
-    if (plan.kind === "stop" && plan.flush) {
-      // The visible caption is the submission's identity. Record it before the
-      // adapter can finalize a longer turn, so the commit can clear exactly the
-      // line the candidate is watching.
-      submittedCaptionRef.current = submittedCaption;
-      const outcome = await flushThenReleaseCapture({
-        flushSpoken: () => trackFlush(adapter.flushSpoken()),
-        stopCapture: () => adapter.stopCapture(),
-      });
-      if (outcome.flushError !== null) {
-        const flushFailure = muteFlushFailure(outcome.flushError);
-        failure = { kind: "answer", message: flushFailure.message };
-        // No replay is offered. Release provider capture best-effort so the
-        // room does not keep a retained capture session alive.
-        submittedCaptionRef.current = null;
-        void adapter.stopCapture().catch(() => undefined);
-        if (
-          submittedCaption &&
-          !viewRef.current.candidateCaption.trim()
-        ) {
-          captionItemIdRef.current = submittedCaption.itemId;
-          update({ candidateCaption: submittedCaption.text });
-        }
-      } else if (outcome.stopError !== null) {
-        // The answer reached the server. Only releasing capture is left; mute
-        // would submit the same answer a second time.
-        failure = { kind: "release", cause: outcome.stopError };
-      }
-    } else {
-      try {
-        // The empty-caption mute still calls setMic(false), which may upload and
-        // post inside that call. Completion must be able to wait for it.
-        await trackFlush(adapter.setMic(false));
-      } catch {
-        failure = { kind: "answer", message: "Your answer was not saved." };
-        void adapter.stopCapture().catch(() => undefined);
-      }
-    }
-
-    // Only the mute that set the marker may clear it. A superseded mute settles
-    // later too, and must leave a newer mute's marker (and microphone) alone.
-    const settledMute = muteAfterSettle({
-      ownerEpoch: muteOwnerEpochRef.current,
-      settlingEpoch: epoch,
-    });
-    muteOwnerEpochRef.current = settledMute.ownerEpoch;
-    mutePendingRef.current = settledMute.pending;
-    if (epoch !== micEpochRef.current || !mountedRef.current) return;
-
-    stopMicLevel();
+    const epoch = micEpochRef.current + 1;
+    micEpochRef.current = epoch;
+    // A mute owns the microphone from the tap on: a typed discard that overlaps
+    // it must not report the microphone on again when the discard resolves.
+    mutePendingRef.current = true;
+    muteOwnerEpochRef.current = epoch;
+    // A mute is an answer submission, never a retry point. Drop any earlier
+    // action so an adapter failure during the flush cannot surface one.
+    lastActionRef.current = null;
+    failedActionRef.current = null;
+    // Visible off immediately, including the local level tap. The flush and the
+    // provider release run in the background and never gate the button.
     micOnRef.current = false;
-    micBusyRef.current = false;
-
-    if (failure) {
-      if (failure.kind === "answer") {
-        // The answer is lost. It is never replayed, but the room reports that
-        // plainly and the caption restoration above keeps the words visible.
-        failedActionRef.current = null;
-        lastActionRef.current = null;
-        update({
-          micOn: false,
-          micBusy: false,
-          isUserSpeaking: false,
-          micLevel: 0,
-          retryable: false,
-          error: failure.message,
-        });
-        return;
-      }
-      // The answer reached the server; only the capture release failed. This is
-      // a microphone operation, not an answer resend.
-      failedActionRef.current = { type: "releaseCapture" };
-      update({
-        micOn: false,
-        micBusy: false,
-        isUserSpeaking: false,
-        micLevel: 0,
-        retryable: true,
-        error: messageFrom(
-          failure.cause,
-          "The microphone could not be stopped.",
-        ),
-      });
-      return;
-    }
-    update({ micOn: false, micBusy: false, isUserSpeaking: false, micLevel: 0 });
-  }, [adapter, stopMicLevel, trackFlush, update]);
+    stopMicLevel();
+    update({ micOn: false, micLevel: 0, isUserSpeaking: false });
+    micQueue.run({
+      kind: "mute",
+      run: () => muteMic(epoch, bufferedText, submittedCaption),
+    });
+  }, [micQueue, muteMic, stopMicLevel, update]);
 
   const onToggleMute = useCallback(() => {
     if (
@@ -2264,11 +2507,14 @@ export function useConversationRoom({
     ) {
       return;
     }
+    // An explicit tap is the candidate's decision: the stored waiting-room
+    // preference must never override it later.
+    userTappedMicRef.current = true;
     const tap = micTapAction({ micOn: micOnRef.current });
     if (tap === "stop") {
-      void stopMic();
+      stopMic();
     } else {
-      void startMic();
+      startMic();
     }
   }, [startMic, stopMic]);
 
@@ -2498,6 +2744,33 @@ export function useConversationRoom({
     ensureStartedRef.current = ensureStarted;
   });
 
+  // Apply the waiting-room microphone choice once the room is ready. It goes
+  // through the same instant-state path as a tap (visible on first, provider
+  // enable in the background), so a slow provider never shows "starting". An
+  // explicit tap, a finished room and a failed room all suppress it.
+  useEffect(() => {
+    const roomReady =
+      view.adapterStatus === "ready" ||
+      view.adapterStatus === "listening" ||
+      view.adapterStatus === "thinking" ||
+      view.adapterStatus === "speaking";
+    if (
+      !shouldAutoEnableMic({
+        initialMicOn,
+        userTapped: userTappedMicRef.current,
+        alreadyApplied: autoMicAppliedRef.current,
+        roomReady,
+        roomClosed: closedRef.current,
+        completionRunning: completionRunningRef.current,
+        completionFailed: completionFailedRef.current,
+      })
+    ) {
+      return;
+    }
+    autoMicAppliedRef.current = true;
+    startMic();
+  }, [initialMicOn, startMic, view.adapterStatus]);
+
   useEffect(() => {
     if (activeAdapterRef.current !== adapter) {
       activeAdapterRef.current = adapter;
@@ -2514,6 +2787,9 @@ export function useConversationRoom({
       micOnRef.current = false;
       micBusyRef.current = false;
       micEnableRef.current = null;
+      // A new connection attempt may apply the stored preference again, but
+      // only while the candidate has not tapped the control.
+      autoMicAppliedRef.current = false;
       flushInFlightRef.current = null;
       mutePendingRef.current = false;
       muteOwnerEpochRef.current = null;

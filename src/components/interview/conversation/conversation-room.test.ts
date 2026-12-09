@@ -13,6 +13,7 @@ import {
   committedCandidateLine,
   completeThenClose,
   completionAfterFlushWait,
+  createMicOperationQueue,
   createStartGate,
   discardFailureState,
   discardOwnsRestart,
@@ -23,9 +24,11 @@ import {
   isSupersededVoice,
   isTurnCancelled,
   micDuringCaptureRelease,
+  micEnableFailureState,
   micStateAfterRestart,
   micTapAction,
   micTapAllowed,
+  micTapSettlement,
   micViewAfterRestartFailure,
   muteAfterSettle,
   muteFlushFailure,
@@ -35,7 +38,9 @@ import {
   releaseCaptureForCompletion,
   retryActionAfterAdapterError,
   settleInFlightFlush,
+  shouldAutoEnableMic,
   shouldDispatchCommit,
+  staleEnableStopsCapture,
   statusAfterCompletion,
   typedSubmitAllowed,
   upsertConversationLine,
@@ -50,6 +55,13 @@ function deferred() {
     reject = rejectPromise;
   });
   return { promise, resolve, reject };
+}
+
+/** Let the queue's microtask chain settle without depending on timers. */
+async function flushMicrotasks(times = 6) {
+  for (let index = 0; index < times; index += 1) {
+    await Promise.resolve();
+  }
 }
 
 describe("nextCommitAction", () => {
@@ -1720,6 +1732,259 @@ describe("micTapAction", () => {
   it("only stops a live microphone or starts a fresh one", () => {
     expect(micTapAction({ micOn: true })).toBe("stop");
     expect(micTapAction({ micOn: false })).toBe("start");
+  });
+});
+
+describe("instant microphone toggle", () => {
+  it("shows the new state before the provider call resolves", async () => {
+    const queue = createMicOperationQueue();
+    const provider = deferred();
+    let visible = false;
+    let adapterOpened = false;
+
+    // startMic() publishes the visible state synchronously and only then
+    // queues the provider call; the queue must not gate the button.
+    visible = true;
+    queue.run({
+      kind: "enable",
+      run: async () => {
+        await provider.promise;
+        adapterOpened = true;
+      },
+    });
+
+    await flushMicrotasks();
+    expect(visible).toBe(true);
+    expect(adapterOpened).toBe(false);
+    expect(queue.running).toBe(true);
+
+    provider.resolve();
+    await flushMicrotasks();
+    expect(adapterOpened).toBe(true);
+  });
+
+  it("ends in the last requested state when taps race a slow enable", async () => {
+    const queue = createMicOperationQueue();
+    const first = deferred();
+    const calls: string[] = [];
+
+    queue.run({
+      kind: "enable",
+      run: async () => {
+        calls.push("enable-1");
+        await first.promise;
+      },
+    });
+    await flushMicrotasks();
+
+    queue.run({
+      kind: "enable",
+      run: async () => {
+        calls.push("enable-2");
+      },
+    });
+    queue.run({
+      kind: "enable",
+      run: async () => {
+        calls.push("enable-3");
+      },
+    });
+    // Only the newest waiting enable survives: the taps in between describe
+    // states the candidate already left.
+    expect(queue.pendingCount).toBe(1);
+    expect(calls).toEqual(["enable-1"]);
+
+    first.resolve();
+    await flushMicrotasks();
+    expect(calls).toEqual(["enable-1", "enable-3"]);
+    expect(queue.running).toBe(false);
+  });
+
+  it("releases the tap-time level resources of a replaced enable", async () => {
+    const queue = createMicOperationQueue();
+    const first = deferred();
+    let discarded = 0;
+
+    queue.run({ kind: "enable", run: () => first.promise });
+    await flushMicrotasks();
+    queue.run({
+      kind: "enable",
+      run: async () => undefined,
+      discard: () => {
+        discarded += 1;
+      },
+    });
+    queue.run({ kind: "enable", run: async () => undefined });
+    expect(discarded).toBe(1);
+
+    first.resolve();
+    await flushMicrotasks();
+    expect(queue.pendingCount).toBe(0);
+  });
+
+  it("still submits a mute queued behind a slow enable, and a later enable cannot drop it", async () => {
+    const queue = createMicOperationQueue();
+    const hold = deferred();
+    const order: string[] = [];
+    let submissions = 0;
+
+    queue.run({
+      kind: "enable",
+      run: async () => {
+        order.push("enable");
+        await hold.promise;
+      },
+    });
+    await flushMicrotasks();
+
+    queue.run({
+      kind: "mute",
+      run: async () => {
+        submissions += 1;
+        order.push("mute");
+      },
+    });
+    queue.run({
+      kind: "enable",
+      run: async () => {
+        order.push("enable-after-mute");
+      },
+    });
+
+
+    hold.resolve();
+    await flushMicrotasks();
+
+    // The mute is not coalesced away by the enable the candidate tapped after
+    // it: it is the submit gesture, and it runs exactly once.
+    expect(submissions).toBe(1);
+    expect(order).toEqual(["enable", "mute", "enable-after-mute"]);
+  });
+
+  it("reverts the visible state and reports a failed enable", () => {
+    expect(
+      micEnableFailureState({
+        tapEpoch: 2,
+        currentEpoch: 2,
+        mounted: true,
+        message: "Microphone access was denied.",
+      }),
+    ).toEqual({
+      micOn: false,
+      retryable: true,
+      error: "Microphone access was denied.",
+    });
+  });
+
+  it("leaves a superseded enable's state alone", () => {
+    expect(
+      micEnableFailureState({
+        tapEpoch: 2,
+        currentEpoch: 3,
+        mounted: true,
+        message: "denied",
+      }),
+    ).toBeNull();
+    expect(
+      micEnableFailureState({
+        tapEpoch: 2,
+        currentEpoch: 2,
+        mounted: false,
+        message: "denied",
+      }),
+    ).toBeNull();
+    expect(micTapSettlement({ tapEpoch: 2, currentEpoch: 2, mounted: true })).toBe(
+      "applied",
+    );
+    expect(micTapSettlement({ tapEpoch: 2, currentEpoch: 3, mounted: true })).toBe(
+      "superseded",
+    );
+  });
+
+  it("never opens capture for an enable a completion invalidated", async () => {
+    const queue = createMicOperationQueue();
+    const hold = deferred();
+    let currentEpoch = 1;
+    let opened = 0;
+
+    queue.run({
+      kind: "enable",
+      run: async () => {
+        await hold.promise;
+      },
+    });
+    await flushMicrotasks();
+
+    queue.run({
+      kind: "enable",
+      run: async () => {
+        if (
+          micTapSettlement({ tapEpoch: 1, currentEpoch, mounted: true }) ===
+          "applied"
+        ) {
+          opened += 1;
+        }
+      },
+    });
+
+    // Completion bumps the epoch and stops capture itself; the queued enable
+    // must not reopen it afterwards.
+    currentEpoch += 1;
+    hold.resolve();
+    await flushMicrotasks();
+    expect(opened).toBe(0);
+  });
+
+  it("leaves a mute pending in the queue to flush before stopping capture", () => {
+    // The mute that superseded an enable flushes the words the provider heard,
+    // so the enable must not close capture underneath that flush.
+    expect(staleEnableStopsCapture({ mutePending: true })).toBe(false);
+  });
+
+  it("stops the capture a superseded enable opened when no mute owns it", () => {
+    // Completion, unmount and a newer enable do not flush, so the stale
+    // continuation is the only thing that can close this capture.
+    expect(staleEnableStopsCapture({ mutePending: false })).toBe(true);
+  });
+});
+
+describe("initial microphone preference", () => {
+  const readyRoom = {
+    initialMicOn: true,
+    userTapped: false,
+    alreadyApplied: false,
+    roomReady: true,
+    roomClosed: false,
+    completionRunning: false,
+    completionFailed: false,
+  };
+
+  it("enables capture once the room is ready", () => {
+    expect(shouldAutoEnableMic(readyRoom)).toBe(true);
+  });
+
+  it("stays muted by default and waits for readiness", () => {
+    expect(shouldAutoEnableMic({ ...readyRoom, initialMicOn: false })).toBe(
+      false,
+    );
+    expect(shouldAutoEnableMic({ ...readyRoom, roomReady: false })).toBe(false);
+  });
+
+  it("lets an explicit tap win over the stored preference", () => {
+    expect(shouldAutoEnableMic({ ...readyRoom, userTapped: true })).toBe(false);
+  });
+
+  it("never applies after completion, a closed room or a failed rejoin", () => {
+    expect(shouldAutoEnableMic({ ...readyRoom, alreadyApplied: true })).toBe(
+      false,
+    );
+    expect(shouldAutoEnableMic({ ...readyRoom, completionRunning: true })).toBe(
+      false,
+    );
+    expect(shouldAutoEnableMic({ ...readyRoom, completionFailed: true })).toBe(
+      false,
+    );
+    expect(shouldAutoEnableMic({ ...readyRoom, roomClosed: true })).toBe(false);
   });
 });
 

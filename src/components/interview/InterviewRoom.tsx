@@ -24,6 +24,7 @@ import { interviewerScript } from "@/lib/interview/conversation/script";
 import { createInterviewerComposedTransport } from "@/lib/interview/conversation/transports/interviewer-composed";
 import { createLiveKitRoom } from "@/lib/interview/conversation/transports/livekit-room";
 import { requestEndInterview } from "@/lib/interview/end-interview-client";
+import { readStoredDevicePreferences } from "@/lib/interview/device-preferences";
 import type { InvitationView } from "@/lib/interview/invitations";
 import { evaluationModeLabel } from "@/lib/interview/labels";
 
@@ -213,6 +214,13 @@ export function InterviewRoom({
     !isPresetRealtime || autoJoin,
   );
 
+  // The waiting room's device choices are read once per mount. They are
+  // session preferences, not conversation state, so a rejoin reuses the value
+  // captured when the room opened. A direct room link has no stored choice,
+  // which means "no consent to start the microphone".
+  const [storedDevices] = useState(() => readStoredDevicePreferences());
+  const initialMicOn = storedDevices?.muted === false;
+
   // Keyed by the only values that select a connection: the runtime, the
   // invitation token and the attempt generation. It must stay identity-stable
   // between those changes because useConversationRoom keys its reset,
@@ -227,6 +235,9 @@ export function InterviewRoom({
     if (!isPresetRealtime) {
       return {
         gate: startGate,
+        // The composed transport has no device-id support: it captures from the
+        // browser's default input and plays through the default output. Only
+        // the microphone on/off preference carries into this room.
         adapter: createComposedAdapter({
           kind: "interviewer",
           candidateName: INTERVIEW_CANDIDATE_NAME,
@@ -240,7 +251,19 @@ export function InterviewRoom({
 
     // Kept beside the adapter so the page can observe blocked browser playback
     // on the same room instance the adapter drives.
-    const room = createLiveKitRoom({ surface: "interview", token });
+    const room = createLiveKitRoom({
+      surface: "interview",
+      token,
+      // The stored microphone and speaker choices from the waiting room are
+      // applied to the room constructor: the capture default selects the
+      // published microphone, the output selects where remote audio plays.
+      audioCaptureDefaults: storedDevices?.micId
+        ? { deviceId: storedDevices.micId }
+        : undefined,
+      audioOutput: storedDevices?.speakerId
+        ? { deviceId: storedDevices.speakerId }
+        : undefined,
+    });
     return {
       gate: startGate,
       adapter: rejectTypedAnswers(
@@ -260,7 +283,7 @@ export function InterviewRoom({
       ),
       realtimeRoom: room,
     };
-  }, [isPresetRealtime, token, attempt]);
+  }, [attempt, isPresetRealtime, storedDevices, token]);
 
   // A blocked autoplay is recovered only by a user gesture, so it is rendered
   // as a notice with its own control. Composed playback uses an audio element
@@ -314,6 +337,9 @@ export function InterviewRoom({
     adapter,
     script,
     candidateName: INTERVIEW_CANDIDATE_NAME,
+    // The waiting room's microphone choice applies as soon as the room is
+    // ready; an explicit tap in the room always wins.
+    initialMicOn,
   });
 
   // Rejoin is a new connection attempt, never a retry of the disposed one.

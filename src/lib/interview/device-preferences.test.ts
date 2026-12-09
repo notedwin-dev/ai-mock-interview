@@ -27,12 +27,51 @@ function fakeStorage(initial: Record<string, string> = {}): PreferenceStorage & 
 describe("device preferences", () => {
   it("round-trips the choices made in the waiting room", () => {
     const storage = fakeStorage();
-    saveDevicePreferences({ micId: "mic-1", speakerId: "spk-1", muted: true }, storage);
+    saveDevicePreferences(
+      { micId: "mic-1", speakerId: "spk-1", muted: true, cameraOn: true },
+      storage,
+    );
 
     expect(storage.data[DEVICE_PREFERENCES_KEY]).toBe(
-      JSON.stringify({ micId: "mic-1", speakerId: "spk-1", muted: true }),
+      JSON.stringify({
+        micId: "mic-1",
+        speakerId: "spk-1",
+        muted: true,
+        cameraOn: true,
+      }),
     );
-    expect(readDevicePreferences(storage)).toEqual({ micId: "mic-1", speakerId: "spk-1", muted: true });
+    expect(readDevicePreferences(storage)).toEqual({
+      micId: "mic-1",
+      speakerId: "spk-1",
+      muted: true,
+      cameraOn: true,
+    });
+  });
+
+  it("reads a value stored before the camera preference existed as camera off", () => {
+    // Older sessions only stored the microphone and speaker choices. The
+    // missing field must not break the handoff or turn a camera on by itself.
+    const legacy = fakeStorage({
+      [DEVICE_PREFERENCES_KEY]: JSON.stringify({
+        micId: "mic-1",
+        speakerId: null,
+        muted: false,
+      }),
+    });
+    expect(readDevicePreferences(legacy)).toEqual({
+      micId: "mic-1",
+      speakerId: null,
+      muted: false,
+      cameraOn: false,
+    });
+    // A camera choice is persisted alongside the others.
+    const storage = fakeStorage();
+    saveDevicePreferences(
+      { micId: null, speakerId: null, muted: false, cameraOn: true },
+      storage,
+    );
+    expect(readDevicePreferences(storage).cameraOn).toBe(true);
+    expect(parseDevicePreferences(JSON.stringify({ muted: false })).cameraOn).toBe(false);
   });
 
   it("falls back to defaults for a missing, corrupt or hand-edited value", () => {
@@ -55,11 +94,15 @@ describe("device preferences", () => {
 
   it("reports a stored choice only when the candidate actually made one", () => {
     const quiet = fakeStorage();
-    saveDevicePreferences({ micId: "mic-1", speakerId: null, muted: false }, quiet);
+    saveDevicePreferences(
+      { micId: "mic-1", speakerId: null, muted: false, cameraOn: false },
+      quiet,
+    );
     expect(readStoredDevicePreferences(quiet)).toEqual({
       micId: "mic-1",
       speakerId: null,
       muted: false,
+      cameraOn: false,
     });
 
     // Nothing stored (direct room link, cleared session) is not a choice.
@@ -89,10 +132,21 @@ describe("device preferences", () => {
       micId: null,
       speakerId: null,
       muted: true,
+      cameraOn: false,
     });
     // An explicit stored choice still wins.
     expect(
-      realtimeInterviewPreferences({ micId: "mic-1", speakerId: "spk-1", muted: false }),
-    ).toEqual({ micId: "mic-1", speakerId: "spk-1", muted: false });
+      realtimeInterviewPreferences({
+        micId: "mic-1",
+        speakerId: "spk-1",
+        muted: false,
+        cameraOn: true,
+      }),
+    ).toEqual({
+      micId: "mic-1",
+      speakerId: "spk-1",
+      muted: false,
+      cameraOn: true,
+    });
   });
 });

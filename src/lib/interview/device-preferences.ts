@@ -9,12 +9,18 @@ export interface DevicePreferences {
   micId: string | null;
   speakerId: string | null;
   muted: boolean;
+  /**
+   * The waiting room's local camera preview choice. It is a preference only:
+   * the interview room has no camera control and never records video.
+   */
+  cameraOn: boolean;
 }
 
 export const DEFAULT_DEVICE_PREFERENCES: DevicePreferences = {
   micId: null,
   speakerId: null,
   muted: false,
+  cameraOn: false,
 };
 
 /** The subset of the Storage API this module needs (injectable in tests). */
@@ -38,6 +44,9 @@ export function parseDevicePreferences(raw: string | null): DevicePreferences {
       micId: deviceId(record["micId"]),
       speakerId: deviceId(record["speakerId"]),
       muted: record["muted"] === true,
+      // A value stored before the camera preference existed has no field, and
+      // a hand-edited one may hold anything else: both read as "camera off".
+      cameraOn: record["cameraOn"] === true,
     };
   } catch {
     return DEFAULT_DEVICE_PREFERENCES;
@@ -102,7 +111,7 @@ export function readStoredDevicePreferences(
 export function realtimeInterviewPreferences(
   stored: DevicePreferences | null,
 ): DevicePreferences {
-  return stored ?? { micId: null, speakerId: null, muted: true };
+  return stored ?? { micId: null, speakerId: null, muted: true, cameraOn: false };
 }
 
 export function saveDevicePreferences(
