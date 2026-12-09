@@ -17,6 +17,7 @@ import {
   type RealtimeRoom,
 } from "@/lib/interview/conversation/adapters/realtime";
 import { createPlannerComposedTransport } from "@/lib/interview/conversation/transports/planner-composed";
+import { readStoredDevicePreferences } from "@/lib/interview/device-preferences";
 import { createLiveKitRoom } from "@/lib/interview/conversation/transports/livekit-room";
 import { plannerScript } from "@/lib/interview/conversation/script";
 import {
@@ -53,6 +54,12 @@ interface PlannerBoot {
   generationId: () => string | null;
   /** Persist the finished plan; a no-op when the transport owns the save. */
   complete: () => Promise<void>;
+  /**
+   * Waiting-room choices that carry into the room: the microphone capture and
+   * level pulse use the same device, and the mic can start already on.
+   */
+  micDeviceId: string | null;
+  initialMicOn: boolean;
 }
 
 /** A loaded plan, kept together with the generation it belongs to. */
@@ -119,6 +126,12 @@ function createPlannerBoot(
   mode: RuntimeMode,
   candidateName: string | null,
 ): PlannerBoot {
+  // The waiting room is the only place that picks devices. Both runtimes read
+  // the same choices here so the plan call starts on the device the candidate
+  // chose, without asking again.
+  const devices = readStoredDevicePreferences();
+  const micDeviceId = devices?.micId ?? null;
+  const initialMicOn = devices?.muted === false;
   if (mode === "custom") {
     // The transport reports each turn's structured result here. It is a
     // mutable holder, not page state: completion only needs the latest one.
@@ -156,6 +169,7 @@ function createPlannerBoot(
 
     const transport = createPlannerComposedTransport({
       generationId: ensureGenerationId,
+      micDeviceId,
       onResult: (result) => {
         lastResult.current = result;
       },
@@ -177,10 +191,16 @@ function createPlannerBoot(
         const saved = await completeComposedGeneration(generationId, result);
         if (!saved.ok) throw new Error(saved.message);
       },
+      micDeviceId,
+      initialMicOn,
     };
   }
 
-  const room = createLiveKitRoom({ surface: "planner", candidateName });
+  const room = createLiveKitRoom({
+    surface: "planner",
+    candidateName,
+    audioCaptureDefaults: micDeviceId ? { deviceId: micDeviceId } : undefined,
+  });
   return {
     adapter: createRealtimeAdapter({ kind: "planner", candidateName, room }),
     realtimeRoom: room,
@@ -189,6 +209,8 @@ function createPlannerBoot(
       // The realtime worker owns the save and speaks its own terminal line.
       // Completion from the page is a no-op; the hook waits for the worker.
     },
+    micDeviceId,
+    initialMicOn,
   };
 }
 
@@ -221,6 +243,8 @@ export function PlannerRoom({ mode, candidateName = null }: PlannerRoomProps) {
     adapter: boot.adapter,
     script,
     candidateName,
+    initialMicOn: boot.initialMicOn,
+    micDeviceId: boot.micDeviceId,
   });
 
   const audioPlayback = useAudioPlaybackControl(boot.realtimeRoom);

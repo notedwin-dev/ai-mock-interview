@@ -216,6 +216,8 @@ interface Track {
 
 interface HarnessOptions {
   openingBody?: unknown;
+  /** Microphone chosen upstream; must reach getUserMedia unchanged. */
+  micDeviceId?: string;
   openingFailure?: { status: number; message: string };
   turnOutcomes?: Array<{ status?: number; body: unknown }>;
   historyBody?: unknown;
@@ -247,6 +249,7 @@ function createHarness(options: HarnessOptions = {}) {
   const calls: FetchCall[] = [];
   const sources: FakeEventSource[] = [];
   const tracks: Track[] = [];
+  const micConstraints: MediaStreamConstraints[] = [];
   let relay: {
     onPcm: (base64: string) => void;
     isActive: () => boolean;
@@ -356,13 +359,15 @@ function createHarness(options: HarnessOptions = {}) {
 
   const transport = createInterviewerComposedTransport({
     token: "token with space",
+    micDeviceId: options.micDeviceId,
     fetchImpl,
     createEventSource: (url) => {
       const source = new FakeEventSource(url);
       sources.push(source);
       return source as unknown as InterviewerEventSource;
     },
-    getUserMedia: async () => {
+    getUserMedia: async (constraints) => {
+      micConstraints.push(constraints);
       const track: Track = { stop: vi.fn() };
       tracks.push(track);
       return {
@@ -444,6 +449,7 @@ function createHarness(options: HarnessOptions = {}) {
     calls,
     sources,
     tracks,
+    micConstraints,
     signal,
     openCapture,
     openBatchCapture,
@@ -1884,5 +1890,21 @@ describe("createInterviewerComposedTransport", () => {
     const retry = await harness.openBatchCapture();
     expect(FakeMediaRecorder.instances).toHaveLength(3);
     await retry.stop();
+  });
+});
+
+describe("interviewer composed transport microphone choice", () => {
+  it("captures from the microphone the candidate chose before joining", async () => {
+    const harness = createHarness({ micDeviceId: "mic-42" });
+    await harness.openCapture();
+    expect(harness.micConstraints[0]).toEqual({
+      audio: { deviceId: { exact: "mic-42" } },
+    });
+  });
+
+  it("asks for the browser default when no microphone was chosen", async () => {
+    const harness = createHarness();
+    await harness.openCapture();
+    expect(harness.micConstraints[0]).toEqual({ audio: true });
   });
 });

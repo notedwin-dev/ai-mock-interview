@@ -972,6 +972,28 @@ describe("planner composed transport", () => {
     await transport.dispose();
   });
 
+  it("captures from the microphone the candidate chose before joining", async () => {
+    route(isConfig, () => json({ mode: "stream", providerName: "test" }));
+    const transport = createPlannerComposedTransport({
+      generationId: "gen-mic",
+      micDeviceId: "mic-42",
+    });
+    const controller = new AbortController();
+    const pending = transport.startCapture(captureHandlers(), {
+      signal: controller.signal,
+    });
+    await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+    FakeEventSource.instances[0]!.emit({ type: "ready", streamId: "stream-mic" });
+    const session = await pending;
+
+    expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledWith({
+      audio: { deviceId: { exact: "mic-42" } },
+    });
+
+    await session.stop();
+    await transport.dispose();
+  });
+
   it("cancels a stream handshake when the caller aborts", async () => {
     route(isConfig, () => json({ mode: "stream", providerName: "test" }));
     const transport = createPlannerComposedTransport({ generationId: "gen-1" });

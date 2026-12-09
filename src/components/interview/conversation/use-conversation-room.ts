@@ -1420,12 +1420,15 @@ function closeMicAudioContext(ctx: AudioContext | null): void {
   }
 }
 
-function requestLevelStream(): Promise<MediaStream> | null {
+function requestLevelStream(deviceId?: string | null): Promise<MediaStream> | null {
   if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
     return null;
   }
   try {
-    return navigator.mediaDevices.getUserMedia({ audio: true });
+    const audio: MediaTrackConstraints | true = deviceId
+      ? { deviceId: { exact: deviceId } }
+      : true;
+    return navigator.mediaDevices.getUserMedia({ audio });
   } catch {
     return null;
   }
@@ -1757,10 +1760,17 @@ export function useConversationRoom({
   script,
   candidateName,
   initialMicOn = false,
+  micDeviceId,
 }: {
   adapter: ConversationAdapter;
   script: ConversationScript;
   candidateName: string | null;
+  /**
+   * Microphone chosen in the waiting room. Applied to the level monitor so the
+   * pulse follows the same device the transport records; an unknown or missing
+   * id falls back to the browser default.
+   */
+  micDeviceId?: string | null;
   /**
    * Start capture once the room is ready, without a tap. Set from the
    * waiting-room microphone choice; an explicit tap always wins, and this never
@@ -2570,13 +2580,13 @@ export function useConversationRoom({
     // Safari requires the user gesture) and are handed to the queued enable. A
     // later tap that replaces the queued enable releases them untouched.
     const levelCtx = createMicAudioContext();
-    const levelStream = requestLevelStream();
+    const levelStream = requestLevelStream(micDeviceId);
     micQueue.run({
       kind: "enable",
       run: () => enableMic(epoch, action, levelCtx, levelStream),
       discard: () => releaseMicLevel(levelCtx, levelStream),
     });
-  }, [enableMic, micQueue, update]);
+  }, [enableMic, micDeviceId, micQueue, update]);
 
   const muteMic = useCallback(
     async (

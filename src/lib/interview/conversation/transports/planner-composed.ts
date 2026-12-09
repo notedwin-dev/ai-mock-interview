@@ -443,6 +443,12 @@ export interface PlannerComposedTransportOptions {
    * never reports it must not hold the microphone or the caller forever.
    */
   batchStopTimeoutMs?: number;
+  /**
+   * Microphone chosen in the waiting room. Applied to capture so the room does
+   * not silently switch to the browser default; an unknown id makes the
+   * browser reject the request, which surfaces as a normal microphone error.
+   */
+  micDeviceId?: string | null;
 }
 
 /**
@@ -453,6 +459,7 @@ export function createPlannerComposedTransport({
   generationId,
   onResult,
   batchStopTimeoutMs = BATCH_STOP_TIMEOUT_MS,
+  micDeviceId,
 }: PlannerComposedTransportOptions): ComposedTransport {
   let boundGenerationId: string | null =
     typeof generationId === "string" ? generationId : null;
@@ -1641,7 +1648,10 @@ export function createPlannerComposedTransport({
 
     let stream: MediaStream;
     try {
-      stream = await mediaDevices.getUserMedia({ audio: true });
+      const audio: MediaTrackConstraints | true = micDeviceId
+        ? { deviceId: { exact: micDeviceId } }
+        : true;
+      stream = await mediaDevices.getUserMedia({ audio });
     } catch {
       throw new ComposedTransportError(
         "mic_failed",

@@ -249,7 +249,11 @@ export function InterviewRoom({
           candidateName: INTERVIEW_CANDIDATE_NAME,
           // The adapter takes a transport factory so the port is built once,
           // lazily, and only when the room actually starts.
-          transport: () => createInterviewerComposedTransport({ token }),
+          transport: () =>
+          createInterviewerComposedTransport({
+            token,
+            micDeviceId: storedDevices?.micId ?? null,
+          }),
         }),
         realtimeRoom: null,
       };
@@ -346,6 +350,7 @@ export function InterviewRoom({
     // The waiting room's microphone choice applies as soon as the room is
     // ready; an explicit tap in the room always wins.
     initialMicOn,
+    micDeviceId: storedDevices?.micId ?? null,
   });
 
   // The waiting room is the only place that can turn the camera on, and its

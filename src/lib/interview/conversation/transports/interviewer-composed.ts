@@ -83,6 +83,11 @@ interface TurnBody {
 
 export interface InterviewerComposedTransportOptions {
   token: string;
+  /**
+   * Microphone chosen in the waiting room. Applied to capture so the room does
+   * not silently switch to the browser default.
+   */
+  micDeviceId?: string | null;
   /** Test seam; defaults to the global `fetch`. */
   fetchImpl?: typeof fetch;
   /** Test seam; defaults to the browser `EventSource`. */
@@ -506,6 +511,7 @@ export function createInterviewerComposedTransport(
   const getUserMedia =
     options.getUserMedia ??
     ((constraints: MediaStreamConstraints) => navigator.mediaDevices.getUserMedia(constraints));
+  const micDeviceId = options.micDeviceId;
   const startRelay = options.startRelay ?? startPcmRelay;
   const createItemId = options.createItemId ?? (() => globalThis.crypto.randomUUID());
   const readyTimeoutMs = options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
@@ -2153,7 +2159,9 @@ export function createInterviewerComposedTransport(
       const controller = newController(captureOptions.signal);
       let mediaStream: MediaStream | null = null;
       try {
-        mediaStream = await getUserMedia({ audio: true });
+        mediaStream = await getUserMedia({
+      audio: micDeviceId ? { deviceId: { exact: micDeviceId } } : true,
+    });
         if (disposed || controller.signal.aborted) {
           stopTracks(mediaStream);
           throw disposed ? disposedError() : abortedError();
