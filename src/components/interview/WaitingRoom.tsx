@@ -38,6 +38,34 @@ function useHydrated() {
 }
 
 /**
+ * The waiting room is the single pre-join step. The server warms the
+ * interview providers while the candidate waits, but the navigation never
+ * depends on it: a slow provider, a timeout or a missing route only costs the
+ * warm-up, never the interview.
+ */
+const PREPARE_TIMEOUT_MS = 3500;
+
+async function requestInterviewPreparation(token: string): Promise<void> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), PREPARE_TIMEOUT_MS);
+  try {
+    await fetch(
+      `/api/v1/interviews/invitations/${encodeURIComponent(token)}/prepare`,
+      {
+        method: "POST",
+        headers: { accept: "application/json" },
+        signal: controller.signal,
+      },
+    );
+  } catch {
+    // Fail-open: a 404 (route not deployed yet), a timeout or a network
+    // failure must never keep the candidate out of the room.
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Pre-call waiting room. The camera is a local-only preview:
  * turning it on or off never touches the microphone or speaker. Mic and speaker
  * choices are preferences carried into the live room, where the mic is actually
@@ -60,6 +88,10 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
   const [speakerId, setSpeakerId] = useState("");
   const [cameraId, setCameraId] = useState("");
   const [busy, setBusy] = useState(false);
+  // A join is a one-way transition: the button stays disabled while the
+  // preparation request runs so a double click cannot push the room twice.
+  const [joining, setJoining] = useState(false);
+  const joiningRef = useRef(false);
   const [micPermissionPending, setMicPermissionPending] = useState(false);
   const micRequestRef = useRef(0);
   const micRequestInFlightRef = useRef(false);
@@ -182,10 +214,23 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
   }
 
   function join() {
-    saveDevicePreferences({ micId: micId || null, speakerId: speakerId || null, muted });
+    if (joiningRef.current) return;
+    joiningRef.current = true;
+    setJoining(true);
+    // Save every choice before leaving: the room reads them once at mount.
+    saveDevicePreferences({
+      micId: micId || null,
+      speakerId: speakerId || null,
+      muted,
+      cameraOn,
+    });
     stopCamera();
-    // The query flag survives the route transition; the room connects on mount.
-    router.push(`/interview/${token}/room?autojoin=1`);
+    // Prepare the interview in the background, then navigate regardless of the
+    // result. The query flag survives the route transition; the room connects
+    // on mount.
+    void requestInterviewPreparation(token).finally(() => {
+      router.push(`/interview/${token}/room?autojoin=1`);
+    });
   }
 
   const micOptions = devices.filter((d) => d.kind === "audioinput");
@@ -324,8 +369,9 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
             </label>
           </div>
           <p className="text-xs text-ink-muted">
-            Camera preview stays in this browser. Microphone and speaker choices
-            apply when you join.
+            Your microphone audio is processed by AI to run the interview. The
+            camera preview stays on this device and is not sent anywhere.
+            Microphone and speaker choices apply when you join.
           </p>
           {micPermissionFailed ? (
             <div className="flex flex-wrap items-center gap-2">
@@ -357,9 +403,10 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
           <button
             type="button"
             onClick={join}
-            disabled={busy}
+            disabled={busy || joining}
+            aria-busy={joining}
             className="btn-primary w-full justify-center px-6">
-            Join now
+            {joining ? "Preparing your interview..." : "Join now"}
           </button>
           <Link
             href="/dashboard"
