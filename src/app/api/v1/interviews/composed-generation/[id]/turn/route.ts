@@ -2,7 +2,7 @@ import { errorResponse, jsonError, llmErrorProviderResponse, parseJsonBody } fro
 import { LlmError } from "@/lib/ai/llm";
 import { requireApiAccount } from "@/lib/auth/guard";
 import { AgentError, agentTurnInputSchema, runAgentTurn } from "@/lib/interview/agent";
-import { assertComposedOwner, GenerationError } from "@/lib/interview/generation";
+import { GenerationError, requireComposedOwnership } from "@/lib/interview/generation";
 
 /**
  * POST .../composed-generation/[id]/turn - one planner turn through the
@@ -70,7 +70,7 @@ export async function POST(
   const userId = account.account.userId;
   const { id } = await ctx.params;
   try {
-    await assertComposedOwner(userId, id);
+    await requireComposedOwnership(userId, id);
     const body = agentTurnInputSchema.parse(await parseJsonBody(request));
     const fingerprint = JSON.stringify(body);
     const key = replayKey(request, userId, id);

@@ -22,6 +22,10 @@ vi.mock("@/lib/interview/generation", async (importOriginal) => {
     ...actual,
     startComposedGeneration: mocks.startComposedGeneration,
     assertComposedOwner: mocks.assertComposedOwner,
+    // The hot routes use the cached ownership check; delegate so a test can
+    // stub ownership once through assertComposedOwner.
+    requireComposedOwnership: (userId: string, id: string) =>
+      mocks.assertComposedOwner(userId, id),
     completeComposedGeneration: mocks.completeComposedGeneration,
   };
 });

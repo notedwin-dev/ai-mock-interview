@@ -3,7 +3,7 @@ import { InvalidJsonBodyError, jsonError, parseJsonBody } from "@/lib/api/respon
 import { isFishAudio } from "@/lib/ai/tts";
 import { streamFishTts } from "@/lib/ai/fish-tts-stream";
 import { requireApiAccount } from "@/lib/auth/guard";
-import { assertComposedOwner, GenerationError } from "@/lib/interview/generation";
+import { GenerationError, requireComposedOwnership } from "@/lib/interview/generation";
 import { resolveForOutboundCall } from "@/lib/providers/config";
 
 // Fish free tier can take ~60 s to synthesize a long reply; the default 30 s
@@ -50,7 +50,7 @@ export async function POST(
   // the round trip that is saved is a visible slice of the wait the candidate
   // notices between the reply text appearing and the first audio sample.
   const [owner, voice] = await Promise.allSettled([
-    assertComposedOwner(userId, id),
+    requireComposedOwnership(userId, id),
     resolveForOutboundCall(userId, "tts"),
   ]);
   if (owner.status === "rejected") {
