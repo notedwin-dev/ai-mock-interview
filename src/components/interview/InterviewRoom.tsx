@@ -414,13 +414,42 @@ export function InterviewRoom({
   }, []);
 
   // Rejoin is a new connection attempt, never a retry of the disposed one.
-  // The gate is already open from attempt > 0; keeping joinRequested true
-  // also prevents the Join control from reappearing.
+  // Both runtimes can be rebuilt: a restored page or a setup that disposed its
+  // transport is recoverable without a full reload. The gate is already open
+  // from attempt > 0; keeping joinRequested true also prevents the Join
+  // control from reappearing.
   const rejoin = useCallback(() => {
-    if (!isPresetRealtime) return;
     setJoinRequested(true);
     setAttempt((current) => current + 1);
-  }, [isPresetRealtime]);
+  }, []);
+
+  // Restoring the room can reuse an adapter whose teardown already ran: Next's
+  // client navigation tears the room's effects down while keeping its state, so
+  // coming back hits a disposed transport. Rebuild once automatically instead of
+  // showing a dead room; if the replacement also fails, the Rejoin control stays
+  // for the candidate. Two is a bound, not a loop.
+  const autoRejoinsRef = useRef(0);
+  useEffect(() => {
+    if (!view.rejoinRequired || view.status === "done") return;
+    if (autoRejoinsRef.current >= 2) return;
+    autoRejoinsRef.current += 1;
+    setJoinRequested(true);
+    setAttempt((current) => current + 1);
+  }, [view.rejoinRequired, view.status]);
+
+  // A page restored from the back/forward cache keeps this component's React
+  // state, including an adapter the cleanup already disposed. Rebuilding the
+  // adapter is the only recovery; without this the room answers every action
+  // with "The conversation is no longer available.".
+  useEffect(() => {
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      setJoinRequested(true);
+      setAttempt((current) => current + 1);
+    };
+    window.addEventListener("pageshow", onPageShow);
+    return () => window.removeEventListener("pageshow", onPageShow);
+  }, []);
 
   return (
     <InterviewRoomView
@@ -474,11 +503,10 @@ function InterviewRoomView({
     !joinRequested &&
     view.status !== "done";
 
-  // A disconnected or never-joined realtime room is recovered with a new
-  // adapter, not the hook's last-action retry. A composed failure must stay on
-  // the generic retry path and must never rebuild its adapter.
-  const rejoinAvailable =
-    isPresetRealtime && view.status !== "done" && view.rejoinRequired;
+  // A disconnected room, a disposed composed adapter or a session that now
+  // answers 404 is recovered with a new adapter, not the hook's last-action
+  // retry. Every other failure keeps the ordinary retry path.
+  const rejoinAvailable = view.status !== "done" && view.rejoinRequired;
 
   // The realtime worker has no typed-answer handler, so this page shows an
   // annotated but inert typed bar. The composed interview and both planners
@@ -552,7 +580,7 @@ function InterviewRoomView({
             onClick={onRejoin}
             className="btn-ghost self-center"
           >
-            Rejoin call
+            {isPresetRealtime ? "Rejoin call" : "Rejoin interview"}
           </button>
         ) : view.retry ? (
           <button

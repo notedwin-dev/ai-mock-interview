@@ -41,6 +41,12 @@ describe("one-click join (?autojoin=1)", () => {
       /useState\(\s*!isPresetRealtime \|\| autoJoin,?\s*\)/s,
     );
     expect(room).toMatch(/if \(joinRequested\) gate\.release\(\);/);
+    // A restored page (back/forward cache) rebuilds the adapter instead of
+    // reusing one the cleanup already disposed.
+    expect(room).toMatch(/addEventListener\("pageshow", onPageShow\)/);
+    expect(room).toMatch(/if \(!event\.persisted\) return;/);
+    // Both runtimes can recover from a dead room.
+    expect(room).toMatch(/Rejoin interview/);
     // ...and every adapter start waits on that gate, so the flag decides when
     // the realtime connection begins instead of being dropped at the page.
     expect(room).toMatch(

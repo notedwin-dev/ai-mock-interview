@@ -46,6 +46,7 @@ import {
   unsavedAnswerNotice,
   micStartState,
   releaseCaptureForCompletion,
+  requiresRejoin,
   retryActionAfterAdapterError,
   settleInFlightFlush,
   shouldAutoEnableMic,
@@ -2368,5 +2369,28 @@ describe("settleInFlightFlush", () => {
     // Completion must not treat this as a flush that is safe to save over.
     expect(completionAfterFlushWait("rejected").retainAnswer).toBe(true);
     timeout.resolve();
+  });
+});
+
+describe("requiresRejoin (a dead room needs a new adapter)", () => {
+  it("offers a rejoin for a disposed or missing conversation", () => {
+    expect(requiresRejoin({ code: "disposed", retryable: false })).toBe(true);
+    expect(requiresRejoin({ code: "not_found", retryable: false })).toBe(true);
+  });
+
+  it("keeps retryable connection failures on the rejoin path", () => {
+    expect(requiresRejoin({ code: "room_disconnected", retryable: true })).toBe(
+      true,
+    );
+    expect(requiresRejoin({ code: "worker_silent", retryable: true })).toBe(
+      true,
+    );
+  });
+
+  it("does not rebuild the room for an ordinary answer failure", () => {
+    expect(requiresRejoin({ code: "turn_failed", retryable: true })).toBe(false);
+    expect(requiresRejoin({ code: "stale_answer", retryable: false })).toBe(
+      false,
+    );
   });
 });
