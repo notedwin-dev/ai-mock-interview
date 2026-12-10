@@ -312,7 +312,7 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
               <button
                 type="button"
                 onClick={toggleCamera}
-                disabled={busy}
+                disabled={busy || joining}
                 title={cameraOn ? "Turn camera off" : "Turn camera on"}
                 aria-label="Camera"
                 aria-pressed={cameraOn}
@@ -339,6 +339,7 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
                 value={micId}
                 onChange={(event) => setMicId(event.target.value)}
                 aria-label="Microphone input"
+                disabled={joining}
                 className="device-pill">
                 {micOptions.length === 0 ? <option value="">Microphone</option> : null}
                 {micOptions.map((device, index) => (
@@ -355,6 +356,7 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
                 value={speakerId}
                 onChange={(event) => setSpeakerId(event.target.value)}
                 aria-label="Speaker output"
+                disabled={joining}
                 className="device-pill">
                 {speakerOptions.length === 0 ? <option value="">Speaker</option> : null}
                 {speakerOptions.map((device, index) => (
@@ -370,7 +372,7 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
               <select
                 value={cameraId}
                 onChange={(event) => changeCamera(event.target.value)}
-                disabled={busy}
+                disabled={busy || joining}
                 aria-label="Camera"
                 className="device-pill">
                 {cameraOptions.length === 0 ? <option value="">Camera</option> : null}
@@ -394,6 +396,7 @@ export function WaitingRoom({ token, interview }: { token: string; interview: In
               <input
                 type="checkbox"
                 checked={recordingConsent}
+                disabled={joining}
                 onChange={(event) => setRecordingConsent(event.target.checked)}
                 className="mt-0.5 h-4 w-4 accent-emerald-500"
               />

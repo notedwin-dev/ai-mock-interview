@@ -43,6 +43,8 @@ import {
   noteSubmittedCaption,
   ownsSubmittedCaption,
   answerDraftAfterError,
+  unsavedAnswerNotice,
+  micStartState,
   releaseCaptureForCompletion,
   retryActionAfterAdapterError,
   settleInFlightFlush,
@@ -1120,18 +1122,52 @@ describe("answerDraftAfterError (unsaved words are kept, never resent)", () => {
   it("puts the transcribed answer in the draft when nothing is typed", () => {
     expect(
       answerDraftAfterError({ unsavedText: "  I built the billing service.  ", currentDraft: "" }),
-    ).toBe("I built the billing service.");
+    ).toEqual({ draft: "I built the billing service.", unsavedText: null });
   });
 
-  it("never overwrites words the candidate is already typing", () => {
+  it("keeps the typed words and surfaces the voice answer separately", () => {
     expect(
       answerDraftAfterError({ unsavedText: "I built the billing service.", currentDraft: "Actually" }),
-    ).toBe("Actually");
+    ).toEqual({ draft: "Actually", unsavedText: "I built the billing service." });
+    expect(
+      unsavedAnswerNotice("I built the billing service.", "Your spoken answer was not saved."),
+    ).toBe(
+      'Your spoken answer was not saved. Your spoken answer was not saved: "I built the billing service."',
+    );
   });
 
   it("leaves the draft alone when the failure carried no transcript", () => {
-    expect(answerDraftAfterError({ unsavedText: null, currentDraft: "typed" })).toBe("typed");
-    expect(answerDraftAfterError({ unsavedText: "   ", currentDraft: "" })).toBe("");
+    expect(answerDraftAfterError({ unsavedText: null, currentDraft: "typed" })).toEqual({
+      draft: "typed",
+      unsavedText: null,
+    });
+    expect(answerDraftAfterError({ unsavedText: "   ", currentDraft: "" })).toEqual({
+      draft: "",
+      unsavedText: null,
+    });
+    expect(unsavedAnswerNotice(null, "  Your typed answer was not saved.  ")).toBe(
+      "Your typed answer was not saved.",
+    );
+  });
+});
+
+describe("micStartState (a tap never hides a pending save)", () => {
+  const save = { type: "complete" } as const;
+
+  it("keeps a save-only retry visible while the microphone turns on", () => {
+    expect(
+      micStartState({ lastAction: save, failedAction: save, error: "Mute failed." }),
+    ).toEqual({ saveAction: save, error: "Mute failed.", retryable: true });
+  });
+
+  it("clears an ordinary microphone error", () => {
+    expect(
+      micStartState({
+        lastAction: { type: "setMic", on: true },
+        failedAction: null,
+        error: "Microphone off.",
+      }),
+    ).toEqual({ saveAction: null, error: null, retryable: false });
   });
 });
 
@@ -1841,11 +1877,24 @@ describe("commitRejectionRecovery (typed answer during failed startup)", () => {
     adapterStatus: "connecting" as const,
     roomRetryable: true,
     failedAction: { type: "start" as const },
+    openingSettled: false,
   };
 
   it("keeps the start retry visible when the room never opened", () => {
     expect(
       commitRejectionRecovery({ cancelled: false, ...failedStartup }),
+    ).toEqual({ report: true, retryable: true, retryStart: true });
+  });
+
+  it("keeps the start retry when the adapter errored before opening", () => {
+    expect(
+      commitRejectionRecovery({
+        cancelled: false,
+        adapterStatus: "error",
+        roomRetryable: false,
+        failedAction: null,
+        openingSettled: false,
+      }),
     ).toEqual({ report: true, retryable: true, retryStart: true });
   });
 
@@ -1856,6 +1905,7 @@ describe("commitRejectionRecovery (typed answer during failed startup)", () => {
         adapterStatus: "listening",
         roomRetryable: false,
         failedAction: null,
+        openingSettled: true,
       }),
     ).toEqual({ report: true, retryable: false, retryStart: false });
   });
@@ -1866,6 +1916,7 @@ describe("commitRejectionRecovery (typed answer during failed startup)", () => {
       adapterStatus: "connecting",
       roomRetryable: false,
       failedAction: null,
+      openingSettled: false,
     });
     expect(recovery.retryStart).toBe(false);
     expect(recovery.retryable).toBe(false);

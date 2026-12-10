@@ -76,6 +76,17 @@ describe("/api/internal/purge-expired", () => {
     expect(mocks.purgeExpiredRecordings).toHaveBeenCalledTimes(1);
   });
 
+  it("drains every full batch instead of only the first", async () => {
+    mocks.purgeExpiredRecordings
+      .mockResolvedValueOnce({ scanned: 50, purged: 50, failed: 0 })
+      .mockResolvedValueOnce({ scanned: 10, purged: 10, failed: 0 });
+
+    const response = await GET(request("Bearer test-cron-secret"));
+
+    expect(await response.json()).toMatchObject({ recordingsPurged: 60 });
+    expect(mocks.purgeExpiredRecordings).toHaveBeenCalledTimes(2);
+  });
+
   it("also accepts POST for manual or GitHub Actions triggering", async () => {
     const response = await POST(request("Bearer test-cron-secret"));
 

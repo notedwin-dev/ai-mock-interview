@@ -131,7 +131,10 @@ function createPlannerBoot(
   // chose, without asking again.
   const devices = readStoredDevicePreferences();
   const micDeviceId = devices?.micId ?? null;
-  const initialMicOn = devices?.muted === false;
+  // Reuse the chosen device, never the interview's unmute choice: the planner is
+  // a separate conversation, so it must not start listening because an interview
+  // waiting room happened to be unmuted in this tab.
+  const initialMicOn = false;
   if (mode === "custom") {
     // The transport reports each turn's structured result here. It is a
     // mutable holder, not page state: completion only needs the latest one.

@@ -27,6 +27,27 @@ function authorizationState(request: Request): AuthorizationState {
   return timingSafeEqual(provided, expected) ? "ok" : "unauthorized";
 }
 
+/**
+ * A single request drains whole batches until the backlog is empty, a batch
+ * fails to fill, or the time budget is spent. One daily cron run at 50 rows
+ * would otherwise fall permanently behind a steady expiry rate.
+ */
+const RECORDING_BATCH = 50;
+const MAX_RECORDING_BATCHES = 20;
+const RECORDING_DRAIN_BUDGET_MS = 45_000;
+
+async function drainExpiredRecordings(): Promise<number> {
+  const startedAt = Date.now();
+  let purged = 0;
+  for (let round = 0; round < MAX_RECORDING_BATCHES; round += 1) {
+    const batch = await purgeExpiredRecordings(RECORDING_BATCH);
+    purged += batch.purged;
+    if (batch.purged < RECORDING_BATCH) break;
+    if (Date.now() - startedAt >= RECORDING_DRAIN_BUDGET_MS) break;
+  }
+  return purged;
+}
+
 async function handle(request: Request): Promise<NextResponse> {
   const state = authorizationState(request);
   if (state === "unconfigured") {
@@ -40,12 +61,12 @@ async function handle(request: Request): Promise<NextResponse> {
   }
 
   try {
-    const [accounts, recordings] = await Promise.all([
+    const [accounts, recordingsPurged] = await Promise.all([
       purgeExpiredAccounts(),
-      purgeExpiredRecordings(),
+      drainExpiredRecordings(),
     ]);
     return NextResponse.json(
-      { ...accounts, recordingsPurged: recordings.purged },
+      { ...accounts, recordingsPurged },
       { headers: { "Cache-Control": "no-store" } },
     );
   } catch {

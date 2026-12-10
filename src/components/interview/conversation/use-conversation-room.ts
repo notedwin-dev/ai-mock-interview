@@ -494,14 +494,66 @@ export function ownsSubmittedCaption(input: {
  * saved. The draft is a courtesy so the words are not lost; it is never sent
  * automatically, because answer retries were removed on purpose.
  */
+export interface RetainedAnswerDraft {
+  /** What the typed box shows. */
+  draft: string;
+  /**
+   * Voice words that could not be moved into the box because it already held
+   * text. Display copy only, never a retry payload.
+   */
+  unsavedText: string | null;
+}
+
 export function answerDraftAfterError(input: {
   unsavedText?: string | null;
   currentDraft: string;
-}): string {
+}): RetainedAnswerDraft {
   const unsaved = input.unsavedText?.trim() ?? "";
-  if (!unsaved) return input.currentDraft;
-  if (input.currentDraft.trim()) return input.currentDraft;
-  return unsaved;
+  if (!unsaved) return { draft: input.currentDraft, unsavedText: null };
+  if (input.currentDraft.trim()) {
+    return { draft: input.currentDraft, unsavedText: unsaved };
+  }
+  return { draft: unsaved, unsavedText: null };
+}
+
+/**
+ * The error line for a failed answer. When the typed box already held text the
+ * voice words stay visible here instead of being dropped silently; they are
+ * never resent.
+ */
+export function unsavedAnswerNotice(
+  unsavedText: string | null,
+  message: string,
+): string {
+  const base = message.trim() || "The conversation failed.";
+  if (!unsavedText) return base;
+  const shown =
+    unsavedText.length > 300 ? `${unsavedText.slice(0, 297)}...` : unsavedText;
+  return `${base} Your spoken answer was not saved: "${shown}"`;
+}
+
+export interface MicStartState {
+  /** The pending plan save the tap must keep visible, if any. */
+  saveAction: RetryAction | null;
+  error: string | null;
+  retryable: boolean;
+}
+
+/**
+ * Turning the microphone on must not erase a ready plan's only Save action.
+ * A save-only retry survives the tap; an ordinary microphone retry does not.
+ */
+export function micStartState(input: {
+  lastAction: RetryAction | null;
+  failedAction: RetryAction | null;
+  error: string | null;
+}): MicStartState {
+  const save =
+    [input.failedAction, input.lastAction].find(
+      (action): action is RetryAction => action?.type === "complete",
+    ) ?? null;
+  if (save) return { saveAction: save, error: input.error, retryable: true };
+  return { saveAction: null, error: null, retryable: false };
 }
 
 /**
@@ -1683,7 +1735,19 @@ export function startupFailureActive(input: {
   adapterStatus: ConversationStatus;
   roomRetryable: boolean;
   failedAction: RetryAction | null;
+  /**
+   * Whether the opening turn was ever delivered. The adapter can publish a
+   * fatal status error before the overlapping submit's rejection reaches the
+   * hook, so the status alone cannot tell "never opened" from "opened, then
+   * failed". Until an opening/reply has been seen, a rejection belongs to the
+   * connection and the start retry must survive.
+   */
+  openingSettled: boolean;
 }): boolean {
+  if (input.openingSettled) return false;
+  // A status error before the opening means the connection died mid-open, even
+  // when the submit's rejection arrives before the error event's retry state.
+  if (input.adapterStatus === "error") return true;
   return (
     isStartupFailureStatus(input.adapterStatus) &&
     (input.roomRetryable || input.failedAction?.type === "start")
@@ -1703,6 +1767,7 @@ export function commitRejectionRecovery(input: {
   adapterStatus: ConversationStatus;
   roomRetryable: boolean;
   failedAction: RetryAction | null;
+  openingSettled: boolean;
 }): CommitRejectionRecovery {
   if (input.cancelled) {
     return { report: false, retryable: false, retryStart: false };
@@ -1820,6 +1885,9 @@ export function useConversationRoom({
   // The plan asked to finish. A mute flush that rejects during completion must
   // still leave a way to save the ready plan.
   const readyToFinishRef = useRef(false);
+  // The greeting and first question have been delivered. Until then a submit
+  // rejection is a connection failure, not an answer failure.
+  const openingSettledRef = useRef(false);
   const lastActionRef = useRef<RetryAction | null>(null);
   const failedActionRef = useRef<RetryAction | null>(null);
   // The flush a mute (or its retry) is still waiting on. Completion waits for
@@ -2103,6 +2171,7 @@ export function useConversationRoom({
             adapterStatus: viewRef.current.adapterStatus,
             roomRetryable: viewRef.current.retryable,
             failedAction: failedActionRef.current,
+            openingSettled: openingSettledRef.current,
           });
           if (recovery.report) {
             // An answer failure is never replayed. A rejection while the room
@@ -2151,6 +2220,15 @@ export function useConversationRoom({
       if (!allowsFencedEvent(flushFencedRef.current, event)) return;
       switch (event.type) {
         case "status": {
+          if (
+            event.status === "ready" ||
+            event.status === "listening" ||
+            event.status === "speaking" ||
+            event.status === "thinking"
+          ) {
+            // The room is live; a later rejection is an answer failure.
+            openingSettledRef.current = true;
+          }
           update({ adapterStatus: event.status });
           if (event.status === "done") {
             update({ adapterDone: true, rejoinRequired: false });
@@ -2159,9 +2237,9 @@ export function useConversationRoom({
           break;
         }
         case "opening": {
-          // The adapter received the greeting through start(input), so an
-          // empty opening is an adapter decision, never a cue to synthesize a
-          // second greeting here.
+          // The adapter delivered the opening: from here a rejection is about
+          // the answer, not the connection.
+          openingSettledRef.current = true;
           const text = event.text.trim();
           if (text) {
             appendLine({ speaker: "interviewer", text, final: true });
@@ -2169,6 +2247,7 @@ export function useConversationRoom({
           break;
         }
         case "reply": {
+          openingSettledRef.current = true;
           const text = event.text.trim();
           if (text) {
             appendLine({
@@ -2379,13 +2458,13 @@ export function useConversationRoom({
             stopMicLevel();
             update(micViewAfterRestartFailure());
           }
-          const retainedDraft = answerDraftAfterError({
+          const retained = answerDraftAfterError({
             unsavedText: event.error.unsavedText,
             currentDraft: typedDraftRef.current,
           });
-          typedDraftRef.current = retainedDraft;
+          typedDraftRef.current = retained.draft;
           update({
-            typedDraft: retainedDraft,
+            typedDraft: retained.draft,
             retryable: action !== null,
             // Sticky until a start attempt or `done`: once the room is gone,
             // later errors from teardown must not hide the rejoin affordance.
@@ -2395,7 +2474,7 @@ export function useConversationRoom({
               !closedRef.current &&
               (requiresRejoin(event.error) ||
                 viewRef.current.rejoinRequired),
-            error: event.error.message.trim() || "The conversation failed.",
+            error: unsavedAnswerNotice(retained.unsavedText, event.error.message),
           });
           break;
         }
@@ -2412,6 +2491,9 @@ export function useConversationRoom({
       adapter,
       start: () => {
         lastActionRef.current = { type: "start" };
+        // A new attempt has not opened yet: a rejection while it is starting
+        // belongs to the connection, not to an answer.
+        openingSettledRef.current = false;
         // A new connection attempt supersedes the old room, so any previous
         // rejoin requirement no longer describes what is on screen.
         update({ rejoinRequired: false });
@@ -2567,14 +2649,19 @@ export function useConversationRoom({
     if (micBusyRef.current) return;
     const epoch = micEpochRef.current + 1;
     micEpochRef.current = epoch;
-    const action: RetryAction = { type: "setMic", on: true };
+    const start = micStartState({
+      lastAction: lastActionRef.current,
+      failedAction: failedActionRef.current,
+      error: viewRef.current.error,
+    });
+    const action: RetryAction = start.saveAction ?? { type: "setMic", on: true };
     lastActionRef.current = action;
-    failedActionRef.current = null;
+    failedActionRef.current = start.saveAction;
     // The button follows the tap, not the provider: show the microphone on now
     // and let the enable run in the background. `micBusy` is deliberately not
     // set, so the shell never renders a "starting" spinner for a plain toggle.
     micOnRef.current = true;
-    update({ micOn: true, error: null, retryable: false });
+    update({ micOn: true, error: start.error, retryable: start.retryable });
 
     // The level context and permission request start on the click (mobile
     // Safari requires the user gesture) and are handed to the queued enable. A
@@ -3047,6 +3134,7 @@ export function useConversationRoom({
       captionItemIdRef.current = null;
       submittedCaptionsRef.current = [];
       readyToFinishRef.current = false;
+      openingSettledRef.current = false;
       speakingRef.current = false;
       micOnRef.current = false;
       micBusyRef.current = false;
