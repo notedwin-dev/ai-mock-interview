@@ -3,6 +3,7 @@ import { InvalidJsonBodyError, jsonError, parseJsonBody } from "@/lib/api/respon
 import { isFishAudio } from "@/lib/ai/tts";
 import { streamFishTts } from "@/lib/ai/fish-tts-stream";
 import { resolveInvitation } from "@/lib/interview/invitations";
+import { TTS_SETUP_REQUIRED } from "@/lib/interview/labels";
 import { db } from "@/lib/db";
 import { resolveForOutboundCall } from "@/lib/providers/config";
 
@@ -71,7 +72,7 @@ export async function POST(
       requireValidated: true,
     });
   } catch {
-    return jsonError(409, "voice_not_configured", "No text-to-speech provider is enabled.");
+    return jsonError(409, "voice_not_configured", TTS_SETUP_REQUIRED);
   }
   const route = {
     providerName: resolved.providerName,

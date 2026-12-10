@@ -14,6 +14,7 @@ import {
 } from "./agent";
 import type { CreatedInterview } from "./service";
 import { candidateDisplayName } from "./candidate-name";
+import { isGenerationOwnerCached, rememberGenerationOwner } from "./owner-cache";
 import {
   mapAnswersToConfig,
   type MappedGenerationConfig,
@@ -220,6 +221,22 @@ export async function assertComposedOwner(userId: string, id: string): Promise<I
   const record = await db.interviewGeneration.findFirst({ where: { id, userId } });
   if (!record) throw new GenerationError("not_found", "Generation session not found.");
   return record;
+}
+
+/**
+ * Ownership check for the hot composed routes (turn, TTS), which never read
+ * the generation row itself. A confirmed owner is cached for ten minutes so
+ * repeated turns skip the database; a miss always checks the database and a
+ * failed check is never remembered (fail closed).
+ */
+export async function requireComposedOwnership(userId: string, id: string): Promise<void> {
+  if (await isGenerationOwnerCached(userId, id)) return;
+  const record = await db.interviewGeneration.findFirst({
+    where: { id, userId },
+    select: { id: true },
+  });
+  if (!record) throw new GenerationError("not_found", "Generation session not found.");
+  await rememberGenerationOwner(userId, id);
 }
 
 /**

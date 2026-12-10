@@ -38,6 +38,15 @@ async function HistoryContent({
       scheduledAt: true,
       createdAt: true,
       completedAt: true,
+      recordings: {
+        where: {
+          deletionStatus: "pending",
+          OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+        },
+        orderBy: { createdAt: "desc" },
+        take: 1,
+        select: { recordingId: true },
+      },
     },
   });
 
@@ -57,10 +66,11 @@ async function HistoryContent({
     <>
       <PastInterviews
         allowDelete
-        sessions={sessions.map((session) => ({
+        sessions={sessions.map(({ recordings, ...session }) => ({
           ...session,
           scheduledAt: session.scheduledAt?.toISOString() ?? null,
           invitationPath: invitationPaths.get(session.sessionId) ?? null,
+          hasRecording: recordings.length > 0,
         }))}
       />
       {totalPages > 1 ? (

@@ -13,6 +13,14 @@ import {
 } from "./registry";
 import type { ProviderRoute } from "./provider-route";
 import { evaluateBaseUrl } from "./ssrf";
+import {
+  invalidateProviderCache,
+  readCachedRoute,
+  readCachedRuntimeMode,
+  readProviderCacheGeneration,
+  routeSelector,
+  storeCachedRoute,
+} from "./route-cache";
 
 /**
  * Provider configuration service (approved component → module home,
@@ -414,6 +422,7 @@ export async function setActiveRuntimeMode(
       data: { activeRuntimeMode: mode },
     });
   });
+  await invalidateProviderCache(parsedUser);
 }
 
 /**
@@ -527,6 +536,7 @@ export async function createProviderConfiguration(
       },
     });
   });
+  await invalidateProviderCache(parsedUser);
   return resolvedSummary(parsedUser, toSummary(created));
 }
 
@@ -703,6 +713,7 @@ export async function updateProviderConfiguration(
       select: CONFIG_SELECT,
     });
   });
+  await invalidateProviderCache(parsedUser);
   return resolvedSummary(parsedUser, toSummary(updated));
 }
 
@@ -907,12 +918,29 @@ export async function resolveForOutboundCall(
   // built (always for realtime, for every interview capability in custom
   // mode, and always when the caller passes requireValidated for a composed
   // capability); see pickServingRow().
+  const cachedMode =
+    options.mode === undefined && !options.ignoreActiveMode
+      ? await readCachedRuntimeMode(parsedUser)
+      : undefined;
   const activeMode =
     options.mode !== undefined
       ? options.mode
       : options.ignoreActiveMode
         ? null
-        : await getActiveRuntimeMode(parsedUser);
+        : cachedMode !== undefined
+          ? cachedMode
+          : await getActiveRuntimeMode(parsedUser);
+  const shouldCacheMode =
+    options.mode === undefined && !options.ignoreActiveMode && cachedMode === undefined;
+  const selector = routeSelector(capability, activeMode, options.requireValidated === true);
+  const cachedRoute = await readCachedRoute(parsedUser, selector);
+  if (cachedRoute) return cachedRoute;
+
+  // Fence the publish below: if a configuration write invalidates this user
+  // while the query runs, the generation changes and this route is not
+  // written back (an in-flight resolver must never resurrect a disabled row).
+  const cacheGeneration = await readProviderCacheGeneration(parsedUser);
+
   const rows = await db.userProviderConfiguration.findMany({
     where: { userId: parsedUser, isEnabled: true },
     // Latest configuration first; a validated connection still wins below.
@@ -964,7 +992,7 @@ export async function resolveForOutboundCall(
     );
   }
 
-  return {
+  const route: ProviderRoute = {
     providerName: row.providerName,
     providerType: row.providerType as ProviderType,
     baseUrl,
@@ -976,6 +1004,14 @@ export async function resolveForOutboundCall(
     // toString encodings); decode explicitly to the envelope string.
     apiKey: decryptApiKey(new TextDecoder().decode(envelopeBytes)),
   };
+  // Cached sealed with the same master key as the database envelope: the
+  // shared cache never holds a plaintext API key (ADR-0005). The publish is
+  // conditional on the generation read before the database query.
+  await storeCachedRoute(parsedUser, selector, route, {
+    ...(shouldCacheMode ? { mode: activeMode } : {}),
+    generation: cacheGeneration,
+  });
+  return route;
 }
 
 /**
@@ -1173,6 +1209,7 @@ export async function setActiveCapability(
   });
   // Annotate after commit so the indicator reflects every row this activation
   // just enabled/disabled, not a stale pre-transaction snapshot.
+  await invalidateProviderCache(parsedUser);
   return resolvedSummary(parsedUser, toSummary(updated));
 }
 
@@ -1216,4 +1253,5 @@ export async function deleteProviderConfiguration(
       userProviderConfigurationId: matches[0]!.userProviderConfigurationId,
     },
   });
+  await invalidateProviderCache(parsedUser);
 }

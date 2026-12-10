@@ -135,3 +135,16 @@ export const LK_TRANSCRIPTION_TOPIC = "lk.transcription";
  * minted participant identity is the only authorisation for this topic.
  */
 export const TYPED_TURN_TOPIC = "aimis-typed-turn";
+
+/**
+ * Browser-side bound for one typed answer. The worker re-validates every packet
+ * against the same value, so the draft and the adapter cannot disagree.
+ */
+export const TYPED_TURN_MAX_CHARS = 2000;
+
+/**
+ * Caption text the worker publishes and persists. Both paths truncate to this
+ * length, so any client that compares its own text with a worker caption (for
+ * example to recognise the echo of a typed answer) must apply the same cut.
+ */
+export const CAPTION_TEXT_MAX_CHARS = 1000;

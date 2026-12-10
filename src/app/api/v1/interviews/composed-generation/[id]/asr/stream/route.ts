@@ -10,6 +10,7 @@ import { db } from "@/lib/db";
 import { reduceCumulativeSnapshot } from "@/lib/interview/cumulative-transcript";
 import { getDecisionsApiKey } from "@/lib/interview/decisions-env";
 import { assertComposedOwner, GenerationError } from "@/lib/interview/generation";
+import { ASR_SETUP_REQUIRED } from "@/lib/interview/labels";
 import { createStreamOrder } from "@/lib/interview/stream-order";
 import { continuedSpeaking } from "@/lib/interview/pcm-speech";
 import { decideTurnCompletion } from "@/lib/interview/turn-decision";
@@ -80,6 +81,23 @@ interface StreamEntry {
 const streams = new Map<string, StreamEntry>();
 const MAX_STREAMS_PER_GENERATION = 2;
 const FINALIZE_TIMEOUT_MS = 2000;
+/**
+ * A stream that received DELETE is finalizing, not live, but its provider
+ * socket stays open until the final audio arrives or `FINALIZE_TIMEOUT_MS`
+ * elapses. Counting finalizing streams as live would refuse a legitimate
+ * restart, and ignoring them entirely would let a discard/restart loop hold
+ * unbounded provider sessions (bound: 2 live + 2 finalizing = 4 per
+ * generation).
+ */
+const MAX_FINALIZING_PER_GENERATION = 2;
+/**
+ * A discard/restart cycle can arrive while both finalizing sessions are still
+ * finishing. Waiting briefly is better than refusing a handshake the server is
+ * about to have room for: `FINALIZE_TIMEOUT_MS` is the longest a finalizing
+ * session may live, so this budget outlasts cleanup plus one poll interval.
+ */
+const CAPACITY_WAIT_MS = FINALIZE_TIMEOUT_MS + 500;
+const CAPACITY_POLL_MS = 100;
 const CLIENT_CLOSE_GRACE_MS = 5000;
 const MAX_AUDIO_BASE64_CHARS = 128 * 1024;
 /** 8 s of 16 kHz mono 16-bit PCM (32,000 bytes/s). Older windows are dropped. */
@@ -338,6 +356,45 @@ function reap() {
   }
 }
 
+function capacityFor(generationId: string): { live: number; finalizing: number } {
+  const entries = [...streams.values()].filter(
+    (entry) => entry.generationId === generationId,
+  );
+  return {
+    live: entries.filter((entry) => !entry.endRequested).length,
+    finalizing: entries.filter((entry) => entry.endRequested).length,
+  };
+}
+
+function withinCapacity(counts: { live: number; finalizing: number }): boolean {
+  return (
+    counts.live < MAX_STREAMS_PER_GENERATION &&
+    counts.finalizing < MAX_FINALIZING_PER_GENERATION
+  );
+}
+
+/**
+ * Wait, bounded, for a finalizing provider session to release its slot. The
+ * caller still re-checks synchronously before `streams.set`, so a concurrent
+ * GET can never slip through on a stale count.
+ */
+async function waitForCapacity(
+  generationId: string,
+  request: Request,
+  deadline: number,
+): Promise<void> {
+  for (;;) {
+    const counts = capacityFor(generationId);
+    if (withinCapacity(counts)) return;
+    // Live streams are a real concurrency limit; waiting cannot create a slot.
+    if (counts.live >= MAX_STREAMS_PER_GENERATION) return;
+    const remaining = deadline - Date.now();
+    if (request.signal.aborted || remaining <= 0) return;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(CAPACITY_POLL_MS, remaining)));
+    reap();
+  }
+}
+
 /** Relay queued PCM in capture order, even across overlapping POSTs. */
 function drain(entry: StreamEntry): Promise<void> {
   if (entry.drainInFlight) return entry.drainInFlight;
@@ -413,7 +470,7 @@ export async function GET(
     try {
       resolved = await resolveForOutboundCall(userId, "asr");
     } catch {
-      return jsonError(409, "voice_not_configured", "No speech-recognition provider is enabled.");
+      return jsonError(409, "voice_not_configured", ASR_SETUP_REQUIRED);
     }
     // The bridge always dials Google. Never hand a custom provider's key to it.
     if (!isLiveTranscribeRoute(resolved)) {
@@ -423,8 +480,13 @@ export async function GET(
         "The configured speech-recognition provider does not support live transcription.",
       );
     }
-    const active = [...streams.values()].filter((entry) => entry.generationId === id).length;
-    if (active >= MAX_STREAMS_PER_GENERATION) {
+    // Finalizing streams do not occupy a live slot, but each one still holds a
+    // provider socket, so they are capped separately. A discard/restart loop is
+    // admitted only while both budgets are available; when they are not, wait
+    // out the cleanup instead of refusing a handshake that is about to fit.
+    const capacityDeadline = Date.now() + CAPACITY_WAIT_MS;
+    await waitForCapacity(id, request, capacityDeadline);
+    if (!withinCapacity(capacityFor(id))) {
       return jsonError(429, "stream_limit", "Too many live transcription streams are open.");
     }
     // Authoritative consent from the signed-in account, never a client flag.
@@ -438,10 +500,8 @@ export async function GET(
     // Recheck after the awaits. Concurrent GETs can all pass the first count
     // before either registers its stream; nothing may await between this check
     // and the synchronous `streams.set` in the ReadableStream `start` below.
-    const activeAfterAwait = [...streams.values()].filter(
-      (entry) => entry.generationId === id,
-    ).length;
-    if (activeAfterAwait >= MAX_STREAMS_PER_GENERATION) {
+    await waitForCapacity(id, request, capacityDeadline);
+    if (!withinCapacity(capacityFor(id))) {
       return jsonError(429, "stream_limit", "Too many live transcription streams are open.");
     }
 
