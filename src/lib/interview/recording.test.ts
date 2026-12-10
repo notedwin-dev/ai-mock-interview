@@ -88,13 +88,18 @@ describe("createCameraRecording", () => {
     await recording.start("camera-1");
 
     expect(getUserMedia).toHaveBeenCalledWith({
-      video: { deviceId: { exact: "camera-1" } },
+      video: {
+        deviceId: { exact: "camera-1" },
+        width: { ideal: 320 },
+        height: { ideal: 240 },
+        frameRate: { ideal: 15, max: 15 },
+      },
       audio: false,
     });
     expect(instances).toHaveLength(1);
     expect(instances[0]?.options).toMatchObject({
       mimeType: "video/webm;codecs=vp9",
-      videoBitsPerSecond: 2_000_000,
+      videoBitsPerSecond: 150_000,
     });
     expect(recording.mimeType).toBe("video/webm");
   });

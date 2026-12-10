@@ -20,8 +20,21 @@ const MIME_CANDIDATES = [
   "video/mp4",
 ] as const;
 
-/** Target bitrate; 2 Mbps is plenty for a review-quality 720p stream. */
-const VIDEO_BITS_PER_SECOND = 2_000_000;
+/**
+ * Small enough that a review clip stays under Vercel's ~4.5 MB buffered
+ * response limit: 150 kbps is ~1.1 MB per minute at 320x240. Quality is enough
+ * to recognise a face in a demo recording, which is all this is for.
+ */
+const VIDEO_BITS_PER_SECOND = 150_000;
+
+/** Stop by itself so a long session cannot silently exceed the upload budget. */
+const MAX_RECORDING_MS = 180_000;
+
+const RECORDING_SIZE = {
+  width: { ideal: 320 },
+  height: { ideal: 240 },
+  frameRate: { ideal: 15, max: 15 },
+} as const;
 
 /** Emit data periodically so a long interview never buffers one huge blob. */
 const RECORDER_TIMESLICE_MS = 1_000;
@@ -92,7 +105,8 @@ export function createCameraRecording(
   let chunks: Blob[] = [];
   let mimeType: RecordingMimeType | null = null;
   let starting: Promise<void> | null = null;
-  let stopped: Promise<Blob | null> | null = null;
+  let autoStopTimer: ReturnType<typeof setTimeout> | null = null;
+  let requestStop: (() => void) | null = null;  let stopped: Promise<Blob | null> | null = null;
   let disposed = false;
 
   function releaseTracks(): void {
@@ -121,7 +135,9 @@ export function createCameraRecording(
 
     try {
       stream = await request({
-        video: deviceId ? { deviceId: { exact: deviceId } } : true,
+        video: deviceId
+          ? { deviceId: { exact: deviceId }, ...RECORDING_SIZE }
+          : RECORDING_SIZE,
         audio: false,
       });
       if (disposed) {
@@ -149,6 +165,7 @@ export function createCameraRecording(
       };
       recorder = created;
       created.start(RECORDER_TIMESLICE_MS);
+      autoStopTimer = setTimeout(() => requestStop?.(), MAX_RECORDING_MS);
     } catch (error) {
       recorder = null;
       releaseTracks();
@@ -156,15 +173,24 @@ export function createCameraRecording(
     }
   }
 
+  function clearAutoStop(): void {
+    if (autoStopTimer !== null) {
+      clearTimeout(autoStopTimer);
+      autoStopTimer = null;
+    }
+  }
+
   function finalizeStop(): Promise<Blob | null> {
     const current = recorder;
     if (!current) {
+      clearAutoStop();
       releaseTracks();
       return Promise.resolve(null);
     }
 
     return new Promise<Blob | null>((resolve) => {
       current.onstop = () => {
+        clearAutoStop();
         const data = chunks;
         chunks = [];
         recorder = null;
@@ -182,6 +208,7 @@ export function createCameraRecording(
       try {
         current.stop();
       } catch {
+        clearAutoStop();
         chunks = [];
         recorder = null;
         releaseTracks();
@@ -190,11 +217,10 @@ export function createCameraRecording(
     });
   }
 
-  return {
+  const api: CameraRecording = {
     get mimeType() {
       return mimeType;
     },
-
     async start(deviceId?: string) {
       if (disposed || starting || stopped || recorder) return;
       starting = begin(deviceId).finally(() => {
@@ -215,6 +241,7 @@ export function createCameraRecording(
     dispose() {
       if (disposed) return;
       disposed = true;
+      clearAutoStop();
       if (!stopped) {
         const current = recorder;
         recorder = null;
@@ -232,6 +259,11 @@ export function createCameraRecording(
       releaseTracks();
     },
   };
+
+  requestStop = () => {
+    void api.stop();
+  };
+  return api;
 }
 
 export interface UploadRecordingOptions {
