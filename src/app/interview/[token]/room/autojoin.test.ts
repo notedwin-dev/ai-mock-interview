@@ -42,9 +42,10 @@ describe("one-click join (?autojoin=1)", () => {
     );
     expect(room).toMatch(/if \(joinRequested\) gate\.release\(\);/);
     // A restored page (back/forward cache) rebuilds the adapter instead of
-    // reusing one the cleanup already disposed.
+    // reusing one the cleanup already disposed, but never opens an unjoined
+    // realtime room or replaces a finished room's adapter.
     expect(room).toMatch(/addEventListener\("pageshow", onPageShow\)/);
-    expect(room).toMatch(/if \(!event\.persisted\) return;/);
+    expect(room).toMatch(/shouldRebuildOnRestore\(/);
     // Both runtimes can recover from a dead room.
     expect(room).toMatch(/Rejoin interview/);
     // ...and every adapter start waits on that gate, so the flag decides when

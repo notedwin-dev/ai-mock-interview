@@ -19,6 +19,7 @@ import {
 } from "@/components/interview/conversation/use-conversation-room";
 import { createComposedAdapter } from "@/lib/interview/conversation/adapters/composed";
 import { createRealtimeAdapter } from "@/lib/interview/conversation/adapters/realtime";
+import { shouldRebuildOnRestore } from "@/lib/interview/conversation/restore-room";
 import type { RealtimeHistoryTurn } from "@/lib/interview/conversation/adapters/realtime";
 import type { ConversationAdapter } from "@/lib/interview/conversation/contract";
 import { interviewerScript } from "@/lib/interview/conversation/script";
@@ -440,16 +441,35 @@ export function InterviewRoom({
   // A page restored from the back/forward cache keeps this component's React
   // state, including an adapter the cleanup already disposed. Rebuilding the
   // adapter is the only recovery; without this the room answers every action
-  // with "The conversation is no longer available.".
+  // with "The conversation is no longer available.". The helper keeps two
+  // restores safe: it never opens a realtime room the candidate did not join,
+  // and never replaces the adapter of a finished room.
+  const restoreStateRef = useRef({
+    status: view.status,
+    joinRequested,
+  });
+  useEffect(() => {
+    restoreStateRef.current = { status: view.status, joinRequested };
+  }, [joinRequested, view.status]);
   useEffect(() => {
     const onPageShow = (event: PageTransitionEvent) => {
-      if (!event.persisted) return;
+      const state = restoreStateRef.current;
+      if (
+        !shouldRebuildOnRestore({
+          persisted: event.persisted,
+          status: state.status,
+          isPresetRealtime,
+          joinRequested: state.joinRequested,
+        })
+      ) {
+        return;
+      }
       setJoinRequested(true);
       setAttempt((current) => current + 1);
     };
     window.addEventListener("pageshow", onPageShow);
     return () => window.removeEventListener("pageshow", onPageShow);
-  }, []);
+  }, [isPresetRealtime]);
 
   return (
     <InterviewRoomView
