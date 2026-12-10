@@ -203,6 +203,9 @@ importers:
       '@livekit/rtc-node':
         specifier: 1.2.3
         version: 1.2.3
+      '@neon/sdk':
+        specifier: ^7.22.0
+        version: 7.22.0
       '@node-rs/argon2':
         specifier: 2.2.2
         version: 2.2.2
@@ -968,6 +971,10 @@ packages:
     peerDependencies:
       '@emnapi/core': ^1.7.1 || 2.0.0-beta.2
       '@emnapi/runtime': ^1.7.1 || 2.0.0-beta.2
+
+  '@neon/sdk@7.22.0':
+    resolution: {integrity: sha512-87vS/fgO1VkIybEXK7E7htIf36VLD8H3SpzW8rHAnp3biBHfgVH5hR5A+bjNGbJff8uIz8giQYGmk+86xGc+Jg==}
+    engines: {node: '>=20.19.0'}
 
   '@next/env@16.4.6':
     resolution: {integrity: sha512-SunBjJ6t+oBtecS3dTjdVuMhUogP5wD/vrGL5EVuQYM1iS4O5ilL51HkiJ3sPjMzRHiCChvr4dbaSJbR7F3lxA==}
@@ -5221,6 +5228,8 @@ snapshots:
       '@emnapi/runtime': 2.0.0-beta.2
       '@tybys/wasm-util': 0.10.4
     optional: true
+
+  '@neon/sdk@7.22.0': {}
 
   '@next/env@16.4.6': {}
 

@@ -93,6 +93,8 @@ export async function POST(
       storageKey,
       mimeType,
       uploadUrl: upload.url,
+      uploadMethod: upload.method,
+      uploadHeaders: upload.headers,
       expiresIn: upload.expiresIn,
     },
     { headers: { "Cache-Control": "no-store" } },

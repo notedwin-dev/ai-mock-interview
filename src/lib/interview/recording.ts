@@ -313,13 +313,21 @@ export async function uploadRecording(
     if (ticket.ok) {
       const grant = (await ticket.json()) as {
         uploadUrl?: string;
+        uploadMethod?: string;
+        uploadHeaders?: Record<string, string>;
         storageKey?: string;
         mimeType?: string;
       };
       if (grant.uploadUrl && grant.storageKey) {
+        // The Neon presign response lists headers that were signed into the
+        // URL; they must be sent verbatim or the bucket rejects the request.
+        const putHeaders = new Headers(grant.uploadHeaders ?? {});
+        if (!putHeaders.has("content-type")) {
+          putHeaders.set("content-type", grant.mimeType ?? baseType);
+        }
         const put = await fetchImpl(grant.uploadUrl, {
-          method: "PUT",
-          headers: { "content-type": grant.mimeType ?? baseType },
+          method: grant.uploadMethod || "PUT",
+          headers: putHeaders,
           body: blob,
           signal: controller.signal,
         });
