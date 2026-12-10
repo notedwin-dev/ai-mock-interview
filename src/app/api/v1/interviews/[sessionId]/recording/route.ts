@@ -7,6 +7,8 @@ import {
   normalizeRecordingMimeType,
 } from "@/lib/interview/recording-policy";
 import { readOwnRecording, saveRecording } from "@/lib/interview/recordings";
+import { findOwnRecordingKey } from "@/lib/interview/recordings";
+import { presignRecordingDownload } from "@/lib/storage/presign";
 
 const MILLISECONDS_PER_HOUR = 60 * 60 * 1000;
 /** A recording started moments ago may carry a client clock a little ahead. */
@@ -137,11 +139,26 @@ export async function GET(
 
   try {
     const { sessionId } = await ctx.params;
+    const own = await findOwnRecordingKey(account.account.userId, sessionId);
+    if (!own) {
+      return jsonError(404, "not_found", "No recording is available.");
+    }
+    const extension = own.mimeType === "video/mp4" ? "mp4" : "webm";
+    const fileName = `aimis-recording-${sessionId}.${extension}`;
+    const signed = await presignRecordingDownload(own.storageKey, fileName);
+    if (signed) {
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: signed,
+          "Cache-Control": "no-store",
+        },
+      });
+    }
     const recording = await readOwnRecording(account.account.userId, sessionId);
     if (!recording) {
       return jsonError(404, "not_found", "No recording is available.");
     }
-    const extension = recording.mimeType === "video/mp4" ? "mp4" : "webm";
     return new Response(new Uint8Array(recording.bytes), {
       status: 200,
       headers: {

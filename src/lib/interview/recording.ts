@@ -22,8 +22,9 @@ const MIME_CANDIDATES = [
 
 /**
  * Small enough that a review clip stays under Vercel's ~4.5 MB buffered
- * response limit: 150 kbps is ~1.1 MB per minute at 320x240. Quality is enough
- * to recognise a face in a demo recording, which is all this is for.
+ * limit: 150 kbps is ~1.1 MB per minute at 320x240. Neon's presigned URLs are
+ * rejected by this storage endpoint, so the browser cannot bypass the function
+ * limit yet; the quality stays modest until they work.
  */
 const VIDEO_BITS_PER_SECOND = 150_000;
 
@@ -288,11 +289,65 @@ export async function uploadRecording(
   const timeoutMs = options.timeoutMs ?? 60_000;
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
+  const consentedAtDate =
+    options.consentedAt instanceof Date
+      ? options.consentedAt
+      : new Date(options.consentedAt ?? Date.now());
+  const consentedAt = consentedAtDate.toISOString();
+  const consentVersion = options.consentVersion ?? RECORDING_CONSENT_VERSION;
+  const baseType =
+    normalizeRecordingMimeType(options.mimeType) ??
+    normalizeRecordingMimeType(blob.type) ??
+    "video/webm";
+  const basePath = `/api/v1/interviews/${encodeURIComponent(sessionId)}/recording`;
+
   try {
-    const baseType =
-      normalizeRecordingMimeType(options.mimeType) ??
-      normalizeRecordingMimeType(blob.type) ??
-      "video/webm";
+    // Preferred: ask for a short-lived bucket URL and upload directly, so the
+    // file never passes through a serverless function with its payload limit.
+    const ticket = await fetchImpl(`${basePath}/ticket`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({ mimeType: baseType, consentedAt, consentVersion }),
+      signal: controller.signal,
+    });
+    if (ticket.ok) {
+      const grant = (await ticket.json()) as {
+        uploadUrl?: string;
+        storageKey?: string;
+        mimeType?: string;
+      };
+      if (grant.uploadUrl && grant.storageKey) {
+        const put = await fetchImpl(grant.uploadUrl, {
+          method: "PUT",
+          headers: { "content-type": grant.mimeType ?? baseType },
+          body: blob,
+          signal: controller.signal,
+        });
+        if (put.ok) {
+          const confirm = await fetchImpl(`${basePath}/confirm`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              accept: "application/json",
+            },
+            body: JSON.stringify({
+              storageKey: grant.storageKey,
+              mimeType: grant.mimeType ?? baseType,
+              consentedAt,
+              consentVersion,
+            }),
+            signal: controller.signal,
+          });
+          return { ok: confirm.ok, status: confirm.status };
+        }
+        // The bucket refused the signed URL (this endpoint currently answers
+        // 403 even for a valid SigV4 presign), so fall through to the
+        // single-request upload instead of losing the recording.
+      }
+    }
+
+    // Fallback: no bucket presigner (local volume storage) or a rejected
+    // ticket - send the file in one request as before.
     const form = new FormData();
     form.set(
       "file",
@@ -300,22 +355,15 @@ export async function uploadRecording(
       baseType === "video/mp4" ? "recording.mp4" : "recording.webm",
     );
     form.set("mimeType", baseType);
-    const consentedAt = options.consentedAt ?? new Date();
-    form.set(
-      "consentedAt",
-      (consentedAt instanceof Date ? consentedAt : new Date(consentedAt)).toISOString(),
-    );
-    form.set("consentVersion", options.consentVersion ?? RECORDING_CONSENT_VERSION);
+    form.set("consentedAt", consentedAt);
+    form.set("consentVersion", consentVersion);
 
-    const response = await fetchImpl(
-      `/api/v1/interviews/${encodeURIComponent(sessionId)}/recording`,
-      {
-        method: "POST",
-        body: form,
-        headers: { accept: "application/json" },
-        signal: controller.signal,
-      },
-    );
+    const response = await fetchImpl(basePath, {
+      method: "POST",
+      body: form,
+      headers: { accept: "application/json" },
+      signal: controller.signal,
+    });
     return { ok: response.ok, status: response.status };
   } catch {
     return { ok: false, status: 0 };

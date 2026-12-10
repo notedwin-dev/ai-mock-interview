@@ -163,8 +163,11 @@ describe("createCameraRecording", () => {
 });
 
 describe("uploadRecording", () => {
-  it("posts multipart form data to the session recording route", async () => {
-    const fetchImpl = vi.fn().mockResolvedValue(new Response(null, { status: 201 }));
+  it("falls back to one multipart request when no bucket presigner is configured", async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(new Response(null, { status: 201 }));
 
     const result = await uploadRecording(
       "session-1",
@@ -173,7 +176,9 @@ describe("uploadRecording", () => {
     );
 
     expect(result).toEqual({ ok: true, status: 201 });
-    const [url, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
+    const [ticketUrl] = fetchImpl.mock.calls[0] as [string, RequestInit];
+    expect(ticketUrl).toBe("/api/v1/interviews/session-1/recording/ticket");
+    const [url, init] = fetchImpl.mock.calls[1] as [string, RequestInit];
     expect(url).toBe("/api/v1/interviews/session-1/recording");
     expect(init.method).toBe("POST");
     expect(init.body).toBeInstanceOf(FormData);
@@ -181,6 +186,39 @@ describe("uploadRecording", () => {
     expect(form.get("mimeType")).toBe("video/webm");
     expect(form.get("consentVersion")).toBe("2026-12-09");
     expect(form.get("file")).toBeInstanceOf(Blob);
+  });
+
+  it("uploads the bytes straight to the bucket and then confirms", async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json(
+          {
+            uploadUrl: "https://bucket.example/signed",
+            storageKey: "recordings/u1/session-1/key",
+            mimeType: "video/webm",
+          },
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 200 }))
+      .mockResolvedValueOnce(new Response(null, { status: 201 }));
+
+    const result = await uploadRecording(
+      "session-1",
+      new Blob(["video"], { type: "video/webm" }),
+      { fetchImpl: fetchImpl as unknown as typeof fetch },
+    );
+
+    expect(result).toEqual({ ok: true, status: 201 });
+    expect(fetchImpl.mock.calls.map((call) => (call as [string, RequestInit])[0])).toEqual([
+      "/api/v1/interviews/session-1/recording/ticket",
+      "https://bucket.example/signed",
+      "/api/v1/interviews/session-1/recording/confirm",
+    ]);
+    const put = fetchImpl.mock.calls[1] as [string, RequestInit];
+    expect(put[1].method).toBe("PUT");
+    expect(put[1].body).toBeInstanceOf(Blob);
   });
 
   it("returns a failure result for a non-2xx response without throwing", async () => {

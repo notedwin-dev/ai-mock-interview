@@ -10,6 +10,8 @@ const mocks = vi.hoisted(() => ({
   requireApiAccount: vi.fn(),
   saveRecording: vi.fn(),
   readOwnRecording: vi.fn(),
+  findOwnRecordingKey: vi.fn(),
+  presignRecordingDownload: vi.fn(),
 }));
 
 vi.mock("@/lib/auth/guard", () => ({
@@ -18,6 +20,10 @@ vi.mock("@/lib/auth/guard", () => ({
 vi.mock("@/lib/interview/recordings", () => ({
   saveRecording: mocks.saveRecording,
   readOwnRecording: mocks.readOwnRecording,
+  findOwnRecordingKey: mocks.findOwnRecordingKey,
+}));
+vi.mock("@/lib/storage/presign", () => ({
+  presignRecordingDownload: mocks.presignRecordingDownload,
 }));
 
 import { GET, POST } from "./route";
@@ -56,6 +62,7 @@ describe("/api/v1/interviews/[sessionId]/recording", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.requireApiAccount.mockResolvedValue({ account: { userId: USER_ID } });
+    mocks.presignRecordingDownload.mockResolvedValue(null);
   });
 
   it("requires a signed-in candidate for upload and download", async () => {
@@ -151,6 +158,11 @@ describe("/api/v1/interviews/[sessionId]/recording", () => {
   });
 
   it("streams the owner's recording with no-store", async () => {
+    mocks.findOwnRecordingKey.mockResolvedValue({
+      storageKey: `recordings/${USER_ID}/${SESSION_ID}/rec-1`,
+      mimeType: "video/webm",
+    });
+    mocks.presignRecordingDownload.mockResolvedValue(null);
     mocks.readOwnRecording.mockResolvedValue({
       recordingId: "rec-1",
       sessionId: SESSION_ID,
@@ -179,11 +191,31 @@ describe("/api/v1/interviews/[sessionId]/recording", () => {
   });
 
   it("answers 404 when no recording is available", async () => {
+    mocks.findOwnRecordingKey.mockResolvedValue(null);
     mocks.readOwnRecording.mockResolvedValue(null);
 
     const response = await GET(new Request("http://localhost"), context);
 
     expect(response.status).toBe(404);
     expect(await response.json()).toMatchObject({ error: { code: "not_found" } });
+  });
+
+  it("redirects playback to a short-lived bucket URL when one is configured", async () => {
+    mocks.findOwnRecordingKey.mockResolvedValue({
+      storageKey: `recordings/${USER_ID}/${SESSION_ID}/rec-1`,
+      mimeType: "video/webm",
+    });
+    mocks.presignRecordingDownload.mockResolvedValue(
+      "https://bucket.example/signed-get",
+    );
+
+    const response = await GET(new Request("http://localhost"), context);
+
+    expect(response.status).toBe(302);
+    expect(response.headers.get("location")).toBe(
+      "https://bucket.example/signed-get",
+    );
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(mocks.readOwnRecording).not.toHaveBeenCalled();
   });
 });

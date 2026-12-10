@@ -122,6 +122,80 @@ function toMetadata(row: MetadataRow): OwnRecording {
  * failed save leaves neither half behind. A foreign session is reported as
  * "not found" rather than "forbidden" so the caller cannot probe ownership.
  */
+export interface RegisterRecordingInput {
+  storageKey: string;
+  mimeType: string;
+  fileSizeBytes: number;
+  consentedAt: Date;
+  consentVersion: string;
+  recordingStartedAt?: Date;
+  recordingCompletedAt?: Date;
+  durationSeconds?: number | null;
+}
+
+/**
+ * Row-only registration for a recording the browser uploaded straight to the
+ * bucket. Ownership and key prefix are checked before the row is written; the
+ * object is not touched, so a failed insert can never delete the upload.
+ */
+export async function registerRecording(
+  userId: string,
+  sessionId: string,
+  input: RegisterRecordingInput,
+): Promise<SavedRecording> {
+  const mimeType: RecordingMimeType | null = normalizeRecordingMimeType(
+    input.mimeType,
+  );
+  if (!mimeType) {
+    throw new RecordingError(
+      "unsupported_type",
+      "Only WebM and MP4 video recordings are accepted.",
+    );
+  }
+  if (input.fileSizeBytes <= 0) {
+    throw new RecordingError("invalid_input", "The recording is empty.");
+  }
+  if (!input.consentVersion.trim()) {
+    throw new RecordingError(
+      "invalid_input",
+      "The recording consent version is required.",
+    );
+  }
+  if (!input.storageKey.startsWith(`recordings/${userId}/${sessionId}/`)) {
+    throw new RecordingError("invalid_input", "The recording key is invalid.");
+  }
+
+  const session = await db.interviewSession.findFirst({
+    where: { sessionId, userId },
+    select: { sessionId: true },
+  });
+  if (!session) {
+    throw new RecordingError("not_found", "Interview session not found.");
+  }
+
+  const completedAt = input.recordingCompletedAt ?? new Date();
+  const row = await db.mediaRecording.create({
+    data: {
+      sessionId,
+      mediaType: "video",
+      storageKey: input.storageKey,
+      mimeType,
+      fileSizeBytes: BigInt(input.fileSizeBytes),
+      durationSeconds: input.durationSeconds ?? null,
+      consentedAt: input.consentedAt,
+      consentVersion: input.consentVersion,
+      recordingStartedAt: input.recordingStartedAt ?? input.consentedAt,
+      recordingCompletedAt: completedAt,
+      expiresAt: new Date(
+        completedAt.getTime() + RECORDING_RETENTION_HOURS * MILLISECONDS_PER_HOUR,
+      ),
+      deletionStatus: "pending",
+    },
+    select: { recordingId: true },
+  });
+  return { recordingId: row.recordingId };
+}
+
 export async function saveRecording(
   userId: string,
   sessionId: string,
@@ -212,6 +286,24 @@ export async function listOwnRecording(
     select: metadataSelect(),
   });
   return row ? toMetadata(row) : null;
+}
+
+/** Owner-scoped metadata without loading the bytes (for a presigned redirect). */
+export async function findOwnRecordingKey(
+  userId: string,
+  sessionId: string,
+): Promise<{ storageKey: string; mimeType: string } | null> {
+  const row = await db.mediaRecording.findFirst({
+    where: {
+      sessionId,
+      deletionStatus: "pending",
+      session: { userId },
+      OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+    },
+    orderBy: { createdAt: "desc" },
+    select: { storageKey: true, mimeType: true },
+  });
+  return row ?? null;
 }
 
 /** Owner-scoped bytes plus metadata, or null when unavailable. */
