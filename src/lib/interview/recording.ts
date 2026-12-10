@@ -10,6 +10,10 @@ import {
   normalizeRecordingMimeType,
   type RecordingMimeType,
 } from "./recording-policy";
+import {
+  createRecordingMixer,
+  type RecordingMixer,
+} from "./recording-audio";
 
 const MIME_CANDIDATES = [
   "video/webm;codecs=vp9",
@@ -58,6 +62,12 @@ export interface MediaRecorderConstructorLike {
 export interface CameraRecording {
   /** Requested device, or the browser default when omitted. */
   start(deviceId?: string): Promise<void>;
+  /**
+   * Mix an audio stream (interviewer playback or the candidate microphone)
+   * into the recording. Sources may arrive after `start()`; detaching never
+   * stops the caller's tracks. Returns a detach function.
+   */
+  attachAudio(stream: MediaStream | null): () => void;
   /** Resolves with the recorded blob, or null when nothing was captured. */
   stop(): Promise<Blob | null>;
   /** Releases tracks and stops the recorder; safe to call more than once. */
@@ -96,6 +106,8 @@ function defaultIsTypeSupported(type: string): boolean {
 export interface CreateCameraRecordingOptions {
   getUserMedia?: (constraints: MediaStreamConstraints) => Promise<MediaStream>;
   MediaRecorderImpl?: MediaRecorderConstructorLike;
+  /** Test seam; defaults to a Web Audio mixer for the interview's audio. */
+  createMixer?: () => RecordingMixer | null;
 }
 
 export function createCameraRecording(
@@ -109,8 +121,16 @@ export function createCameraRecording(
   let autoStopTimer: ReturnType<typeof setTimeout> | null = null;
   let requestStop: (() => void) | null = null;  let stopped: Promise<Blob | null> | null = null;
   let disposed = false;
+  let mixer: RecordingMixer | null = null;
+  let detachAudio: Array<() => void> = [];
+  let pendingAudio: MediaStream[] = [];
 
   function releaseTracks(): void {
+    for (const detach of detachAudio) detach();
+    detachAudio = [];
+    pendingAudio = [];
+    mixer?.dispose();
+    mixer = null;
     const current = stream;
     stream = null;
     current?.getTracks().forEach((track) => {
@@ -120,6 +140,24 @@ export function createCameraRecording(
         // A track that is already ended must not break cleanup.
       }
     });
+  }
+
+  function attachToMixer(source: MediaStream): () => void {
+    if (!mixer) {
+      pendingAudio.push(source);
+      return () => {
+        pendingAudio = pendingAudio.filter((entry) => entry !== source);
+      };
+    }
+    const detach = mixer.attach(source);
+    let active = true;
+    const tracked = () => {
+      if (!active) return;
+      active = false;
+      detach();
+    };
+    detachAudio.push(tracked);
+    return tracked;
   }
 
   function resolveConstructor(): MediaRecorderConstructorLike | null {
@@ -146,6 +184,22 @@ export function createCameraRecording(
         return;
       }
 
+      // The recorder gets one stable audio track from the mixer; interviewer
+      // playback and the microphone attach to that mix as they become
+      // available, including after a mute/unmute.
+      mixer = (options.createMixer ?? createRecordingMixer)();
+      const waiting = pendingAudio;
+      pendingAudio = [];
+      for (const source of waiting) attachToMixer(source);
+      for (const track of mixer?.stream.getAudioTracks() ?? []) {
+        try {
+          stream.addTrack(track);
+        } catch {
+          // A stream that refuses the extra track still records video.
+        }
+      }
+      const recorded = stream;
+
       const Recorder = resolveConstructor();
       if (!Recorder) {
         releaseTracks();
@@ -157,7 +211,7 @@ export function createCameraRecording(
       );
       mimeType = normalizeRecordingMimeType(selected);
 
-      const created = new Recorder(stream, {
+      const created = new Recorder(recorded, {
         ...(selected ? { mimeType: selected } : {}),
         videoBitsPerSecond: VIDEO_BITS_PER_SECOND,
       });
@@ -221,6 +275,10 @@ export function createCameraRecording(
   const api: CameraRecording = {
     get mimeType() {
       return mimeType;
+    },
+    attachAudio(source: MediaStream | null) {
+      if (!source || disposed || stopped) return () => undefined;
+      return attachToMixer(source);
     },
     async start(deviceId?: string) {
       if (disposed || starting || stopped || recorder) return;
@@ -386,6 +444,7 @@ export interface InterviewRecordingOptions {
   consentVersion?: string;
   getUserMedia?: (constraints: MediaStreamConstraints) => Promise<MediaStream>;
   MediaRecorderImpl?: MediaRecorderConstructorLike;
+  createMixer?: () => RecordingMixer | null;
   fetchImpl?: typeof fetch;
   onActiveChange?: (active: boolean) => void;
 }
@@ -396,17 +455,23 @@ export interface InterviewRecordingOptions {
  */
 export function createInterviewRecording(options: InterviewRecordingOptions): {
   start(deviceId?: string): Promise<void>;
+  attachAudio(stream: MediaStream | null): () => void;
   stopAndUpload(): Promise<void>;
   dispose(): void;
 } {
   const camera = createCameraRecording({
     getUserMedia: options.getUserMedia,
     MediaRecorderImpl: options.MediaRecorderImpl,
+    createMixer: options.createMixer,
   });
   let started = false;
   let upload: Promise<void> | null = null;
 
   return {
+    attachAudio(stream: MediaStream | null) {
+      return camera.attachAudio(stream);
+    },
+
     async start(deviceId?: string) {
       if (started) return;
       started = true;

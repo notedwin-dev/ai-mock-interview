@@ -10,9 +10,36 @@ import {
 
 function fakeStream() {
   const track = { stop: vi.fn() };
+  const audio: Array<{ stop: ReturnType<typeof vi.fn> }> = [];
   return {
     track,
-    stream: { getTracks: () => [track] } as unknown as MediaStream,
+    stream: {
+      getTracks: () => [track, ...audio],
+      getVideoTracks: () => [track],
+      getAudioTracks: () => audio,
+      addTrack: (added: { stop: ReturnType<typeof vi.fn> }) => {
+        audio.push(added);
+      },
+    } as unknown as MediaStream,
+  };
+}
+
+function fakeMixer() {
+  const audioTrack = { stop: vi.fn() };
+  const attached: MediaStream[] = [];
+  const detach = vi.fn();
+  return {
+    audioTrack,
+    attached,
+    detach,
+    mixer: {
+      stream: { getAudioTracks: () => [audioTrack] } as unknown as MediaStream,
+      attach: vi.fn((source: MediaStream) => {
+        attached.push(source);
+        return detach;
+      }),
+      dispose: vi.fn(),
+    },
   };
 }
 
@@ -159,6 +186,51 @@ describe("createCameraRecording", () => {
       MediaRecorderImpl: createFakeMediaRecorder().ctor,
     });
     await expect(recording.start()).rejects.toThrow("denied");
+  });
+
+  it("records one audio track next to the camera video", async () => {
+    const { stream } = fakeStream();
+    const { ctor, instances } = createFakeMediaRecorder();
+    const mixer = fakeMixer();
+    const recording = createCameraRecording({
+      getUserMedia: vi.fn().mockResolvedValue(stream),
+      MediaRecorderImpl: ctor,
+      createMixer: () => mixer.mixer,
+    });
+
+    await recording.start();
+
+    const recorded = instances[0]!.stream;
+    expect(recorded.getVideoTracks()).toHaveLength(1);
+    expect(recorded.getAudioTracks?.()).toHaveLength(1);
+    expect(mixer.audioTrack.stop).not.toHaveBeenCalled();
+  });
+
+  it("mixes interviewer audio and the microphone into the same recording", async () => {
+    const { stream } = fakeStream();
+    const { ctor } = createFakeMediaRecorder();
+    const mixer = fakeMixer();
+    const playback = fakeStream();
+    const microphone = fakeStream();
+    const recording = createCameraRecording({
+      getUserMedia: vi.fn().mockResolvedValue(stream),
+      MediaRecorderImpl: ctor,
+      createMixer: () => mixer.mixer,
+    });
+
+    // A source that arrives before the recorder starts is attached at start.
+    recording.attachAudio(playback.stream);
+    await recording.start();
+    expect(mixer.attached).toEqual([playback.stream]);
+
+    const detachMicrophone = recording.attachAudio(microphone.stream);
+    expect(mixer.attached).toEqual([playback.stream, microphone.stream]);
+
+    detachMicrophone();
+    expect(mixer.detach).toHaveBeenCalledTimes(1);
+
+    recording.dispose();
+    expect(mixer.mixer.dispose).toHaveBeenCalledTimes(1);
   });
 });
 
