@@ -1269,6 +1269,29 @@ export function createRoomStore(): RoomStore {
               throw new InterviewError("invalid_state", "This interview is not accepting turns.");
             }
 
+            // A realtime candidate caption can be committed early (flushed
+            // ahead of the reply it provoked) and later corrected by the
+            // provider's final transcript. That correction carries the same
+            // caption id with the FULL text: update the original row in
+            // place — same sequence and assessment unit — instead of
+            // inserting a suffix fragment or a second answer row.
+            if (speaker === "candidate" && captionItemId) {
+              const byCaption = await tx.conversationMessage.findFirst({
+                where: { sessionId, captionItemId, speakerType: speaker },
+                orderBy: { sequenceNumber: "asc" },
+              });
+              if (byCaption) {
+                if (byCaption.contentText !== contentText) {
+                  await tx.conversationMessage.update({
+                    where: { messageId: byCaption.messageId },
+                    data: { contentText },
+                  });
+                  byCaption.contentText = contentText;
+                }
+                return toEntry(byCaption);
+              }
+            }
+
             const existing = await tx.conversationMessage.findFirst({
               where: { sessionId, idempotencyKey: clientId },
             });
