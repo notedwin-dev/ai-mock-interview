@@ -37,6 +37,17 @@ type Helpers = {
   }) => {
     schedule: (itemId: string, text: string) => void;
     cancel: (itemId: string) => void;
+    flush: (itemId: string) => void;
+    flushAll: () => void;
+  };
+  createCandidateFinalFlusher: (options: {
+    publishFinal: (itemId: string, text: string) => void;
+    persistFinal: (itemId: string, text: string) => void;
+    isSuppressed?: (itemId: string) => boolean;
+  }) => {
+    notePartial: (itemId: string, text: string) => void;
+    flushPending: () => void;
+    acceptFinal: (itemId: string, text: string) => boolean;
   };
   classifyTypedTopicPacket: (input: {
     payload: unknown;
@@ -511,6 +522,138 @@ describe("candidate final hold", () => {
     h.gate.schedule("candidate-8", "next answer");
     h.run();
     expect(h.published).toEqual([["candidate-8", "next answer"]]);
+  });
+
+  it("flush publishes a held final immediately and the timer stays a no-op", () => {
+    const h = makeGate();
+    h.gate.schedule("candidate-7", "my spoken answer");
+    h.gate.flush("candidate-7");
+
+    expect(h.published).toEqual([["candidate-7", "my spoken answer"]]);
+    expect(h.persisted).toEqual([["candidate-7", "my spoken answer"]]);
+    expect(h.timers.size).toBe(0);
+
+    h.run();
+    expect(h.published).toHaveLength(1);
+    expect(h.persisted).toHaveLength(1);
+  });
+
+  it("flushAll commits every held final in schedule order and honours suppression", () => {
+    const h = makeGate();
+    h.gate.schedule("candidate-7", "first");
+    h.gate.schedule("candidate-8", "second");
+    h.superseded.mark("candidate-8");
+
+    h.gate.flushAll();
+    expect(h.published).toEqual([["candidate-7", "first"]]);
+    expect(h.persisted).toEqual([["candidate-7", "first"]]);
+    expect(h.timers.size).toBe(0);
+  });
+});
+
+describe("candidate final flush ahead of the reply", () => {
+  function makeFlusher() {
+    const published: Array<[string, string]> = [];
+    const persisted: Array<[string, string]> = [];
+    const superseded = helpers.createSupersededCandidates();
+    const flusher = helpers.createCandidateFinalFlusher({
+      isSuppressed: (itemId) => superseded.drops(itemId),
+      publishFinal: (itemId, text) => published.push([itemId, text]),
+      persistFinal: (itemId, text) => persisted.push([itemId, text]),
+    });
+    return { flusher, superseded, published, persisted };
+  }
+
+  it("commits the latest partial per utterance in spoken order, once", () => {
+    const h = makeFlusher();
+    h.flusher.notePartial("candidate-7", "my ans");
+    h.flusher.notePartial("candidate-7", "my answer");
+    h.flusher.notePartial("candidate-8", "follow up");
+
+    h.flusher.flushPending();
+    expect(h.published).toEqual([
+      ["candidate-7", "my answer"],
+      ["candidate-8", "follow up"],
+    ]);
+    expect(h.persisted).toEqual([
+      ["candidate-7", "my answer"],
+      ["candidate-8", "follow up"],
+    ]);
+
+    // A second flush (e.g. the next assistant item) has nothing to redo.
+    h.flusher.flushPending();
+    expect(h.published).toHaveLength(2);
+    expect(h.persisted).toHaveLength(2);
+  });
+
+  it("lets an unflushed provider final through and clears its pending partial", () => {
+    const h = makeFlusher();
+    h.flusher.notePartial("candidate-7", "my answer");
+
+    expect(h.flusher.acceptFinal("candidate-7", "my answer.")).toBe(true);
+    // The caller publishes/persists it; a later flush must not repeat it.
+    h.flusher.flushPending();
+    expect(h.published).toEqual([]);
+    expect(h.persisted).toEqual([]);
+  });
+
+  it("drops the provider's late duplicate final after a flush", () => {
+    const h = makeFlusher();
+    h.flusher.notePartial("candidate-7", "my answer");
+    h.flusher.flushPending();
+
+    expect(h.flusher.acceptFinal("candidate-7", "my answer")).toBe(false);
+    expect(h.published).toEqual([["candidate-7", "my answer"]]);
+    expect(h.persisted).toEqual([["candidate-7", "my answer"]]);
+  });
+
+  it("persists only the new suffix when speech continued into the same generation", () => {
+    const h = makeFlusher();
+    h.flusher.notePartial("candidate-7", "my answer");
+    h.flusher.flushPending();
+
+    // The candidate kept speaking after the reply item: the late final extends
+    // the flushed text. Display replaces in place; storage gains only the tail.
+    expect(h.flusher.acceptFinal("candidate-7", "my answer and more")).toBe(false);
+    expect(h.published).toEqual([
+      ["candidate-7", "my answer"],
+      ["candidate-7", "my answer and more"],
+    ]);
+    expect(h.persisted).toEqual([
+      ["candidate-7", "my answer"],
+      ["candidate-7", "and more"],
+    ]);
+  });
+
+  it("incorporates an extended partial that arrives after the flush", () => {
+    const h = makeFlusher();
+    h.flusher.notePartial("candidate-7", "my answer");
+    h.flusher.flushPending();
+
+    h.flusher.notePartial("candidate-7", "my answer and more");
+    expect(h.published).toEqual([
+      ["candidate-7", "my answer"],
+      ["candidate-7", "my answer and more"],
+    ]);
+    expect(h.persisted).toEqual([
+      ["candidate-7", "my answer"],
+      ["candidate-7", "and more"],
+    ]);
+  });
+
+  it("never flushes a superseded utterance, even after it was noted", () => {
+    const h = makeFlusher();
+    h.flusher.notePartial("candidate-7", "replaced voice answer");
+    h.superseded.mark("candidate-7");
+
+    h.flusher.flushPending();
+    expect(h.published).toEqual([]);
+    expect(h.persisted).toEqual([]);
+
+    // Its late final is handed back to the caller, whose own suppression
+    // check (the planner's final gate) drops it without publishing.
+    expect(h.flusher.acceptFinal("candidate-7", "replaced voice answer")).toBe(true);
+    expect(h.published).toEqual([]);
   });
 });
 

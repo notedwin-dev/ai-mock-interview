@@ -492,24 +492,117 @@ export function createCandidateFinalGate({
   clearTimer = (timer) => clearTimeout(timer),
 }) {
   const pending = new Map();
+  function flush(itemId) {
+    const held = pending.get(itemId);
+    if (held === undefined) return;
+    clearTimer(held.timer);
+    pending.delete(itemId);
+    if (isSuppressed(itemId)) return;
+    publishFinal(itemId, held.text);
+    persistFinal(itemId, held.text);
+  }
   return {
     schedule(itemId, text) {
       if (isSuppressed(itemId)) return;
       const previous = pending.get(itemId);
-      if (previous !== undefined) clearTimer(previous);
-      const timer = setTimer(() => {
-        pending.delete(itemId);
-        if (isSuppressed(itemId)) return;
-        publishFinal(itemId, text);
-        persistFinal(itemId, text);
-      }, holdMs);
-      pending.set(itemId, timer);
+      if (previous !== undefined) clearTimer(previous.timer);
+      const timer = setTimer(() => flush(itemId), holdMs);
+      pending.set(itemId, { timer, text });
     },
     cancel(itemId) {
-      const timer = pending.get(itemId);
-      if (timer === undefined) return;
-      clearTimer(timer);
+      const held = pending.get(itemId);
+      if (held === undefined) return;
+      clearTimer(held.timer);
       pending.delete(itemId);
+    },
+    /** Publish and persist a held final now instead of at hold expiry. */
+    flush,
+    flushAll() {
+      for (const itemId of [...pending.keys()]) flush(itemId);
+    },
+  };
+}
+
+/**
+ * Commits candidate partials as finals at the moment the interviewer's reply
+ * already exists, instead of waiting for the provider's final transcription.
+ *
+ * The Google realtime plugin only emits the candidate final when the model's
+ * turn completes — seconds after the candidate stopped speaking and after the
+ * reply (ConversationItemAdded) was already published and persisted. Left
+ * alone, that inversion stacks candidate lines below the reply they provoked
+ * and stores the answer after it, attaching it to the wrong assessment unit.
+ * So each job flushes the pending candidate partials (same caption id) right
+ * before it publishes/persists an assistant line: the client commits the
+ * candidate line in its spoken position and the answer is stored before the
+ * reply. The provider's late final for a flushed id is then incorporated, not
+ * repeated: identical text is dropped, an extended text (the candidate kept
+ * speaking into the same generation) republishes in place and persists only
+ * the new suffix, and a rewritten text republishes without a second persist.
+ * `isSuppressed` (a typed-answer discard) always wins, even after a flush.
+ */
+export function createCandidateFinalFlusher({ publishFinal, persistFinal, isSuppressed = () => false }) {
+  const pending = new Map(); // itemId -> latest partial text, in spoken order
+  const flushed = new Map(); // itemId -> text already published and persisted
+  const FLUSHED_CAP = 128;
+
+  function rememberFlushed(itemId, text) {
+    flushed.delete(itemId);
+    flushed.set(itemId, text);
+    if (flushed.size > FLUSHED_CAP) {
+      flushed.delete(flushed.keys().next().value);
+    }
+  }
+
+  function flushOne(itemId, text) {
+    rememberFlushed(itemId, text);
+    publishFinal(itemId, text);
+    persistFinal(itemId, text);
+  }
+
+  /** Handle a transcript arriving for an already-flushed id. True when done. */
+  function incorporateLate(itemId, text) {
+    if (!flushed.has(itemId)) return false;
+    if (isSuppressed(itemId)) return true;
+    const flushedText = flushed.get(itemId);
+    if (text === flushedText) return true;
+    if (text.startsWith(flushedText)) {
+      rememberFlushed(itemId, text);
+      publishFinal(itemId, text);
+      const suffix = text.slice(flushedText.length).trim();
+      if (suffix) persistFinal(itemId, suffix);
+      return true;
+    }
+    console.warn(`candidate transcript rewritten after flush itemId=${itemId}`);
+    rememberFlushed(itemId, text);
+    publishFinal(itemId, text);
+    return true;
+  }
+
+  return {
+    /** Record the latest partial of an utterance not yet committed. */
+    notePartial(itemId, text) {
+      if (!itemId || !text) return;
+      if (incorporateLate(itemId, text)) return;
+      pending.set(itemId, text);
+    },
+    /** Publish and persist every pending partial as a final, in spoken order. */
+    flushPending() {
+      for (const [itemId, text] of [...pending]) {
+        pending.delete(itemId);
+        if (isSuppressed(itemId)) continue;
+        flushOne(itemId, text);
+      }
+    },
+    /**
+     * Gate a provider final. Returns true when the caller should publish and
+     * persist it normally; a late final for a flushed id is incorporated here
+     * and the caller must do nothing.
+     */
+    acceptFinal(itemId, text) {
+      if (incorporateLate(itemId, text)) return false;
+      pending.delete(itemId);
+      return true;
     },
   };
 }
@@ -570,6 +663,17 @@ export async function runGeneratorJob(ctx, meta) {
     publishFinal: (itemId, text) => publish("candidate", text, true, itemId),
     persistFinal: (_itemId, text) => persistCandidateCaption(text),
   });
+  const candidateFlusher = createCandidateFinalFlusher({
+    isSuppressed: (itemId) => supersededCandidates.drops(itemId),
+    publishFinal: (itemId, text) => publish("candidate", text, true, itemId),
+    persistFinal: (_itemId, text) => persistCandidateCaption(text),
+  });
+  // Commit any spoken answer before the next assistant line goes out, so the
+  // provider's late final cannot invert the turn order (see the flusher docs).
+  const flushCandidates = () => {
+    candidateFlusher.flushPending();
+    candidateFinalGate.flushAll();
+  };
   let lastCandidateCaptionId = null;
   let speaking = false;
   // A draft whose final (ConversationItemAdded) has not arrived yet. There is
@@ -585,6 +689,7 @@ export async function runGeneratorJob(ctx, meta) {
 
   const say = async (text) => {
     if (!text) return;
+    flushCandidates();
     speaking = true;
     // We already know the exact words, so stream them immediately as a draft.
     // The matching ConversationItemAdded below promotes the same itemId to
@@ -690,13 +795,19 @@ export async function runGeneratorJob(ctx, meta) {
     // Publish partials immediately. A final is held briefly so a discard that
     // names this id can still win the race (see CANDIDATE_FINAL_HOLD_MS).
     if (event.isFinal) {
-      candidateFinalGate.schedule(captionItemId, text);
+      // A final for an id the flusher already committed is the provider's late
+      // duplicate; the flusher incorporates it. Anything else takes the hold.
+      if (candidateFlusher.acceptFinal(captionItemId, text)) {
+        candidateFinalGate.schedule(captionItemId, text);
+      }
     } else {
+      candidateFlusher.notePartial(captionItemId, text);
       publish("candidate", text, false, captionItemId);
     }
   });
   session.on(voice.AgentSessionEventTypes.ConversationItemAdded, (event) => {
     if (event.item?.role !== "assistant") return;
+    flushCandidates();
     const text = itemText(event.item.content);
     if (!text) return;
     if (pendingSay && relatedText(text, pendingSay.text)) {
@@ -805,16 +916,34 @@ export async function runInterviewerJob(ctx, meta) {
     return queue;
   };
 
+  const candidateFlusher = createCandidateFinalFlusher({
+    publishFinal: (itemId, text) => publish("candidate", text, true, itemId),
+    persistFinal: (itemId, text) => persist("candidate", text, undefined, itemId),
+  });
   session.on(voice.AgentSessionEventTypes.UserInputTranscribed, (event) => {
     const text = String(event.transcript ?? "").trim();
     if (!text) return;
     // Stream partials now; only the final is persisted to the transcript.
     const captionItemId = resolveCandidateId(event);
-    publish("candidate", text, Boolean(event.isFinal), captionItemId);
-    if (event.isFinal) persist("candidate", text, undefined, captionItemId);
+    if (event.isFinal) {
+      // The provider's final arrives after the reply it provoked. When the
+      // flusher already committed this utterance ahead of that reply, it
+      // incorporates the late final instead of a duplicate publish+persist.
+      if (candidateFlusher.acceptFinal(captionItemId, text)) {
+        publish("candidate", text, true, captionItemId);
+        persist("candidate", text, undefined, captionItemId);
+      }
+    } else {
+      candidateFlusher.notePartial(captionItemId, text);
+      publish("candidate", text, false, captionItemId);
+    }
   });
   session.on(voice.AgentSessionEventTypes.ConversationItemAdded, (event) => {
     if (event.item?.role !== "assistant") return;
+    // Store and show the candidate's answer before the reply it provoked, so
+    // transcript order and assessment-unit pairing stay chronological even
+    // though the provider's candidate final only arrives at turnComplete.
+    candidateFlusher.flushPending();
     const text = itemText(event.item.content);
     if (!text) return;
     // The interviewer's words are model-generated, so the first public point
