@@ -353,6 +353,13 @@ export type LiveKitRoom = RealtimeRoom & {
    * ever adds, so presence is the honest signal.
    */
   readonly workerPresent: boolean;
+
+  /**
+   * Every live audio track in the room (interviewer playback plus the
+   * candidate's published microphone), for the review recording. Returns null
+   * until any track exists; a muted microphone simply drops out of the stream.
+   */
+  recordingAudioStream(): MediaStream | null;
 };
 
 export function createLiveKitRoom(
@@ -495,6 +502,21 @@ export function createLiveKitRoomWith(
 
     get workerPresent(): boolean {
       return room.remoteParticipants.size > 0;
+    },
+
+    recordingAudioStream(): MediaStream | null {
+      const tracks: MediaStreamTrack[] = [];
+      const participants = [
+        room.localParticipant,
+        ...room.remoteParticipants.values(),
+      ];
+      for (const participant of participants) {
+        for (const publication of participant.audioTrackPublications.values()) {
+          const track = publication.track?.mediaStreamTrack;
+          if (track && track.readyState === "live") tracks.push(track);
+        }
+      }
+      return tracks.length > 0 ? new MediaStream(tracks) : null;
     },
 
     localParticipant: {

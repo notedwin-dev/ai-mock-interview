@@ -196,6 +196,50 @@ async function loadPersistedTurns(
 }
 
 /**
+ * Collects the audio sources for the review recording and keeps them attached
+ * to the recorder as it changes. Lives outside render (created once per room)
+ * so transport callbacks never read React refs while rendering.
+ */
+function createRecordingAudioStore() {
+  const streams: Record<string, MediaStream | null> = {};
+  const detachers: Record<string, () => void> = {};
+  const keys: Record<string, string> = {};
+  let recorder: ReturnType<typeof createInterviewRecording> | null = null;
+
+  function connect(slot: string) {
+    detachers[slot]?.();
+    delete detachers[slot];
+    const source = streams[slot];
+    if (recorder && source) detachers[slot] = recorder.attachAudio(source);
+  }
+
+  return {
+    setRecorder(next: ReturnType<typeof createInterviewRecording> | null) {
+      recorder = next;
+      for (const slot of Object.keys(streams)) connect(slot);
+    },
+    setStream(slot: string, source: MediaStream | null) {
+      const key = source
+        ? source
+            .getTracks()
+            .map((track) => track.id)
+            .sort()
+            .join(",")
+        : "";
+      if (keys[slot] === key) return;
+      keys[slot] = key;
+      streams[slot] = source;
+      connect(slot);
+    },
+    clear() {
+      for (const detach of Object.values(detachers)) detach();
+      for (const slot of Object.keys(detachers)) delete detachers[slot];
+      recorder = null;
+    },
+  };
+}
+
+/**
  * Live interview room. Exactly one adapter is chosen from the session's
  * runtime mode and both runtimes then follow the same conversation path:
  * shared adapter contract, shared hook, shared shell, shared copy.
@@ -228,6 +272,11 @@ export function InterviewRoom({
   const [storedDevices] = useState(() => readStoredDevicePreferences());
   const initialMicOn = storedDevices?.muted === false;
 
+  // Audio sources for the candidate's review recording. They arrive from the
+  // transport (interviewer playback and microphone capture) or from the
+  // realtime room (remote plus local tracks), often after the recorder started.
+  const [recordingAudio] = useState(createRecordingAudioStore);
+
   // Keyed by the only values that select a connection: the runtime, the
   // invitation token and the attempt generation. It must stay identity-stable
   // between those changes because useConversationRoom keys its reset,
@@ -254,6 +303,10 @@ export function InterviewRoom({
           createInterviewerComposedTransport({
             token,
             micDeviceId: storedDevices?.micId ?? null,
+            onPlaybackStream: (stream) =>
+              recordingAudio.setStream("playback", stream),
+            onCaptureStream: (stream) =>
+              recordingAudio.setStream("mic", stream),
           }),
         }),
         realtimeRoom: null,
@@ -294,7 +347,7 @@ export function InterviewRoom({
       ),
       realtimeRoom: room,
     };
-  }, [attempt, isPresetRealtime, storedDevices, token]);
+  }, [attempt, isPresetRealtime, recordingAudio, storedDevices, token]);
 
   // A blocked autoplay is recovered only by a user gesture, so it is rendered
   // as a notice with its own control. Composed playback uses an audio element
@@ -389,8 +442,22 @@ export function InterviewRoom({
       onActiveChange: setRecordingActive,
     });
     recorderRef.current = recorder;
+    recordingAudio.setRecorder(recorder);
     void recorder.start(storedDevices?.cameraId ?? undefined);
-  }, [interview.sessionId, recordingLive, shouldRecord, storedDevices]);
+  }, [interview.sessionId, recordingLive, recordingAudio, shouldRecord, storedDevices]);
+
+  // The realtime room gains audio tracks after connecting (interviewer
+  // playback) and whenever the candidate mutes. Re-read the room's live tracks
+  // and re-mix only when the set of tracks actually changed.
+  useEffect(() => {
+    if (!shouldRecord || !recordingActive || !realtimeRoom) return;
+    const sync = () => {
+      recordingAudio.setStream("realtime", realtimeRoom.recordingAudioStream());
+    };
+    sync();
+    const timer = setInterval(sync, 1_500);
+    return () => clearInterval(timer);
+  }, [recordingActive, realtimeRoom, recordingAudio, shouldRecord]);
 
   useEffect(() => {
     if (!shouldRecord || !recordingFinished) return;
@@ -398,7 +465,8 @@ export function InterviewRoom({
     if (!recorder || recorderStoppedRef.current) return;
     recorderStoppedRef.current = true;
     void recorder.stopAndUpload();
-  }, [recordingFinished, shouldRecord]);
+    recordingAudio.clear();
+  }, [recordingAudio, recordingFinished, shouldRecord]);
 
   // A navigation away from the room ends the recording too. `stopAndUpload`
   // is single-flight, so this cannot upload a second copy after the finish
@@ -410,9 +478,10 @@ export function InterviewRoom({
       if (!recorder) return;
       recorderStoppedRef.current = true;
       void recorder.stopAndUpload();
+      recordingAudio.clear();
       recorder.dispose();
     };
-  }, []);
+  }, [recordingAudio]);
 
   // Rejoin is a new connection attempt, never a retry of the disposed one.
   // Both runtimes can be rebuilt: a restored page or a setup that disposed its

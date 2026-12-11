@@ -100,6 +100,17 @@ export interface InterviewerComposedTransportOptions {
     onPcm: (base64: string) => void,
     options: { isActive?: () => boolean },
   ) => () => void;
+  /**
+   * Exposes the interviewer's TTS playback as a stream so the candidate's
+   * review recording can include it. Called once when the playback graph is
+   * created, and again with null when the transport is disposed.
+   */
+  onPlaybackStream?: (stream: MediaStream | null) => void;
+  /**
+   * Exposes the current microphone capture stream (null when capture stops),
+   * so the review recording can mix the candidate's own voice.
+   */
+  onCaptureStream?: (stream: MediaStream | null) => void;
   /** Test seam; defaults to a Web Audio PCM player. */
   playPcm?: (
     body: ReadableStream<Uint8Array>,
@@ -536,6 +547,7 @@ export function createInterviewerComposedTransport(
   let desiredSpeaking: boolean | null = null;
   let speakingChain: Promise<void> = Promise.resolve();
   let audioContext: AudioContext | null = null;
+  let playbackTap: MediaStreamAudioDestinationNode | null = null;
 
   function schedule(task: () => void, ms: number): ReturnType<typeof setTimeout> {
     const timer = setTimeout(() => {
@@ -709,6 +721,10 @@ export function createInterviewerComposedTransport(
   function ensureAudioContext(): AudioContext | null {
     if (typeof AudioContext === "undefined") return null;
     if (!audioContext) audioContext = new AudioContext();
+    if (audioContext && !playbackTap) {
+      playbackTap = audioContext.createMediaStreamDestination();
+      options.onPlaybackStream?.(playbackTap.stream);
+    }
     return audioContext;
   }
 
@@ -783,6 +799,7 @@ export function createInterviewerComposedTransport(
         const source = context.createBufferSource();
         source.buffer = audioBuffer;
         source.connect(context.destination);
+        if (playbackTap) source.connect(playbackTap);
         sources.push(source);
         activePcmSources.add(source);
         source.onended = () => {
@@ -2166,6 +2183,9 @@ export function createInterviewerComposedTransport(
           stopTracks(mediaStream);
           throw disposed ? disposedError() : abortedError();
         }
+        // The review recording mixes this exact capture, so the candidate's
+        // voice and the interviewer's playback share one timeline.
+        options.onCaptureStream?.(mediaStream);
         const mode = await resolveAsrMode(controller.signal);
         if (disposed || controller.signal.aborted) {
           stopTracks(mediaStream);
@@ -2258,6 +2278,9 @@ export function createInterviewerComposedTransport(
           }
         }
         activePcmSources.clear();
+        options.onCaptureStream?.(null);
+        options.onPlaybackStream?.(null);
+        playbackTap = null;
         const context = audioContext;
         audioContext = null;
         if (context) await context.close().catch(() => undefined);
