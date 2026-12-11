@@ -36,20 +36,32 @@ import {
 } from "./mic-level";
 
 /**
- * Retryable adapter codes that mean the room itself is gone. A fresh adapter is
- * the only recovery (the realtime adapter's `start()` is once-only), so a retry
- * that replays the last action cannot bring the candidate back. These are the
- * codes the realtime adapter reports for a dropped connection, a refused room,
- * an opening that never arrives and a finish the worker never confirms.
+ * Adapter codes that mean the room itself is gone. A fresh adapter is the only
+ * recovery (the realtime adapter's `start()` is once-only), so a retry that
+ * replays the last action cannot bring the candidate back. These cover a
+ * dropped realtime connection, a refused room, an opening that never arrives,
+ * a finish the worker never confirms, and a composed adapter that was already
+ * disposed when a restored page tried to use it again.
  */
 const REJOIN_ERROR_CODES: ReadonlySet<string> = new Set([
   "room_disconnected",
   "room_connect_failed",
   "worker_silent",
   "worker_done_timeout",
+  "not_found",
+  "disposed",
 ]);
 
-function requiresRejoin(error: { code: string; retryable: boolean }): boolean {
+/**
+ * A disposed transport can only be replaced, and a session that answers 404 is
+ * either gone or was already closed by this tab. Both are terminal for the
+ * adapter, so the room offers a fresh connection instead of a dead end.
+ */
+export function requiresRejoin(error: {
+  code: string;
+  retryable: boolean;
+}): boolean {
+  if (error.code === "not_found" || error.code === "disposed") return true;
   return error.retryable && REJOIN_ERROR_CODES.has(error.code);
 }
 
@@ -2506,8 +2518,16 @@ export function useConversationRoom({
       onFailure: (cause) => {
         if (!mountedRef.current || activeAdapterRef.current !== adapter) return;
         failedActionRef.current = { type: "start" };
+        // A start that failed because the transport was already disposed (or
+        // the session now answers 404) cannot be retried in place: only a
+        // fresh adapter can reconnect, so offer the rejoin affordance.
+        const code = adapterErrorCode(cause);
+        const needsRejoin = code
+          ? requiresRejoin({ code, retryable: true })
+          : false;
         update({
-          retryable: true,
+          retryable: !needsRejoin,
+          rejoinRequired: needsRejoin || viewRef.current.rejoinRequired,
           error: messageFrom(cause, "The conversation could not start."),
         });
       },
