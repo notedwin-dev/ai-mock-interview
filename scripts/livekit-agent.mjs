@@ -536,46 +536,80 @@ export function createCandidateFinalGate({
  * before it publishes/persists an assistant line: the client commits the
  * candidate line in its spoken position and the answer is stored before the
  * reply. The provider's late final for a flushed id is then incorporated, not
- * repeated: identical text is dropped, an extended text (the candidate kept
- * speaking into the same generation) republishes in place and persists only
- * the new suffix, and a rewritten text republishes without a second persist.
+ * repeated: an identical text is dropped only once the flushed copy
+ * actually stored; when that early persist failed, the late final retries
+ * it. An extended text (the candidate kept speaking into the same
+ * generation) or a rewritten text republishes in place and persists the
+ * FULL text — the server upserts the original row by caption id, so
+ * storage never keeps a suffix fragment or superseded wording.
+ * Publication and persistence success are therefore tracked separately:
+ * `text` is what clients were shown, `persistedText` what storage holds.
+ * `persistFinal` resolves true only when the text was stored.
  * `isSuppressed` (a typed-answer discard) always wins, even after a flush.
  */
 export function createCandidateFinalFlusher({ publishFinal, persistFinal, isSuppressed = () => false }) {
   const pending = new Map(); // itemId -> latest partial text, in spoken order
-  const flushed = new Map(); // itemId -> text already published and persisted
+  // itemId -> { text, persistedText, persistPromise }: text is the latest
+  // published final; persistedText the latest full text known stored.
+  const flushed = new Map();
   const FLUSHED_CAP = 128;
 
   function rememberFlushed(itemId, text) {
     flushed.delete(itemId);
-    flushed.set(itemId, text);
+    const entry = { text, persistedText: null, persistPromise: null };
+    flushed.set(itemId, entry);
     if (flushed.size > FLUSHED_CAP) {
       flushed.delete(flushed.keys().next().value);
     }
+    return entry;
+  }
+
+  /** Persist the full text; settles entry.persistedText on success. */
+  function startPersist(itemId, entry, text) {
+    entry.persistPromise = (async () => {
+      let ok = false;
+      try {
+        ok = await persistFinal(itemId, text);
+      } catch {
+        ok = false;
+      }
+      if (ok && entry.text === text) entry.persistedText = text;
+      return ok;
+    })();
+    return entry.persistPromise;
   }
 
   function flushOne(itemId, text) {
-    rememberFlushed(itemId, text);
+    const entry = rememberFlushed(itemId, text);
     publishFinal(itemId, text);
-    persistFinal(itemId, text);
+    startPersist(itemId, entry, text);
   }
 
   /** Handle a transcript arriving for an already-flushed id. True when done. */
-  function incorporateLate(itemId, text) {
-    if (!flushed.has(itemId)) return false;
+  async function incorporateLate(itemId, text) {
+    const entry = flushed.get(itemId);
+    if (!entry) return false;
     if (isSuppressed(itemId)) return true;
-    const flushedText = flushed.get(itemId);
-    if (text === flushedText) return true;
-    if (text.startsWith(flushedText)) {
-      rememberFlushed(itemId, text);
-      publishFinal(itemId, text);
-      const suffix = text.slice(flushedText.length).trim();
-      if (suffix) persistFinal(itemId, suffix);
+    if (text === entry.text) {
+      // Identical late final: a duplicate only when the flushed copy
+      // stored. A failed early persist retries here with the full text
+      // under the same caption id, so the answer is never lost silently.
+      if (entry.persistedText !== text) {
+        if (entry.persistPromise) await entry.persistPromise;
+        if (entry.persistedText !== text) await startPersist(itemId, entry, text);
+      }
       return true;
     }
-    console.warn(`candidate transcript rewritten after flush itemId=${itemId}`);
-    rememberFlushed(itemId, text);
+    if (!text.startsWith(entry.text)) {
+      console.warn(`candidate transcript rewritten after flush itemId=${itemId}`);
+    }
+    // Remember before publishing/persisting so a concurrent late final
+    // incorporates against the newest text, never the flushed snapshot.
+    entry.text = text;
+    flushed.delete(itemId);
+    flushed.set(itemId, entry);
     publishFinal(itemId, text);
+    await startPersist(itemId, entry, text);
     return true;
   }
 
@@ -583,7 +617,10 @@ export function createCandidateFinalFlusher({ publishFinal, persistFinal, isSupp
     /** Record the latest partial of an utterance not yet committed. */
     notePartial(itemId, text) {
       if (!itemId || !text) return;
-      if (incorporateLate(itemId, text)) return;
+      if (flushed.has(itemId)) {
+        void incorporateLate(itemId, text);
+        return;
+      }
       pending.set(itemId, text);
     },
     /** Publish and persist every pending partial as a final, in spoken order. */
@@ -595,12 +632,12 @@ export function createCandidateFinalFlusher({ publishFinal, persistFinal, isSupp
       }
     },
     /**
-     * Gate a provider final. Returns true when the caller should publish and
-     * persist it normally; a late final for a flushed id is incorporated here
-     * and the caller must do nothing.
+     * Gate a provider final. Resolves true when the caller should publish
+     * and persist it normally; a late final for a flushed id is
+     * incorporated here and the caller must do nothing.
      */
-    acceptFinal(itemId, text) {
-      if (incorporateLate(itemId, text)) return false;
+    async acceptFinal(itemId, text) {
+      if (await incorporateLate(itemId, text)) return false;
       pending.delete(itemId);
       return true;
     },
@@ -650,11 +687,21 @@ export async function runGeneratorJob(ctx, meta) {
   // utterance currently on screen.
   const supersededCandidates = createSupersededCandidates();
   // A candidate final is persisted only once it survived the short hold below.
-  const persistCandidateCaption = (text) => {
-    void fetch(
-      `${apiBase}/api/v1/interviews/generation/${encodeURIComponent(generationId)}/worker/caption`,
-      { method: "POST", headers, body: JSON.stringify({ speaker: "candidate", text: text.slice(0, CAPTION_TEXT_MAX_CHARS) }) },
-    ).catch(() => undefined);
+  // Resolves true only when stored (one retry); the flusher relies on this
+  // to tell a stored early final from one it must retry on the late final.
+  const persistCandidateCaption = async (text) => {
+    const url = `${apiBase}/api/v1/interviews/generation/${encodeURIComponent(generationId)}/worker/caption`;
+    const body = JSON.stringify({ speaker: "candidate", text: text.slice(0, CAPTION_TEXT_MAX_CHARS) });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await fetch(url, { method: "POST", headers, body });
+        if (response.ok) return true;
+      } catch {
+        // One bounded retry below.
+      }
+    }
+    console.error("candidate caption persist failed");
+    return false;
   };
   // Both packet paths are covered: a final that arrives before its discard is
   // cancelled by id, and one that arrives after is refused by `isSuppressed`.
@@ -779,7 +826,7 @@ export async function runGeneratorJob(ctx, meta) {
   });
 
   const session = sessionFor(buildPlannerInstructions(userName));
-  session.on(voice.AgentSessionEventTypes.UserInputTranscribed, (event) => {
+  session.on(voice.AgentSessionEventTypes.UserInputTranscribed, async (event) => {
     const text = String(event.transcript ?? "").trim();
     if (!text) return;
     const captionItemId = resolveCandidateId(event);
@@ -797,7 +844,7 @@ export async function runGeneratorJob(ctx, meta) {
     if (event.isFinal) {
       // A final for an id the flusher already committed is the provider's late
       // duplicate; the flusher incorporates it. Anything else takes the hold.
-      if (candidateFlusher.acceptFinal(captionItemId, text)) {
+      if (await candidateFlusher.acceptFinal(captionItemId, text)) {
         candidateFinalGate.schedule(captionItemId, text);
       }
     } else {
@@ -881,9 +928,14 @@ export async function runInterviewerJob(ctx, meta) {
   let queue = Promise.resolve();
   let lineCounter = 0;
 
+  // Resolves true only when the line stored (bounded retry on the same
+  // client id). A caption id makes the client id stable per line, so a
+  // correction persist targets the same row instead of a new one.
   const persist = (speaker, text, createdAt, captionItemId) => {
-    if (!meta.inviteToken || !text) return queue;
-    const clientId = `lk-${createdAt || Date.now()}-${speaker}-${++lineCounter}`;
+    if (!meta.inviteToken || !text) return Promise.resolve(false);
+    const clientId = captionItemId
+      ? `lk-${String(captionItemId).slice(0, 90)}`
+      : `lk-${createdAt || Date.now()}-${speaker}-${++lineCounter}`;
     const body = {
       messages: [
         {
@@ -906,12 +958,13 @@ export async function runInterviewerJob(ctx, meta) {
             body: JSON.stringify(body),
           });
           status = String(response.status);
-          if (response.ok) return;
+          if (response.ok) return true;
         } catch {
           // retry once with the same client id
         }
       }
       console.error(`transcript persist failed clientId=${clientId} status=${status}`);
+      return false;
     });
     return queue;
   };
@@ -920,7 +973,7 @@ export async function runInterviewerJob(ctx, meta) {
     publishFinal: (itemId, text) => publish("candidate", text, true, itemId),
     persistFinal: (itemId, text) => persist("candidate", text, undefined, itemId),
   });
-  session.on(voice.AgentSessionEventTypes.UserInputTranscribed, (event) => {
+  session.on(voice.AgentSessionEventTypes.UserInputTranscribed, async (event) => {
     const text = String(event.transcript ?? "").trim();
     if (!text) return;
     // Stream partials now; only the final is persisted to the transcript.
@@ -929,7 +982,7 @@ export async function runInterviewerJob(ctx, meta) {
       // The provider's final arrives after the reply it provoked. When the
       // flusher already committed this utterance ahead of that reply, it
       // incorporates the late final instead of a duplicate publish+persist.
-      if (candidateFlusher.acceptFinal(captionItemId, text)) {
+      if (await candidateFlusher.acceptFinal(captionItemId, text)) {
         publish("candidate", text, true, captionItemId);
         persist("candidate", text, undefined, captionItemId);
       }
