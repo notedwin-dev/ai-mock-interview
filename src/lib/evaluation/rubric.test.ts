@@ -123,13 +123,23 @@ describe("evaluation rubric", () => {
 
   it("still rejects scores outside 0–5 and unknown keys", () => {
     expect(() => reportWith(criteria(-1))).toThrow();
+    // Otherwise-valid report so the unknown top-level key is the only defect.
     expect(() =>
       evaluationReportSchema.parse({
         interviewSummary: "Summary",
         strengths: ["One"],
         improvementAreas: ["Two"],
         evaluationMode: "balanced",
-        units: [],
+        units: [
+          {
+            unitNumber: 1,
+            feedback: "Feedback",
+            recommendedAnswer: "Recommended",
+            strengths: ["Strength"],
+            improvementAreas: ["Improvement"],
+            criteria: criteria(3),
+          },
+        ],
       }),
     ).toThrow();
   });

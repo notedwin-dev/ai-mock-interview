@@ -255,8 +255,12 @@ d("evaluation worker service (integration)", () => {
     });
     expect(row?.evaluationStatus).toBe("completed");
     expect(row?.lastErrorCode).toBeNull();
+    // Number(null) is 0, so a missing score must be rejected before conversion.
+    expect(row?.overallScore).not.toBeNull();
     expect(Number(row?.overallScore)).toBe(0);
-    expect(row?.answerEvaluations[0]?.criterionScores.every((score) => score.scoreValue === 0)).toBe(true);
+    const criterionScores = row?.answerEvaluations[0]?.criterionScores ?? [];
+    expect(criterionScores).toHaveLength(EVALUATION_CRITERIA.length);
+    expect(criterionScores.every((score) => score.scoreValue === 0)).toBe(true);
   });
 
   it("lets exactly one concurrent caller claim a queued evaluation", async () => {
