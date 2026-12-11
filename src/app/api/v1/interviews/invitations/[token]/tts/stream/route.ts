@@ -3,8 +3,13 @@ import { InvalidJsonBodyError, jsonError, parseJsonBody } from "@/lib/api/respon
 import { isFishAudio } from "@/lib/ai/tts";
 import { streamFishTts } from "@/lib/ai/fish-tts-stream";
 import { resolveInvitation } from "@/lib/interview/invitations";
+import { TTS_SETUP_REQUIRED } from "@/lib/interview/labels";
 import { db } from "@/lib/db";
 import { resolveForOutboundCall } from "@/lib/providers/config";
+
+// Fish free tier can take ~60 s to synthesize a long reply; the default 30 s
+// deadline truncated the audio mid-sentence.
+export const maxDuration = 300;
 
 const bodySchema = z.object({ sequenceNumber: z.number().int().positive() }).strict();
 
@@ -57,9 +62,17 @@ export async function POST(
 
   let resolved;
   try {
-    resolved = await resolveForOutboundCall(session.userId, "tts");
+    // A persisted interviewer reply is composed-pipeline speech: resolve it
+    // mode-agnostically (see the rule in room.ts) so a realtime session whose
+    // realtime row does not carry tts can still stream its typed reply. The
+    // composed voice must come from a validated row -- mode-agnostic never
+    // means accepting an unvalidated credential.
+    resolved = await resolveForOutboundCall(session.userId, "tts", {
+      ignoreActiveMode: true,
+      requireValidated: true,
+    });
   } catch {
-    return jsonError(409, "voice_not_configured", "No text-to-speech provider is enabled.");
+    return jsonError(409, "voice_not_configured", TTS_SETUP_REQUIRED);
   }
   const route = {
     providerName: resolved.providerName,

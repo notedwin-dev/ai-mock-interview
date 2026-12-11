@@ -224,6 +224,75 @@ d("invitation links (TT-21)", () => {
     expect(await db.interviewAssessmentUnit.count({ where: { sessionId: session.sessionId } })).toBe(1);
   });
 
+  it("stores the caption frame id so a live caption can match its own turn", async () => {
+    const session = await makeSession({ status: "active", startedAt: new Date() });
+    const store = (await import("./room-store")).createDefaultRoomStore();
+    const saved = await store.appendRealtimeMessage(session.sessionId, {
+      speaker: "candidate",
+      contentText: "I led the migration.",
+      clientId: "evt-caption",
+      captionItemId: "candidate-item-7",
+    });
+    // The turn and its live caption reconcile by identity, not by text, so a
+    // truncated caption still matches the full persisted answer.
+    expect(saved.captionItemId).toBe("candidate-item-7");
+    const listed = await store.messages(session.sessionId);
+    expect(listed.at(-1)?.captionItemId).toBe("candidate-item-7");
+  });
+
+  it("updates a flushed candidate answer in place when the provider final corrects it", async () => {
+    const session = await makeSession({ status: "active", startedAt: new Date() });
+    const store = (await import("./room-store")).createDefaultRoomStore();
+    const question = await store.appendRealtimeMessage(session.sessionId, {
+      speaker: "interviewer",
+      contentText: "Which languages have you used?",
+      clientId: "evt-q-cap",
+    });
+    // The agent flushes the latest partial ahead of the reply, then the
+    // provider's final arrives corrected, under the same caption id.
+    const flushed = await store.appendRealtimeMessage(session.sessionId, {
+      speaker: "candidate",
+      contentText: "I used Java",
+      clientId: "lk-candidate-cap-1",
+      captionItemId: "candidate-cap-1",
+    });
+    const reply = await store.appendRealtimeMessage(session.sessionId, {
+      speaker: "interviewer",
+      contentText: "What did you build with it?",
+      clientId: "evt-r-cap",
+    });
+    const corrected = await store.appendRealtimeMessage(session.sessionId, {
+      speaker: "candidate",
+      contentText: "I used Python",
+      clientId: "lk-candidate-cap-1",
+      captionItemId: "candidate-cap-1",
+    });
+
+    // One row, corrected in place: same sequence and unit as the flush.
+    expect(corrected.sequenceNumber).toBe(flushed.sequenceNumber);
+    expect(corrected.assessmentUnitId).toBe(flushed.assessmentUnitId);
+    expect(corrected.contentText).toBe("I used Python");
+    expect(await db.conversationMessage.count({ where: { sessionId: session.sessionId } })).toBe(3);
+    const listed = await store.messages(session.sessionId);
+    expect(listed.map((m) => m.sequenceNumber)).toEqual([
+      question.sequenceNumber,
+      flushed.sequenceNumber,
+      reply.sequenceNumber,
+    ]);
+    expect(listed[1]?.contentText).toBe("I used Python");
+
+    // An extended correction (speech continued) also updates in place.
+    const extended = await store.appendRealtimeMessage(session.sessionId, {
+      speaker: "candidate",
+      contentText: "I used Python and TypeScript",
+      clientId: "lk-candidate-cap-1",
+      captionItemId: "candidate-cap-1",
+    });
+    expect(extended.sequenceNumber).toBe(flushed.sequenceNumber);
+    expect(extended.contentText).toBe("I used Python and TypeScript");
+    expect(await db.conversationMessage.count({ where: { sessionId: session.sessionId } })).toBe(3);
+  });
+
   it("groups realtime follow-ups into the active unit and opens a unit per new question", async () => {
     // A live line never starts an interview: keep the fixture running.
     const session = await makeSession({ status: "active", startedAt: new Date() });

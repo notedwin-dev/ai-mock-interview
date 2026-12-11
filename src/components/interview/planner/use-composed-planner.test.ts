@@ -8,13 +8,19 @@ import {
 import {
   addFailedSpokenAnswer,
   beginTurnDraft,
+  clearConsumedCaption,
+  computeMicRms,
+  createMicSpeakingGate,
   deferBehindQueuedTurns,
   type FailedSpokenAnswer,
   latestFailedSpokenAnswer,
   mergeOpenTurnPartial,
+  micRelayActive,
+  planMicMute,
   type QueuedTurnSnapshot,
   removeFailedSpokenAnswer,
   shouldPreserveNewerDraft,
+  shouldSubmitCaptureWindow,
   splitDecisiveDraft,
 } from "./use-composed-planner";
 
@@ -292,5 +298,171 @@ describe("failed spoken answer retention", () => {
   it("stays clear when there was no failed answer", () => {
     expect(latestFailedSpokenAnswer([])).toBeNull();
     expect(removeFailedSpokenAnswer([], 1)).toEqual([]);
+  });
+});
+
+describe("microphone speaking detection", () => {
+  const window = (amplitude: number, length = 512) => new Float32Array(length).fill(amplitude);
+
+  it("forwards candidate audio only while the interviewer is silent", () => {
+    const idle = { relayStopped: false, stale: false, speaking: false };
+    expect(micRelayActive(idle)).toBe(true);
+    // The interviewer's voice comes out of the speakers; forwarding now would
+    // transcribe the interviewer's sentence as the candidate's answer.
+    expect(micRelayActive({ ...idle, speaking: true })).toBe(false);
+    expect(micRelayActive({ ...idle, relayStopped: true })).toBe(false);
+    expect(micRelayActive({ ...idle, stale: true })).toBe(false);
+  });
+  it("measures the captured window's real level", () => {
+    expect(computeMicRms(window(0))).toBe(0);
+    expect(computeMicRms(window(0.25))).toBeCloseTo(0.25);
+    // An empty window can happen while the analyser is being wired up.
+    expect(computeMicRms(new Float32Array(0))).toBe(0);
+  });
+
+  it("lights the pulse on the first loud window instead of waiting for a caption", () => {
+    const gate = createMicSpeakingGate({ threshold: 0.02, holdMs: 500 });
+
+    // Silence before the candidate starts talking.
+    expect(gate.push(computeMicRms(window(0)), 0)).toBe(false);
+    // Speech is detected on the same sample that crosses the threshold; no
+    // transcript or caption has arrived at this point.
+    expect(gate.push(computeMicRms(window(0.2)), 100)).toBe(true);
+  });
+
+  it("holds through a natural pause and releases once the decay elapses", () => {
+    const gate = createMicSpeakingGate({ threshold: 0.02, holdMs: 500 });
+
+    expect(gate.push(computeMicRms(window(0.2)), 1000)).toBe(true);
+    // A 400 ms pause is still speech for the pulse.
+    expect(gate.push(computeMicRms(window(0)), 1400)).toBe(true);
+    // 500 ms after the last loud window the pulse turns off.
+    expect(gate.push(computeMicRms(window(0)), 1500)).toBe(true);
+    expect(gate.push(computeMicRms(window(0)), 1501)).toBe(false);
+  });
+
+  it("extends the hold when the candidate keeps speaking", () => {
+    const gate = createMicSpeakingGate({ threshold: 0.02, holdMs: 500 });
+
+    expect(gate.push(0.3, 0)).toBe(true);
+    expect(gate.push(0.3, 450)).toBe(true);
+    expect(gate.push(0, 900)).toBe(true);
+    expect(gate.push(0, 951)).toBe(false);
+  });
+
+  it("never lights for a level below the speech threshold", () => {
+    const gate = createMicSpeakingGate({ threshold: 0.02, holdMs: 500 });
+
+    expect(gate.push(0.019, 0)).toBe(false);
+  });
+
+  it("clears the pulse when the microphone is released", () => {
+    const gate = createMicSpeakingGate({ threshold: 0.02, holdMs: 500 });
+
+    expect(gate.push(0.3, 0)).toBe(true);
+    gate.reset();
+    expect(gate.push(0, 100)).toBe(false);
+    expect(gate.push(0.3, 200)).toBe(true);
+  });
+});
+
+describe("mute commits what the interviewer already heard", () => {
+  it("commits the buffered transcript instead of parking it in the typed field", () => {
+    // The provider already transcribed this answer; closing the microphone must
+    // not move it to the input or drop it. One submit, no typed draft.
+    expect(
+      planMicMute({
+        armedText: "I led the migration.",
+        draftText: "I led the migration",
+        committed: false,
+      }),
+    ).toEqual({ submit: "I led the migration.", typedDraft: null, keepCaption: true });
+  });
+
+  it("uses the live caption when the quiet committer has not armed yet", () => {
+    expect(
+      planMicMute({
+        armedText: "",
+        draftText: "  I cut p95 by 40%.  ",
+        committed: false,
+      }),
+    ).toEqual({ submit: "I cut p95 by 40%.", typedDraft: null, keepCaption: true });
+  });
+
+  it("posts nothing when the microphone heard nothing", () => {
+    expect(planMicMute({ armedText: "", draftText: "   ", committed: false })).toEqual({
+      submit: null,
+      typedDraft: null,
+      keepCaption: false,
+    });
+  });
+
+  it("does not resubmit a caption that was already turned into a conversation line", () => {
+    // submitSpoken consumed the draft, so the caption mirror is empty and mute
+    // has nothing to retract or send again.
+    const caption = clearConsumedCaption("I led the migration.", "I led the migration");
+    expect(caption).toBe("");
+    expect(planMicMute({ armedText: "", draftText: caption, committed: true })).toEqual({
+      submit: null,
+      typedDraft: null,
+      keepCaption: true,
+    });
+  });
+});
+
+describe("batch capture window submission", () => {
+  it("submits a silent-interviewer speech window", () => {
+    expect(shouldSubmitCaptureWindow({ stopped: false, hasAudio: true, speaking: false })).toBe(
+      true,
+    );
+  });
+
+  it("drops a window recorded while the interviewer's voice was playing", () => {
+    // Batch capture cannot trim a window second by second, so this window is
+    // the interviewer's TTS returning through the microphone: echo, not an
+    // answer.
+    expect(shouldSubmitCaptureWindow({ stopped: false, hasAudio: true, speaking: true })).toBe(
+      false,
+    );
+  });
+
+  it("drops the window that was cut short by mute or unmount", () => {
+    expect(shouldSubmitCaptureWindow({ stopped: true, hasAudio: true, speaking: false })).toBe(
+      false,
+    );
+    expect(shouldSubmitCaptureWindow({ stopped: false, hasAudio: false, speaking: false })).toBe(
+      false,
+    );
+  });
+});
+
+describe("consumed caption mirror", () => {
+  it("clears the submitted answer so muting cannot re-insert it", () => {
+    // A quiet commit / decisive submit consumed "I led the migration" and the
+    // caption was cleared; the mirror must be cleared too, or muting before the
+    // next ASR update parks the stale answer in the now-empty typed field.
+    expect(clearConsumedCaption("I led the migration", "I led the migration")).toBe("");
+    expect(clearConsumedCaption("  I led the migration  ", "I led the migration")).toBe("");
+  });
+
+  it("clears a caption whose only remainder is punctuation", () => {
+    // A decisive commit submits the boundary snapshot, so the caption can carry
+    // trailing punctuation the committed answer does not.
+    expect(clearConsumedCaption("I led the migration.", "I led the migration")).toBe("");
+  });
+
+  it("keeps speech that arrived after the consumed answer", () => {
+    // Words spoken while the turn was in flight belong to the next utterance
+    // and must stay recoverable when the candidate mutes.
+    expect(
+      clearConsumedCaption("I led the migration we cut p95 by 40%", "I led the migration"),
+    ).toBe("I led the migration we cut p95 by 40%");
+    expect(clearConsumedCaption("we cut p95 by 40%", "I led the migration")).toBe(
+      "we cut p95 by 40%",
+    );
+  });
+
+  it("clears nothing when there was no caption", () => {
+    expect(clearConsumedCaption("", "I led the migration")).toBe("");
   });
 });

@@ -19,8 +19,20 @@ export interface DispatchContext {
   experienceLevel?: string | null;
   techStack?: string[];
   questionCount?: number | null;
+  /**
+   * The approved first interview question. Both runtimes ask it verbatim so the
+   * candidate hears the same opening whether the account runs realtime or the
+   * composed pipeline.
+   */
+  firstQuestion?: string | null;
   /** Owner-provided profile background, used only to tailor questions. */
   candidateContext?: string | null;
+  /**
+   * Origin of the app that dispatched this job. One agent serves production,
+   * staging and local development, so the worker posts its callbacks back to
+   * this origin instead of a single build-wide APP_URL.
+   */
+  appBaseUrl?: string | null;
   /** Candidate's resolved realtime agent; the worker owns its own wire. */
   realtime?: {
     providerName: string;
@@ -118,7 +130,9 @@ export async function dispatchInterviewerAgent(
       experienceLevel: context.experienceLevel,
       techStack: context.techStack,
       questionCount: context.questionCount,
+      firstQuestion: context.firstQuestion ?? null,
       candidateContext: context.candidateContext ?? null,
+      appBaseUrl: context.appBaseUrl ?? null,
       realtime: context.realtime,
     },
     config,
@@ -132,7 +146,13 @@ export async function dispatchInterviewerAgent(
  * configuration; that capability is never exposed to the browser.
  */
 export async function dispatchGeneratorAgent(
-  context: { room: string; generationId: string; workerToken: string; userName: string },
+  context: {
+    room: string;
+    generationId: string;
+    workerToken: string;
+    userName: string;
+    appBaseUrl?: string | null;
+  },
   config: LiveKitConfig,
   deps: DispatchDeps = {},
 ): Promise<boolean> {
@@ -144,6 +164,7 @@ export async function dispatchGeneratorAgent(
       workerToken: context.workerToken,
       room: context.room,
       userName: context.userName,
+      appBaseUrl: context.appBaseUrl ?? null,
     },
     config,
     deps,

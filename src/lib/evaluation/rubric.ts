@@ -69,7 +69,15 @@ export const MODE_WEIGHTS: Record<EvaluationMode, Record<CriterionCode, number>>
   },
 };
 
+/**
+ * Anchors for the 0–5 scale. 0 is its own anchor rather than "the lowest end of
+ * poor": it records that the candidate gave no assessable answer at all (for
+ * example "I don't know"). Reserving 0 for that case keeps 1 meaning
+ * "attempted but very poor", so a non-answer is never inflated into a real
+ * attempt.
+ */
 export const SCORE_ANCHORS = [
+  { score: 0, label: "No answer", meaning: "No assessable content: the candidate declined, said they did not know, or gave no relevant response." },
   { score: 1, label: "Very poor", meaning: "Fundamentally incorrect, irrelevant or no meaningful evidence." },
   { score: 2, label: "Weak", meaning: "Major gaps, limited support or unclear explanation." },
   { score: 3, label: "Adequate", meaning: "Partially meets expectations; some correct content but noticeable gaps." },

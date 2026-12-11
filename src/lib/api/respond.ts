@@ -2,6 +2,7 @@ import { ProfileError } from "@/lib/profile/service";
 import { ResumeFileError } from "@/lib/profile/resume-file";
 import { AccountDeletionError } from "@/lib/account/service";
 import { InterviewError } from "@/lib/interview/service";
+import { RecordingError } from "@/lib/interview/recording-policy";
 import { ProviderConfigError } from "@/lib/providers/config";
 import { LlmError } from "@/lib/ai/llm";
 import { z } from "zod";
@@ -23,10 +24,24 @@ export function jsonError(status: number, code: string, message: string): Respon
  * (NFR-SEC-008).
  */
 export function llmErrorProviderResponse(error: LlmError): Response {
+  if (error.code === "invalid_output") {
+    return jsonError(
+      502,
+      "provider_invalid_output",
+      "The AI provider returned a response that could not be used. Try again, and if it repeats check the model in AI configuration.",
+    );
+  }
+  if (error.code === "unsupported") {
+    return jsonError(
+      502,
+      "provider_failed",
+      "This AI provider does not support this request. Choose a supported model in AI configuration.",
+    );
+  }
   return jsonError(
     502,
-    error.code === "invalid_output" ? "provider_invalid_output" : "provider_failed",
-    "The configured provider could not complete this request. Check the configuration and try again.",
+    "provider_failed",
+    "The AI provider did not answer just now. Try again in a moment.",
   );
 }
 
@@ -45,6 +60,22 @@ export async function parseJsonBody(request: Request): Promise<unknown> {
   } catch {
     throw new InvalidJsonBodyError();
   }
+}
+
+/**
+ * Maps a ProviderConfigError to its stable /api/v1 envelope. `not_found` means
+ * the requested capability has no usable configuration, which is a setup
+ * problem the caller must fix, not a server fault (NFR-SEC-008).
+ */
+export function providerConfigErrorResponse(error: ProviderConfigError): Response {
+  const status =
+    error.code === "not_found"
+      ? 404
+      : error.code === "config_exists" || error.code === "config_ambiguous" ||
+        error.code === "config_conflict" || error.code === "probe_failed"
+        ? 409
+        : 400; // missing_credential / invalid_base_url / capability_not_supported / unknown_preset / reserved_preset_name / invalid_input
+  return jsonError(status, error.code, error.message);
 }
 
 export function errorResponse(error: unknown): Response {
@@ -75,15 +106,19 @@ export function errorResponse(error: unknown): Response {
           : 409; // invalid_state / provider_route_missing are conflict-shaped
     return jsonError(status, error.code, error.message);
   }
-  if (error instanceof ProviderConfigError) {
+  if (error instanceof RecordingError) {
     const status =
       error.code === "not_found"
         ? 404
-        : error.code === "config_exists" || error.code === "config_ambiguous" ||
-          error.code === "config_conflict" || error.code === "probe_failed"
-          ? 409
-          : 400; // missing_credential / invalid_base_url / capability_not_supported / unknown_preset / reserved_preset_name / invalid_input
+        : error.code === "file_too_large"
+          ? 413
+          : error.code === "unsupported_type"
+            ? 415
+            : 400;
     return jsonError(status, error.code, error.message);
+  }
+  if (error instanceof ProviderConfigError) {
+    return providerConfigErrorResponse(error);
   }
   if (error instanceof z.ZodError) {
     return jsonError(400, "invalid_input", "The request body is invalid.");

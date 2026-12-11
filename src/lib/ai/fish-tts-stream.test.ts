@@ -76,6 +76,52 @@ class ConnectingSocket implements FishTtsSocket {
   }
 }
 
+/**
+ * Emits three audio frames shortly after the flush and then stays quiet, the
+ * way Fish behaves while it is still synthesizing the tail of a reply.
+ */
+class QuietAfterAudioSocket implements FishTtsSocket {
+  readyState = 1;
+  sent: Uint8Array[] = [];
+  stopSentAfterAudio = false;
+  private audioSent = 0;
+  private handlers = new Map<string, (payload?: unknown) => void>();
+  private opened = false;
+
+  on(event: "open" | "message" | "error" | "close", listener: (payload?: unknown) => void): void {
+    this.handlers.set(event, listener);
+    if (event === "open" && !this.opened) {
+      this.opened = true;
+      queueMicrotask(() => listener());
+    }
+  }
+
+  send(data: Uint8Array): void {
+    this.sent.push(data);
+    const frame = decodeMsgpack(data);
+    if (frame?.event === "flush") {
+      for (const index of [1, 2, 3]) {
+        setTimeout(() => {
+          this.audioSent += 1;
+          this.handlers.get("message")?.(
+            encodeMsgpack({ event: "audio", audio: new Uint8Array([index, index, index]) }),
+          );
+        }, index * 20);
+      }
+      return;
+    }
+    if (frame?.event === "stop") {
+      if (this.audioSent === 3) this.stopSentAfterAudio = true;
+      queueMicrotask(() => {
+        this.handlers.get("message")?.(encodeMsgpack({ event: "finish", reason: "stop" }));
+      });
+    }
+  }
+
+  close(): void {}
+  terminate(): void {}
+}
+
 describe("Fish live TTS", () => {
   it("adds a warm delivery cue only on S2-family models", () => {
     expect(withFishStyle("Hello.", "s2.1-pro")).toBe(
@@ -149,7 +195,7 @@ describe("Fish live TTS", () => {
     expect(socket.errorHandled).toBe(true);
   });
 
-  it("opens a start frame, streams text/flush pairs and forwards audio", async () => {
+  it("opens a start frame, streams the text then one flush and forwards audio", async () => {
     const socket = new FakeSocket();
     const audio: Uint8Array[] = [];
     await streamFishTts(
@@ -165,6 +211,7 @@ describe("Fish live TTS", () => {
       {
         onAudio: (chunk) => audio.push(chunk),
         socketFactory: () => socket,
+        stopGraceMs: 0,
       },
     );
 
@@ -174,8 +221,154 @@ describe("Fish live TTS", () => {
       request: { format: "pcm", sample_rate: 24000, reference_id: "voice-1" },
     });
     expect(frames.filter((frame) => frame?.event === "text")).toHaveLength(2);
-    expect(frames.filter((frame) => frame?.event === "flush")).toHaveLength(2);
+    // One flush for the whole reply; a flush per sentence made Fish synthesize
+    // each sentence separately and stalled the greeting mid-answer.
+    expect(frames.filter((frame) => frame?.event === "flush")).toHaveLength(1);
+    expect(frames.findIndex((frame) => frame?.event === "flush")).toBeGreaterThan(
+      frames.map((frame) => frame?.event).lastIndexOf("text"),
+    );
     expect(frames.at(-1)?.event).toBe("stop");
     expect(audio).toEqual([new Uint8Array([1, 2, 3])]);
+  });
+
+  /**
+   * Fish joins consecutive text events without inserting whitespace itself, and
+   * `splitSpeechChunks` trims each chunk, so the separator at a split point has
+   * to be sent explicitly or `alpha alpha` arrives as `alphaalpha`.
+   */
+  it("re-adds the separator between text frames", async () => {
+    const socket = new FakeSocket();
+    const answer = Array.from({ length: 40 }, (_, index) => `token${index}`).join(" ");
+    expect(answer.length).toBeGreaterThan(180);
+    await streamFishTts(
+      { ...route, modelId: "s1" },
+      answer,
+      { onAudio: () => undefined, socketFactory: () => socket, stopGraceMs: 0 },
+    );
+
+    const texts = socket.sent
+      .map((bytes) => decodeMsgpack(bytes))
+      .filter((frame) => frame?.event === "text")
+      .map((frame) => String(frame?.text));
+    // A split mid-sentence keeps the space, so the frames reconstruct the
+    // spoken text exactly instead of merging two words.
+    expect(texts.length).toBeGreaterThan(1);
+    expect(texts.join("")).toBe(answer);
+    expect(texts.slice(0, -1).every((text) => text.endsWith(" "))).toBe(true);
+    expect(texts.at(-1)?.endsWith(" ")).toBe(false);
+  });
+
+  /**
+   * A token longer than the window has no whitespace to cut at, so the splitter
+   * forces a cut inside it. No separator was removed there, so the frames must
+   * rejoin exactly; adding a space would hand Fish a corrupted URL.
+   */
+  it("does not add a space at a forced cut inside a long token", async () => {
+    const socket = new FakeSocket();
+    const url = `https://example.com/${"a".repeat(170)}`;
+    expect(url.length).toBeGreaterThan(180);
+    await streamFishTts(
+      { ...route, modelId: "s1" },
+      url,
+      { onAudio: () => undefined, socketFactory: () => socket, stopGraceMs: 0 },
+    );
+
+    const texts = socket.sent
+      .map((bytes) => decodeMsgpack(bytes))
+      .filter((frame) => frame?.event === "text")
+      .map((frame) => String(frame?.text));
+    expect(texts.length).toBeGreaterThan(1);
+    expect(texts.join("")).toBe(url);
+  });
+
+  /**
+   * A forced cut can land next to whitespace that is not an ASCII space, such
+   * as the tab before `b`. That whitespace separates words, so it has to be
+   * restored even though the cut was forced rather than taken at a word
+   * boundary.
+   */
+  it("keeps whitespace removed at a forced cut", async () => {
+    for (const whitespace of ["\t", "\n"]) {
+      const socket = new FakeSocket();
+      const input = `${"a".repeat(179)}${whitespace}b`;
+      expect(input.length).toBeGreaterThan(180);
+      await streamFishTts(
+        { ...route, modelId: "s1" },
+        input,
+        { onAudio: () => undefined, socketFactory: () => socket, stopGraceMs: 0 },
+      );
+
+      const texts = socket.sent
+        .map((bytes) => decodeMsgpack(bytes))
+        .filter((frame) => frame?.event === "text")
+        .map((frame) => String(frame?.text));
+      expect(texts.length).toBeGreaterThan(1);
+      expect(texts.join("").replace(/\s+/g, " ")).toBe(`${"a".repeat(179)} b`);
+    }
+  });
+
+  /**
+   * The greeting stalled between sentences because each flush started its own
+   * synthesis job. The reply is buffered and flushed once, and `stop` now waits
+   * for the audio to go quiet so the tail is never cut.
+   */
+  it("waits for the audio to go quiet before sending stop", async () => {
+    const socket = new QuietAfterAudioSocket();
+    const audio: Uint8Array[] = [];
+    const started = Date.now();
+    await streamFishTts(
+      {
+        providerName: "fish-audio",
+        providerType: "preset",
+        baseUrl: "https://api.fish.audio",
+        modelId: "s2-pro",
+        apiKey: "test-key",
+        voiceId: "voice-1",
+      },
+      "First sentence. Second sentence.",
+      {
+        onAudio: (chunk) => audio.push(chunk),
+        socketFactory: () => socket,
+        stopGraceMs: 5_000,
+        stopIdleMs: 80,
+      },
+    );
+
+    // All three provider frames were forwarded before stop was requested.
+    expect(audio).toHaveLength(3);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(80);
+    const frames = socket.sent.map((bytes) => decodeMsgpack(bytes));
+    expect(frames.at(-1)?.event).toBe("stop");
+    expect(socket.stopSentAfterAudio).toBe(true);
+  });
+
+  /**
+   * Fish discards the rest of the turn when `stop` arrives in the same tick as
+   * the text frames: the socket never emits `finish` and the greeting stops
+   * mid-sentence (measured 378 KB truncated vs 470 KB complete).
+   */
+  it("defers the stop frame so the provider keeps the whole turn", async () => {
+    const socket = new FakeSocket();
+    const pending = streamFishTts(
+      {
+        providerName: "fish-audio",
+        providerType: "preset",
+        baseUrl: "https://api.fish.audio",
+        modelId: "s2-pro",
+        apiKey: "test-key",
+        voiceId: "voice-1",
+      },
+      "First sentence. Second sentence.",
+      { onAudio: () => undefined, socketFactory: () => socket, stopGraceMs: 30 },
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const beforeStop = socket.sent.map((bytes) => decodeMsgpack(bytes));
+    expect(beforeStop.filter((frame) => frame?.event === "text")).toHaveLength(2);
+    expect(beforeStop.some((frame) => frame?.event === "stop")).toBe(false);
+
+    await pending;
+    const frames = socket.sent.map((bytes) => decodeMsgpack(bytes));
+    expect(frames.at(-1)?.event).toBe("stop");
   });
 });

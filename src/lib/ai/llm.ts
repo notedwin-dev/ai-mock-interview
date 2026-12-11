@@ -322,6 +322,117 @@ export const GENERATION_TIMEOUT_MS = LLM_TIMEOUT_MS;
  * authority. Used by the evaluation scorer, whose five-criterion report schema
  * exceeds the Google OpenAI-compatible schema limit.
  */
+function stripTrailingCommas(input: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i] as string;
+    if (inString) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < input.length && /\s/.test(input[j] as string)) j++;
+      if (input[j] === "}" || input[j] === "]") continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function closeUnclosedJson(input: string): string {
+  const stack: string[] = [];
+  let inString = false;
+  let escaped = false;
+  for (const ch of input) {
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{") stack.push("}");
+    else if (ch === "[") stack.push("]");
+    else if (ch === "}" || ch === "]") {
+      if (stack[stack.length - 1] === ch) stack.pop();
+    }
+  }
+  let suffix = inString ? '"' : "";
+  while (stack.length > 0) suffix += stack.pop();
+  return input + suffix;
+}
+
+function firstJsonObjectEnd(input: string): number {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i] as string;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Parses model JSON text. Exact parsing is tried first; only when it fails
+ * are bounded, deterministic repairs attempted (first complete object when
+ * the model appends a second one, trailing-comma removal, closing brackets
+ * left open by truncation). Every candidate must still pass the caller's
+ * Zod schema, so a repair can never smuggle invalid data through.
+ */
+function parseModelJson(text: string): unknown {
+  const invalid = () =>
+    new LlmError(
+      "invalid_output",
+      "The configured model returned output that does not match the required structure.",
+    );
+  const start = text.indexOf("{");
+  if (start < 0) throw invalid();
+  const fromStart = text.slice(start);
+  const candidates: string[] = [];
+  const lastBrace = fromStart.lastIndexOf("}");
+  if (lastBrace >= 0) candidates.push(fromStart.slice(0, lastBrace + 1));
+  const firstEnd = firstJsonObjectEnd(fromStart);
+  if (firstEnd > 0) candidates.push(fromStart.slice(0, firstEnd));
+  candidates.push(fromStart);
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    const commaFixed = stripTrailingCommas(candidate);
+    for (const variant of [candidate, commaFixed, closeUnclosedJson(commaFixed)]) {
+      if (seen.has(variant)) continue;
+      seen.add(variant);
+      try {
+        return JSON.parse(variant) as unknown;
+      } catch {
+        // Try the next bounded repair candidate.
+      }
+    }
+  }
+  throw invalid();
+}
+
 export async function generateJson<T>(
   route: LlmRoute,
   options: StructuredOptions<T>,
@@ -332,8 +443,9 @@ export async function generateJson<T>(
   try {
     const result = await generateText({
       model,
-      instructions: `${options.instructions}\nReturn only a single JSON object. Do not wrap it in markdown fences or add commentary.`,
+      instructions: `${options.instructions}\nReturn only a single JSON object. Do not wrap it in markdown fences or add commentary. Use no trailing commas.`,
       prompt: options.prompt,
+      temperature: 0,
       maxRetries: 0,
       timeout: GENERATION_TIMEOUT_MS,
       telemetry: { isEnabled: false },
@@ -346,23 +458,7 @@ export async function generateJson<T>(
       "The configured provider could not generate a response.",
     );
   }
-  const start = text.indexOf("{");
-  const end = text.lastIndexOf("}");
-  if (start < 0 || end <= start) {
-    throw new LlmError(
-      "invalid_output",
-      "The configured model returned output that does not match the required structure.",
-    );
-  }
-  let parsedJson: unknown;
-  try {
-    parsedJson = JSON.parse(text.slice(start, end + 1));
-  } catch {
-    throw new LlmError(
-      "invalid_output",
-      "The configured model returned output that does not match the required structure.",
-    );
-  }
+  const parsedJson = parseModelJson(text);
   const parsed = options.schema.safeParse(parsedJson);
   if (!parsed.success) {
     throw new LlmError(

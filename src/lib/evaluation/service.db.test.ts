@@ -217,6 +217,52 @@ d("evaluation worker service (integration)", () => {
     expect(row?.answerEvaluations[0]?.criterionScores).toHaveLength(EVALUATION_CRITERIA.length);
   });
 
+  it("completes an evaluation when every answer is a non-answer scoring 0", async () => {
+    // Regression: staging failed to generate feedback because the scorer
+    // returned score 0 with an empty strengths list for "I don't know" answers.
+    // A candidate who cannot answer must still receive a completed report.
+    const userId = await createUser();
+    const sessionId = await createSession(userId);
+    await createScorerConfig(userId);
+    await createUnit(sessionId);
+    await ensureEvaluationForSession(sessionId);
+    generateJsonMock.mockResolvedValue({
+      interviewSummary: "The candidate did not answer this question.",
+      strengths: [],
+      improvementAreas: ["Study the fundamentals."],
+      units: [
+        {
+          unitNumber: 1,
+          feedback: "No answer was given.",
+          recommendedAnswer: "Explain the topic with a concrete example.",
+          strengths: [],
+          improvementAreas: ["Learn the core concepts."],
+          criteria: EVALUATION_CRITERIA.map((criterion) => ({
+            criterionCode: criterion.code,
+            score: 0,
+            evidence: "I don't know.",
+            rationale: "No assessable content.",
+          })),
+        },
+      ],
+    });
+
+    await runEvaluation(sessionId);
+
+    const row = await db.interviewEvaluation.findUnique({
+      where: { sessionId },
+      include: { answerEvaluations: { include: { criterionScores: true } } },
+    });
+    expect(row?.evaluationStatus).toBe("completed");
+    expect(row?.lastErrorCode).toBeNull();
+    // Number(null) is 0, so a missing score must be rejected before conversion.
+    expect(row?.overallScore).not.toBeNull();
+    expect(Number(row?.overallScore)).toBe(0);
+    const criterionScores = row?.answerEvaluations[0]?.criterionScores ?? [];
+    expect(criterionScores).toHaveLength(EVALUATION_CRITERIA.length);
+    expect(criterionScores.every((score) => score.scoreValue === 0)).toBe(true);
+  });
+
   it("lets exactly one concurrent caller claim a queued evaluation", async () => {
     const { sessionId } = await setupEvaluation();
 

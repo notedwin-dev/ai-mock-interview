@@ -17,6 +17,7 @@ describe("dispatchInterviewerAgent", () => {
         jobRole: "Backend Engineer",
         jobDescription: "APIs",
         candidateContext: "Candidate profile: 5 years of backend work.",
+        appBaseUrl: "https://aimis.staging.notedwin.dev",
         realtime: {
           providerName: "google",
           modelId: "gemini-3.8-live-extended-thinking",
@@ -39,6 +40,7 @@ describe("dispatchInterviewerAgent", () => {
       role: "interviewer",
       sessionId: "session-1", jobRole: "Backend Engineer", inviteToken: "invite",
       candidateContext: "Candidate profile: 5 years of backend work.",
+      appBaseUrl: "https://aimis.staging.notedwin.dev",
       realtime: {
         providerName: "google",
         modelId: "gemini-3.8-live-extended-thinking",

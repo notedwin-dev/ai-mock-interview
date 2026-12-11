@@ -15,6 +15,7 @@ import {
 } from "./probe";
 import { encryptApiKey } from "./encryption";
 import {
+  decodeMsgpack,
   encodeMsgpack,
   probeWebSocketSession,
   type ProbeSocket,
@@ -169,6 +170,7 @@ function runProbe(
     load: async () => row,
     fetchImpl,
     save: async () => {}, // no-op unless a test asserts on persistence
+    invalidateCache: async () => {}, // cache invalidation is asserted in probe.cache.test.ts
     socketFactory: makeSocketFactory().factory,
     ...extra,
   });
@@ -806,7 +808,7 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
         providerType: "preset",
         providerName: "fish-audio",
         baseUrl: null,
-        capabilitiesJson: { tts: { modelId: "s3-pro-free" } },
+        capabilitiesJson: { tts: { modelId: "s3-pro-free", voiceId: "9a9cf47702da476aa4629e2506d4a857" } },
       }),
       jsonFetch([]), // streaming probe must not touch any HTTP wire
       { socketFactory: factory },
@@ -821,9 +823,21 @@ describe("probeProviderConfiguration (FR-PROVIDER-006)", () => {
     // The exact configured model id must travel in the connection header:
     // Fish silently serves the PAID s2.1-pro when the header is omitted.
     expect(socket.headers?.model).toBe("s3-pro-free");
-    const frame = Buffer.from(socket.sent[0] as Uint8Array).toString("utf8");
-    expect(frame).toContain("start");
-    expect(frame).toContain("ping");
+    const frames = socket.sent.map((bytes) => decodeMsgpack(bytes as Uint8Array));
+    // Fish only synthesises after text + flush, so the probe mirrors the
+    // runtime wire instead of sending one lone `start` frame (which never
+    // produced a server frame and timed out on the free tier).
+    expect(frames.map((frame) => frame?.event)).toEqual(["start", "text", "flush"]);
+    expect(frames[0]?.request).toMatchObject({ text: "" });
+    // The saved voice travels as `reference_id`, exactly like the runtime
+    // wire, so an unknown/deleted voice fails this test instead of validating
+    // a configuration the interview cannot use.
+    expect(frames[0]?.request).toMatchObject({
+      reference_id: "9a9cf47702da476aa4629e2506d4a857",
+    });
+    expect(frames[1]).toMatchObject({ event: "text", text: "ping" });
+    // A probe must not ask the provider to finish a whole sentence.
+    expect(frames.some((frame) => frame?.event === "stop")).toBe(false);
     expect(socket.readyState).toBe(3); // connection closed after the probe
     expect(result.capabilities[0]).toMatchObject({
       capability: "tts",

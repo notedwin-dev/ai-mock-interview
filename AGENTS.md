@@ -98,10 +98,16 @@ Do not rebuild existing functionality without first inspecting it.
   verify the build log, worker registration and `APP_URL` secret after every deploy.
 - **Prisma migrations are append-only.** Change `prisma/schema.prisma` first, then let
   `prisma migrate dev` generate the SQL. Never hand-edit a migration file that is
-  committed or has been applied — Prisma records a checksum per applied migration, so
+  committed or has been applied - Prisma records a checksum per applied migration, so
   editing it makes `migrate dev`/`migrate status` report it as modified and forces a
   reset. If a database already diverged, add a new forward migration instead of
   rewriting history.
+- **Schema freeze (6 Dec 2026).** No new `prisma/schema.prisma` edits and no new
+  migrations on any branch until the project owner lifts the freeze in writing.
+  Behaviour work must fit the current 15 tables. Work that would need a column,
+  status value or table is deferred, not worked around with a parallel store. Two
+  migrations were applied before the freeze and stay as they are:
+  `conversation_message_caption_item_id` and `user_account_purge_claim`.
 
 Refer to Notion for complete implementation requirements.
 
@@ -152,6 +158,14 @@ Refer to Notion for complete implementation requirements.
 - Run `pnpm verify` before opening any PR (see §7). Merge gates: a passing
   CI `verify` run, CodeRabbit review resolved, and owner approval. No direct
   pushes to `main` or `staging`.
+- **CodeRabbit reviews are findings, never a status.** A green CodeRabbit check,
+  a `skipping` check, or a rate-limited run does not mean "no changes requested".
+  Before a PR is treated as review-clean, read every review object and inline
+  comment (`gh api --paginate repos/<owner>/<repo>/pulls/<n>/reviews` and
+  `gh api --paginate repos/<owner>/<repo>/pulls/<n>/comments`) and confirm each
+  finding is fixed or explicitly accepted by the owner in writing. Never merge
+  while a finding is open, including one an earlier round deferred as a "heavy
+  lift".
 - **Worktree branches:** create worktrees from `staging`, not `main`. Worktrees
   are short-lived verification/refactor environments; `staging` is the integration
   line where all feature work lands before promotion to `main`.

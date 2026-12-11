@@ -17,9 +17,9 @@ describe("planner rolling transcript", () => {
       false,
     );
     expect(lines).toEqual([
-      { speaker: "Interviewer", text: "One" },
+      { speaker: "AI Interviewer", text: "One" },
       { speaker: "You", text: "Two" },
-      { speaker: "Interviewer", text: "Three" },
+      { speaker: "AI Interviewer", text: "Three" },
       { speaker: "You", text: "Four" },
     ]);
     expect(plannerTranscriptLines(
@@ -31,7 +31,7 @@ describe("planner rolling transcript", () => {
       "  Four  ",
       false,
     )).toEqual([
-      { speaker: "Interviewer", text: "Three" },
+      { speaker: "AI Interviewer", text: "Three" },
       { speaker: "You", text: "Four" },
     ]);
   });
@@ -48,21 +48,21 @@ describe("planner rolling transcript", () => {
     );
     expect(lines).toEqual([
       { speaker: "You", text: "Two" },
-      { speaker: "Interviewer", text: "Three" },
+      { speaker: "AI Interviewer", text: "Three" },
     ]);
   });
 
   it("adds the live draft only while the planner is not thinking", () => {
     const messages = [{ role: "agent" as const, content: "Question" }];
     expect(plannerTranscriptLines(messages, "  My answer  ", false)).toEqual([
-      { speaker: "Interviewer", text: "Question" },
+      { speaker: "AI Interviewer", text: "Question" },
       { speaker: "You", text: "My answer" },
     ]);
     expect(plannerTranscriptLines(messages, "My answer", true)).toEqual([
-      { speaker: "Interviewer", text: "Question" },
+      { speaker: "AI Interviewer", text: "Question" },
     ]);
     expect(plannerTranscriptLines(messages, "   ", false)).toEqual([
-      { speaker: "Interviewer", text: "Question" },
+      { speaker: "AI Interviewer", text: "Question" },
     ]);
   });
 });

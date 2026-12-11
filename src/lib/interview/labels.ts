@@ -18,6 +18,14 @@ export const ASR_SETUP_REQUIRED =
 export const ASR_UNAVAILABLE =
   "Speech recognition is not available for this interview. Configure a validated speech-recognition provider in AI configuration; you can still type your answer.";
 
+/**
+ * Voice output needs a validated text-to-speech provider. The typed answer
+ * stays available, so the copy names the setup step instead of implying the
+ * interview cannot continue.
+ */
+export const TTS_SETUP_REQUIRED =
+  "Voice output is not configured for this interview. Set up a validated text-to-speech provider in AI configuration; you can still type your answer.";
+
 /** Requirement-facing names are Supportive / Balanced / Rigorous. */
 export function evaluationModeLabel(mode: string): string {
   return mode ? mode.charAt(0).toUpperCase() + mode.slice(1) : mode;

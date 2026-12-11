@@ -6,15 +6,17 @@ import {
 } from "@/lib/ai/live-transcribe";
 import { db } from "@/lib/db";
 import { getDecisionsApiKey } from "@/lib/interview/decisions-env";
+import { hashInvitationToken } from "@/lib/interview/invitation-token";
+import { ASR_SETUP_REQUIRED } from "@/lib/interview/labels";
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
 import { createStreamOrder } from "@/lib/interview/stream-order";
-import { subtractCommittedText } from "@/lib/interview/cumulative-transcript";
+import { reduceCumulativeSnapshot } from "@/lib/interview/cumulative-transcript";
 import {
   DECISION_TIMEOUT_MS,
   decideBargeIn,
   decideTurnCompletion,
 } from "@/lib/interview/turn-decision";
-import { resolveForOutboundCall } from "@/lib/providers/config";
+import { resolveForOutboundCall, runtimeModeForSession } from "@/lib/providers/config";
 import { ASR_STREAM_MAX_AGE_MS } from "@/lib/utils/constants";
 import { z } from "zod";
 
@@ -40,6 +42,12 @@ interface StreamSession {
   session: LiveTranscriptionSession;
   /** Interview that owns the invitation used to open this bridge. */
   sessionId: string;
+  /**
+   * Hash of the invitation token that opened this bridge. Every audio window
+   * re-checks it against the URL instead of re-reading the interview row: a
+   * database round trip per 256 ms window pushed the relay behind real time.
+   */
+  tokenHash: string;
   createdAt: number;
   push: (value: string) => void;
   closeSse: () => void;
@@ -60,6 +68,13 @@ interface StreamSession {
    */
   segmentCumulative: string;
   providerBaseline: string;
+  /**
+   * Furthest provider cumulative snapshot accepted for this bridge. It is kept
+   * across provider boundaries (unlike `providerBaseline`, which only moves at
+   * a boundary) so a stale or rolled-back snapshot cannot rewind the cursor and
+   * replay answers that were already committed.
+   */
+  providerWatermark: string;
   /** PCM captured since the last provider boundary (the active segment). */
   segmentAudio: Buffer[];
   /**
@@ -116,6 +131,14 @@ const streams = new Map<string, StreamSession>();
 /** Per-process bound; a stale stream may overlap one reconnect. */
 const MAX_STREAMS_PER_INTERVIEW = 2;
 const FINALIZE_TIMEOUT_MS = 2000;
+/**
+ * A stream that received DELETE is finalizing, not live, but its provider
+ * socket stays open until the final audio arrives or `FINALIZE_TIMEOUT_MS`
+ * elapses. Counting finalizing streams as live would refuse a legitimate
+ * restart, and ignoring them entirely would let a discard/restart loop hold
+ * unbounded provider sessions (bound: 2 live + 2 finalizing = 4 per interview).
+ */
+const MAX_FINALIZING_PER_INTERVIEW = 2;
 const CLIENT_CLOSE_GRACE_MS = 5000;
 /** How often a deferred teardown rechecks for an in-flight final/decision. */
 const CLEANUP_RECHECK_MS = 100;
@@ -430,7 +453,12 @@ function flushFinalAnswer(entry: StreamSession) {
     segmentsText(entry.turnSegments),
     segmentsText(entry.pendingSegments),
   );
-  if (text.trim()) emitTranscript(entry, text);
+  if (!text.trim()) return;
+  // Teardown has no later boundary that could close this answer, so publish
+  // the transcript and its decisive boundary together: a closing answer must
+  // not be left waiting for an event the route can no longer send.
+  emitTranscript(entry, text);
+  emitDecisiveFinal(entry, entry.revision);
 }
 
 /**
@@ -464,6 +492,26 @@ function emitTranscript(entry: StreamSession, text: string): void {
   const trimmed = text.trim();
   if (!trimmed) return;
   entry.push(`data: ${JSON.stringify({ type: "transcript", text: trimmed })}\n\n`);
+}
+
+/**
+ * The semantic gate closed this answer: the client may submit its buffered
+ * segments exactly once. `revision` identifies the answer the boundary belongs
+ * to, captured before any later segment can join the next one.
+ */
+function emitDecisiveFinal(entry: StreamSession, revision: number): void {
+  entry.push(
+    `data: ${JSON.stringify({ type: "final", decisive: true, revision })}\n\n`,
+  );
+}
+
+/**
+ * The semantic gate examined this boundary and kept the answer open (the
+ * candidate is still speaking). The client must not submit its buffered
+ * segments on a deadline; it keeps collecting until a decisive `final`.
+ */
+function emitGateHolding(entry: StreamSession, revision: number): void {
+  entry.push(`data: ${JSON.stringify({ type: "holding", revision })}\n\n`);
 }
 
 /**
@@ -532,8 +580,12 @@ async function maybeFinishTurn(entry: StreamSession): Promise<void> {
 
   // No semantic gate: keep the provider boundary as the documented fallback.
   if (!entry.turnDecisionEnabled || audioBytes === 0) {
+    // Capture the finalized revision before the next queued answer can start:
+    // its own boundary must not be reported as this answer's revision.
+    const revision = entry.revision;
     emitTranscript(entry, text);
     commitSegments(entry, entry.turnSegments.slice());
+    emitDecisiveFinal(entry, revision);
     if (startPendingAnswer(entry)) void maybeFinishTurn(entry);
     return;
   }
@@ -556,6 +608,7 @@ async function maybeFinishTurn(entry: StreamSession): Promise<void> {
     if (!decision || decision.complete) {
       emitTranscript(entry, text);
       commitSegments(entry, decided);
+      emitDecisiveFinal(entry, revision);
       // A later final that settled during this decision is a separate answer.
       if (startPendingAnswer(entry)) entry.decisionPending = true;
       return;
@@ -564,7 +617,9 @@ async function maybeFinishTurn(entry: StreamSession): Promise<void> {
     // this answer plus any queued segment, so re-emitting a partial from
     // `turnSegments` would make the caption regress when a newer segment has
     // already been shown. Incomplete decisions never change the candidate's
-    // text.
+    // text. Tell the client the answer stays open so its deadline safety net
+    // cannot split the answer while the candidate keeps speaking.
+    emitGateHolding(entry, revision);
     // A later final already settled: combine it into this still-open answer,
     // then let the semantic gate judge the combined text and audio.
     if (startPendingAnswer(entry)) entry.decisionPending = true;
@@ -710,9 +765,11 @@ export async function GET(
     if (!interview) return jsonError(404, "invitation_not_found", "This interview link is not available.");
     let resolved;
     try {
-      resolved = await resolveForOutboundCall(interview.userId, "asr");
+      resolved = await resolveForOutboundCall(interview.userId, "asr", {
+      mode: runtimeModeForSession(interview.runtimeMode),
+    });
     } catch {
-      return jsonError(409, "voice_not_configured", "No speech-recognition provider is enabled.");
+      return jsonError(409, "voice_not_configured", ASR_SETUP_REQUIRED);
     }
     // The bridge always dials Google. Never hand a custom provider's key to it.
     if (!isLiveTranscribeRoute(resolved)) {
@@ -730,10 +787,15 @@ export async function GET(
       Boolean(decisionsApiKey) && (await hasAudioProcessingConsent(interview.userId));
     // Admission and insertion run without an intervening await, so concurrent
     // requests in this process cannot both pass the check.
-    const active = [...streams.values()].filter(
-      (entry) => entry.sessionId === interview.sessionId,
+    // A finalizing stream (DELETE received) does not hold a live slot, but it
+    // still holds a provider socket, so the two budgets are capped separately.
+    const live = [...streams.values()].filter(
+      (entry) => entry.sessionId === interview.sessionId && !entry.endRequested,
     ).length;
-    if (active >= MAX_STREAMS_PER_INTERVIEW) {
+    const finalizing = [...streams.values()].filter(
+      (entry) => entry.sessionId === interview.sessionId && entry.endRequested,
+    ).length;
+    if (live >= MAX_STREAMS_PER_INTERVIEW || finalizing >= MAX_FINALIZING_PER_INTERVIEW) {
       return jsonError(429, "stream_limit", "Too many live transcription streams are open.");
     }
 
@@ -799,12 +861,23 @@ export async function GET(
               // tail belongs to this answer; the rest was already committed
               // (or is already part of the open answer).
               const raw = text.trim();
+              if (!raw) return;
+              const reduction = reduceCumulativeSnapshot(
+                entry.providerBaseline,
+                entry.providerWatermark,
+                raw,
+              );
+              if (reduction.kind === "stale") {
+                // A rolled-back snapshot must not rewind the cursor, clear the
+                // open segment or re-emit words that were already delivered.
+                return;
+              }
               entry.segmentCumulative = raw;
-              const delta = subtractCommittedText(entry.providerBaseline, raw);
-              entry.segmentTranscript = delta;
-              if (!delta) return;
+              entry.providerWatermark = raw;
+              entry.segmentTranscript = reduction.delta;
+              if (!reduction.delta) return;
               entry.push(
-                `data: ${JSON.stringify({ type: "partial", text: appendTranscript(captionText(entry), delta) })}\n\n`,
+                `data: ${JSON.stringify({ type: "partial", text: appendTranscript(captionText(entry), reduction.delta) })}\n\n`,
               );
             },
             onFinal: () => {
@@ -876,6 +949,7 @@ export async function GET(
           id,
           session,
           sessionId: interview.sessionId,
+          tokenHash: hashInvitationToken(token),
           createdAt: Date.now(),
           push,
           closeSse,
@@ -886,6 +960,7 @@ export async function GET(
           segmentTranscript: "",
           segmentCumulative: "",
           providerBaseline: "",
+          providerWatermark: "",
           segmentAudio: [],
           finalizingAudio: null,
           turnSegments: [],
@@ -975,10 +1050,13 @@ export async function POST(
     if (streamSlot) await streamSlot.previous;
 
     const { token } = await ctx.params;
-    const interview = await resolveToken(token);
-    if (!interview) return jsonError(404, "invitation_not_found", "This interview link is not available.");
+    // The bridge is opened by an authenticated GET that already resolved this
+    // token and recorded the owning session. Re-reading that row on every audio
+    // window cost a database round trip per 256 ms of speech, which by itself
+    // put the relay behind real time, so the in-memory stream is the authority
+    // while it lives: the URL still has to hash to this stream's own token.
     const entry = streams.get(streamId);
-    if (!entry || entry.sessionId !== interview.sessionId) {
+    if (!entry || entry.tokenHash !== hashInvitationToken(token)) {
       return jsonError(404, "invitation_not_found", "This interview link is not available.");
     }
     if (!entry.session.ready || entry.session.closed) {
@@ -1018,10 +1096,13 @@ export async function PUT(
       return jsonError(400, "invalid_input", "Invalid speaking control payload.");
     }
     const { token } = await ctx.params;
-    const interview = await resolveToken(token);
-    if (!interview) return jsonError(404, "invitation_not_found", "This interview link is not available.");
+    // Speaking control arrives several times per interviewer turn, so it uses
+    // the same in-memory authority as the audio relay instead of re-reading the
+    // interview row. The URL token must still hash to the token that opened
+    // this bridge. DELETE keeps the database path: it needs the row to
+    // finalise.
     const entry = streams.get(parsed.data.streamId);
-    if (!entry || entry.sessionId !== interview.sessionId) {
+    if (!entry || entry.tokenHash !== hashInvitationToken(token)) {
       return jsonError(404, "invitation_not_found", "This interview link is not available.");
     }
     const { speaking, sequence } = parsed.data;

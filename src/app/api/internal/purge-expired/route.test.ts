@@ -2,10 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   purgeExpiredAccounts: vi.fn(),
+  purgeExpiredRecordings: vi.fn(),
 }));
 
 vi.mock("@/lib/account/service", () => ({
   purgeExpiredAccounts: mocks.purgeExpiredAccounts,
+}));
+vi.mock("@/lib/interview/recordings", () => ({
+  purgeExpiredRecordings: mocks.purgeExpiredRecordings,
 }));
 
 import { GET, POST } from "./route";
@@ -24,6 +28,11 @@ describe("/api/internal/purge-expired", () => {
     mocks.purgeExpiredAccounts.mockResolvedValue({
       scanned: 2,
       purged: 2,
+      failed: 0,
+    });
+    mocks.purgeExpiredRecordings.mockResolvedValue({
+      scanned: 3,
+      purged: 1,
       failed: 0,
     });
   });
@@ -56,9 +65,26 @@ describe("/api/internal/purge-expired", () => {
     const response = await GET(request("Bearer test-cron-secret"));
 
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ scanned: 2, purged: 2, failed: 0 });
+    expect(await response.json()).toEqual({
+      scanned: 2,
+      purged: 2,
+      failed: 0,
+      recordingsPurged: 1,
+    });
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(mocks.purgeExpiredAccounts).toHaveBeenCalledTimes(1);
+    expect(mocks.purgeExpiredRecordings).toHaveBeenCalledTimes(1);
+  });
+
+  it("drains every full batch instead of only the first", async () => {
+    mocks.purgeExpiredRecordings
+      .mockResolvedValueOnce({ scanned: 50, purged: 50, failed: 0 })
+      .mockResolvedValueOnce({ scanned: 10, purged: 10, failed: 0 });
+
+    const response = await GET(request("Bearer test-cron-secret"));
+
+    expect(await response.json()).toMatchObject({ recordingsPurged: 60 });
+    expect(mocks.purgeExpiredRecordings).toHaveBeenCalledTimes(2);
   });
 
   it("also accepts POST for manual or GitHub Actions triggering", async () => {
