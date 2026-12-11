@@ -13,6 +13,8 @@ function scoreMap(criteria: CriterionScore[]): Map<CriterionCode, number> {
 /**
  * Weighted score for one unit. The model supplies criterion scores; the
  * weighted total is always computed here, never trusted from the model.
+ * The floor is 0: an unanswered question scores 0, and clamping it to 1 would
+ * misreport a genuinely empty answer as a poor-but-present one.
  */
 export function weightedScore(criteria: CriterionScore[], mode: string): number {
   const scores = scoreMap(criteria);
@@ -25,13 +27,14 @@ export function weightedScore(criteria: CriterionScore[], mode: string): number 
     }
     total += score * (weights[criterion.code] / 10_000);
   }
-  return round2(Math.min(5, Math.max(1, total)));
+  return round2(Math.min(5, Math.max(0, total)));
 }
 
 /**
  * Overall score: average each criterion across all assessed units, then apply
  * the mode weights. This keeps every unit's evidence visible instead of
- * letting one long answer dominate the arithmetic.
+ * letting one long answer dominate the arithmetic. A candidate who could not
+ * answer anything scores 0, which is an honest result rather than an error.
  */
 export function overallScore(units: UnitEvaluation[], mode: string): number {
   const weights = weightsFor(mode);
@@ -50,5 +53,5 @@ export function overallScore(units: UnitEvaluation[], mode: string): number {
     if (!entry || entry.count === 0) throw new Error(`No score for criterion: ${criterion.code}`);
     total += (entry.sum / entry.count) * (weights[criterion.code] / 10_000);
   }
-  return round2(Math.min(5, Math.max(1, total)));
+  return round2(Math.min(5, Math.max(0, total)));
 }
