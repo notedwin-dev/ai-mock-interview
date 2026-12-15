@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { RoomDeps, RoomStore, TranscriptEntry } from "./room";
 import { runOpeningTurn } from "./room";
+import { interviewGreeting, interviewOpening } from "./interview-opening.mjs";
 import { UnitConflictError } from "./unit-conflict";
 
 function openingContext(overrides: Record<string, unknown> = {}) {
@@ -65,6 +66,9 @@ describe("interview opening turn", () => {
         expect(route).toBeTruthy();
         expect(options.instructions).toContain("This is the first turn");
         expect(options.instructions).toContain("Do not wait for the candidate to speak first");
+        expect(options.instructions).toContain(
+          interviewGreeting({ jobRole: "Developer", evaluationMode: "balanced" }),
+        );
         return {
           interviewerText: "Hello, and welcome. In balanced mode, let's start with React: what is JSX?",
           messageKind: "primary_question" as const,
@@ -151,8 +155,13 @@ describe("interview opening turn", () => {
     expect(generate).not.toHaveBeenCalled();
     expect(result.messages).toHaveLength(1);
     expect(result.messages[0]?.messageKind).toBe("primary_question");
-    expect(result.messages[0]?.contentText).toContain("Welcome to your Developer mock interview");
-    expect(result.messages[0]?.contentText).toContain("Planned first question?");
+    expect(result.messages[0]?.contentText).toBe(
+      interviewOpening({
+        jobRole: "Developer",
+        evaluationMode: "balanced",
+        firstQuestion: "Planned first question?",
+      }),
+    );
   });
 
   it("returns the stored transcript without another model call", async () => {

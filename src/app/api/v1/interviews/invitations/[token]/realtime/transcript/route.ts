@@ -40,6 +40,10 @@ const bodySchema = z
               .refine((value) => !LEGACY_REPLY_DIGEST_PATTERN.test(value), {
                 message: "This client id is reserved.",
               }),
+            // Identity of the caption frame this line was spoken as. Storing it
+            // lets the client match a (possibly truncated) live caption to its
+            // own persisted turn instead of matching on text.
+            captionItemId: z.string().trim().min(1).max(120).optional(),
           })
           .strict(),
       )
@@ -75,6 +79,7 @@ export async function POST(
         speaker: message.speaker,
         contentText: message.content,
         clientId: message.clientId,
+        captionItemId: message.captionItemId ?? null,
       });
     }
     return Response.json({ saved: body.messages.length });

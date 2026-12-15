@@ -87,13 +87,15 @@ export function buildEvaluationPrompt(input: EvaluationPromptInput): EvaluationP
     category.map((indicator) => `- ${indicator}`).join("\n"),
     "Criteria and weights:",
     criteria,
-    "1–5 scoring anchors:",
+    "0–5 scoring anchors:",
     anchors,
     "Evidence rules:",
     "- Every criterion must cite a short, specific piece of evidence from the candidate's own words.",
     "- Do not invent facts, quotes or achievements.",
     "- A follow-up answer may improve the unit's assessment; evaluate the grouped response as one answer.",
     "- Use the selected mode's standard consistently across all units.",
+    "- An answer with no assessable content (for example \"I don't know\") scores 0 on the criteria it does not address. Never invent merit to avoid a 0.",
+    "- A unit with no genuine strength returns an empty strengths list. Do not fabricate a strength.",
     "Return ONLY a JSON object with this shape:",
     JSON.stringify({
       interviewSummary: "string",
@@ -108,14 +110,14 @@ export function buildEvaluationPrompt(input: EvaluationPromptInput): EvaluationP
           improvementAreas: ["string"],
           criteria: EVALUATION_CRITERIA.map((criterion) => ({
             criterionCode: criterion.code,
-            score: 1,
+            score: 0,
             evidence: "short quote or specific observation",
             rationale: "why this score",
           })),
         },
       ],
     }),
-    "Each unit must include every criterion exactly once. Scores are integers 1–5. Do not include an overall score; the system computes it.",
+    "Each unit must include every criterion exactly once. Scores are integers 0–5, where 0 means no assessable answer and 5 is excellent. Do not include an overall score; the system computes it.",
   ].join("\n");
 
   return { instructions, prompt };

@@ -125,6 +125,48 @@ apply to both deployment paths; only the build check differs.
   `lk agent update --secrets "APP_URL=<new-url>" --yes`, then confirm with
   `lk agent secrets`.
 
+## One agent, several app origins
+
+One deployed agent serves production, staging and a developer machine. Every
+dispatch carries the origin of the app that created the interview
+(`APP_PUBLIC_URL` on that deployment, published as `appBaseUrl` in the dispatch
+metadata), and the worker posts transcripts, completion and caption callbacks
+there instead of a single `APP_URL`.
+
+Guard: that origin receives worker credentials, so the worker only honours a
+dispatched origin listed in the `ALLOWED_APP_URLS` agent secret. Anything else,
+including a missing value, falls back to `APP_URL`.
+
+Set one secret per invocation — a single `lk agent update` silently keeps only the
+last `--secrets` value, so passing two pairs at once leaves the allowlist unset:
+
+```
+lk agent update --secrets "APP_URL=https://aimis.notedwin.dev" --yes
+lk agent update --secrets "ALLOWED_APP_URLS=https://aimis.notedwin.dev,https://aimis.staging.notedwin.dev" --yes
+lk agent secrets        # confirm both rows exist
+```
+
+`lk agent update` rewrites `livekit.toml` and strips its comments; restore it with
+`git checkout -- livekit.toml` afterwards.
+
+For a worker you start yourself (`pnpm agent`), the allowlist belongs in **that
+process's** environment, not in the cloud secret: put
+`ALLOWED_APP_URLS=http://localhost:3000` and `APP_PUBLIC_URL=http://localhost:3000`
+in the local `.env` used to launch it. A local dispatch is otherwise refused and
+its callbacks fall back to whatever `APP_URL` names, which may be production.
+
+Per-deployment configuration:
+
+| environment | `APP_PUBLIC_URL` | in `ALLOWED_APP_URLS` |
+| --- | --- | --- |
+| production | `https://aimis.notedwin.dev` | yes (agent secret) |
+| staging | `https://aimis.staging.notedwin.dev` | yes (agent secret) |
+| local worker + local app | `http://localhost:3000` | yes, in the local `.env` |
+
+Origins are compared canonically, so a trailing slash, an explicit `:443` or an
+uppercase host in `ALLOWED_APP_URLS` still matches the dispatched origin.
+
+
 ## Related
 
 - `livekit.toml` — records the `pnpm agent:deploy` rule and agent ID.

@@ -4,6 +4,7 @@ import { db } from "@/lib/db";
 import type { InterviewGeneration } from "@/generated/prisma/client";
 import { getLiveKitConfig } from "@/lib/livekit/env";
 import { mintParticipantToken } from "./livekit-token";
+import { getAppBaseUrl } from "./app-base-url";
 import { dispatchGeneratorAgent } from "./livekit-dispatch";
 import {
   agentConfigSchema,
@@ -13,6 +14,7 @@ import {
 } from "./agent";
 import type { CreatedInterview } from "./service";
 import { candidateDisplayName } from "./candidate-name";
+import { isGenerationOwnerCached, rememberGenerationOwner } from "./owner-cache";
 import {
   mapAnswersToConfig,
   type MappedGenerationConfig,
@@ -222,6 +224,22 @@ export async function assertComposedOwner(userId: string, id: string): Promise<I
 }
 
 /**
+ * Ownership check for the hot composed routes (turn, TTS), which never read
+ * the generation row itself. A confirmed owner is cached for ten minutes so
+ * repeated turns skip the database; a miss always checks the database and a
+ * failed check is never remembered (fail closed).
+ */
+export async function requireComposedOwnership(userId: string, id: string): Promise<void> {
+  if (await isGenerationOwnerCached(userId, id)) return;
+  const record = await db.interviewGeneration.findFirst({
+    where: { id, userId },
+    select: { id: true },
+  });
+  if (!record) throw new GenerationError("not_found", "Generation session not found.");
+  await rememberGenerationOwner(userId, id);
+}
+
+/**
  * Composed completion: the owner submits the LLM-validated configuration.
  * Ownership is checked at the server boundary and the one-session guarantee is
  * shared verbatim with the worker path via claimAndComplete().
@@ -276,7 +294,7 @@ export async function startGeneration(userId: string) {
   );
   try {
     await dispatchGeneratorAgent(
-      { room: roomName, generationId: id, workerToken, userName },
+      { room: roomName, generationId: id, workerToken, userName, appBaseUrl: getAppBaseUrl() },
       config,
     );
   } catch {

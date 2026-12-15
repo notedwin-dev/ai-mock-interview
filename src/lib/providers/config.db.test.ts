@@ -479,6 +479,84 @@ d("provider configuration service (integration)", () => {
     await expect(resolveForOutboundCall(userId, "llm")).rejects.toMatchObject({
       code: "not_found",
     });
+    // The account default is for NEW interviews only. A caller inside an
+    // existing custom session passes that session's mode, so flipping the
+    // default to realtime cannot retroactively disable asr/llm/tts for it.
+    const customSession = await resolveForOutboundCall(userId, "llm", {
+      mode: "custom",
+    });
+    expect(customSession.modelId).toBeTruthy();
+  });
+
+  it("resolves typed-turn llm and tts mode-agnostically in a realtime session", async () => {
+    // Regression: a typed turn is a composed capability. The session may select
+    // preset_realtime (whose row carries only `realtime`), yet its answer still
+    // needs an llm and the tts that speaks the reply. Scoping those lookups to
+    // the session mode throws not_found and the turn can never complete.
+    const userId = await createUser();
+    const realtime = await createProviderConfiguration(userId, {
+      providerType: "preset",
+      providerName: "google",
+      apiKey: "sk-google-realtime",
+      capabilities: { realtime: { modelId: "gemini-3.8-live-extended-thinking" } },
+    });
+    const composed = await createProviderConfiguration(userId, {
+      ...customInput,
+      providerName: "typed-endpoint",
+      capabilities: { llm: { modelId: "gpt-4o" }, tts: { modelId: "tts-1" } },
+    });
+    await markValid(userId, realtime.providerName);
+    await markValid(userId, composed.providerName);
+    await setActiveRuntimeMode(userId, "realtime");
+
+    // The realtime row serves no composed capability, so a mode-scoped lookup
+    // fails exactly as it did for the reported typed turn.
+    await expect(resolveForOutboundCall(userId, "realtime")).resolves.toMatchObject({
+      providerName: realtime.providerName,
+    });
+    await expect(
+      resolveForOutboundCall(userId, "llm", { mode: "realtime" }),
+    ).rejects.toMatchObject({ code: "not_found" });
+    await expect(
+      resolveForOutboundCall(userId, "tts", { mode: "realtime" }),
+    ).rejects.toMatchObject({ code: "not_found" });
+
+    // Composed capabilities ignore the session mode and select the serving row.
+    const llm = await resolveForOutboundCall(userId, "llm", { ignoreActiveMode: true });
+    expect(llm.providerName).toBe(composed.providerName);
+    expect(llm.modelId).toBe("gpt-4o");
+    const tts = await resolveForOutboundCall(userId, "tts", { ignoreActiveMode: true });
+    expect(tts.providerName).toBe(composed.providerName);
+    expect(tts.modelId).toBe("tts-1");
+  });
+
+  it("never composes a capability from an unvalidated credential", async () => {
+    const userId = await createUser();
+    // The only enabled tts row was never probed. Mode-agnostic resolution
+    // without the guard returns it; the composed-capability rule must not.
+    await createProviderConfiguration(userId, {
+      ...customInput,
+      providerName: "unvalidated-tts",
+      capabilities: { tts: { modelId: "tts-1" } },
+    });
+
+    const plain = await resolveForOutboundCall(userId, "tts", { ignoreActiveMode: true });
+    expect(plain.providerName).toBe("unvalidated-tts");
+    await expect(
+      resolveForOutboundCall(userId, "tts", {
+        ignoreActiveMode: true,
+        requireValidated: true,
+      }),
+    ).rejects.toMatchObject({ code: "not_found" });
+
+    // Validating the same row makes it selectable again — no substitution.
+    await markValid(userId, "unvalidated-tts");
+    const validated = await resolveForOutboundCall(userId, "tts", {
+      ignoreActiveMode: true,
+      requireValidated: true,
+    });
+    expect(validated.providerName).toBe("unvalidated-tts");
+    expect(validated.modelId).toBe("tts-1");
   });
 
   it("never resolves an unvalidated realtime credential for launch", async () => {

@@ -2,7 +2,7 @@ import { jsonError } from "@/lib/api/respond";
 import { isLiveTranscribeRoute } from "@/lib/ai/live-transcribe";
 import { ASR_SETUP_REQUIRED } from "@/lib/interview/labels";
 import { createDefaultRoomStore } from "@/lib/interview/room-store";
-import { resolveForOutboundCall } from "@/lib/providers/config";
+import { resolveForOutboundCall, runtimeModeForSession } from "@/lib/providers/config";
 
 /**
  * GET .../asr/config — tells the candidate room which ASR mode to use.
@@ -20,7 +20,9 @@ export async function GET(
     }
     let resolved;
     try {
-      resolved = await resolveForOutboundCall(interview.userId, "asr");
+      resolved = await resolveForOutboundCall(interview.userId, "asr", {
+        mode: runtimeModeForSession(interview.runtimeMode),
+      });
     } catch {
       return jsonError(
         409,

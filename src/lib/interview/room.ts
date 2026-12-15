@@ -8,6 +8,10 @@ import { resolveForOutboundCall } from "@/lib/providers/config";
 import type { ProviderRoute } from "@/lib/providers/provider-route";
 import { InterviewError } from "./service";
 import { DEFAULT_PRIMARY_QUESTIONS } from "./question-plan";
+import {
+  interviewOpening,
+  interviewOpeningInstruction,
+} from "./interview-opening.mjs";
 import { IDEMPOTENCY_KEY_PATTERN } from "@/lib/utils/constants";
 import { z } from "zod";
 
@@ -58,6 +62,12 @@ export interface TranscriptEntry {
    */
   hasIdempotencyKey?: boolean;
   /**
+   * Caption item id published for this live line, so the client can reconcile a
+   * persisted turn with its own live caption by identity instead of by text.
+   * Null on typed turns and on rows written before captions carried ids.
+   */
+  captionItemId?: string | null;
+  /**
    * Durable terminal decision stored on an interviewer reply. Legacy rows have
    * null and fall back to the exact cached decision or count-at-reply inference.
    */
@@ -70,6 +80,11 @@ export interface RealtimeTranscriptMessage {
   contentText: string;
   /** Client-generated event id: repeated deliveries are idempotent. */
   clientId: string;
+  /**
+   * Identity of the caption frame this line was spoken as. Stored so a live
+   * caption (which is truncated for transport) still matches its own turn.
+   */
+  captionItemId?: string | null;
 }
 
 export type RoomCompletion =
@@ -262,7 +277,12 @@ export type RoomErrorCode =
   | "invalid_input"
   | "turn_pending"
   | "tts_unavailable"
-  | "opening_unavailable";
+  | "opening_unavailable"
+  // A distinct signal for an answer that belongs to a question the room has
+  // already left. Callers must not retry it, and the composed transport needs
+  // to tell it apart from recoverable `invalid_state` failures (a pending
+  // voice answer is released instead of blocking microphone restart).
+  | "stale_answer";
 
 export class RoomError extends Error {
   readonly code: RoomErrorCode;
@@ -292,6 +312,12 @@ export type RoomLlmOutput = z.infer<typeof roomLlmOutputSchema>;
  * route keeps this optional only for non-custom (legacy/realtime) sessions.
  */
 export interface RoomTtsDeps {
+  /**
+   * Composed TTS for typed-turn speech resolves mode-agnostically (see the
+   * rule at the LLM resolution site): the runtime mode governs which
+   * interviewer pipeline runs, not which row may supply a composed
+   * capability, and a realtime row need not carry `tts`.
+   */
   resolveRoute: (userId: string) => Promise<ProviderRoute | null>;
   synthesize: (route: ProviderRoute, text: string) => Promise<SynthesizedSpeech>;
 }
@@ -514,7 +540,7 @@ function roomInstructions(context: RoomContext, primaryCount: number): string {
       : "",
     "Ask short, focused questions and never invent facts about the candidate.",
     primaryCount === 0
-      ? "This is the first turn. Greet the candidate in one short sentence, mention the evaluation mode, then ask the first interview question. Do not wait for the candidate to speak first."
+      ? interviewOpeningInstruction(context)
       : `You have asked ${primaryCount} of ${limit} primary questions. Continue from the transcript below.`,
     planned.length > 0
       ? `The primary questions are fixed and pre-approved. Ask them in order. ${nextPlanned ? `The next planned primary question is: "${nextPlanned}".` : "There are no planned primary questions left."} When you are ready to move to the next primary question, set messageKind to primary_question; the server will use the exact planned question. Never invent, rewrite or repeat a primary question.`
@@ -1018,7 +1044,7 @@ export async function runRoomTurn(
       activeUnitId !== parsed.expectedUnitId
     ) {
       throw new RoomError(
-        "invalid_state",
+        "stale_answer",
         "That answer no longer belongs to the current question and was not saved.",
       );
     }
@@ -1093,7 +1119,7 @@ export async function runRoomTurn(
         mapWriteConflict(error);
       }
       throw new RoomError(
-        "invalid_state",
+        "stale_answer",
         "That answer no longer belongs to the current question and was not saved.",
       );
     }
@@ -1201,7 +1227,11 @@ export async function runOpeningTurn(
         // The fixed first question needs no model call: greet deterministically
         // and ask the exact confirmed question.
         plannedPrimaryText: firstPlanned
-          ? `Welcome to your ${finalContext.jobRole} mock interview. We'll use ${finalContext.evaluationMode} evaluation mode. ${firstPlanned}`
+          ? interviewOpening({
+              jobRole: finalContext.jobRole,
+              evaluationMode: finalContext.evaluationMode,
+              firstQuestion: firstPlanned,
+            })
           : undefined,
       });
     } catch (error) {
@@ -1290,8 +1320,23 @@ async function completeTurn(
       endCall: false,
     };
   } else {
+    // RULE: the selected runtime governs which interviewer pipeline runs, but a
+    // typed turn is a COMPOSED capability: its LLM (and the TTS that speaks the
+    // reply, resolved by resolveRoomTtsRoute) is separate from the session mode.
+    // Realtime provider rows need not carry llm/tts, so scoping these lookups to
+    // "realtime" makes an ordinary typed answer unsendable in a realtime
+    // session. Resolve them mode-agnostically instead: ignoreActiveMode +
+    // requireValidated selects whichever enabled row actually serves the
+    // capability, and only when that row's credential is proven. The selected
+    // runtime still decides the pipeline; the composed LLM is never an
+    // unvalidated credential and never a silent substitution.
+    // ASR deliberately stays session-mode-scoped: a realtime session never
+    // uses it.
     const route = await (deps.resolveRoute ?? (async (userId: string) => {
-      const resolved = await resolveForOutboundCall(userId, "llm");
+      const resolved = await resolveForOutboundCall(userId, "llm", {
+        ignoreActiveMode: true,
+        requireValidated: true,
+      });
       return {
         providerName: resolved.providerName,
         providerType: resolved.providerType,

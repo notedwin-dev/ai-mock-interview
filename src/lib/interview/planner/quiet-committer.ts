@@ -36,7 +36,8 @@ export interface QuietCommitter {
  * Post-boundary text sometimes repeats the prefix ("Hello world," or
  * "Hello world  again") instead of starting from the new segment; the prefix is
  * recognised as already cumulative when it is followed by punctuation or
- * whitespace. `use-composed-planner` is the live caller of this helper.
+ * whitespace. The composed planner transport in the shared conversation core is
+ * the live caller of this helper.
  */
 export function nextDraftText(incoming: string, boundaryPrefix: string | null): string {
   const next = incoming.trim();

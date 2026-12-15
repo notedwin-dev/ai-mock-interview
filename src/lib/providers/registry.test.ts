@@ -88,7 +88,9 @@ describe("provider adapter registry", () => {
 
     expect(tts).toContain("s3-pro");
     expect(tts).toContain("s3-pro-free");
-    expect(tts).not.toContain("s2.1-pro-free");
+    // Reinstated: Fish still serves this free tier on the live socket without
+    // billing, and it answers in well under a second (measured 6 Dec 2026).
+    expect(tts).toContain("s2.1-pro-free");
     expect(asr).toContain("transcribe-2-pro");
     // The WSS-only model has no runtime ASR adapter yet, so it must not be
     // offered as a capability choice that would fail at interview time.

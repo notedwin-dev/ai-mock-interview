@@ -152,6 +152,15 @@ function pcmWindow(bytes: number, fill = 1): string {
   return Buffer.alloc(bytes, fill).toString("base64");
 }
 
+/** ~600 ms of speech-level PCM, so the continued-speaking guard fires. */
+function loudPcm(bytes = 19_200): string {
+  const buffer = Buffer.alloc(bytes);
+  for (let index = 0; index + 1 < bytes; index += 2) {
+    buffer.writeInt16LE((index / 2) % 2 === 0 ? 5_000 : -5_000, index);
+  }
+  return buffer.toString("base64");
+}
+
 function consent(granted: boolean) {
   mocks.findUnique.mockResolvedValue({ audioProcessingConsentAt: granted ? new Date() : null });
 }
@@ -202,6 +211,8 @@ describe("composed ASR live-stream route", () => {
     const postedB = await POST(postRequest(streamId, B), ctx);
     expect(postedB.status).toBe(200);
     expect(session.events).toEqual([`audio:${A}`, `audio:${B}`]);
+    // Only the GET read the generation row; the audio windows did not.
+    expect(mocks.assertComposedOwner).toHaveBeenCalledTimes(1);
 
     mocks.opened.at(-1)!.callbacks.onPartial?.("Hello");
     expect(await readEvent(reader, decoder)).toEqual({ type: "partial", text: "Hello" });
@@ -211,11 +222,63 @@ describe("composed ASR live-stream route", () => {
     expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
   });
 
+  it("does not let the previous answer ride along with the next one", async () => {
+    const { streamId, reader, decoder } = await startBridge();
+    await POST(postRequest(streamId, A), ctx);
+
+    mocks.opened.at(-1)!.callbacks.onTranscript?.("Mixed interview.");
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "Mixed interview.",
+    });
+    mocks.opened.at(-1)!.callbacks.onFinal?.();
+    expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
+    // No consent means no semantic gate, so the boundary itself is decisive.
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "final",
+      decisive: true,
+      revision: 1,
+    });
+
+    // The planner showed this shape: SMART emits the new answer in front of the
+    // previous one, so committing the snapshot whole would send both as one turn.
+    mocks.opened.at(-1)!.callbacks.onTranscript?.("Junior frontend engineer. Mixed interview.");
+    expect(await readEvent(reader, decoder)).toEqual({
+      type: "transcript",
+      text: "Junior frontend engineer.",
+    });
+  });
+
   it("rejects a relay from a different generation", async () => {
     const { streamId, session } = await startBridge();
     const foreign = await POST(postRequest(streamId, A), ctxOther);
     expect(foreign.status).toBe(404);
     expect(session.sendAudio).not.toHaveBeenCalled();
+  });
+
+  it("rejects a relay from a different signed-in candidate", async () => {
+    const { streamId, session } = await startBridge();
+    mocks.requireApiAccount.mockResolvedValueOnce({
+      account: { userId: "44444444-4444-4444-8444-444444444444" },
+    });
+
+    const foreign = await POST(postRequest(streamId, A), ctx);
+    expect(foreign.status).toBe(404);
+    expect(await foreign.json()).toMatchObject({ error: { code: "generation_not_found" } });
+    expect(session.sendAudio).not.toHaveBeenCalled();
+  });
+
+  it("rejects a relay after the bridge was cleaned up", async () => {
+    const { streamId, session } = await startBridge();
+    // GET verified the generation once; the audio path must not re-read it.
+    expect(mocks.assertComposedOwner).toHaveBeenCalledTimes(1);
+    mocks.opened.at(-1)!.callbacks.onClose?.();
+
+    const late = await POST(postRequest(streamId, A), ctx);
+    expect(late.status).toBe(404);
+    expect(await late.json()).toMatchObject({ error: { code: "generation_not_found" } });
+    expect(session.sendAudio).not.toHaveBeenCalled();
+    expect(mocks.assertComposedOwner).toHaveBeenCalledTimes(1);
   });
 
   it("finalizes the last utterance on DELETE", async () => {
@@ -359,6 +422,70 @@ describe("composed ASR live-stream route", () => {
     expect(mocks.opened).toHaveLength(2);
   });
 
+  it("frees a capacity slot as soon as the client closes a stream", async () => {
+    mocks.assertComposedOwner.mockImplementation(async (_userId: string, id: string) => ({
+      id,
+      userId: USER,
+    }));
+    consent(true);
+    const url = "http://localhost/api/v1/interviews/composed-generation/slotfree/asr/stream";
+    const slotCtx = { params: Promise.resolve({ id: "slotfree" }) } as never;
+
+    const first = await startBridge(url, slotCtx);
+    const second = await startBridge(url, slotCtx);
+    expect((await GET(new Request(url), slotCtx)).status).toBe(429);
+
+    // Closing a stream ends its provider session, so it must release the slot at
+    // once instead of holding it until the route's finalize cleanup timer. A
+    // discard-restart cycle relies on this.
+    expect((await DELETE(deleteRequest(first.streamId, url), slotCtx)).status).toBe(200);
+
+    const reopened = await GET(new Request(url), slotCtx);
+    expect(reopened.status).toBe(200);
+    expect((await GET(new Request(url), slotCtx)).status).toBe(429);
+
+    second.reader.cancel().catch(() => undefined);
+    reopened.body?.cancel().catch(() => undefined);
+  });
+
+  it("waits for a finalizing session instead of refusing a restart", async () => {
+    mocks.assertComposedOwner.mockImplementation(async (_userId: string, id: string) => ({
+      id,
+      userId: USER,
+    }));
+    consent(true);
+    const url = "http://localhost/api/v1/interviews/composed-generation/bounded/asr/stream";
+    const ctxBounded = { params: Promise.resolve({ id: "bounded" }) } as never;
+
+    vi.useFakeTimers();
+    try {
+      const first = await startBridge(url, ctxBounded);
+      const second = await startBridge(url, ctxBounded);
+      // Live slots are a real concurrency limit: waiting cannot create one.
+      expect((await GET(new Request(url), ctxBounded)).status).toBe(429);
+
+      // Two discards leave both provider sockets finalizing. A restart must not
+      // be refused while those sockets are about to close, so the handshake
+      // waits instead of returning 429.
+      expect((await DELETE(deleteRequest(first.streamId, url), ctxBounded)).status).toBe(200);
+      expect((await DELETE(deleteRequest(second.streamId, url), ctxBounded)).status).toBe(200);
+
+      let settled = false;
+      const pending = GET(new Request(url), ctxBounded).then((response) => {
+        settled = true;
+        return response;
+      });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(settled).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(2500);
+      expect((await pending).status).toBe(200);
+      expect(mocks.opened).toHaveLength(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   describe("semantic turn-completion gate", () => {
     const startGate = () => startBridge(STREAM_URL_GATE, ctxGate);
     const postGate = (streamId: string, audio: string) =>
@@ -429,6 +556,45 @@ describe("composed ASR live-stream route", () => {
       expect(await readEvent(reader, decoder)).toEqual({
         type: "partial",
         text: "Still thinking",
+        revision: 1,
+      });
+    });
+
+    it("keeps the answer open while the candidate is still speaking", async () => {
+      consent(true);
+      let release: ((value: unknown) => void) | null = null;
+      mocks.decideTurnCompletion.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            release = resolve as (value: unknown) => void;
+          }) as never,
+      );
+      const { streamId, reader, decoder } = await startGate();
+      await postGate(streamId, A);
+      mocks.opened.at(-1)!.callbacks.onPartial?.("I led the migration");
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "partial",
+        text: "I led the migration",
+      });
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
+
+      // The candidate keeps talking while the gate is still running.
+      await postGate(streamId, loudPcm());
+      release!({
+        complete: true,
+        scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
+        decidedAt: 1,
+      });
+      await flush();
+
+      // No decisive boundary: the next final judges the whole answer, so the
+      // rest of it cannot land on the following question.
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "partial",
+        text: "I led the migration",
         revision: 1,
       });
     });
@@ -603,6 +769,78 @@ describe("composed ASR live-stream route", () => {
       // continuation transcript, not a stale partial.
       mocks.opened.at(-1)!.callbacks.onTranscript?.("Add. Ted.");
       expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: "Ted." });
+    });
+
+    it("does not rewind the committed boundary when a stale shorter final arrives", async () => {
+      consent(true);
+      mocks.decideTurnCompletion.mockResolvedValue({
+        complete: true,
+        scores: { is_turn_complete: 0.9, is_thinking_pause: 0.1, is_filler_only: 0.1 },
+        decidedAt: 1,
+      });
+      const { streamId, reader, decoder } = await startGate();
+      const first = "I used Vue for the frontend.";
+      const second = "I used Vue for the frontend. I wrote component tests.";
+      const next = "I used Vue for the frontend. I wrote component tests. I deployed it.";
+
+      await postGate(streamId, A);
+      mocks.opened.at(-1)!.callbacks.onTranscript?.(first);
+      expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: first });
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 1 });
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "final",
+        decisive: true,
+        revision: 1,
+      });
+
+      await postGate(streamId, B);
+      mocks.opened.at(-1)!.callbacks.onTranscript?.(second);
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "transcript",
+        text: "I wrote component tests.",
+      });
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 2 });
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "final",
+        decisive: true,
+        revision: 2,
+      });
+
+      // A provider final re-sending the older, shorter cumulative must not move
+      // the committed boundary backwards. It contains no new speech, so it
+      // emits no transcript.
+      await postGate(streamId, B);
+      mocks.opened.at(-1)!.callbacks.onTranscript?.(first);
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 3 });
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "final",
+        decisive: true,
+        revision: 3,
+      });
+
+      // The next genuine snapshot carries only its own new sentence, not the
+      // already-committed tail replayed as this answer's opening.
+      await postGate(streamId, A);
+      mocks.opened.at(-1)!.callbacks.onTranscript?.(next);
+      expect(await readEvent(reader, decoder)).toEqual({ type: "transcript", text: "I deployed it." });
+      mocks.opened.at(-1)!.callbacks.onFinal?.();
+      await flush();
+      expect(await readEvent(reader, decoder)).toEqual({ type: "final", revision: 4 });
+      expect(await readEvent(reader, decoder)).toEqual({
+        type: "final",
+        decisive: true,
+        revision: 4,
+      });
+      const lastDecision = mocks.decideTurnCompletion.mock.calls.at(-1)![0] as {
+        transcript: string;
+      };
+      expect(lastDecision.transcript).toBe("I deployed it.");
     });
 
     it("reduces cumulative SMART finals to one delta per answer", async () => {

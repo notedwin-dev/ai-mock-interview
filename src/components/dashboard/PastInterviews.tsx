@@ -25,6 +25,7 @@ interface SessionLogProps {
     status: string;
     scheduledAt: string | null;
     invitationPath: string | null;
+    hasRecording?: boolean;
     createdAt: Date;
     completedAt: Date | null;
   }>;
@@ -105,6 +106,13 @@ export function PastInterviews({ sessions, allowDelete = false }: SessionLogProp
                   className="inline-flex h-9 items-center justify-center rounded-full border border-line px-4 text-xs font-semibold text-ink-soft transition-colors hover:border-ink-muted hover:text-ink">
                   Download
                 </a>
+                {session.hasRecording ? (
+                  <Link
+                    href={`/dashboard/interviews/${session.sessionId}/recording`}
+                    className="inline-flex h-9 items-center justify-center rounded-full border border-line px-4 text-xs font-semibold text-ink-soft transition-colors hover:border-ink-muted hover:text-ink">
+                    Recording
+                  </Link>
+                ) : null}
                 <Link
                   href="/dashboard/interview/generate"
                   className="inline-flex h-9 items-center justify-center rounded-full border border-line px-4 text-xs font-semibold text-ink-soft transition-colors hover:border-ink-muted hover:text-ink">

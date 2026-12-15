@@ -4,7 +4,7 @@ import { z } from "zod";
 
 const compatMock = vi.hoisted(() => ({ createOpenAICompatible: vi.fn() }));
 vi.mock("@ai-sdk/openai-compatible", () => ({ createOpenAICompatible: compatMock.createOpenAICompatible }));
-import { createRouteModel, generateStructured, GENERATION_TIMEOUT_MS, LlmError, type LlmRoute } from "./llm";
+import { createRouteModel, generateJson, generateStructured, GENERATION_TIMEOUT_MS, LlmError, type LlmRoute } from "./llm";
 
 /**
  * Hermetic tests for the LLM adapter (TT-26 provider dispatch). The external
@@ -157,6 +157,65 @@ describe("generateStructured", () => {
       expect((error as Error).message).not.toContain("sk-super-secret");
       expect((error as Error).message).not.toContain("secret.host");
     }
+  });
+});
+
+describe("generateJson", () => {
+  function jsonModel(text: string, seen?: Array<{ temperature?: number }>) {
+    return new MockLanguageModelV4({
+      provider: "openai",
+      modelId: route.modelId,
+      doGenerate: async (options) => {
+        seen?.push(options as { temperature?: number });
+        return {
+          content: [{ type: "text", text }],
+          finishReason: { unified: "stop", raw: "stop" },
+          warnings: [],
+          usage: {
+            inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined },
+            outputTokens: { total: 1, text: 1, reasoning: undefined },
+            totalTokens: 2,
+          },
+        };
+      },
+    });
+  }
+
+  const call = (model: MockLanguageModelV4) =>
+    generateJson(route, { schema, instructions: "Classify.", prompt: "Pick a topic" }, { createModel: () => model });
+
+  it("returns schema-validated output at temperature 0", async () => {
+    const seen: Array<{ temperature?: number }> = [];
+    await expect(call(jsonModel('{"topic":"dragons"}', seen))).resolves.toEqual({ topic: "dragons" });
+    expect(seen[0]?.temperature).toBe(0);
+  });
+
+  it("keeps only the first complete object when the model appends a second one", async () => {
+    await expect(
+      call(jsonModel('{"topic":"dragons"}{"topic":"other"}')),
+    ).resolves.toEqual({ topic: "dragons" });
+  });
+
+  it("repairs trailing commas the model leaves behind", async () => {
+    await expect(call(jsonModel('{"topic":"dragons",}'))).resolves.toEqual({ topic: "dragons" });
+  });
+
+  it("closes brackets left open by a truncated response", async () => {
+    await expect(call(jsonModel('{"topic":"dragons"'))).resolves.toEqual({ topic: "dragons" });
+  });
+
+  it("still reports unrepairable output as invalid_output", async () => {
+    await expect(call(jsonModel('{"topic":}'))).rejects.toMatchObject({
+      name: "LlmError",
+      code: "invalid_output",
+    });
+  });
+
+  it("still rejects schema mismatches after repair", async () => {
+    await expect(call(jsonModel('{"topic":123,}'))).rejects.toMatchObject({
+      name: "LlmError",
+      code: "invalid_output",
+    });
   });
 });
 

@@ -101,6 +101,15 @@ export function buildInstructions(userName) {
 }
 
 /**
+ * The composed planner's final conversational turn. Spoken before the client
+ * saves the plan, so it says "ready to review" instead of claiming the interview
+ * already exists. Exported so the agent and the shared conversation script read
+ * one string instead of repeating it.
+ */
+export const COMPOSED_READY_LINE =
+  "Your interview plan is ready to review. Thank you for the call.";
+
+/**
  * Composed planner: identical conversation to the realtime planner, but the
  * output is structured JSON instead of a tool call. The opening turn must use
  * the exact same greeting as the realtime worker.
@@ -112,9 +121,10 @@ export function buildComposedInstructions(userName, options = {}) {
       ? "This is the first turn. Begin your reply with the exact greeting above, then ask the first question. If the candidate's opening message already contains answers, such as the role, interview type, level, topics, question count or feedback mode, record every answer it contains and ask only for the fields that are still missing; never ask again for a detail they already gave."
       : "",
     "Return exactly ONE JSON object with this shape: {\"reply\": string, \"missingFields\": string[], \"role\"?: string, \"type\"?: string, \"level\"?: string, \"techstack\"?: string, \"amount\"?: string, \"strictness\"?: string}. Do not wrap it in markdown fences and do not add commentary.",
-    "`reply` is the next short conversational turn: acknowledge the answer and ask the next outstanding question, or briefly say the plan is ready to review when all six are complete. Never return only an acknowledgement while a field is still outstanding.",
-    "`missingFields` lists the field names that are still missing, ambiguous or outside the accepted range. Use only role, type, level, techstack, amount or strictness. When all six are valid, set missingFields to [] and include all six values.",
-    "When all six answers are known and valid, set missingFields to [] and include all six fields. Reply with one short sentence that the plan is ready to review. Do not claim the interview is already created; the system shows the confirmation form next.",
+    "`reply` is the next short conversational turn: acknowledge the answer and ask the next outstanding question. Never return only an acknowledgement while a field is still outstanding.",
+    "`missingFields` lists the field names that are still missing, ambiguous or outside the accepted range. Use only role, type, level, techstack, amount or strictness.",
+    "On every turn, include every answer the candidate has given so far, not only the newest one. One sentence may answer several fields, such as the role, level, topics and question count together; record all of them and never ask again for a detail that is already answered.",
+    `When all six answers are known and valid, set missingFields to [] and include all six fields. Reply with exactly: "${COMPOSED_READY_LINE}" Do not claim the interview is already created and do not ask anything else; the system saves the plan and shows the confirmation form next.`,
     "Do not return a tool-call envelope or any object other than the JSON shape above. Do not call a tool. The only output is the JSON object described above.",
   ].filter(Boolean).join(" ");
 }
@@ -125,14 +135,14 @@ const CATEGORY_BY_TYPE = {
   mixed: "general",
 };
 
-const FIELD_QUESTIONS = {
-  role: "What role would you like to train for?",
-  type: "Are you aiming for a technical, behavioral or mixed interview?",
-  level: "What job experience level are you targeting?",
-  techstack: "Which technologies or topics should the interview cover?",
-  amount: "How many questions would you like? Please give a number between 1 and 50.",
-  strictness: "Which feedback mode would you prefer: Supportive, Balanced or Rigorous?",
-};
+/**
+ * Repair questions used when the model only acknowledges an answer. They are
+ * derived from the shared field descriptions so the composed planner asks the
+ * candidate exactly what the realtime planner asks, never a paraphrase.
+ */
+const FIELD_QUESTIONS = Object.fromEntries(
+  GENERATION_FIELDS.map((field) => [field.name, field.description]),
+);
 
 export function questionForField(field) {
   return FIELD_QUESTIONS[field] ?? "Could you clarify that answer?";

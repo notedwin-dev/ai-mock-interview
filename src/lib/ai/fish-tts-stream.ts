@@ -17,7 +17,29 @@ import { assertTtsWireSupported, TtsError, withFishStyle, type TtsRoute } from "
 
 const FISH_TTS_LIVE_PATH = "/v1/tts/live";
 const SAMPLE_RATE = 24_000;
-const DEFAULT_TIMEOUT_MS = 30_000;
+/**
+ * Fish keeps generating audio long after the last text frame, so the deadline
+ * has to cover a throttled free-tier synthesis (measured: ~58 s for a ten
+ * second greeting) instead of the old 30 s, which cut every long reply.
+ */
+const DEFAULT_TIMEOUT_MS = 120_000;
+/**
+ * Fish drops the rest of the turn if `stop` arrives in the same tick as the
+ * text frames: the socket then never emits `finish` and the audio stops
+ * mid-sentence. Deferring `stop` until the provider has consumed the text
+ * restores the complete reply (measured 378 KB truncated vs 470 KB complete).
+ */
+const STOP_GRACE_MS = 8_000;
+/**
+ * Send one `flush` for the whole reply, not one per sentence. Flushing each
+ * sentence made Fish synthesize them as separate jobs: the greeting stalled
+ * 6.7 s between sentences and took 24.9 s end to end, against a 1.2 s worst
+ * gap and 7.6 s with a single flush (measured 6 Dec 2026 on `s3-pro-free`).
+ * After the flush, `stop` waits for the audio to go quiet so a tail phrase is
+ * never cut, and the grace window above stays as the backstop.
+ */
+const STOP_IDLE_MS = 1_600;
+const STOP_IDLE_MS_CAP = 24_000;
 
 /** Minimal socket surface needed here; the `ws` client satisfies it. */
 export interface FishTtsSocket {
@@ -33,6 +55,10 @@ export interface FishTtsStreamOptions {
   onAudio: (chunk: Uint8Array) => void;
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** Delay between the last text frame and `stop`; 0 restores the immediate send. */
+  stopGraceMs?: number;
+  /** Wait for the audio to go quiet before sending `stop`; 0 disables it. */
+  stopIdleMs?: number;
   socketFactory?: (url: string, headers: Record<string, string>) => FishTtsSocket;
 }
 
@@ -44,13 +70,23 @@ export interface FishTtsStreamOptions {
 const SENTENCE_TERMINATORS = new Set([".", "!", "?", "。", "！", "？"]);
 
 /**
+ * A speech chunk plus the boundary that follows it. `separator` is true only
+ * when the splitter removed whitespace at that boundary; a forced cut inside a
+ * token (no whitespace to remove) must not gain a space.
+ */
+interface SpeechChunk {
+  text: string;
+  separator: boolean;
+}
+
+/**
  * A run of terminators belongs to the sentence (`Wait...`, `Really?!`). An
  * ASCII terminator only ends the sentence when whitespace or the end of the
  * text follows, so operator-heavy or dotted tokens (`!!value`, `foo.bar`,
  * `3.14`) are never cut in half. CJK terminators do not need whitespace.
  */
-function splitSentences(text: string): string[] {
-  const parts: string[] = [];
+function splitSentences(text: string): SpeechChunk[] {
+  const parts: SpeechChunk[] = [];
   let start = 0;
   for (let index = 0; index < text.length; index += 1) {
     if (!SENTENCE_TERMINATORS.has(text[index]!)) continue;
@@ -60,32 +96,52 @@ function splitSentences(text: string): string[] {
     const cjk = /[。！？]/.test(text.slice(index, end));
     if (cjk || next === undefined || /\s/.test(next)) {
       const piece = text.slice(start, end).trim();
-      if (piece) parts.push(piece);
+      // ASCII sentences are separated by whitespace, which the trim above
+      // removes; CJK sentences run together and must not gain a space.
+      if (piece) parts.push({ text: piece, separator: /\s/.test(next ?? "") });
       start = end;
     }
     index = end - 1;
   }
   const tail = text.slice(start).trim();
-  if (tail) parts.push(tail);
+  if (tail) parts.push({ text: tail, separator: false });
   return parts;
 }
 
-export function splitSpeechChunks(text: string, maxChars = 180): string[] {
+/**
+ * Boundary-aware splitter shared by the public helper and the live wire.
+ * `separator` records whether the cut dropped whitespace, so the emit loop can
+ * restore one space at word boundaries without corrupting a forced cut.
+ */
+function splitSpeechChunkParts(text: string, maxChars = 180): SpeechChunk[] {
   const trimmed = text.trim();
   if (!trimmed) return [];
   const sentences = splitSentences(trimmed);
-  const chunks: string[] = [];
+  const chunks: SpeechChunk[] = [];
   for (const sentence of sentences) {
-    let remaining = sentence.trim();
+    let remaining = sentence.text.trim();
     while (remaining.length > maxChars) {
-      let cut = remaining.lastIndexOf(" ", maxChars);
-      if (cut < Math.floor(maxChars / 2)) cut = maxChars;
-      chunks.push(remaining.slice(0, cut).trim());
-      remaining = remaining.slice(cut).trim();
+      const wordCut = remaining.lastIndexOf(" ", maxChars);
+      const forced = wordCut < Math.floor(maxChars / 2);
+      const cut = forced ? maxChars : wordCut;
+      const left = remaining.slice(0, cut);
+      const right = remaining.slice(cut);
+      // Both `trim()` calls below can drop whitespace at this cut, and it is
+      // not always the ASCII space the word branch cuts at: a forced cut can
+      // land next to a tab, newline or other whitespace, which still separates
+      // words and must be restored. Only a cut inside an unbroken token (no
+      // whitespace either side) stays separator-free.
+      const removedWhitespace = /\s$/.test(left) || /^\s/.test(right);
+      chunks.push({ text: left.trim(), separator: removedWhitespace });
+      remaining = right.trim();
     }
-    if (remaining) chunks.push(remaining);
+    if (remaining) chunks.push({ text: remaining, separator: sentence.separator });
   }
   return chunks;
+}
+
+export function splitSpeechChunks(text: string, maxChars = 180): string[] {
+  return splitSpeechChunkParts(text, maxChars).map((chunk) => chunk.text);
 }
 
 function fishTtsUrl(route: TtsRoute): string {
@@ -109,7 +165,7 @@ export async function streamFishTts(
   // an unrecognised Fish model would otherwise open a live paid session and
   // could be silently served by a different model than the configured one.
   assertTtsWireSupported(route);
-  const chunks = splitSpeechChunks(withFishStyle(text, route.modelId));
+  const chunks = splitSpeechChunkParts(withFishStyle(text, route.modelId));
   if (chunks.length === 0) {
     throw new TtsError("invalid_audio", "There is no text to synthesize.");
   }
@@ -130,8 +186,13 @@ export async function streamFishTts(
     : (new WebSocket(url, { headers }) as unknown as FishTtsSocket);
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const stopGraceMs = options.stopGraceMs ?? STOP_GRACE_MS;
+  const stopIdleMs = options.stopIdleMs ?? STOP_IDLE_MS;
   let settled = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let stopTimer: ReturnType<typeof setTimeout> | null = null;
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  let stopSent = false;
   let abortListener: (() => void) | null = null;
 
   return await new Promise<void>((resolve, reject) => {
@@ -139,6 +200,10 @@ export async function streamFishTts(
     const clearPending = () => {
       if (timer) clearTimeout(timer);
       timer = null;
+      if (stopTimer) clearTimeout(stopTimer);
+      stopTimer = null;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = null;
       if (abortListener && options.signal) {
         options.signal.removeEventListener("abort", abortListener);
       }
@@ -183,6 +248,27 @@ export async function streamFishTts(
       () => fail("The configured voice provider did not finish streaming this turn."),
       timeoutMs,
     );
+    /** Ask Fish to finish; only valid once the text frames have been accepted. */
+    const sendStop = () => {
+      stopTimer = null;
+      if (settled || stopSent) return;
+      stopSent = true;
+      try {
+        socket.send(encodeMsgpack({ event: "stop" }));
+      } catch {
+        fail("The configured voice provider could not start the voice stream.");
+      }
+    };
+    /**
+     * Each audio frame pushes the quiet window out, so `stop` lands after the
+     * last phrase instead of cutting it. The grace timer above still caps the
+     * wait if the provider never goes quiet.
+     */
+    const noteAudio = () => {
+      if (settled || stopSent || stopIdleMs <= 0) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(sendStop, Math.min(stopIdleMs, STOP_IDLE_MS_CAP));
+    };
     abortListener = () => {
       fail("The voice stream was cancelled.");
       try {
@@ -210,14 +296,26 @@ export async function streamFishTts(
             },
           }),
         );
-        for (const chunk of chunks) {
-          socket.send(encodeMsgpack({ event: "text", text: chunk }));
-          // Flush each sentence so the first audio arrives before the whole
-          // reply has been generated; without it the server buffers by
-          // chunk_length and the candidate hears silence.
-          socket.send(encodeMsgpack({ event: "flush" }));
+        // Text events have no whitespace contract of their own: Fish expects the
+        // client to send the spaces between words, and the splitter trims each
+        // chunk. Put a separator back only where the split actually removed
+        // whitespace, so `alpha alpha` stays `alphaalpha`-free and `there. How`
+        // does not become `there.How`, while a forced cut inside an unbroken
+        // token (a URL, say) is rejoined with nothing. The final frame carries
+        // no trailing space, so the reply never ends in one that the provider
+        // could read as a pause.
+        for (const [index, chunk] of chunks.entries()) {
+          const text = index < chunks.length - 1 && chunk.separator ? `${chunk.text} ` : chunk.text;
+          socket.send(encodeMsgpack({ event: "text", text }));
         }
-        socket.send(encodeMsgpack({ event: "stop" }));
+        // One flush for the whole reply: Fish starts a separate synthesis job
+        // per flush, and a per-sentence flush stalled the greeting mid-answer.
+        socket.send(encodeMsgpack({ event: "flush" }));
+        if (stopGraceMs <= 0) {
+          sendStop();
+        } else {
+          stopTimer = setTimeout(sendStop, stopGraceMs);
+        }
       } catch {
         fail("The configured voice provider could not start the voice stream.");
       }
@@ -236,7 +334,10 @@ export async function streamFishTts(
       const event = typeof frame.event === "string" ? frame.event.toLowerCase() : "";
       if (event === "audio") {
         const audio = asAudioBytes(frame.audio);
-        if (audio && audio.byteLength > 0) options.onAudio(audio);
+        if (audio && audio.byteLength > 0) {
+          noteAudio();
+          options.onAudio(audio);
+        }
         return;
       }
       if (event === "finish") {

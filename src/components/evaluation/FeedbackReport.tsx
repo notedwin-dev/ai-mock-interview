@@ -105,14 +105,20 @@ function Report({ report }: { report: EvaluationReportDto }) {
       <div className="grid gap-4 lg:grid-cols-2">
         <section className="rounded-2xl border border-line bg-surface p-5">
           <h2 className="font-display text-lg font-semibold text-ink">Strengths</h2>
-          <ul className="mt-3 flex flex-col gap-2 text-sm text-ink-soft">
-            {report.strengths.map((strength) => (
-              <li key={strength} className="flex gap-2">
-                <span aria-hidden className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
-                {strength}
-              </li>
-            ))}
-          </ul>
+          {report.strengths.length > 0 ? (
+            <ul className="mt-3 flex flex-col gap-2 text-sm text-ink-soft">
+              {report.strengths.map((strength) => (
+                <li key={strength} className="flex gap-2">
+                  <span aria-hidden className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
+                  {strength}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="mt-3 text-sm text-ink-muted">
+              No clear strengths were identified in this interview.
+            </p>
+          )}
         </section>
         <section className="rounded-2xl border border-line bg-surface p-5">
           <h2 className="font-display text-lg font-semibold text-ink">Improvement areas</h2>
@@ -145,9 +151,13 @@ function Report({ report }: { report: EvaluationReportDto }) {
             <div className="mt-4 grid gap-4 lg:grid-cols-2">
               <div>
                 <h3 className="text-xs font-semibold uppercase tracking-wide text-ink-muted">Strengths</h3>
-                <ul className="mt-2 flex flex-col gap-1 text-sm text-ink-soft">
-                  {unit.strengths.map((strength) => <li key={strength}>• {strength}</li>)}
-                </ul>
+                {unit.strengths.length > 0 ? (
+                  <ul className="mt-2 flex flex-col gap-1 text-sm text-ink-soft">
+                    {unit.strengths.map((strength) => <li key={strength}>• {strength}</li>)}
+                  </ul>
+                ) : (
+                  <p className="mt-2 text-sm text-ink-muted">No strengths identified for this answer.</p>
+                )}
               </div>
               <div>
                 <h3 className="text-xs font-semibold uppercase tracking-wide text-ink-muted">Improve</h3>

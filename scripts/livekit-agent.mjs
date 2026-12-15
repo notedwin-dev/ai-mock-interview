@@ -12,13 +12,21 @@ import {
   greeting,
   TOOL_PARAMETERS,
 } from "../src/lib/interview/generation-contract.mjs";
+import { interviewOpeningInstruction } from "../src/lib/interview/interview-opening.mjs";
 import {
   AIMIS_ELEVENLABS_REALTIME_BASE_URL,
   AIMIS_REALTIME_MODEL_ID,
   AIMIS_REALTIME_ROOM_PROVIDERS,
   AIMIS_WORKER_TOKEN_HEADER,
+  CAPTION_TEXT_MAX_CHARS,
+  TYPED_TURN_MAX_CHARS,
   TYPED_TURN_TOPIC,
 } from "../src/lib/utils/constants.mjs";
+
+// Re-exported so the agent tests exercise the real character guard instead of
+// reading `undefined` from this module. The constant stays owned by the shared
+// constants module; this is only a pass-through.
+export { TYPED_TURN_MAX_CHARS };
 
 /**
  * AIMIS single LiveKit agent. One deployment serves both roles:
@@ -68,7 +76,42 @@ export const TURN_HANDLING = {
   endpointing: { mode: "fixed", minDelay: 800, maxDelay: 1200 },
 };
 
-const API_BASE = process.env.APP_URL || "http://localhost:3000";
+/**
+ * App origin this job's callbacks go to. One deployed agent serves production,
+ * staging and developer machines, so the app that dispatched the job publishes
+ * its own origin in the metadata. That URL receives worker credentials, so only
+ * origins listed in ALLOWED_APP_URLS are honoured; anything else (including a
+ * missing value) falls back to APP_URL.
+ */
+export function resolveAppBase(meta, env = process.env) {
+  // Compare canonical origins: the dispatcher sends `new URL(...).origin`, which
+  // lowercases the host and drops a default port, so an operator writing
+  // `https://aimis.staging.notedwin.dev:443` in ALLOWED_APP_URLS must still match.
+  const normalize = (value) => {
+    if (typeof value !== "string") return "";
+    const trimmed = value.trim();
+    if (!trimmed) return "";
+    try {
+      const url = new URL(trimmed);
+      if (url.protocol !== "http:" && url.protocol !== "https:") return "";
+      return url.origin;
+    } catch {
+      // Unparseable entries can never match a dispatched origin.
+      return "";
+    }
+  };
+  const fallback = normalize(env.APP_URL) || "http://localhost:3000";
+  const allowed = new Set(
+    String(env.ALLOWED_APP_URLS ?? "")
+      .split(",")
+      .map((entry) => normalize(entry))
+      .filter(Boolean),
+  );
+  allowed.add(fallback);
+  const dispatched = normalize(meta?.appBaseUrl);
+  if (!dispatched) return fallback;
+  return allowed.has(dispatched) ? dispatched : fallback;
+}
 
 /* ------------------------------ shared helpers ------------------------------ */
 
@@ -80,6 +123,19 @@ export function itemText(content) {
     .map((part) => (typeof part === "string" ? part : part?.text ?? ""))
     .join("")
     .trim();
+}
+
+/**
+ * The shared first-turn instruction used by the agent config AND the opening
+ * reply. Keeping one function means the realtime worker cannot drift from the
+ * composed room's opening greeting or question order.
+ */
+export function buildOpeningPrompt(meta) {
+  return interviewOpeningInstruction({
+    jobRole: meta?.jobRole,
+    evaluationMode: meta?.evaluationMode,
+    firstQuestion: meta?.firstQuestion,
+  });
 }
 
 export function buildInstructions(meta) {
@@ -103,7 +159,7 @@ export function buildInstructions(meta) {
     // other language. Let the provider auto-detect (owner decision 2026-11-29).
     "Ask one short question at a time, then listen. Use natural follow-ups to probe missing evidence.",
     "Never invent facts about the candidate, the role or the company. Do not discuss protected traits.",
-    "Greet the candidate, explain the evaluation mode briefly, then ask the first question.",
+    buildOpeningPrompt(meta),
   ].join(" ");
 }
 
@@ -220,7 +276,9 @@ function captionPublisher(ctx) {
 
   function publish(speaker, text, isFinal, itemId) {
     if (!text) return itemId;
-    const id = itemId || `${speaker}-unknown`;
+    // The persisted row stores this same id (max 120 chars), so a live caption
+    // always matches its own turn by identity, never by text.
+    const id = (itemId || `${speaker}-unknown`).slice(0, 120);
     const previous = lastByItem.get(id);
     // Throttle only redundant partials: identical text is never republished,
     // and a same/shorter draft inside the grace window is superseded by the
@@ -240,7 +298,7 @@ function captionPublisher(ctx) {
     lastByItem.set(id, { text, at: Date.now(), revision });
     void ctx.room.localParticipant.publishData(
       encoder.encode(
-        JSON.stringify({ speaker, itemId: id, text: text.slice(0, 1000), isFinal, revision }),
+        JSON.stringify({ speaker, itemId: id, text: text.slice(0, CAPTION_TEXT_MAX_CHARS), isFinal, revision }),
       ),
       { topic: CAPTION_TOPIC, reliable: isFinal },
     );
@@ -309,20 +367,20 @@ function relatedText(a, b) {
 /* --------------------------- typed turns (FR-SETUP-006) ---------------------- */
 
 /** Bounds a typed planner answer on both wires (browser input and worker parse). */
-export const TYPED_TURN_MAX_CHARS = 2000;
 const TYPED_TURN_MAX_BYTES = 8192;
 const CANDIDATE_IDENTITY_PREFIX = "candidate-";
 
 /**
- * Validates one typed-turn data packet. A typed answer is only accepted from a
- * minted candidate participant already present in this room: the DataReceived
- * identity must carry the candidate prefix, must be a remote participant (not
- * this agent) and must be known to the room. The payload must be a small JSON
- * object with a non-empty string `text`. Every invalid packet returns null, so
- * a malformed frame can never turn into a planner reply or bypass the room's
- * participant authorisation.
+ * Decodes a candidate packet on the typed topic after the room-level
+ * authorisation checks shared by every packet type. A packet is only accepted
+ * from a minted candidate participant already present in this room: the
+ * DataReceived identity must carry the candidate prefix, must be a remote
+ * participant (not this agent) and must be known to the room. The payload must
+ * be a small JSON object. Every invalid packet returns null, so a malformed
+ * frame can never turn into a planner reply or bypass the room's participant
+ * authorisation.
  */
-export function parseTypedTurn(payload, participant, room = null) {
+function parseCandidatePacket(payload, participant, room = null) {
   const identity = participant?.identity;
   if (typeof identity !== "string" || !identity.startsWith(CANDIDATE_IDENTITY_PREFIX)) return null;
   if (room?.localParticipant?.identity === identity) return null;
@@ -330,23 +388,293 @@ export function parseTypedTurn(payload, participant, room = null) {
   if (!(payload instanceof Uint8Array) || payload.length === 0 || payload.length > TYPED_TURN_MAX_BYTES) {
     return null;
   }
-  let parsed;
   try {
-    parsed = JSON.parse(new TextDecoder().decode(payload));
+    const parsed = JSON.parse(new TextDecoder().decode(payload));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parsed;
   } catch {
     return null;
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  if (typeof parsed.text !== "string") return null;
+}
+
+/**
+ * Validates one typed-turn data packet. The payload must be a small JSON
+ * object with a non-empty string `text`; every other packet (including the
+ * discard packet below) returns null, which is what lets an older deployed
+ * agent keep running unchanged when the browser sends a discard.
+ */
+export function parseTypedTurn(payload, participant, room = null) {
+  const parsed = parseCandidatePacket(payload, participant, room);
+  if (!parsed || typeof parsed.text !== "string") return null;
   const text = parsed.text.trim();
   if (!text || text.length > TYPED_TURN_MAX_CHARS) return null;
   return text;
 }
 
+/**
+ * Validates one superseded-utterance packet. Packet shape, shared with the
+ * browser adapter (`adapters/realtime.ts`):
+ *
+ *   { "type": "discard-spoken", "itemId": "candidate-..." }
+ *
+ * `itemId` is the candidate caption item the browser displayed for the voice
+ * answer a typed answer replaced. It is optional; without it the worker falls
+ * back to the candidate caption it last published in this call. The worker,
+ * not the browser, decides what is dropped: it marks the utterance superseded
+ * so a later final transcript is neither published nor persisted. Returns
+ * `{ itemId }` (possibly null) for a valid packet and null otherwise. An older
+ * agent ignores this packet because `parseTypedTurn` requires `text`.
+ */
+export function parseDiscardSpoken(payload, participant, room = null) {
+  const parsed = parseCandidatePacket(payload, participant, room);
+  if (!parsed || parsed.type !== "discard-spoken") return null;
+  const itemId =
+    typeof parsed.itemId === "string" ? parsed.itemId.trim().slice(0, 120) : "";
+  return { itemId: itemId || null };
+}
+
+/**
+ * Remembers which candidate captions a typed answer superseded. Marking is
+ * idempotent, and the set is bounded because a discard packet can repeat. A
+ * dropped utterance never becomes a caption or a persisted row, while the next
+ * utterance keeps its own (different) caption id and commits normally.
+ */
+export function createSupersededCandidates() {
+  const ids = new Set();
+  return {
+    mark(itemId) {
+      if (typeof itemId !== "string" || !itemId) return;
+      if (ids.size >= 32) {
+        const oldest = ids.values().next().value;
+        ids.delete(oldest);
+      }
+      ids.add(itemId);
+    },
+    /** True while this caption id belongs to a superseded utterance. */
+    drops(itemId) {
+      return typeof itemId === "string" && ids.has(itemId);
+    },
+  };
+}
+
 /* ----------------------------- generator role ------------------------------- */
+
+/**
+ * How long a candidate final is held before it is published and persisted.
+ *
+ * A type-over discard and the provider's final transcription travel on
+ * different paths: the browser publishes the discard on the typed-turn data
+ * topic, while the final arrives from the transcription provider into the
+ * worker's session. Either can win. Holding the final for a short, bounded
+ * window lets a discard that names this item win even when the final reached
+ * the worker first, so a superseded answer is never shown or stored regardless
+ * of arrival order. The window adds exactly this much caption latency to
+ * candidate finals only (partials stay immediate); 250 ms is small enough to
+ * feel live and comfortably covers the browser -> data-packet hop on a normal
+ * call. A final that is not superseded is published and persisted when the
+ * timer fires.
+ */
+export const CANDIDATE_FINAL_HOLD_MS = 250;
+
+/**
+ * Bounded hold for candidate finals, cancelled by a discard for the same
+ * caption id. `isSuppressed` is re-checked when the timer fires because the
+ * discard can arrive after the final was scheduled; scheduling an already
+ * suppressed id is a no-op. `setTimer`/`clearTimer` are injectable so the hold
+ * is unit-testable without real time.
+ */
+export function createCandidateFinalGate({
+  holdMs = CANDIDATE_FINAL_HOLD_MS,
+  isSuppressed,
+  publishFinal,
+  persistFinal,
+  setTimer = (fn, ms) => setTimeout(fn, ms),
+  clearTimer = (timer) => clearTimeout(timer),
+}) {
+  const pending = new Map();
+  function flush(itemId) {
+    const held = pending.get(itemId);
+    if (held === undefined) return;
+    clearTimer(held.timer);
+    pending.delete(itemId);
+    if (isSuppressed(itemId)) return;
+    publishFinal(itemId, held.text);
+    persistFinal(itemId, held.text);
+  }
+  return {
+    schedule(itemId, text) {
+      if (isSuppressed(itemId)) return;
+      const previous = pending.get(itemId);
+      if (previous !== undefined) clearTimer(previous.timer);
+      const timer = setTimer(() => flush(itemId), holdMs);
+      pending.set(itemId, { timer, text });
+    },
+    cancel(itemId) {
+      const held = pending.get(itemId);
+      if (held === undefined) return;
+      clearTimer(held.timer);
+      pending.delete(itemId);
+    },
+    /** Publish and persist a held final now instead of at hold expiry. */
+    flush,
+    flushAll() {
+      for (const itemId of [...pending.keys()]) flush(itemId);
+    },
+  };
+}
+
+/**
+ * Commits candidate partials as finals at the moment the interviewer's reply
+ * already exists, instead of waiting for the provider's final transcription.
+ *
+ * The Google realtime plugin only emits the candidate final when the model's
+ * turn completes — seconds after the candidate stopped speaking and after the
+ * reply (ConversationItemAdded) was already published and persisted. Left
+ * alone, that inversion stacks candidate lines below the reply they provoked
+ * and stores the answer after it, attaching it to the wrong assessment unit.
+ * So each job flushes the pending candidate partials (same caption id) right
+ * before it publishes/persists an assistant line: the client commits the
+ * candidate line in its spoken position and the answer is stored before the
+ * reply. The provider's late final for a flushed id is then incorporated, not
+ * repeated: an identical text is dropped only once the flushed copy
+ * actually stored; when that early persist failed, the late final retries
+ * it. An extended text (the candidate kept speaking into the same
+ * generation) or a rewritten text republishes in place and persists the
+ * FULL text — the server upserts the original row by caption id, so
+ * storage never keeps a suffix fragment or superseded wording.
+ * Publication and persistence success are therefore tracked separately:
+ * `text` is what clients were shown, `persistedText` what storage holds.
+ * `persistFinal` resolves true only when the text was stored.
+ * `isSuppressed` (a typed-answer discard) always wins, even after a flush.
+ */
+export function createCandidateFinalFlusher({ publishFinal, persistFinal, isSuppressed = () => false }) {
+  const pending = new Map(); // itemId -> latest partial text, in spoken order
+  // itemId -> { text, persistedText, persistPromise }: text is the latest
+  // published final; persistedText the latest full text known stored.
+  const flushed = new Map();
+  const FLUSHED_CAP = 128;
+
+  function rememberFlushed(itemId, text) {
+    flushed.delete(itemId);
+    const entry = { text, persistedText: null, persistPromise: null };
+    flushed.set(itemId, entry);
+    if (flushed.size > FLUSHED_CAP) {
+      flushed.delete(flushed.keys().next().value);
+    }
+    return entry;
+  }
+
+  /** Persist the full text; settles entry.persistedText on success. */
+  function startPersist(itemId, entry, text) {
+    entry.persistPromise = (async () => {
+      let ok = false;
+      try {
+        ok = await persistFinal(itemId, text);
+      } catch {
+        ok = false;
+      }
+      if (ok && entry.text === text) entry.persistedText = text;
+      return ok;
+    })();
+    return entry.persistPromise;
+  }
+
+  function flushOne(itemId, text) {
+    const entry = rememberFlushed(itemId, text);
+    publishFinal(itemId, text);
+    startPersist(itemId, entry, text);
+  }
+
+  /** Handle a transcript arriving for an already-flushed id. True when done. */
+  async function incorporateLate(itemId, text) {
+    const entry = flushed.get(itemId);
+    if (!entry) return false;
+    if (isSuppressed(itemId)) return true;
+    if (text === entry.text) {
+      // Identical late final: a duplicate only when the flushed copy
+      // stored. A failed early persist retries here with the full text
+      // under the same caption id, so the answer is never lost silently.
+      if (entry.persistedText !== text) {
+        if (entry.persistPromise) await entry.persistPromise;
+        if (entry.persistedText !== text) await startPersist(itemId, entry, text);
+      }
+      return true;
+    }
+    if (!text.startsWith(entry.text)) {
+      console.warn(`candidate transcript rewritten after flush itemId=${itemId}`);
+    }
+    // Remember before publishing/persisting so a concurrent late final
+    // incorporates against the newest text, never the flushed snapshot.
+    entry.text = text;
+    flushed.delete(itemId);
+    flushed.set(itemId, entry);
+    publishFinal(itemId, text);
+    await startPersist(itemId, entry, text);
+    return true;
+  }
+
+  return {
+    /** Record the latest partial of an utterance not yet committed. */
+    notePartial(itemId, text) {
+      if (!itemId || !text) return;
+      if (flushed.has(itemId)) {
+        void incorporateLate(itemId, text);
+        return;
+      }
+      pending.set(itemId, text);
+    },
+    /** Publish and persist every pending partial as a final, in spoken order. */
+    flushPending() {
+      for (const [itemId, text] of [...pending]) {
+        pending.delete(itemId);
+        if (isSuppressed(itemId)) continue;
+        flushOne(itemId, text);
+      }
+    },
+    /**
+     * Gate a provider final. Resolves true when the caller should publish
+     * and persist it normally; a late final for a flushed id is
+     * incorporated here and the caller must do nothing.
+     */
+    async acceptFinal(itemId, text) {
+      if (await incorporateLate(itemId, text)) return false;
+      pending.delete(itemId);
+      return true;
+    },
+  };
+}
+
+/**
+ * Classifies one packet on the typed-turn topic before any side effect.
+ *
+ * A completion save already in flight owns the typed turn, so a typed answer
+ * is dropped then: the browser retries the same answer if the save fails. A
+ * discard, however, is not a turn -- it records that a spoken answer was
+ * replaced -- so it is applied even while a save runs. If that save fails, the
+ * retried typed packet is accepted while the superseded utterance is already
+ * marked, which keeps the invariant: either the typed answer is saved and the
+ * superseded voice answer is not, or neither is saved. After a successful save
+ * (`complete`) the call is over and nothing is applied.
+ */
+export function classifyTypedTopicPacket({
+  payload,
+  participant,
+  room = null,
+  complete = false,
+  saving = false,
+}) {
+  if (complete) return null;
+  const discard = parseDiscardSpoken(payload, participant, room);
+  if (discard) return { kind: "discard", itemId: discard.itemId };
+  if (saving) return null;
+  const text = parseTypedTurn(payload, participant, room);
+  if (!text) return null;
+  return { kind: "typed", text };
+}
 
 export async function runGeneratorJob(ctx, meta) {
   const { generationId, workerToken, userName } = meta;
+  const apiBase = resolveAppBase(meta);
   if (!generationId || !workerToken) {
     console.error("generator role missing generation capability");
     return;
@@ -354,6 +682,46 @@ export async function runGeneratorJob(ctx, meta) {
   const headers = { "content-type": "application/json", [AIMIS_WORKER_TOKEN_HEADER]: workerToken };
   const publish = captionPublisher(ctx);
   const resolveCandidateId = candidateIdResolver();
+  // Candidate utterances a typed answer replaced. The caption id is captured on
+  // every transcript frame so a discard packet without an id can still name the
+  // utterance currently on screen.
+  const supersededCandidates = createSupersededCandidates();
+  // A candidate final is persisted only once it survived the short hold below.
+  // Resolves true only when stored (one retry); the flusher relies on this
+  // to tell a stored early final from one it must retry on the late final.
+  const persistCandidateCaption = async (text) => {
+    const url = `${apiBase}/api/v1/interviews/generation/${encodeURIComponent(generationId)}/worker/caption`;
+    const body = JSON.stringify({ speaker: "candidate", text: text.slice(0, CAPTION_TEXT_MAX_CHARS) });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await fetch(url, { method: "POST", headers, body });
+        if (response.ok) return true;
+      } catch {
+        // One bounded retry below.
+      }
+    }
+    console.error("candidate caption persist failed");
+    return false;
+  };
+  // Both packet paths are covered: a final that arrives before its discard is
+  // cancelled by id, and one that arrives after is refused by `isSuppressed`.
+  const candidateFinalGate = createCandidateFinalGate({
+    isSuppressed: (itemId) => supersededCandidates.drops(itemId),
+    publishFinal: (itemId, text) => publish("candidate", text, true, itemId),
+    persistFinal: (_itemId, text) => persistCandidateCaption(text),
+  });
+  const candidateFlusher = createCandidateFinalFlusher({
+    isSuppressed: (itemId) => supersededCandidates.drops(itemId),
+    publishFinal: (itemId, text) => publish("candidate", text, true, itemId),
+    persistFinal: (_itemId, text) => persistCandidateCaption(text),
+  });
+  // Commit any spoken answer before the next assistant line goes out, so the
+  // provider's late final cannot invert the turn order (see the flusher docs).
+  const flushCandidates = () => {
+    candidateFlusher.flushPending();
+    candidateFinalGate.flushAll();
+  };
+  let lastCandidateCaptionId = null;
   let speaking = false;
   // A draft whose final (ConversationItemAdded) has not arrived yet. There is
   // at most one in flight because say() awaits playout.
@@ -368,6 +736,7 @@ export async function runGeneratorJob(ctx, meta) {
 
   const say = async (text) => {
     if (!text) return;
+    flushCandidates();
     speaking = true;
     // We already know the exact words, so stream them immediately as a draft.
     // The matching ConversationItemAdded below promotes the same itemId to
@@ -419,7 +788,7 @@ export async function runGeneratorJob(ctx, meta) {
       inFlight = (async () => {
         try {
           const response = await fetch(
-            `${API_BASE}/api/v1/interviews/generation/${encodeURIComponent(generationId)}/worker/complete`,
+            `${apiBase}/api/v1/interviews/generation/${encodeURIComponent(generationId)}/worker/complete`,
             { method: "POST", headers, body: JSON.stringify(answers) },
           );
           const body = await response.json().catch(() => null);
@@ -457,21 +826,35 @@ export async function runGeneratorJob(ctx, meta) {
   });
 
   const session = sessionFor(buildPlannerInstructions(userName));
-  session.on(voice.AgentSessionEventTypes.UserInputTranscribed, (event) => {
+  session.on(voice.AgentSessionEventTypes.UserInputTranscribed, async (event) => {
     const text = String(event.transcript ?? "").trim();
     if (!text) return;
-    // Publish partials (isFinal:false) as well as finals — both share one id
-    // so the client replaces the draft text instead of stacking lines.
-    publish("candidate", text, Boolean(event.isFinal), resolveCandidateId(event));
+    const captionItemId = resolveCandidateId(event);
+    lastCandidateCaptionId = captionItemId;
+    // A typed answer replaced this utterance. Suppress both its later partials
+    // (so cleared words cannot reappear) and its final (so nothing is stored).
+    // The resolver still advanced above, so the next utterance gets a new id.
+    if (supersededCandidates.drops(captionItemId)) {
+      // Release a final that was already scheduled before the discard landed.
+      candidateFinalGate.cancel(captionItemId);
+      return;
+    }
+    // Publish partials immediately. A final is held briefly so a discard that
+    // names this id can still win the race (see CANDIDATE_FINAL_HOLD_MS).
     if (event.isFinal) {
-      void fetch(
-        `${API_BASE}/api/v1/interviews/generation/${encodeURIComponent(generationId)}/worker/caption`,
-        { method: "POST", headers, body: JSON.stringify({ speaker: "candidate", text: text.slice(0, 1000) }) },
-      ).catch(() => undefined);
+      // A final for an id the flusher already committed is the provider's late
+      // duplicate; the flusher incorporates it. Anything else takes the hold.
+      if (await candidateFlusher.acceptFinal(captionItemId, text)) {
+        candidateFinalGate.schedule(captionItemId, text);
+      }
+    } else {
+      candidateFlusher.notePartial(captionItemId, text);
+      publish("candidate", text, false, captionItemId);
     }
   });
   session.on(voice.AgentSessionEventTypes.ConversationItemAdded, (event) => {
     if (event.item?.role !== "assistant") return;
+    flushCandidates();
     const text = itemText(event.item.content);
     if (!text) return;
     if (pendingSay && relatedText(text, pendingSay.text)) {
@@ -498,17 +881,33 @@ export async function runGeneratorJob(ctx, meta) {
   // save there is nothing left to plan, and a save already in flight owns the
   // turn, so both cases ignore late typed packets.
   ctx.room.on(RoomEvent.DataReceived, (payload, participant, _kind, topic) => {
-    if (topic !== TYPED_TURN_TOPIC || completion?.ok || inFlight) return;
-    const text = parseTypedTurn(payload, participant, ctx.room);
-    if (!text) return;
+    if (topic !== TYPED_TURN_TOPIC) return;
+    // A discard is applied even while a save runs (see the classifier): it
+    // records intent, so a failed save that is retried cannot let the replaced
+    // utterance's late final through. A typed answer still waits for the save.
+    const decision = classifyTypedTopicPacket({
+      payload,
+      participant,
+      room: ctx.room,
+      complete: Boolean(completion?.ok),
+      saving: Boolean(inFlight),
+    });
+    if (!decision) return;
+    // The browser announces that a typed answer replaced a buffered spoken one
+    // on the same topic; the worker alone decides what to drop. Mark and
+    // return, so the packet is never mistaken for typed answer text.
+    if (decision.kind === "discard") {
+      const itemId = decision.itemId ?? lastCandidateCaptionId;
+      if (itemId) candidateFinalGate.cancel(itemId);
+      supersededCandidates.mark(itemId);
+      return;
+    }
+    const text = decision.text;
     const id = `candidate-typed-${++typedTurnCounter}`;
     // Use the candidate caption wire of the spoken path so the client panel
     // and the persisted generation transcript see the same final line.
     publish("candidate", text, true, id);
-    void fetch(
-      `${API_BASE}/api/v1/interviews/generation/${encodeURIComponent(generationId)}/worker/caption`,
-      { method: "POST", headers, body: JSON.stringify({ speaker: "candidate", text: text.slice(0, 1000) }) },
-    ).catch(() => undefined);
+    persistCandidateCaption(text);
     // Public SDK API: treat the typed text as this turn's user input.
     session.generateReply({ userInput: text });
   });
@@ -521,6 +920,7 @@ export async function runGeneratorJob(ctx, meta) {
 export async function runInterviewerJob(ctx, meta) {
   const publish = captionPublisher(ctx);
   const resolveCandidateId = candidateIdResolver();
+  const apiBase = resolveAppBase(meta);
   if (!meta.realtime?.modelId || !meta.realtime?.apiKey) {
     throw new Error("The interview dispatch is missing its realtime agent configuration.");
   }
@@ -528,11 +928,26 @@ export async function runInterviewerJob(ctx, meta) {
   let queue = Promise.resolve();
   let lineCounter = 0;
 
-  const persist = (speaker, text, createdAt) => {
-    if (!meta.inviteToken || !text) return queue;
-    const clientId = `lk-${createdAt || Date.now()}-${speaker}-${++lineCounter}`;
-    const body = { messages: [{ speaker, content: text, clientId }] };
-    const url = `${API_BASE}/api/v1/interviews/invitations/${encodeURIComponent(meta.inviteToken)}/realtime/transcript`;
+  // Resolves true only when the line stored (bounded retry on the same
+  // client id). A caption id makes the client id stable per line, so a
+  // correction persist targets the same row instead of a new one.
+  const persist = (speaker, text, createdAt, captionItemId) => {
+    if (!meta.inviteToken || !text) return Promise.resolve(false);
+    const clientId = captionItemId
+      ? `lk-${String(captionItemId).slice(0, 90)}`
+      : `lk-${createdAt || Date.now()}-${speaker}-${++lineCounter}`;
+    const body = {
+      messages: [
+        {
+          speaker,
+          content: text,
+          clientId,
+          // The caption frame identity; the column caps at 120 characters.
+          captionItemId: captionItemId ? String(captionItemId).slice(0, 120) : undefined,
+        },
+      ],
+    };
+    const url = `${apiBase}/api/v1/interviews/invitations/${encodeURIComponent(meta.inviteToken)}/realtime/transcript`;
     queue = queue.then(async () => {
       let status = "network_error";
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -543,36 +958,57 @@ export async function runInterviewerJob(ctx, meta) {
             body: JSON.stringify(body),
           });
           status = String(response.status);
-          if (response.ok) return;
+          if (response.ok) return true;
         } catch {
           // retry once with the same client id
         }
       }
       console.error(`transcript persist failed clientId=${clientId} status=${status}`);
+      return false;
     });
     return queue;
   };
 
-  session.on(voice.AgentSessionEventTypes.UserInputTranscribed, (event) => {
+  const candidateFlusher = createCandidateFinalFlusher({
+    publishFinal: (itemId, text) => publish("candidate", text, true, itemId),
+    persistFinal: (itemId, text) => persist("candidate", text, undefined, itemId),
+  });
+  session.on(voice.AgentSessionEventTypes.UserInputTranscribed, async (event) => {
     const text = String(event.transcript ?? "").trim();
     if (!text) return;
     // Stream partials now; only the final is persisted to the transcript.
-    publish("candidate", text, Boolean(event.isFinal), resolveCandidateId(event));
-    if (event.isFinal) persist("candidate", text);
+    const captionItemId = resolveCandidateId(event);
+    if (event.isFinal) {
+      // The provider's final arrives after the reply it provoked. When the
+      // flusher already committed this utterance ahead of that reply, it
+      // incorporates the late final instead of a duplicate publish+persist.
+      if (await candidateFlusher.acceptFinal(captionItemId, text)) {
+        publish("candidate", text, true, captionItemId);
+        persist("candidate", text, undefined, captionItemId);
+      }
+    } else {
+      candidateFlusher.notePartial(captionItemId, text);
+      publish("candidate", text, false, captionItemId);
+    }
   });
   session.on(voice.AgentSessionEventTypes.ConversationItemAdded, (event) => {
     if (event.item?.role !== "assistant") return;
+    // Store and show the candidate's answer before the reply it provoked, so
+    // transcript order and assessment-unit pairing stay chronological even
+    // though the provider's candidate final only arrives at turnComplete.
+    candidateFlusher.flushPending();
     const text = itemText(event.item.content);
     if (!text) return;
     // The interviewer's words are model-generated, so the first public point
     // at which we know them is the final item. The SDK's incremental output
     // transcription is only exposed through internal APIs, which we do not use.
-    publish("agent", text, true, String(event.item?.id ?? publish.draftId("agent")));
-    persist("interviewer", text, event.createdAt);
+    const captionItemId = String(event.item?.id ?? publish.draftId("agent"));
+    publish("agent", text, true, captionItemId);
+    persist("interviewer", text, event.createdAt, captionItemId);
   });
 
   await session.start({ agent: new voice.Agent({ instructions: buildInstructions(meta) }), room: ctx.room });
-  await session.generateReply({ instructions: "greet the candidate and ask the first interview question" });
+  await session.generateReply({ instructions: buildOpeningPrompt(meta) });
 }
 
 /* --------------------------------- entry ----------------------------------- */

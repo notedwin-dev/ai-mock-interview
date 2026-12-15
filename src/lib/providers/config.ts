@@ -13,6 +13,14 @@ import {
 } from "./registry";
 import type { ProviderRoute } from "./provider-route";
 import { evaluateBaseUrl } from "./ssrf";
+import {
+  invalidateProviderCache,
+  readCachedRoute,
+  readCachedRuntimeMode,
+  readProviderCacheGeneration,
+  routeSelector,
+  storeCachedRoute,
+} from "./route-cache";
 
 /**
  * Provider configuration service (approved component → module home,
@@ -414,6 +422,7 @@ export async function setActiveRuntimeMode(
       data: { activeRuntimeMode: mode },
     });
   });
+  await invalidateProviderCache(parsedUser);
 }
 
 /**
@@ -527,6 +536,7 @@ export async function createProviderConfiguration(
       },
     });
   });
+  await invalidateProviderCache(parsedUser);
   return resolvedSummary(parsedUser, toSummary(created));
 }
 
@@ -703,6 +713,7 @@ export async function updateProviderConfiguration(
       select: CONFIG_SELECT,
     });
   });
+  await invalidateProviderCache(parsedUser);
   return resolvedSummary(parsedUser, toSummary(updated));
 }
 
@@ -718,6 +729,13 @@ export async function updateProviderConfiguration(
  * reports rather than an interview call, so it keeps its mode-independent
  * resolution. Within the pool a validated row wins, then (where the pool is
  * not valid-only) the newest row.
+ *
+ * `requireValidated` forces the valid-only filter regardless of active mode.
+ * Composed capability lookups (typed-turn LLM, typed-turn/stream/opening TTS)
+ * pass it together with `activeMode: null`, because "ignore the session mode"
+ * must never degrade into "accept an unvalidated credential": the selected
+ * runtime decides which pipeline runs, but the composed provider must be
+ * proven, with no silent substitution.
  */
 export type SelectionCandidate = {
   userProviderConfigurationId: string;
@@ -729,6 +747,7 @@ export function pickServingRow<T extends SelectionCandidate>(
   rows: T[],
   capability: Capability,
   activeMode: RuntimeMode | null,
+  options: { requireValidated?: boolean } = {},
 ): T | null {
   const serving = rows.filter((candidate) => {
     const caps = capabilitiesJsonSchema.parse(candidate.capabilitiesJson);
@@ -751,7 +770,9 @@ export function pickServingRow<T extends SelectionCandidate>(
   // always valid-only; custom mode applies the same rule to every interview
   // capability because no custom route may run on an unproven credential.
   const validOnly =
-    capability === "realtime" || (activeMode === "custom" && capability !== "scorer");
+    options.requireValidated === true ||
+    capability === "realtime" ||
+    (activeMode === "custom" && capability !== "scorer");
   const usable = validOnly
     ? serving.filter((candidate) => candidate.credentialStatus === "valid")
     : serving;
@@ -846,10 +867,45 @@ export async function listProviderConfigurations(
  * (ADR-0005). The returned plaintext must be handed straight to the provider
  * adapter; never cached, logged or returned to a client.
  */
+/**
+ * The account's active runtime mode is the default for NEW interviews, not a
+ * rule for existing ones. A custom session must keep resolving its asr routes
+ * even after the owner flips the account default to realtime, otherwise
+ * switching modes retroactively breaks every interview already in progress
+ * ("Speech recognition is not configured"). ASR callers inside a session
+ * therefore resolve against the session's own mode.
+ *
+ * Composed capabilities used by typed turns (their LLM and the TTS that speaks
+ * the reply) deliberately do NOT use this helper: a typed turn is a composed
+ * pipeline regardless of the session's selected runtime, and realtime provider
+ * rows need not carry llm/tts. They resolve mode-agnostically with
+ * `ignoreActiveMode: true` AND `requireValidated: true`, so the row that
+ * actually serves the capability is selected instead of failing, but only when
+ * its credential has been proven. The selected runtime decides which pipeline
+ * runs; a composed capability must still come from a validated row, with no
+ * silent substitution. Realtime-session ASR is never used, so it stays
+ * session-mode-scoped.
+ */
+export function runtimeModeForSession(value: string | null | undefined): RuntimeMode {
+  return value === "preset_realtime" ? "realtime" : "custom";
+}
+
 export async function resolveForOutboundCall(
   userId: string,
   capability: Capability,
-  options: { ignoreActiveMode?: boolean; mode?: RuntimeMode | null } = {},
+  options: {
+    ignoreActiveMode?: boolean;
+    mode?: RuntimeMode | null;
+    /**
+     * Composed capability rule: the selected runtime decides which pipeline
+     * runs, but a capability composed into that pipeline (typed-turn LLM, the
+     * TTS that speaks a reply, the opening greeting) must come from a row whose
+     * credential is `valid`. Forces the valid-only filter even when
+     * `activeMode` is `null`, so mode-agnostic resolution can never select an
+     * unvalidated credential. No silent substitution.
+     */
+    requireValidated?: boolean;
+  } = {},
 ): Promise<ProviderRoute> {
   const parsedUser = parseUserId(userId);
   if (!CAPABILITIES.includes(capability)) {
@@ -859,20 +915,40 @@ export async function resolveForOutboundCall(
   // Selection is shared verbatim with the credential-free UI indicator so
   // the dropdown shows the row the runtime will actually use. Rows with a
   // failed/unvalidated credential are filtered before the dedicated pool is
-  // built (always for realtime, and for every interview capability in custom
-  // mode); see pickServingRow().
+  // built (always for realtime, for every interview capability in custom
+  // mode, and always when the caller passes requireValidated for a composed
+  // capability); see pickServingRow().
+  const cachedMode =
+    options.mode === undefined && !options.ignoreActiveMode
+      ? await readCachedRuntimeMode(parsedUser)
+      : undefined;
   const activeMode =
     options.mode !== undefined
       ? options.mode
       : options.ignoreActiveMode
         ? null
-        : await getActiveRuntimeMode(parsedUser);
+        : cachedMode !== undefined
+          ? cachedMode
+          : await getActiveRuntimeMode(parsedUser);
+  const shouldCacheMode =
+    options.mode === undefined && !options.ignoreActiveMode && cachedMode === undefined;
+  const selector = routeSelector(capability, activeMode, options.requireValidated === true);
+  const cachedRoute = await readCachedRoute(parsedUser, selector);
+  if (cachedRoute) return cachedRoute;
+
+  // Fence the publish below: if a configuration write invalidates this user
+  // while the query runs, the generation changes and this route is not
+  // written back (an in-flight resolver must never resurrect a disabled row).
+  const cacheGeneration = await readProviderCacheGeneration(parsedUser);
+
   const rows = await db.userProviderConfiguration.findMany({
     where: { userId: parsedUser, isEnabled: true },
     // Latest configuration first; a validated connection still wins below.
     orderBy: { updatedAt: "desc" },
   });
-  const row = pickServingRow(rows, capability, activeMode);
+  const row = pickServingRow(rows, capability, activeMode, {
+    requireValidated: options.requireValidated,
+  });
   if (!row) {
     throw new ProviderConfigError(
       "not_found",
@@ -916,7 +992,7 @@ export async function resolveForOutboundCall(
     );
   }
 
-  return {
+  const route: ProviderRoute = {
     providerName: row.providerName,
     providerType: row.providerType as ProviderType,
     baseUrl,
@@ -928,6 +1004,14 @@ export async function resolveForOutboundCall(
     // toString encodings); decode explicitly to the envelope string.
     apiKey: decryptApiKey(new TextDecoder().decode(envelopeBytes)),
   };
+  // Cached sealed with the same master key as the database envelope: the
+  // shared cache never holds a plaintext API key (ADR-0005). The publish is
+  // conditional on the generation read before the database query.
+  await storeCachedRoute(parsedUser, selector, route, {
+    ...(shouldCacheMode ? { mode: activeMode } : {}),
+    generation: cacheGeneration,
+  });
+  return route;
 }
 
 /**
@@ -1125,6 +1209,7 @@ export async function setActiveCapability(
   });
   // Annotate after commit so the indicator reflects every row this activation
   // just enabled/disabled, not a stale pre-transaction snapshot.
+  await invalidateProviderCache(parsedUser);
   return resolvedSummary(parsedUser, toSummary(updated));
 }
 
@@ -1168,4 +1253,5 @@ export async function deleteProviderConfiguration(
       userProviderConfigurationId: matches[0]!.userProviderConfigurationId,
     },
   });
+  await invalidateProviderCache(parsedUser);
 }

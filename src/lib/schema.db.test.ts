@@ -710,13 +710,18 @@ d("interview_evaluation", () => {
     );
   });
 
-  it("confines the weighted overall score to the approved 1–5 scale (FR-EVAL-008/013)", async () => {
+  it("confines the weighted overall score to the 0–5 scale (FR-EVAL-008/013)", async () => {
     const account = await createAccount();
     const category = await createCategory();
     const session = await createSession(account.userId, category.categoryId);
     const evaluation = await createEvaluation(session.sessionId);
+    // 0 is storable: a candidate who answered nothing still gets a report.
+    await db.interviewEvaluation.update({
+      where: { evaluationId: evaluation.evaluationId },
+      data: { overallScore: 0 },
+    });
     await expectConstraintError(
-      db.interviewEvaluation.update({ where: { evaluationId: evaluation.evaluationId }, data: { overallScore: 0.5 } }),
+      db.interviewEvaluation.update({ where: { evaluationId: evaluation.evaluationId }, data: { overallScore: -0.5 } }),
       "interview_evaluation_overall_score_range_chk"
     );
     await expectConstraintError(
@@ -782,7 +787,7 @@ d("answer_evaluation", () => {
     await expect(db.answerEvaluation.create({ data: { ...data, evaluationId: evaluation.evaluationId } })).rejects.toThrow();
   });
 
-  it("confines the unit score to 1–5", async () => {
+  it("confines the unit score to 0–5", async () => {
     const { unit, evaluation } = await base();
     const baseData = {
       evaluationId: evaluation.evaluationId,
@@ -792,8 +797,11 @@ d("answer_evaluation", () => {
       strengthsJson: [],
       improvementAreasJson: [],
     };
+    // A non-answer is a real 0, not an invalid row.
+    const zero = await db.answerEvaluation.create({ data: { ...baseData, overallScore: 0 } });
+    await db.answerEvaluation.delete({ where: { answerEvaluationId: zero.answerEvaluationId } });
     await expectConstraintError(
-      db.answerEvaluation.create({ data: { ...baseData, overallScore: 0 } }),
+      db.answerEvaluation.create({ data: { ...baseData, overallScore: -1 } }),
       "answer_evaluation_overall_score_range_chk"
     );
     await expectConstraintError(
@@ -849,10 +857,22 @@ d("evaluation_criterion_score", () => {
     weightSnapshot: 0.25,
   };
 
-  it("rejects scores outside the anchored 1–5 integers", async () => {
+  it("accepts a 0 criterion score and rejects values outside 0–5", async () => {
     const { answer } = await baseScore();
+    // "I don't know" scores 0: storable, and still bounded by max_score.
+    const zero = await db.evaluationCriterionScore.create({
+      data: { ...baseData, answerEvaluationId: answer.answerEvaluationId, scoreValue: 0 },
+    });
+    await db.evaluationCriterionScore.delete({
+      where: {
+        answerEvaluationId_criterionCode: {
+          answerEvaluationId: zero.answerEvaluationId,
+          criterionCode: zero.criterionCode,
+        },
+      },
+    });
     await expectConstraintError(
-      db.evaluationCriterionScore.create({ data: { ...baseData, answerEvaluationId: answer.answerEvaluationId, scoreValue: 0 } }),
+      db.evaluationCriterionScore.create({ data: { ...baseData, answerEvaluationId: answer.answerEvaluationId, scoreValue: -1 } }),
       "evaluation_criterion_score_value_range_chk"
     );
     await expectConstraintError(

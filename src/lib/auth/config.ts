@@ -64,8 +64,17 @@ export const authConfig: NextAuthConfig = {
         }
 
         if (account.accountStatus === "pending_deletion") {
-          const purged = await purgeExpiredAccount(account.userId);
-          if (purged) return null;
+          try {
+            const purged = await purgeExpiredAccount(account.userId);
+            if (purged) return null;
+          } catch {
+            // A failed purge (e.g. storage unavailable) must not become a
+            // sign-in error. The row is still pending, so credentials succeed
+            // normally and the database-backed guard sends the user to the
+            // deletion state, where the purge is retried; no access is granted
+            // that requireAccount() would not grant anyway.
+            console.error("credentials sign-in: account purge attempt failed");
+          }
         }
 
         return {

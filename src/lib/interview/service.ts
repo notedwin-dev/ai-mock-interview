@@ -904,6 +904,7 @@ export function createRoomStore(): RoomStore {
           assessmentUnitId: true,
           idempotencyKey: true,
           terminalDecision: true,
+          captionItemId: true,
         },
       });
       return rows.map((message) => ({
@@ -914,6 +915,7 @@ export function createRoomStore(): RoomStore {
         assessmentUnitId: message.assessmentUnitId,
         hasIdempotencyKey: message.idempotencyKey !== null,
         terminalDecision: message.terminalDecision,
+        captionItemId: message.captionItemId,
       }));
     },
 
@@ -1225,7 +1227,7 @@ export function createRoomStore(): RoomStore {
             clientId: positionalClientId ?? "",
           }
         : messageOrSpeaker;
-      const { speaker, contentText, clientId } = message;
+      const { speaker, contentText, clientId, captionItemId } = message;
       // Content-aware classification is opt-in via the object form (the native
       // realtime wire); the positional form keeps its legacy unit semantics.
       const classifyKind = !isPositional;
@@ -1235,6 +1237,7 @@ export function createRoomStore(): RoomStore {
         messageKind: string;
         contentText: string;
         assessmentUnitId: string | null;
+        captionItemId?: string | null;
       }): TranscriptEntry => ({
         sequenceNumber: message.sequenceNumber,
         speakerType: message.speakerType,
@@ -1242,6 +1245,7 @@ export function createRoomStore(): RoomStore {
         contentText: message.contentText,
         assessmentUnitId: message.assessmentUnitId,
         hasIdempotencyKey: true,
+        captionItemId: message.captionItemId ?? null,
       });
 
       // Finalized live lines arrive concurrently with each other and with the
@@ -1263,6 +1267,29 @@ export function createRoomStore(): RoomStore {
               // A completion that committed first wins: the finalized line is
               // rejected instead of landing on a finished transcript.
               throw new InterviewError("invalid_state", "This interview is not accepting turns.");
+            }
+
+            // A realtime candidate caption can be committed early (flushed
+            // ahead of the reply it provoked) and later corrected by the
+            // provider's final transcript. That correction carries the same
+            // caption id with the FULL text: update the original row in
+            // place — same sequence and assessment unit — instead of
+            // inserting a suffix fragment or a second answer row.
+            if (speaker === "candidate" && captionItemId) {
+              const byCaption = await tx.conversationMessage.findFirst({
+                where: { sessionId, captionItemId, speakerType: speaker },
+                orderBy: { sequenceNumber: "asc" },
+              });
+              if (byCaption) {
+                if (byCaption.contentText !== contentText) {
+                  await tx.conversationMessage.update({
+                    where: { messageId: byCaption.messageId },
+                    data: { contentText },
+                  });
+                  byCaption.contentText = contentText;
+                }
+                return toEntry(byCaption);
+              }
             }
 
             const existing = await tx.conversationMessage.findFirst({
@@ -1338,6 +1365,7 @@ export function createRoomStore(): RoomStore {
                 contentText,
                 idempotencyKey: clientId,
                 assessmentUnitId,
+                captionItemId: captionItemId ?? null,
               },
             });
             return toEntry(message);

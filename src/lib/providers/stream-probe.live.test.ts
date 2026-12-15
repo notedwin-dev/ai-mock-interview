@@ -40,20 +40,26 @@ describe.skipIf(!live)("live streaming provider probes", () => {
     async () => {
       const apiKey = process.env.FISH_AUDIO_API_KEY;
       expect(apiKey, "FISH_AUDIO_API_KEY is required").toBeTruthy();
-      const modelId = process.env.LIVE_FISH_TTS_MODEL ?? "s3-pro-free";
+      const modelId = process.env.LIVE_FISH_TTS_MODEL ?? "s2.1-pro-free";
       const result = await probeWebSocketSession({
         url: "wss://api.fish.audio/v1/tts/live",
         headers: { authorization: `Bearer ${apiKey}`, model: modelId },
-        openFrame: encodeMsgpack({
-          event: "start",
-          request: { text: "ping", format: "mp3", latency: "balanced" },
-        }),
+        // Fish only synthesises after text + flush; mirroring the runtime
+        // wire is what makes the first `audio` frame arrive.
+        openFrames: [
+          encodeMsgpack({
+            event: "start",
+            request: { text: "", format: "pcm", sample_rate: 24_000, latency: "low" },
+          }),
+          encodeMsgpack({ event: "text", text: "ping" }),
+          encodeMsgpack({ event: "flush" }),
+        ],
         awaitServerFrame: true,
         classifyFrame: fishTtsFrameVerdict,
-        timeoutMs: 20_000,
+        timeoutMs: 25_000,
       });
       expect(result.ok).toBe(true);
     },
-    25_000,
+    30_000,
   );
 });

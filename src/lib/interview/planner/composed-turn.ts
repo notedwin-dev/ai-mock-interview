@@ -29,10 +29,9 @@ export interface ApiError {
 
 export type ComposedAsrMode = "stream" | "batch";
 
-// Six planner fields need the opening answer plus six answers: the final turn
-// POSTs 13 messages. Completion retries reuse the saved config and spend no
-// extra turn, so no larger budget is needed.
-export const OPENING = "Let's start planning my interview.";
+// The planner is agent-first, like the realtime path: the opening turn is sent
+// with an empty conversation and the server instructs the model to greet. No
+// synthetic "candidate" line is ever recorded or shown.
 
 export type JsonResult<T> =
   | { ok: true; data: T }

@@ -3,10 +3,11 @@
  *
  * Streaming-capable provider operations are verified over their native
  * WebSocket wire, never over an HTTP stand-in the runtime would not use:
- * - Fish Audio live TTS: `wss://api.fish.audio/v1/tts/live` (Context7-verified
- *   against the official API reference). Bearer key + exact `model` connection
- *   header; frames are MessagePack; a `start` frame with the probe-only text
- *   "ping" is enough to prove the endpoint, credential and exact model.
+ * - Fish Audio live TTS: `wss://api.fish.audio/v1/tts/live` (verified against
+ *   the official API reference and a live free-tier socket). Bearer key +
+ *   exact `model` connection header; frames are MessagePack. Fish only starts
+ *   synthesis after text plus a `flush`, so the probe sends `start` (no text),
+ *   one `text` frame ("ping") and `flush`, then waits for `audio`.
  * - Google Gemini Live: the same BidiGenerateContent endpoint the app's
  *   streaming ASR adapter uses (`src/lib/ai/live-transcribe.ts`). A JSON
  *   `setup` frame carries the exact configured model.
@@ -55,6 +56,13 @@ export interface StreamProbeInput {
   headers?: Record<string, string>;
   /** Frame sent once the socket opens, already serialised by the caller. */
   openFrame?: string | ArrayBuffer | Uint8Array;
+  /**
+   * Ordered frames sent as soon as the socket opens. Wires that need more than
+   * one frame before the provider replies (Fish Audio: `start`, then `text`,
+   * then `flush`) use this instead of a single `openFrame`. When both fields
+   * are supplied, `openFrame` is sent first.
+   */
+  openFrames?: Array<string | ArrayBuffer | Uint8Array>;
   /** Wait for the first provider frame before declaring the probe successful. */
   awaitServerFrame?: boolean;
   /**
@@ -193,9 +201,13 @@ export async function probeWebSocketSession(input: StreamProbeInput): Promise<St
       timer.unref?.();
       socket.addEventListener("open", () => {
         if (socket.readyState !== SOCKET_OPEN) return;
-        if (input.openFrame !== undefined) {
+        const frames = [
+          ...(input.openFrame !== undefined ? [input.openFrame] : []),
+          ...(input.openFrames ?? []),
+        ];
+        if (frames.length > 0) {
           try {
-            socket.send(input.openFrame);
+            for (const frame of frames) socket.send(frame);
           } catch {
             done(new Error("The streaming provider rejected the probe frame."));
             return;
