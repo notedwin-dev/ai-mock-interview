@@ -1,168 +1,178 @@
 # AIMIS — AI-Assisted Mock Interview Simulation and Feedback System
 
-Final Year Project (APU3F2605SE). A web-based platform that generates role-specific interview
-questions, evaluates answers with AI, and tracks performance across sessions.
+Final Year Project (APU3F2605SE). AIMIS is a web application where candidates practise job
+interviews by voice against an AI interviewer, then receive a structured, criteria-based
+evaluation of each answer. Recruiters can discover only the candidates who have chosen to make
+their profile public.
 
-**Current state: project scaffold only.** No features are implemented yet — no auth, no interview
-flow, no AI calls. See [Deferred to the feature phase](#deferred-to-the-feature-phase).
+## What it does
+
+**Candidates**
+
+- Create an interview for a target role, job description and interview type, and choose an
+  evaluation style (Supportive, Balanced or Rigorous).
+- Take a live voice interview with a meeting-style room: microphone and speaker checks in a
+  waiting room, real-time speech-to-text transcript, spoken interviewer questions, follow-up
+  questions that adapt to each answer, and a typed-answer fallback.
+- Get a feedback report once the interview ends: an overall score, strengths, improvement areas,
+  and per-answer feedback with a recommended answer. The score is weighted across five criteria
+  (relevance, accuracy, depth and evidence, structure and reasoning, communication). Evaluation
+  runs on assessment units (a question with its follow-ups), once per interview, with bounded
+  retries and a manual Retry if it fails.
+- Review interview history, transcripts and reports. They stay until the owner deletes them.
+- Manage a profile (private by default), publish it to recruiters, and upload résumés with
+  explicit, revocable sharing consent.
+- Export account data and delete the account, with a seven-day grace period before permanent
+  deletion.
+
+**Recruiters**
+
+- Sign up as a recruiter and search the public profiles of candidates who opted in. Résumés are
+  visible only where the candidate has granted active consent.
+
+**Bring your own AI providers (BYOK)**
+
+Each candidate configures speech recognition (ASR), the interviewer LLM, text-to-speech (TTS)
+and the feedback scorer independently, or switches to a pre-configured realtime agent runtime.
+Keys are encrypted at rest (AES-256-GCM), write-only in the UI, and used only on the server.
+Supported presets include Google, OpenAI, Anthropic, DeepSeek, Z.ai GLM, Qwen, Fish Audio and
+ElevenLabs, plus a custom OpenAI-compatible endpoint with its own per-capability settings. Exact
+model IDs are preserved, and a failed provider is reported rather than silently replaced.
+
+Out of scope by design: camera or recorded media is never used as AI input, and the admin portal
+is deferred (see [DEFERRED-ADMIN-PORTAL.md](DEFERRED-ADMIN-PORTAL.md)).
 
 ## Stack
 
-Chosen in IR §2.4, all verified present in the repo:
+| Concern | Choice |
+| --- | --- |
+| Framework | Next.js 16.4 (App Router, Turbopack), React 19, TypeScript |
+| Styling | Tailwind CSS 4 |
+| Database | PostgreSQL 17 with Prisma 7.10 and `@prisma/adapter-pg` (15 tables) |
+| Auth | Auth.js v5 (credentials, JWT sessions), Argon2id password hashing |
+| Validation | zod 4 |
+| AI access | Vercel AI SDK with Google and OpenAI-compatible providers |
+| Realtime voice | LiveKit (WebRTC room, LiveKit Agents worker for the interviewer) |
+| Storage | Local volume or S3-compatible bucket for résumés; optional Upstash Redis cache |
+| Testing | Vitest (147 test files); GitHub Actions CI |
+| Hosting | Vercel for the app, LiveKit Cloud for the agent worker, Docker Compose for self-hosting |
 
-| Concern | Choice | IR |
-| --- | --- | --- |
-| Framework / runtime | Next.js 16.4 (App Router, Turbopack) + Node.js | §2.4.5 |
-| Language | TypeScript 5.9 throughout front and back end | §2.4.2 |
-| Styling | Tailwind CSS 4.3 | §2.4.5 |
-| Database | PostgreSQL 17 | §2.4.4 |
-| Data layer | Prisma ORM 7.10 + `@prisma/adapter-pg` | §2.4.5 |
-| Auth | Auth.js v5, credentials (decided, not yet installed) | §1.6.4 |
-| Env validation | zod | — |
-| Container | Docker (multi-stage, standalone output) | §2.4.5 |
-| Reverse proxy | NGINX | §2.4.8 |
+## Repository layout
 
-Deliberately **not** installed yet, because they are feature work and would be dead weight:
-the LLM provider SDK, Whisper (speech-to-text), ElevenLabs (text-to-speech), Chart.js, and
-`MediaRecorder` wiring. Their keys are stubbed in `.env.example`.
+```
+src/app/                  Next.js routes: signin/signup, dashboard (candidate), recruiter,
+                          interview/[token] (live room), account deletion, api/v1/** handlers
+src/components/           UI: interview room, planner, dashboard, provider configuration
+src/lib/providers/        provider registry, encrypted configuration, model and voice discovery
+src/lib/ai/               ASR, LLM and TTS adapters (including Fish Audio streaming TTS)
+src/lib/interview/        sessions, invitations, LiveKit tokens and lifecycle, transcripts
+src/lib/evaluation/       rubric, scoring schema, prompt and evaluation service
+src/lib/profile/          candidate profile, résumés and recruiter-visible fields
+src/lib/account/          export and seven-day deletion workflow
+src/proxy.ts              Next.js 16 proxy (redirects only; authorization is in route handlers)
+agents/                   Dockerfile and deploy notes for the LiveKit agent worker
+scripts/                  agent entrypoint, dev-account seed, build wrapper, provider probes
+prisma/                   schema and append-only migrations
+deploy/                   NGINX config and database init for Docker Compose
+```
+
+`AGENTS.md` holds the working rules for contributors and coding agents (branching, schema
+freeze, migrations, agent deployment). `IMPLEMENTATION-STATUS.md` is a point-in-time audit from
+2026-12-01 and predates several features above, so treat it as history rather than current state.
 
 ## Prerequisites
 
-- Node.js 22 and pnpm 10 (`packageManager` is pinned to `pnpm@10.12.4`)
-- Either **Docker** (for the `docker-compose.yml` Postgres) **or** no extra install at all —
-  Prisma 7 ships `prisma dev`, a local Postgres you can start with one command.
+- Node.js 22 and pnpm 12 (`packageManager` is pinned in `package.json`; enable it with
+  `corepack enable`)
+- PostgreSQL 17: either Docker (`docker compose up -d db`) or Prisma's bundled local Postgres
+  (`pnpm db:local`)
+- For voice interviews: a LiveKit project (the free tier works) and a Google Gemini API key
 
-## Quick start
+## Getting started
 
 ```bash
-pnpm install              # also runs `prisma generate` via postinstall
-cp .env.example .env
+pnpm install                 # also runs `prisma generate`
+cp .env.example .env         # then fill in the values below
 ```
 
-Then get a Postgres running, by either route:
-
-**A. Docker (matches the IR deployment target)**
-
-```bash
-docker compose up -d db
-```
-
-`.env` already points at `postgresql://aimis:aimis@localhost:5432/aimis`, which matches the
-compose defaults.
-
-**B. No Docker — Prisma's bundled local Postgres**
+Start Postgres with Docker, or with `pnpm db:local` (it prints a `postgres://…` URL for
+`DATABASE_URL`). Then apply the migrations and run the app:
 
 ```bash
-pnpm db:local
-```
-
-This prints a `postgres://…` URL on a random port; set `DATABASE_URL` in `.env` to that value.
-Fine for day-to-day development; the real deployment still targets Docker/PostgreSQL.
-
-Verify the wiring and start the dev server:
-
-```bash
-pnpm prisma validate
+pnpm db:deploy
 pnpm dev
 ```
+
+The app runs at http://localhost:3000. Sign up as a candidate, then open **Configuration** to
+add provider keys and choose Custom or Realtime mode. `pnpm seed:dev` creates a ready-made
+development candidate with provider rows taken from your `.env`; `SEED_EMAIL` and
+`SEED_PASSWORD` override its defaults.
+
+Live voice interviews also need the agent worker running next to the app:
+
+```bash
+pnpm agent
+```
+
+### Environment variables
+
+`.env` is local only and must never be committed. `.env.example` is the template.
+
+| Variable | Needed for |
+| --- | --- |
+| `DATABASE_URL` | Database connection (required to boot) |
+| `SHADOW_DATABASE_URL` | `prisma migrate dev` only; never point it at a real database |
+| `AUTH_SECRET` | Signing Auth.js sessions (`openssl rand -base64 32`) |
+| `AUTH_TRUST_HOST` | Set to `true` when self-hosting behind a proxy |
+| `PROVIDER_ENCRYPTION_MASTER_KEY`, `PROVIDER_ENCRYPTION_KEY_VERSION` | Encrypting saved provider keys (32-byte base64 key); `PROVIDER_ENCRYPTION_LEGACY_KEYS` only during rotation |
+| `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` | Voice interview rooms and LiveKit webhooks |
+| `GOOGLE_GENERATIVE_AI_API_KEY` | The agent worker and the seed script |
+| `APP_URL` (and `ALLOWED_APP_URLS`) | Public origin of the app, used by the agent to call back |
+| `STORAGE_LOCAL_ROOT` or `STORAGE_S3_*` | Résumé storage (local volume or S3-compatible bucket) |
+| `CRON_SECRET` | Authorizing the scheduled account and recording purge |
+| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Optional shared cache |
+| `TEST_DATABASE_URL` | Optional database-backed tests (`*.db.test.ts` skip when unset) |
+
+Users' own provider keys (Google, Fish Audio, ElevenLabs and so on) are entered in the app, not
+in `.env`. Secrets are never sent to the browser or written to logs.
 
 ## Scripts
 
 | Command | Purpose |
 | --- | --- |
-| `pnpm dev` / `build` / `start` | Next.js |
-| `pnpm lint` / `typecheck` | ESLint / `tsc --noEmit` |
-| `pnpm test` / `test:watch` | Vitest (hermetic unit tests; see `docs/TESTING.md`) |
-| `pnpm verify` | lint + typecheck + test — minimum gate for every change |
-| `pnpm db:generate` | Regenerate the Prisma client (re-run after every schema change) |
-| `pnpm db:migrate` | Create + apply a migration (dev) |
-| `pnpm db:deploy` | Apply existing migrations (production/CI) |
-| `pnpm db:studio` | Prisma Studio |
-| `pnpm db:local` | Local Postgres without Docker |
-
-## Documentation
-
-Engineering docs live in [`docs/`](docs/README.md) — architecture, conventions,
-development workflow, testing strategy, environment variables, requirements
-traceability, backlog, risks, review checklists, agent roles and ADRs. Notion remains
-the source of truth for requirements and decisions; the docs map them onto the code.
-
-## Layout
-
-```
-prisma/schema.prisma        datasource + generator; no domain models yet
-prisma7.config.ts           Prisma 7 CLI config — reads DATABASE_URL via dotenv
-src/generated/prisma/       generated client (gitignored, rebuilt by postinstall)
-src/lib/db.ts               PrismaClient singleton, pg driver adapter
-src/lib/env.ts              zod-validated server environment
-storage/recordings/         local volume for the 24h user recordings
-deploy/nginx.conf           reverse proxy to the app container
-docker-compose.yml          db + app + nginx
-```
-
-## Prisma 7 gotchas
-
-Prisma 7 differs enough from the 5/6 tutorials most people know:
-
-1. **The `latest` npm tag points at an 8.0.0 release candidate.** This project pins `7.10.0`
-   for `prisma`, `@prisma/client`, and `@prisma/adapter-pg` so the three stay in step.
-2. **`datasource` has no `url` line.** The connection URL lives in `prisma7.config.ts`, which
-   is the filename this version loads (not `prisma.config.ts`).
-3. **`.env` is no longer auto-loaded by the CLI.** `prisma7.config.ts` imports `dotenv/config`.
-4. **A driver adapter is required.** `new PrismaClient({ adapter: new PrismaPg({…}) })` —
-   there is no bundled query engine to fall back on.
-5. **The generator writes TypeScript source**, not into `node_modules`:
-   `provider = "prisma-client"`, `output = "../src/generated/prisma"`. Import from
-   `@/generated/prisma/client`. Because that directory is gitignored, `pnpm install` must run
-   before `pnpm build` on a fresh clone.
-6. **pnpm 10 blocks postinstall scripts by default.** `pnpm-workspace.yaml` allow-lists
-   `prisma` and `@prisma/engines`; without it the schema engines never download and
-   `prisma generate` fails.
-
-## Next.js 16 gotchas
-
-- The `middleware.ts` file convention is deprecated; it is now **`proxy.ts`**. Relevant when
-  auth route-guarding is added.
-- `output: "standalone"` is what the Docker image is built with, but enabling it unconditionally
-  breaks `next start`, so it is opted into by `BUILD_STANDALONE=1` (set in the `Dockerfile`'s
-  builder stage). Local `pnpm build` / `pnpm start` stay normal.
-- On Windows, standalone generation can fall back to junction points, which are not relocatable
-  — build the image inside Docker/Linux rather than from a Windows-produced `.next`.
-- `AGENTS.md` at the repo root is rewritten by `next dev`; commit it rather than fighting it.
+| `pnpm dev` / `build` / `start` | Run, build and serve the Next.js app |
+| `pnpm lint` / `typecheck` / `test` | ESLint, `tsc --noEmit`, Vitest |
+| `pnpm verify` | lint + typecheck + test; the minimum gate for every change |
+| `pnpm db:migrate` / `db:deploy` | Create and apply a migration (dev) / apply existing migrations |
+| `pnpm db:generate` / `db:studio` / `db:local` | Regenerate the client, open Prisma Studio, run a local Postgres |
+| `pnpm agent` | Run the LiveKit agent worker locally |
+| `pnpm agent:deploy` | Build the agent image and deploy it to LiveKit Cloud |
+| `pnpm seed:dev` | Create the development candidate and provider rows |
 
 ## Deployment
 
-`docker compose up -d --build` starts Postgres, the app (built from `Dockerfile`, running as a
-non-root user), and NGINX on port 80. Run migrations against the deployed database with
-`pnpm db:deploy`.
+- **App:** deployed to Vercel (`vercel.json` runs `prisma generate`, builds, and schedules a
+  daily `/api/internal/purge-expired` cron). Point a LiveKit webhook at
+  `https://<host>/api/v1/webhooks/livekit` for `room_started` and `room_finished`.
+- **Agent worker:** runs on LiveKit Cloud from `agents/Dockerfile`. Never run plain
+  `lk agent deploy` from the repository root, because that builds the web app image instead. Use
+  `pnpm agent:deploy` and follow [agents/DEPLOY.md](agents/DEPLOY.md), including its
+  verification steps.
+- **Self-hosting:** `docker compose up -d --build` starts Postgres, the app and NGINX on port 80
+  (enable HTTPS in `docker-compose.yml` once certificates exist). Run `pnpm db:deploy` against
+  the deployed database.
 
-NGINX sets `client_max_body_size 100m` — the 1 MB default would reject uploaded audio/video.
-Uncomment the `443` port and certificate mount in `docker-compose.yml` once a certificate exists
-(IR §2.4.8 requires HTTPS).
+## Contributing
 
-## Deferred to the feature phase
+Work happens on a `feature/*`, `bugfix/*` or `refactor/*` branch, opened as a pull request
+against `staging`; `staging` is promoted to `main` through a separate reviewed PR. Run
+`pnpm verify` before opening a PR. Prisma migrations are append-only, and `prisma/schema.prisma`
+is currently frozen. The full rules are in [AGENTS.md](AGENTS.md).
 
-Deliberately out of scope for setup, listed so nothing is mistaken for finished work:
+## Notes
 
-- **Data model** — `schema.prisma` has zero models. Users, interview sessions, questions,
-  responses, feedback, and scores are still to be designed (FR01–FR12). JSONB is the intended
-  shape for AI feedback payloads (IR §2.4.4).
-- **Auth** — install `next-auth` (v5 is still `5.0.0-beta.32`; the stable line is 4.24) plus
-  `@auth/prisma-adapter`, and add `AUTH_SECRET`. Register, sign-in, password recovery, and the
-  user/admin/recruiter roles are unbuilt.
-- **AI layer** — provider not chosen. IR §2.4.5 leaves OpenAI, Anthropic, and Gemini open, and
-  the admin module must be able to change provider settings, so wrap access behind a single
-  interface rather than one vendor's SDK.
-- **Recording retention** — the `storage/` volume exists, but nothing records and the 24-hour
-  auto-deletion sweep is not implemented.
-- **Progress analytics** — Chart.js not installed (FR09).
-- **`pg` is not yet traced into `.next/standalone`** because no route imports `db.ts`. When the
-  first database-backed route lands, confirm the driver reaches the image; add
-  `outputFileTracingIncludes` for `@prisma/client` and `pg` if it does not.
-
-## Requirements reference
-
-Functional FR01–FR12 and non-functional NFR01–NFR08 come from IR §3.3.15. The recurring theme
-in the survey data is distrust of AI scoring (81.5% cited feedback accuracy, 63% score
-reliability), so feedback must stay explainable, criteria-based, and framed as guidance rather
-than a hiring decision (NFR01, NFR02, NFR06).
+- Next.js 16 replaces `middleware.ts` with `proxy.ts`, and Prisma 7 requires a driver adapter
+  and reads its config from `prisma7.config.ts`.
+- `output: "standalone"` is enabled only for the Docker build (`BUILD_STANDALONE=1`), so local
+  `pnpm build` and `pnpm start` stay normal.
+- AI evaluation is guidance for practice, not a hiring decision.
