@@ -5,6 +5,12 @@ interviews by voice against an AI interviewer, then receive a structured, criter
 evaluation of each answer. Recruiters can discover only the candidates who have chosen to make
 their profile public.
 
+## Live application
+
+The supervisor and second marker do not need to run the code themselves. The deployed application
+is available at **https://aimis.notedwin.dev**. The sections below on setup and deployment are for
+developers who want to run or extend the project locally.
+
 ## What it does
 
 **Candidates**
