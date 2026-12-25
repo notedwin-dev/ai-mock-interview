@@ -5,6 +5,8 @@ interviews by voice against an AI interviewer, then receive a structured, criter
 evaluation of each answer. Recruiters can discover only the candidates who have chosen to make
 their profile public.
 
+Live at [aimis.notedwin.dev](https://aimis.notedwin.dev). Built by [Edwin Ng](https://notedwin.dev).
+
 ## What it does
 
 **Candidates**
